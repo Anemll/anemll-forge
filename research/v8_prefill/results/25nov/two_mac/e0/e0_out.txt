@@ -1,0 +1,84 @@
+== treelog_s21: 1887 sampled cycles (unmapped 0); lookup fields False
+checks {"served_probe_formula": 4.0832, "a3_oracle_d": 4.4353, "replica_mismatch": 0, "drafter_depths_logged": [7], "chain_shaped_share": 0.2766, "c_fallback_share": 0.2766, "realized_accept_check_mismatch": 2, "mc_tree_a": {"cycles": 235, "draws_per_cycle": 200, "walk": 4.0489, "formula": 4.054, "diff": -0.0051, "diff_se": 0.005}, "mc_union_a_greedy_lb": {"cycles": 235, "draws_per_cycle": 200, "walk": 4.2118, "formula": 4.2074, "diff": 0.0045, "diff_se": 0.0054}}
+[all] cycles 1887 served 4.0832 (HY cycles 1841, served there 4.0948)
+   a_greedy       LB 4.2509 (+4.11%, +0.168 tok)  HY 4.3454 (+6.12%, +0.251 tok, CI [5.43, 6.84])  uniq 11.562 new 3.562 dup 4.438 unk 1.219  adds 1.000 addsLB 0.703 realized+ 0.1689
+   a2_knapsack    LB 4.2386 (+3.81%, +0.155 tok)  HY 4.3894 (+7.20%, +0.295 tok, CI [6.38, 8.11])  uniq 12.733 new 4.733 dup 3.267 unk 2.24  adds 1.000 addsLB 0.679 realized+ 0.1554
+   b_oracle_d     LB 4.5528 (+11.50%, +0.470 tok)  HY 4.5644 (+11.47%, +0.470 tok, CI [9.96, 13.15])  uniq 10.945 new 2.945 dup 3.484 unk 0.0  adds 0.856 addsLB 0.856 realized+ 0.4802
+   b_oracle_t     LB 4.6563 (+14.04%, +0.573 tok)  HY 4.6631 (+13.88%, +0.568 tok, CI [11.2, 16.94])  uniq 11.214 new 3.214 dup 3.471 unk 0.0  adds 0.868 addsLB 0.868 realized+ 0.5736
+   c_chain        LB 4.1774 (+2.31%, +0.094 tok)  HY 4.2818 (+4.57%, +0.187 tok, CI [3.84, 5.32])  uniq 11.577 new 3.577 dup 4.423 unk 2.501  adds 1.000 addsLB 0.504 realized+ 0.0994
+[tslog_s:2k] cycles 663 served 4.1102 (HY cycles 647, served there 4.1251)
+   a_greedy       LB 4.2908 (+4.39%, +0.181 tok)  HY 4.4037 (+6.75%, +0.279 tok, CI [5.25, 7.91])  uniq 11.522 new 3.522 dup 4.478 unk 1.181  adds 1.000 addsLB 0.718 realized+ 0.1932
+   a2_knapsack    LB 4.2696 (+3.88%, +0.159 tok)  HY 4.4541 (+7.97%, +0.329 tok, CI [6.36, 9.54])  uniq 12.76 new 4.76 dup 3.24 unk 2.271  adds 1.000 addsLB 0.667 realized+ 0.1777
+   b_oracle_d     LB 4.5832 (+11.51%, +0.473 tok)  HY 4.5972 (+11.44%, +0.472 tok, CI [9.25, 13.89])  uniq 10.953 new 2.953 dup 3.54 unk 0.0  adds 0.863 addsLB 0.863 realized+ 0.5054
+   b_oracle_t     LB 4.6894 (+14.09%, +0.579 tok)  HY 4.699 (+13.91%, +0.574 tok, CI [9.89, 19.04])  uniq 11.225 new 3.225 dup 3.51 unk 0.0  adds 0.870 addsLB 0.870 realized+ 0.5858
+   c_chain        LB 4.2043 (+2.29%, +0.094 tok)  HY 4.3295 (+4.96%, +0.204 tok, CI [3.65, 6.09])  uniq 11.516 new 3.516 dup 4.484 unk 2.437  adds 1.000 addsLB 0.498 realized+ 0.1113
+[tslog_s:32k] cycles 623 served 3.9513 (HY cycles 608, served there 3.9562)
+   a_greedy       LB 4.1239 (+4.37%, +0.173 tok)  HY 4.1972 (+6.09%, +0.241 tok, CI [5.3, 7.11])  uniq 11.628 new 3.628 dup 4.372 unk 1.273  adds 1.000 addsLB 0.711 realized+ 0.1645
+   a2_knapsack    LB 4.1101 (+4.02%, +0.159 tok)  HY 4.2287 (+6.89%, +0.273 tok, CI [5.79, 8.35])  uniq 12.777 new 4.777 dup 3.223 unk 2.266  adds 1.000 addsLB 0.700 realized+ 0.1497
+   b_oracle_d     LB 4.4414 (+12.40%, +0.490 tok)  HY 4.4467 (+12.40%, +0.490 tok, CI [9.7, 15.53])  uniq 11.002 new 3.002 dup 3.478 unk 0.0  adds 0.873 addsLB 0.873 realized+ 0.4984
+   b_oracle_t     LB 4.5478 (+15.10%, +0.597 tok)  HY 4.5483 (+14.97%, +0.592 tok, CI [10.18, 20.42])  uniq 11.319 new 3.319 dup 3.462 unk 0.0  adds 0.888 addsLB 0.888 realized+ 0.6102
+   c_chain        LB 4.0522 (+2.55%, +0.101 tok)  HY 4.1356 (+4.53%, +0.179 tok, CI [3.48, 5.8])  uniq 11.612 new 3.612 dup 4.388 unk 2.533  adds 1.000 addsLB 0.518 realized+ 0.0921
+[tslog_s:8k] cycles 601 served 4.1901 (HY cycles 586, served there 4.205)
+   a_greedy       LB 4.3386 (+3.55%, +0.148 tok)  HY 4.4348 (+5.46%, +0.230 tok, CI [4.55, 6.59])  uniq 11.537 new 3.537 dup 4.463 unk 1.205  adds 1.000 addsLB 0.679 realized+ 0.1468
+   a2_knapsack    LB 4.3375 (+3.52%, +0.147 tok)  HY 4.4848 (+6.65%, +0.280 tok, CI [5.31, 8.13])  uniq 12.657 new 4.657 dup 3.343 unk 2.178  adds 1.000 addsLB 0.670 realized+ 0.1365
+   b_oracle_d     LB 4.6346 (+10.61%, +0.445 tok)  HY 4.6503 (+10.59%, +0.445 tok, CI [8.19, 13.38])  uniq 10.877 new 2.877 dup 3.428 unk 0.0  adds 0.832 addsLB 0.832 realized+ 0.4334
+   b_oracle_t     LB 4.7323 (+12.94%, +0.542 tok)  HY 4.7426 (+12.78%, +0.538 tok, CI [8.52, 17.87])  uniq 11.092 new 3.092 dup 3.436 unk 0.0  adds 0.844 addsLB 0.844 realized+ 0.5222
+   c_chain        LB 4.2776 (+2.09%, +0.088 tok)  HY 4.3809 (+4.18%, +0.176 tok, CI [2.94, 5.52])  uniq 11.609 new 3.609 dup 4.391 unk 2.537  adds 1.000 addsLB 0.496 realized+ 0.0939
+== treelog_lgo21: 2642 sampled cycles (unmapped 0); lookup fields True
+checks {"served_probe_formula": 4.075, "a3_oracle_d": 4.4896, "replica_mismatch": 0, "drafter_depths_logged": [7], "chain_shaped_share": 0.2771, "c_fallback_share": 0.2771, "realized_accept_check_mismatch": 1, "mc_tree_a": {"cycles": 330, "draws_per_cycle": 200, "walk": 4.0063, "formula": 4.0041, "diff": 0.0022, "diff_se": 0.0037}, "mc_union_a_greedy_lb": {"cycles": 330, "draws_per_cycle": 200, "walk": 4.1645, "formula": 4.1639, "diff": 0.0005, "diff_se": 0.0039}}
+[all] cycles 2642 served 4.075 (HY cycles 2578, served there 4.0855)
+   a_greedy       LB 4.2383 (+4.01%, +0.163 tok)  HY 4.3285 (+5.95%, +0.243 tok, CI [5.2, 6.8])  uniq 11.424 new 3.424 dup 4.576 unk 1.101  adds 1.000 addsLB 0.597 realized+ 0.1575
+   a2_knapsack    LB 4.2351 (+3.93%, +0.160 tok)  HY 4.3636 (+6.81%, +0.278 tok, CI [5.91, 7.71])  uniq 12.588 new 4.588 dup 3.412 unk 2.098  adds 1.000 addsLB 0.591 realized+ 0.154
+   b_oracle_d     LB 4.5821 (+12.44%, +0.507 tok)  HY 4.5907 (+12.37%, +0.505 tok, CI [10.74, 13.91])  uniq 10.587 new 2.587 dup 3.377 unk 0.0  adds 0.814 addsLB 0.814 realized+ 0.5
+   b_oracle_t     LB 4.7144 (+15.69%, +0.639 tok)  HY 4.7223 (+15.59%, +0.637 tok, CI [13.17, 18.02])  uniq 10.822 new 2.822 dup 3.491 unk 0.0  adds 0.870 addsLB 0.870 realized+ 0.6389
+   c_chain        LB 4.1540 (+1.94%, +0.079 tok)  HY 4.2379 (+3.73%, +0.152 tok, CI [3.06, 4.48])  uniq 11.343 new 3.343 dup 4.657 unk 2.26  adds 1.000 addsLB 0.387 realized+ 0.0822
+   d_lookup       LB 4.3460 (+6.65%, +0.271 tok)  HY 4.8326 (+18.29%, +0.747 tok, CI [12.61, 24.23])  uniq 11.444 new 3.444 dup 4.556 unk 1.365  adds 0.934 addsLB 0.697 realized+ 0.2657
+   d2_lookup_or_a LB 4.3462 (+6.65%, +0.271 tok)  HY 4.8328 (+18.29%, +0.747 tok, CI [12.71, 24.1])  uniq 11.648 new 3.648 dup 4.352 unk 1.499  adds 1.000 addsLB 0.698 realized+ 0.2657
+[lgo_s_ca:agent] cycles 568 served 4.8749 (HY cycles 556, served there 4.8882)
+   a_greedy       LB 5.0377 (+3.34%, +0.163 tok)  HY 5.1246 (+4.83%, +0.236 tok, CI [3.45, 6.76])  uniq 11.31 new 3.31 dup 4.69 unk 1.408  adds 1.000 addsLB 0.503 realized+ 0.1601
+   a2_knapsack    LB 5.0349 (+3.28%, +0.160 tok)  HY 5.1804 (+5.98%, +0.292 tok, CI [4.12, 8.55])  uniq 12.46 new 4.46 dup 3.54 unk 2.479  adds 1.000 addsLB 0.503 realized+ 0.1457
+   b_oracle_d     LB 5.3190 (+9.11%, +0.444 tok)  HY 5.3255 (+8.94%, +0.437 tok, CI [6.61, 11.98])  uniq 9.993 new 1.993 dup 3.202 unk 0.0  adds 0.697 addsLB 0.697 realized+ 0.4227
+   b_oracle_t     LB 5.4107 (+10.99%, +0.536 tok)  HY 5.4187 (+10.85%, +0.530 tok, CI [7.64, 14.77])  uniq 10.106 new 2.106 dup 3.34 unk 0.0  adds 0.745 addsLB 0.745 realized+ 0.5126
+   c_chain        LB 4.9668 (+1.88%, +0.092 tok)  HY 5.0556 (+3.42%, +0.167 tok, CI [2.32, 4.9])  uniq 11.208 new 3.208 dup 4.792 unk 2.092  adds 1.000 addsLB 0.389 realized+ 0.0899
+   d_lookup       LB 5.0856 (+4.32%, +0.211 tok)  HY 5.4055 (+10.58%, +0.517 tok, CI [6.09, 16.38])  uniq 10.952 new 2.952 dup 5.048 unk 1.357  adds 0.824 addsLB 0.544 realized+ 0.2104
+   d2_lookup_or_a LB 5.0864 (+4.34%, +0.211 tok)  HY 5.4063 (+10.60%, +0.518 tok, CI [6.25, 16.58])  uniq 11.539 new 3.539 dup 4.461 unk 1.752  adds 1.000 addsLB 0.549 realized+ 0.2104
+[lgo_s_ca:code] cycles 808 served 3.9814 (HY cycles 789, served there 3.9869)
+   a_greedy       LB 4.1492 (+4.22%, +0.168 tok)  HY 4.218 (+5.80%, +0.231 tok, CI [4.38, 7.27])  uniq 11.166 new 3.166 dup 4.834 unk 0.835  adds 1.000 addsLB 0.488 realized+ 0.161
+   a2_knapsack    LB 4.1491 (+4.21%, +0.168 tok)  HY 4.2533 (+6.68%, +0.266 tok, CI [5.16, 8.2])  uniq 12.392 new 4.392 dup 3.608 unk 1.837  adds 1.000 addsLB 0.486 realized+ 0.166
+   b_oracle_d     LB 4.5580 (+14.48%, +0.577 tok)  HY 4.5612 (+14.40%, +0.574 tok, CI [13.4, 15.4])  uniq 10.066 new 2.066 dup 3.361 unk 0.0  adds 0.777 addsLB 0.777 realized+ 0.5754
+   b_oracle_t     LB 4.7332 (+18.88%, +0.752 tok)  HY 4.7375 (+18.83%, +0.751 tok, CI [17.26, 20.25])  uniq 10.271 new 2.271 dup 3.719 unk 0.0  adds 0.912 addsLB 0.912 realized+ 0.7567
+   c_chain        LB 4.0535 (+1.81%, +0.072 tok)  HY 4.1188 (+3.31%, +0.132 tok, CI [2.16, 4.5])  uniq 11.061 new 3.061 dup 4.939 unk 1.979  adds 1.000 addsLB 0.311 realized+ 0.0748
+   d_lookup       LB 4.4766 (+12.44%, +0.495 tok)  HY 5.6803 (+42.47%, +1.693 tok, CI [39.22, 45.94])  uniq 11.522 new 3.522 dup 4.478 unk 1.71  adds 0.944 addsLB 0.803 realized+ 0.4892
+   d2_lookup_or_a LB 4.4768 (+12.44%, +0.495 tok)  HY 5.6804 (+42.48%, +1.694 tok, CI [39.29, 46.34])  uniq 11.678 new 3.678 dup 4.322 unk 1.807  adds 1.000 addsLB 0.804 realized+ 0.4892
+[lgo_s_rm:2k] cycles 402 served 3.7751 (HY cycles 390, served there 3.7784)
+   a_greedy       LB 3.9441 (+4.48%, +0.169 tok)  HY 4.0541 (+7.30%, +0.276 tok, CI [5.61, 9.43])  uniq 11.744 new 3.744 dup 4.256 unk 1.164  adds 1.000 addsLB 0.709 realized+ 0.1769
+   a2_knapsack    LB 3.9379 (+4.31%, +0.163 tok)  HY 4.1024 (+8.58%, +0.324 tok, CI [6.42, 10.93])  uniq 12.754 new 4.754 dup 3.246 unk 2.072  adds 1.000 addsLB 0.699 realized+ 0.1769
+   b_oracle_d     LB 4.2666 (+13.02%, +0.491 tok)  HY 4.2718 (+13.06%, +0.493 tok, CI [9.02, 17.15])  uniq 11.174 new 3.174 dup 3.43 unk 0.0  adds 0.883 addsLB 0.883 realized+ 0.4897
+   b_oracle_t     LB 4.3798 (+16.02%, +0.605 tok)  HY 4.381 (+15.95%, +0.603 tok, CI [9.91, 22.66])  uniq 11.495 new 3.495 dup 3.361 unk 0.0  adds 0.893 addsLB 0.893 realized+ 0.6128
+   c_chain        LB 3.8620 (+2.30%, +0.087 tok)  HY 3.9604 (+4.82%, +0.182 tok, CI [2.61, 7.4])  uniq 11.672 new 3.672 dup 4.328 unk 2.597  adds 1.000 addsLB 0.435 realized+ 0.0897
+   d_lookup       LB 3.9369 (+4.29%, +0.162 tok)  HY 4.039 (+6.90%, +0.261 tok, CI [5.44, 8.66])  uniq 11.709 new 3.709 dup 4.291 unk 1.162  adds 0.973 addsLB 0.702 realized+ 0.1667
+   d2_lookup_or_a LB 3.9369 (+4.29%, +0.162 tok)  HY 4.039 (+6.90%, +0.261 tok, CI [5.44, 8.75])  uniq 11.781 new 3.781 dup 4.219 unk 1.206  adds 1.000 addsLB 0.702 realized+ 0.1667
+[lgo_s_rm:32k] cycles 435 served 3.7449 (HY cycles 424, served there 3.7677)
+   a_greedy       LB 3.9055 (+4.29%, +0.161 tok)  HY 4.0101 (+6.43%, +0.242 tok, CI [5.72, 7.02])  uniq 11.6 new 3.6 dup 4.4 unk 1.103  adds 1.000 addsLB 0.713 realized+ 0.1392
+   a2_knapsack    LB 3.9022 (+4.20%, +0.157 tok)  HY 4.0171 (+6.62%, +0.249 tok, CI [5.19, 7.53])  uniq 12.731 new 4.731 dup 3.269 unk 2.011  adds 1.000 addsLB 0.694 realized+ 0.1368
+   b_oracle_d     LB 4.2326 (+13.02%, +0.488 tok)  HY 4.2542 (+12.91%, +0.486 tok, CI [8.83, 17.01])  uniq 11.156 new 3.156 dup 3.437 unk 0.0  adds 0.883 addsLB 0.883 realized+ 0.4528
+   b_oracle_t     LB 4.3565 (+16.33%, +0.612 tok)  HY 4.3765 (+16.16%, +0.609 tok, CI [9.21, 23.65])  uniq 11.49 new 3.49 dup 3.384 unk 0.0  adds 0.892 addsLB 0.892 realized+ 0.5943
+   c_chain        LB 3.8181 (+1.95%, +0.073 tok)  HY 3.9132 (+3.86%, +0.145 tok, CI [3.45, 4.63])  uniq 11.545 new 3.545 dup 4.455 unk 2.485  adds 1.000 addsLB 0.425 realized+ 0.0802
+   d_lookup       LB 3.8997 (+4.13%, +0.155 tok)  HY 4.0041 (+6.28%, +0.236 tok, CI [5.62, 6.92])  uniq 11.582 new 3.582 dup 4.418 unk 1.143  adds 0.975 addsLB 0.699 realized+ 0.1368
+   d2_lookup_or_a LB 3.8997 (+4.13%, +0.155 tok)  HY 4.0041 (+6.28%, +0.236 tok, CI [5.6, 6.92])  uniq 11.655 new 3.655 dup 4.345 unk 1.191  adds 1.000 addsLB 0.699 realized+ 0.1368
+[lgo_s_rm:8k] cycles 429 served 3.808 (HY cycles 419, served there 3.8133)
+   a_greedy       LB 3.9608 (+4.01%, +0.153 tok)  HY 4.0575 (+6.41%, +0.244 tok, CI [4.76, 7.39])  uniq 11.583 new 3.583 dup 4.417 unk 1.135  adds 1.000 addsLB 0.702 realized+ 0.148
+   a2_knapsack    LB 3.9543 (+3.84%, +0.146 tok)  HY 4.081 (+7.02%, +0.268 tok, CI [5.16, 8.81])  uniq 12.825 new 4.825 dup 3.175 unk 2.198  adds 1.000 addsLB 0.697 realized+ 0.1384
+   b_oracle_d     LB 4.3019 (+12.97%, +0.494 tok)  HY 4.3087 (+12.99%, +0.495 tok, CI [8.46, 17.93])  uniq 11.231 new 3.231 dup 3.527 unk 0.0  adds 0.902 addsLB 0.902 realized+ 0.5179
+   b_oracle_t     LB 4.4337 (+16.43%, +0.626 tok)  HY 4.4374 (+16.37%, +0.624 tok, CI [9.03, 24.56])  uniq 11.503 new 3.503 dup 3.494 unk 0.0  adds 0.911 addsLB 0.911 realized+ 0.6539
+   c_chain        LB 3.8812 (+1.92%, +0.073 tok)  HY 3.9639 (+3.95%, +0.151 tok, CI [1.58, 6.29])  uniq 11.541 new 3.541 dup 4.459 unk 2.469  adds 1.000 addsLB 0.445 realized+ 0.0811
+   d_lookup       LB 3.9567 (+3.90%, +0.149 tok)  HY 4.0533 (+6.29%, +0.240 tok, CI [4.66, 7.31])  uniq 11.562 new 3.562 dup 4.438 unk 1.142  adds 0.986 addsLB 0.692 realized+ 0.1408
+   d2_lookup_or_a LB 3.9567 (+3.90%, +0.149 tok)  HY 4.0533 (+6.29%, +0.240 tok, CI [4.7, 7.3])  uniq 11.604 new 3.604 dup 4.396 unk 1.17  adds 1.000 addsLB 0.692 realized+ 0.1408
+[lookup_cycles] cycles 642 served 5.3311 (HY cycles 626, served there 5.3417)
+   a_greedy       LB 5.4571 (+2.36%, +0.126 tok)  HY 5.511 (+3.17%, +0.169 tok, CI [2.08, 4.49])  uniq 10.969 new 2.969 dup 5.031 unk 1.237  adds 1.000 addsLB 0.190 realized+ 0.115
+   d_lookup       LB 5.9003 (+10.68%, +0.569 tok)  HY 7.5872 (+42.04%, +2.245 tok, CI [26.54, 56.2])  uniq 11.053 new 3.053 dup 4.947 unk 2.322  adds 0.731 addsLB 0.603 realized+ 0.5607
+   d2_lookup_or_a LB 5.9012 (+10.69%, +0.570 tok)  HY 7.5881 (+42.05%, +2.246 tok, CI [26.63, 55.56])  uniq 11.891 new 3.891 dup 4.109 unk 2.872  adds 1.000 addsLB 0.609 realized+ 0.5607
+[no_lookup_cycles] cycles 2000 served 3.6718 (HY cycles 1952, served there 3.6826)
+   a_greedy       LB 3.8471 (+4.77%, +0.175 tok)  HY 3.9492 (+7.24%, +0.267 tok, CI [6.55, 7.95])  uniq 11.57 new 3.57 dup 4.43 unk 1.058  adds 1.000 addsLB 0.727 realized+ 0.1711
+   d_lookup       LB 3.8471 (+4.77%, +0.175 tok)  HY 3.9492 (+7.24%, +0.267 tok, CI [6.53, 7.97])  uniq 11.57 new 3.57 dup 4.43 unk 1.058  adds 1.000 addsLB 0.727 realized+ 0.1711
+   d2_lookup_or_a LB 3.8471 (+4.77%, +0.175 tok)  HY 3.9492 (+7.24%, +0.267 tok, CI [6.54, 7.94])  uniq 11.57 new 3.57 dup 4.43 unk 1.058  adds 1.000 addsLB 0.727 realized+ 0.1711

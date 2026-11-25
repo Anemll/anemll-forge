@@ -1,0 +1,7 @@
+serve-b stopped
+{"mode": "serve-b", "event": "listening", "port": 18765, "layers": [32, 64], "utc": "2026-11-25T22:56:10Z"}
+{"mode": "serve-b", "event": "connected", "peer": "('10.1.12.6', 53598)", "utc": "2026-11-25T22:56:21Z"}
+{"mode": "serve-b", "event": "job", "tokens": 2048, "padded": 0, "layers": [32, 64], "seconds": 2.4096, "setup_s": 0.0066, "tok_s": 849.9179, "ane_busy_s": 5.3952, "wait_in_s": 0.4638, "job_s": 2.4165, "first_block_wait_s": 0.4674, "result_mb": 73.1, "utc": "2026-11-25T22:56:24Z"}
+{"mode": "serve-b", "event": "job", "tokens": 2048, "padded": 0, "layers": [32, 64], "seconds": 2.1117, "setup_s": 0.0046, "tok_s": 969.8256, "ane_busy_s": 5.0191, "wait_in_s": 0.4538, "job_s": 2.1165, "first_block_wait_s": 0.4317, "result_mb": 73.1, "utc": "2026-11-25T22:56:26Z"}
+{"mode": "serve-b", "event": "job", "tokens": 8192, "padded": 0, "layers": [32, 64], "seconds": 7.3339, "setup_s": 0.0064, "tok_s": 1116.9974, "ane_busy_s": 19.5019, "wait_in_s": 0.682, "job_s": 7.3407, "first_block_wait_s": 0.4744, "result_mb": 174.5, "utc": "2026-11-25T22:56:36Z"}
+{"mode": "serve-b", "event": "job", "tokens": 32640, "padded": 0, "layers": [32, 64], "seconds": 32.0868, "setup_s": 0.0142, "tok_s": 1017.2404, "ane_busy_s": 55.7802, "wait_in_s": 11.3783, "job_s": 32.1013, "first_block_wait_s": 0.4245, "result_mb": 578.2, "utc": "2026-11-25T22:57:08Z"}

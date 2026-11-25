@@ -1,0 +1,2 @@
+14:53:07 watchdog armed: pid 57230 (/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python), swap 1121 MB, limit +1024 MB
+14:55:59 watchdog done: pid 57230 exited, swap 1121 -> 1121 MB (peak 1121)

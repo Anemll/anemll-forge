@@ -1,0 +1,6 @@
+TCP over the Thunderbolt IP link, m6 (10.1.12.6, en3) -> m6b (10.1.12.62, en2), pp2_net framing, 25 Nov 2026 ~22:25Z
+client m6 (forge serving, idle), server m6b (compiling Core AI packages at the time). Script: scratchpad net_bench.py
+blocks: 512 x 640 KiB in 0.077s = 4.34 GB/s, 0.151 ms/block
+reply burst 40 MiB: 0.010s = 4.01 GB/s
+reply burst 540 MiB: 0.120s = 4.72 GB/s
+10 KB ping-pong median 73 us, p90 101 us
