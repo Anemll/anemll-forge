@@ -147,32 +147,47 @@ def cmd_selftest(a):
 
 
 def cmd_serve_b(a):
+    """Stage B server. Messages from stage A: "sync" {p0, r0} + KV rows [r0, p0) of this stage's attention layers and
+    its DeltaNet states at p0 (warm start); "job" {n, p0, snap_at, want, kv, kv_pad, states, v16, taps} then the
+    span's "blk" messages; "bye". A job's "result": last_h, KV rows (k/v/ks/vs<L>, [p0, p0 + n or n_pad)), V-copy rows
+    (vc<L>), final DeltaNet states (conv/rec<L>), snapshot captures (cap<pos>_conv/rec<L>), wanted taps (tap<L>_<k>)."""
     import pp2_net as N
     sm, st = build_stage(a, parse_layers(a.layers))
     L0, L1 = sm.layers[0], sm.layers[-1] + 1
     ls = N.listen(a.port)
-    jlog(a.log, {"mode": "serve-b", "event": "listening", "port": a.port, "layers": [L0, L1]})
+    jlog(a.log, {"mode": "serve-b", "event": "listening", "port": a.port, "layers": [L0, L1], "ctx": sm.ctx})
     while True:
         s, addr = N.accept(ls)
         jlog(a.log, {"mode": "serve-b", "event": "connected", "peer": str(addr)})
         try:
             while True:
-                tag, meta, _ = N.recv_msg(s)
+                tag, meta, ar = N.recv_msg(s)
                 if tag == "bye":
                     break
+                if tag == "sync":
+                    t = time.perf_counter()
+                    p0, r0 = int(meta["p0"]), int(meta["r0"])
+                    kv = {L: (ar[f"k{L}"], ar[f"v{L}"], ar[f"ks{L}"], ar[f"vs{L}"]) for L in sm.att_layers if f"k{L}" in ar}
+                    states = {L: (ar[f"conv{L}"], ar[f"rec{L}"]) for L in sm.gdn_layers if f"conv{L}" in ar}
+                    st.sync(p0, r0, kv, states)
+                    N.send_msg(s, "synced", {"s": round(time.perf_counter() - t, 4)})
+                    jlog(a.log, {"mode": "serve-b", "event": "sync", "p0": p0, "r0": r0, "kv_layers": len(kv),
+                                 "states": len(states), "s": round(time.perf_counter() - t, 4)})
+                    continue
                 assert tag == "job", tag
                 n, p0 = int(meta["n"]), int(meta.get("p0", 0))
-                nb = (-(-n // 128) * 128) // 64
+                n_pad = -(-n // 128) * 128
+                nb = n_pad // 64
                 store, cv, t_first = {}, threading.Condition(), [None]
 
                 def receiver():
                     for _ in range(nb):
-                        tg, mt, ar = N.recv_msg(s)
+                        tg, mt, br = N.recv_msg(s)
                         assert tg == "blk", tg
                         with cv:
                             if t_first[0] is None:
                                 t_first[0] = time.perf_counter()
-                            store[int(mt["k"])] = ar["h"]
+                            store[int(mt["k"])] = br["h"]
                             cv.notify_all()
 
                 def get(k, deadline_s=300.0):
@@ -184,30 +199,44 @@ def cmd_serve_b(a):
                                 raise TimeoutError(f"block {k} not received in {deadline_s:.0f} s")
                             cv.wait(timeout=left_s)
                         return store.pop(k)
+                wl = meta.get("want")
+                wset = set(int(k) for k in wl) if wl is not None else None
+                snap_at = [int(x) for x in meta.get("snap_at", [])]
                 rt = threading.Thread(target=receiver, daemon=True)
                 tj = time.perf_counter()
                 rt.start()
-                r = st.run_range(L0, L1, n, p0=p0, src=get, reset=(p0 == 0))
+                r = st.run_range(L0, L1, n, p0=p0, src=get, reset=(p0 == 0),
+                                 want=(lambda k: k in wset) if wset is not None else None, snap_at=snap_at)
                 rt.join()
                 t_run = time.perf_counter()
                 arrays = {"last_h": r["last_h"] if r["last_h"] is not None else np.zeros(1, np.float16)}
+                rows = n_pad if meta.get("kv_pad", False) else n
                 if meta.get("kv", True):
-                    for L, (k_, v_, ks_, vs_) in sm.kv_rows(p0, n).items():
+                    for L, (k_, v_, ks_, vs_) in sm.kv_rows(p0, rows).items():
                         arrays.update({f"k{L}": k_, f"v{L}": v_, f"ks{L}": ks_, f"vs{L}": vs_})
+                if meta.get("v16", False):
+                    for L, vc in st.vcopy_rows(p0, rows).items():
+                        arrays[f"vc{L}"] = vc
                 if meta.get("states", True):
                     for L, (c_, r_) in st.states().items():
                         arrays.update({f"conv{L}": c_, f"rec{L}": r_})
+                for sp, d in r["caps"].items():
+                    for L, (c_, r_) in d.items():
+                        arrays.update({f"cap{sp}_conv{L}": c_, f"cap{sp}_rec{L}": r_})
                 if meta.get("taps", False):
                     for k, d in r["taps"].items():
                         for L, f in d.items():
                             arrays[f"tap{L}_{k}"] = f
-                stats = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items() if k not in ("last_h", "taps")}
+                stats = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()
+                         if k not in ("last_h", "taps", "caps")}
                 stats.update(job_s=round(t_run - tj, 4), first_block_wait_s=round((t_first[0] or tj) - tj, 4),
                              result_mb=round(sum(np.asarray(x).nbytes for x in arrays.values()) / 1e6, 1))
                 N.send_msg(s, "result", stats, arrays)
-                jlog(a.log, {"mode": "serve-b", "event": "job", **stats})
-        except ConnectionError as e:
+                jlog(a.log, {"mode": "serve-b", "event": "job", "p0": p0, **stats})
+        except (ConnectionError, OSError) as e:
             jlog(a.log, {"mode": "serve-b", "event": "disconnected", "err": str(e)})
+        except Exception as e:  # noqa: BLE001  a failed job: drop the connection, stage A falls back
+            jlog(a.log, {"mode": "serve-b", "event": "job_failed", "err": f"{type(e).__name__}: {e}"})
         finally:
             s.close()
 

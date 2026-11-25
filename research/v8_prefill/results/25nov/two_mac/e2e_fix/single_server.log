@@ -1,0 +1,199 @@
+[15:22:29] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-25 15:22:29  pid 64979  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_u15_data600_mat, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[15:22:31] ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[15:22:31] model: ANEMLL Qwen3.8-27B release 0.2 (weights release_vq3pA_mixh_s600_k1_mat)
+[15:22:31] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[15:22:31] KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+[15:22:31] KV history in segments of [8192, 8192, 16384, 32768, 32768] rows: a longer context binds more segments, nothing is copied
+[15:22:31] [ANE compile] all 18 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+[15:22:31] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[15:22:31] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[15:22:32] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[15:22:32] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, drafting with the target's head)
+[qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from v8_dec8ts_sa (ctx 98304) in 2s
+[15:22:36] v8: GPU engine libgpu_v8_f8q_uwlr.dylib, 64 layers, 8 streams, KV INT8 (ANE cache, KV8)
+[15:22:36] v8: variant F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057
+[15:22:36] v8: DeltaNet state handover on the GPU (48 layers x 2 sets wrapped)
+[15:22:36] v8: prefill engine ready in 4s (V8 for new spans >= 256 tokens)
+dec_init: attention kernel dec_attn_r4
+[15:22:36] dec8: BANNER decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto
+[15:22:36] dec8: decode GPU engine /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744ca, kernels dec_kernels_tree.metal 674918fb1e682a2c; keep-alive hold 60 ms (DEC_KA_HOLD_MS), switch /Volumes/SSD4TB/anemll-forge-research/contention/ctl/ka
+[15:22:36] dec8: split verify ready (8 packages: dva -> GPU -> dvba -> GPU -> dvb), mode auto, 64K entry up to 0 keys
+[15:22:36] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[15:22:36] tree: BANNER mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off
+[15:22:36] slice: BANNER sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (V8 prefill, speculative ON, ctx 98304)
+[15:22:38] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[15:22:38] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[15:22:38] prefill: 15 tok in 0.3s (50 tok/s) | decoding ...
+[15:22:38] slice: verify calls t8_8k 1
+[15:22:38] tree: 1 cycles: tree 1 (1.00 tok/verify, 111.2 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[15:22:38] prompt 15 (cached 0, prefill 15 in 0.3s) | gen 1 in 0.1s (7.9 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 126 (draft 14.2 verify 111.2 sample 0.1 ctx 0.5 host 0.2)) | stop | ctx 16/98304 (8K entry)
+[15:22:43] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 279 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[15:22:43] request: prompt 279 tok | cache: cold (no reusable state), reused 0 | prefilling 279 tok ...
+[15:22:43] v8: 16 ANE KV segments registered (ctx 8192)
+[15:22:44] v8: snapshot 'turn' at 256 (cut 272), taken during the run
+[15:22:44] v8: 279 tok (105 pad) in 0.8s (356 tok/s) + 51 ms handover / drafter context | setup 42 ms (V fill 0 ms, 0 rows)
+[15:22:44] prefill: 279 tok in 0.9s (318 tok/s) | decoding ...
+[15:22:52] decode snapshots: 1 taken (2 ms); kept: dec0, gen, turn
+[15:22:52] slice: verify calls t8_8k 39, v8_8k 23
+[15:22:52] tree: 62 cycles: tree 39 (4.38 tok/verify, 107.4 ms), chain 23 (6.52 tok/verify, 104.4 ms), other 0, lookup 0; accepted path off the chain rows in 18; sampled 0; lookup gated 0
+[15:22:52] prompt 279 (cached 0, prefill 279 in 0.9s) | gen 320 in 7.5s (42.7 tok/s, 5.16 tok/verify, accept 60% (accepted/7 per cycle: 0:2% 1:15% 2:11% 3:15% 4:10% 5:11% 6:18% 7:19%), ms/cycle 121 (draft 12.9 verify 106.3 sample 0.5 ctx 1.0 host 0.1)) | length | ctx 600/98304 (8K entry)
+[15:22:52] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 600 tok, prompt 74 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_coll'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly'
+[15:22:52] request: prompt 74 tok | cache: cold (no reusable state), reused 0 | prefilling 74 tok ...
+[15:22:53] snapshots dropped (their KV rows were rewritten): dec0, turn
+[15:22:53] prefill: 74 tok in 0.5s (147 tok/s) | decoding ...
+[15:23:03] decode: 239 tok, 10s, 23.8 tok/s, 2.88 tok/verify, accept 27%, ms/cycle 121 (draft 12.9 verify 106.8 sample 0.3 ctx 1.0 host 0.1)
+[15:23:06] decode snapshots: 1 taken (2 ms); kept: dec1, gen, system
+[15:23:06] slice: verify calls t8_8k 113, v8_8k 1
+[15:23:06] tree: 114 cycles: tree 113 (2.77 tok/verify, 106.7 ms), chain 1 (8.00 tok/verify, 105.9 ms), other 0, lookup 0; accepted path off the chain rows in 52; sampled 0; lookup gated 0
+[15:23:06] prompt 74 (cached 0, prefill 74 in 0.5s) | gen 320 in 13.8s (23.2 tok/s, 2.81 tok/verify, accept 26% (accepted/7 per cycle: 0:13% 1:29% 2:32% 3:20% 4:4% 5:2% 6:0% 7:1%), ms/cycle 121 (draft 12.9 verify 106.7 sample 0.3 ctx 1.0 host 0.1)) | length | ctx 395/98304 (8K entry)
+[15:23:08] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 395 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[15:23:08] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 1 ms): this prompt rewrites them
+[15:23:08] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[15:23:08] snapshots dropped (their KV rows were rewritten): dec1, system
+[15:23:08] prefill: 15 tok in 0.2s (63 tok/s) | decoding ...
+[15:23:08] slice: verify calls t8_8k 1
+[15:23:08] tree: 1 cycles: tree 1 (1.00 tok/verify, 111.7 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[15:23:08] prompt 15 (cached 0, prefill 15 in 0.2s) | gen 1 in 0.1s (7.9 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 126 (draft 13.7 verify 111.7 sample 0.1 ctx 0.6 host 0.1)) | stop | ctx 16/98304 (8K entry)
+[15:23:13] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 7562 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n'
+[15:23:13] request: prompt 7562 tok | cache: cold (no reusable state), reused 0 | prefilling 7562 tok ...
+[15:23:28] v8: snapshot 'system' at 7424 (cut 7431), taken during the run
+[15:23:28] v8: snapshot 'turn' at 7552 (cut 7555), taken during the run
+[15:23:28] v8: 7562 tok (118 pad) in 14.0s (541 tok/s) + 257 ms handover / drafter context | setup 33 ms (V fill 0 ms, 0 rows)
+[15:23:28] prefill: 7562 tok in 14.3s (529 tok/s) | decoding ...
+[15:23:30] slice: verify calls t8_8k 1, v8_8k 20
+[15:23:30] tree: 21 cycles: tree 1 (5.00 tok/verify, 111.1 ms), chain 20 (7.85 tok/verify, 103.7 ms), other 0, lookup 0; accepted path off the chain rows in 1; sampled 0; lookup gated 0
+[15:23:30] prompt 7562 (cached 0, prefill 7562 in 14.3s) | gen 162 in 2.5s (65.1 tok/s, 7.71 tok/verify, accept 96% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:5% 5:5% 6:5% 7:86%), ms/cycle 118 (draft 12.8 verify 104.0 sample 0.7 ctx 0.8 host 0.1)) | stop | ctx 7724/98304 (8K entry)
+[15:23:30] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 7724 tok, prompt 32138 tok, first difference at 7429:
+   state : '5e-8 is fp16-subnormal, and<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python'
+   prompt: "5e-8 is fp16-subnormal, and Core AI's ANE lowering mis-normalizes\n   (qkv 0.70x, per-token scalar"
+[15:23:31] drafter ring (fix): snapshot slots 2048, kept by position 1747 (0 hold another prompt's rows), hidden 301 -> all written back
+[15:23:31] request: prompt 32138 tok | cache: restore 'system' snapshot, reused 7424 | prefilling 24714 tok ...
+[15:23:31] v8: sync at 7424 in 9 ms
+[15:23:31] [ctx] 8192 -> 32768 at pos 7424: segments bound, no KV rows copied (130 ms)
+[15:23:31] v8: 48 ANE KV segments registered (ctx 32768), 64 old wraps dropped
+[15:24:23] v8: snapshot 'system' at 32000 (cut 32007), taken during the run
+[15:24:23] v8: snapshot 'turn' at 32128 (cut 32131), taken during the run
+[15:24:23] v8: 24714 tok (118 pad) in 52.2s (473 tok/s) + 241 ms handover / drafter context | setup 132 ms (V fill 0 ms, 0 rows)
+[15:24:23] prefill: 24714 tok in 52.6s (470 tok/s) | decoding ...
+[15:24:26] slice: verify calls t8_32k 3, v8_32k 19
+[15:24:26] tree: 22 cycles: tree 3 (4.00 tok/verify, 124.3 ms), chain 19 (7.89 tok/verify, 116.4 ms), other 0, lookup 0; accepted path off the chain rows in 1; sampled 0; lookup gated 0
+[15:24:26] prompt 32138 (cached 7424, prefill 24714 in 52.6s) | gen 162 in 2.9s (55.7 tok/s, 7.36 tok/verify, accept 91% (accepted/7 per cycle: 0:0% 1:0% 2:5% 3:5% 4:5% 5:5% 6:0% 7:82%), ms/cycle 132 (draft 12.9 verify 117.4 sample 0.6 ctx 1.1 host 0.1)) | stop | ctx 32300/98304 (32K entry)
+[15:24:28] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32300 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[15:24:29] snapshot 'system' (32000 tok) kept as 'sysk' with its KV rows (1008 MB, 351 ms): this prompt rewrites them
+[15:24:29] [ctx] 32768 -> 8192 at pos 0: segments bound, no KV rows copied (136 ms)
+[15:24:29] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[15:24:29] snapshots dropped (their KV rows were rewritten): system, turn
+[15:24:29] prefill: 15 tok in 0.3s (54 tok/s) | decoding ...
+[15:24:29] slice: verify calls t8_8k 1
+[15:24:29] tree: 1 cycles: tree 1 (1.00 tok/verify, 112.2 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[15:24:29] prompt 15 (cached 0, prefill 15 in 0.8s) | gen 1 in 0.1s (7.7 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 130 (draft 17.2 verify 112.2 sample 0.1 ctx 0.6 host 0.2)) | stop | ctx 16/98304 (8K entry)
+[15:24:34] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 8622 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{"type": "function",'
+[15:24:34] request: prompt 8622 tok | cache: cold (no reusable state), reused 0 | prefilling 8622 tok ...
+[15:24:35] [ctx] 8192 -> 16384 at pos 0: segments bound, no KV rows copied (91 ms)
+[15:24:35] v8: 32 ANE KV segments registered (ctx 16384), 192 old wraps dropped
+[15:24:50] v8: snapshot 'system' at 5376 (cut 5461), taken during the run
+[15:24:50] v8: snapshot 'turn' at 8576 (cut 8615), taken during the run
+[15:24:50] v8: 8622 tok (82 pad) in 15.4s (560 tok/s) + 374 ms handover / drafter context | setup 402 ms (V fill 0 ms, 0 rows)
+[15:24:50] prefill: 8622 tok in 16.2s (532 tok/s) | decoding ...
+[15:24:55] slice: verify calls t8_16k 14, v8_16k 25
+[15:24:55] tree: 39 cycles: tree 14 (4.36 tok/verify, 113.5 ms), chain 25 (6.72 tok/verify, 108.3 ms), other 0, lookup 0; accepted path off the chain rows in 7; sampled 0; lookup gated 0
+[15:24:55] prompt 8622 (cached 0, prefill 8622 in 16.2s) | gen 229 in 4.9s (47.0 tok/s, 5.87 tok/verify, accept 70% (accepted/7 per cycle: 0:3% 1:0% 2:18% 3:13% 4:5% 5:15% 6:8% 7:38%), ms/cycle 125 (draft 12.9 verify 110.2 sample 0.5 ctx 1.0 host 0.1)) | tool_calls | ctx 8851/98304 (16K entry)
+[15:24:56] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 8851 tok, prompt 10446 tok, first difference at 8622:
+   state : '()\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nPublic functions: `user_home`, `os_build`, `du`, `stale_compile_dirs`, `failed_specializations'
+   prompt: '()\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nI updated `scripts/ane_cache_cleanup.py` as requested.<|im_end|>\n<|im_start|>user\nIn scripts/ane_compile_mode'
+[15:24:56] request: prompt 10446 tok | cache: restore 'gen' snapshot, reused 8622 | prefilling 1824 tok ...
+[15:24:56] v8: bridge 82 rows to 8704 in 486 ms
+[15:24:56] v8: sync at 8704 in 8 ms
+[15:25:00] v8: snapshot 'turn' at 10368 (cut 10439), taken during the run
+[15:25:00] v8: 1742 tok (50 pad) in 3.5s (501 tok/s) + 133 ms handover / drafter context | setup 16 ms (V fill 15 ms, 128 rows)
+[15:25:00] prefill: 1824 tok in 4.1s (442 tok/s) | decoding ...
+[15:25:03] slice: verify calls t8_16k 6, v8_16k 19
+[15:25:03] tree: 25 cycles: tree 6 (2.83 tok/verify, 112.1 ms), chain 19 (7.00 tok/verify, 108.8 ms), other 0, lookup 0; accepted path off the chain rows in 4; sampled 0; lookup gated 0
+[15:25:03] prompt 10446 (cached 8622, prefill 1824 in 4.1s) | gen 150 in 3.1s (48.2 tok/s, 6.00 tok/verify, accept 71% (accepted/7 per cycle: 0:4% 1:8% 2:8% 3:4% 4:12% 5:12% 6:8% 7:44%), ms/cycle 124 (draft 13.2 verify 109.6 sample 0.6 ctx 0.9 host 0.1)) | tool_calls | ctx 10596/98304 (16K entry)
+[15:25:03] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 10596 tok, prompt 14850 tok, first difference at 10446:
+   state : '")\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=edit>\n<parameter=path>\nscripts/ane_compile_mode.py\n</parameter>\n'
+   prompt: '")\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nI updated `scripts/ane_compile_mode.py` as requested.<|im_end|>\n<|im_start|>user\nAdd a docstring to every'
+[15:25:03] request: prompt 14850 tok | cache: restore 'gen' snapshot, reused 10446 | prefilling 4404 tok ...
+[15:25:04] v8: bridge 50 rows to 10496 in 243 ms
+[15:25:04] v8: sync at 10496 in 10 ms
+[15:25:12] v8: snapshot 'turn' at 14720 (cut 14843), taken during the run
+[15:25:12] v8: 4352 tok (0 pad) in 8.3s (527 tok/s) + 234 ms handover / drafter context | setup 17 ms (V fill 16 ms, 64 rows)
+[15:25:12] v8: the last 2 rows on the bridge (one T-row call, not a padded pair)
+[15:25:12] prefill: 4404 tok in 8.9s (496 tok/s) | decoding ...
+[15:25:13] slice: verify calls t8_16k 4, v8_16k 1
+[15:25:13] tree: 4 cycles: tree 4 (4.75 tok/verify, 112.1 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 2; sampled 0; lookup gated 0
+[15:25:13] prompt 14850 (cached 10446, prefill 4404 in 8.9s) | gen 19 in 0.5s (37.2 tok/s, 4.75 tok/verify, accept 54% (accepted/7 per cycle: 0:0% 1:0% 2:25% 3:25% 4:0% 5:50% 6:0% 7:0%), ms/cycle 128 (draft 13.7 verify 112.1 sample 0.4 ctx 1.3 host 0.1)) | stop | ctx 14869/98304 (16K entry)
+[15:25:13] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 14869 tok, prompt 16187 tok, first difference at 14850:
+   state : '())\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nThe only class is `ConvChain`, which already has a docstring. No changes needed.'
+   prompt: '())\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nI updated `scripts/bench_vector_lut.py` as requested.<|im_end|>\n<|im_start|>user\nIn scripts/check_update_model'
+[15:25:13] request: prompt 16187 tok | cache: restore 'gen' snapshot, reused 14850 | prefilling 1337 tok ...
+[15:25:13] v8: bridge 62 rows to 14912 in 254 ms
+[15:25:13] v8: sync at 14912 in 11 ms
+[15:25:16] v8: snapshot 'turn' at 16064 (cut 16180), taken during the run
+[15:25:16] v8: 1275 tok (5 pad) in 2.7s (473 tok/s) + 120 ms handover / drafter context | setup 19 ms (V fill 18 ms, 64 rows)
+[15:25:16] prefill: 1337 tok in 3.1s (431 tok/s) | decoding ...
+[15:25:17] slice: verify calls t8_16k 7, v8_16k 1
+[15:25:17] tree: 8 cycles: tree 7 (3.86 tok/verify, 113.3 ms), chain 1 (2.00 tok/verify, 110.7 ms), other 0, lookup 0; accepted path off the chain rows in 4; sampled 0; lookup gated 0
+[15:25:17] prompt 16187 (cached 14850, prefill 1337 in 3.1s) | gen 29 in 1.0s (28.3 tok/s, 3.62 tok/verify, accept 38% (accepted/7 per cycle: 0:0% 1:25% 2:25% 3:25% 4:12% 5:12% 6:0% 7:0%), ms/cycle 128 (draft 13.1 verify 113.0 sample 0.3 ctx 1.4 host 0.1)) | stop | ctx 16216/98304 (16K entry)
+[15:25:18] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16216 tok, prompt 18207 tok, first difference at 16187:
+   state : '())\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nNo bare `except:` clauses exist in this file — the only `except` is already `except Exception as exc:`'
+   prompt: '())\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nI updated `scripts/check_update_model.py` as requested.<|im_end|>\n<|im_start|>user\nRename the first helper function in scripts'
+[15:25:18] request: prompt 18207 tok | cache: restore 'gen' snapshot, reused 16187 | prefilling 2020 tok ...
+[15:25:18] v8: bridge 69 rows to 16256 in 484 ms
+[15:25:18] v8: sync at 16256 in 10 ms
+[15:25:18] [ctx] 16384 -> 32768 at pos 16256: segments bound, no KV rows copied (157 ms)
+[15:25:18] v8: 48 ANE KV segments registered (ctx 32768), 128 old wraps dropped
+[15:25:23] v8: snapshot 'turn' at 18176 (cut 18200), taken during the run
+[15:25:23] v8: 1951 tok (97 pad) in 4.2s (460 tok/s) + 221 ms handover / drafter context | setup 177 ms (V fill 18 ms, 128 rows)
+[15:25:23] prefill: 2020 tok in 5.1s (393 tok/s) | decoding ...
+[15:25:23] slice: verify calls t8s_24k 1, v8s_24k 1
+[15:25:23] tree: 2 cycles: tree 1 (6.00 tok/verify, 144.4 ms), chain 1 (7.00 tok/verify, 119.9 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[15:25:23] prompt 18207 (cached 16187, prefill 2020 in 5.1s) | gen 13 in 0.3s (42.2 tok/s, 6.50 tok/verify, accept 79% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:0% 5:50% 6:50% 7:0%), ms/cycle 154 (draft 15.4 verify 132.2 sample 0.6 ctx 5.5 host 0.1)) | stop | ctx 18220/98304 (32K entry)

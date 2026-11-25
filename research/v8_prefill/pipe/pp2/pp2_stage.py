@@ -51,6 +51,222 @@ def filter_gpu_manifest(src, layers, out_path, tables_dir=None, hwx_paths=None):
     return Path(out_path), used
 
 
+def schedule(eng, LR, n, p0, fill, sink=None, taps=(), want=None, snap_at=(), gdn=(), keep_taps=True):
+    """The V8 prefill schedule (v8_engine.V8Prefill.run) over the consecutive layers LR for positions [p0, p0 + n)
+    (p0 % 128 == 0; the span padded to whole 128-row pairs). eng: g (GPU engine), xa / xb (stream buffers: GPU out ->
+    ANE in / ANE out -> GPU in), wa / wb (their GPU handles), UNITS (stream pairs), uplans[ui][L] (ANE pair plans),
+    NS, inflight.
+      fill(k)        -> [64, 5120] fp16 input residual of 64-row block k (may block: a feeder thread calls it)
+      sink(k, h)     every block's residual after LR[-1] (must not block)
+      taps / want(k) tap layers inside LR / whether block k's features are wanted (default all real blocks)
+      snap_at, gdn   positions (multiples of 128 inside the span) where the DeltaNet state of every layer of `gdn`
+                     (inside LR) is captured as its pair ending there completes (V8Prefill's snapshot rule)
+    Returns seconds, ane_busy_s, wait_in_s, feats {k: {L: [m, 5120] or sha1}}, last_h (LR[-1] == 63), caps
+    {pos: {L: (conv [3, 10240], rec [48, 128, 128])}}."""
+    g = eng.g
+    L0, L1 = LR[0], LR[-1] + 1
+    n_pad = -(-n // (2 * TP)) * 2 * TP
+    nv_last = n - (n_pad - 2 * TP)
+    nb = n_pad // TP
+    kl, cl = (n - 1) // TP, (n - 1) % TP
+    want = want or (lambda k: True)
+    last, feats = {}, {}
+    snap_blk = {}
+    for sp in snap_at:
+        assert (sp - p0) % (2 * TP) == 0 and p0 < sp < p0 + n, (sp, p0, n)
+        snap_blk[(sp - p0) // TP] = sp
+    caps = {sp: {} for sp in snap_at}
+    gdn_set = {L for L in gdn if L0 <= L < L1}
+    NS = min(eng.NS, nb)
+    UNITS = eng.UNITS[:NS // 2]
+    cv = threading.Condition()
+    gcount = {L: 0 for L in LR}
+    cur, nxt = list(range(NS)), [None] * NS
+    aq = [[] for _ in UNITS]
+    err, left = [], [nb]
+    gq, ninfl = [], [0]
+    feedq = []
+    busy = {"ane": 0.0, "wait_in": 0.0}
+
+    def start(s, k):   # under cv: block k goes to stream s once the feeder filled it
+        cur[s] = k
+        nxt[s] = None
+        feedq.append((s, k))
+        cv.notify_all()
+
+    with cv:
+        for s in range(NS):
+            start(s, s)
+
+    def stop(e):
+        err.append(e)
+        with cv:
+            left[0] = 0
+            cv.notify_all()
+
+    def feeder():
+        try:
+            while True:
+                with cv:
+                    while not feedq and left[0] > 0:
+                        cv.wait()
+                    if not feedq:
+                        return
+                    s, k = feedq.pop(0)
+                tw = time.perf_counter()
+                h = fill(k)
+                busy["wait_in"] += time.perf_counter() - tw
+                eng.xb[s].np[0, :, 0, :] = h.T
+                with cv:
+                    nxt[s] = L0
+                    cv.notify_all()
+        except Exception as e:  # noqa: BLE001
+            stop(e)
+
+    def submitter():
+        try:
+            while True:
+                with cv:
+                    while True:
+                        if left[0] == 0:
+                            gq.append(None)
+                            cv.notify_all()
+                            return
+                        ready = [u for u in UNITS if all(cur[s] is not None and nxt[s] is not None for s in u)
+                                 and len({nxt[s] for s in u}) == 1 and gcount[nxt[u[0]]] == cur[u[0]]
+                                 and not (cur[u[0]] in snap_blk and nxt[u[0]] in gdn_set
+                                          and nxt[u[0]] not in caps[snap_blk[cur[u[0]]]])]
+                        if ready and ninfl[0] < eng.inflight:
+                            u = min(ready, key=lambda u_: (cur[u_[0]], nxt[u_[0]]))
+                            L, k = nxt[u[0]], cur[u[0]]
+                            for s in u:
+                                nxt[s] = None
+                            gcount[L] = k + len(u)
+                            ninfl[0] += 1
+                            break
+                        cv.wait()
+                pos = p0 + k * TP
+                if k == nb - 2 and nv_last < 2 * TP:
+                    t = g.v8_submit_pair_nv(L, eng.wb[u[0]], eng.wb[u[1]], eng.wa[u[0]], eng.wa[u[1]], pos, nv_last)
+                else:
+                    t = g.v8_submit_pair(L, eng.wb[u[0]], eng.wb[u[1]], eng.wa[u[0]], eng.wa[u[1]], pos)
+                if t < 0:
+                    raise RuntimeError(f"v8_submit {L} failed {t}")
+                with cv:
+                    gq.append((t, u, L, k))
+                    cv.notify_all()
+        except Exception as e:  # noqa: BLE001
+            stop(e)
+
+    def waiter():
+        ts = (C_.c_double * 2)()
+        try:
+            while True:
+                with cv:
+                    while not gq:
+                        cv.wait()
+                    j = gq.pop(0)
+                if j is None:
+                    return
+                t, u, L, kk = j
+                if g.v8_wait2(t, ts) < 0:
+                    raise RuntimeError(f"v8_wait {L} failed")
+                if L in gdn_set and kk + 2 in snap_blk:   # this layer's state at a snapshot position: copy it now
+                    cb_, rb_ = np.empty((3, 10240), np.float16), np.empty((48, 128, 128), np.float16)
+                    assert g.v8_state(L, cb_.ctypes.data, rb_.ctypes.data) == 0
+                    with cv:
+                        caps[snap_blk[kk + 2]][L] = (cb_, rb_)
+                with cv:
+                    ninfl[0] -= 1
+                    aq[UNITS.index(u)].append(L)
+                    cv.notify_all()
+        except Exception as e:  # noqa: BLE001
+            stop(e)
+
+    def ane(ui):
+        u = UNITS[ui]
+        try:
+            while True:
+                with cv:
+                    while not aq[ui] and left[0] > 0:
+                        cv.wait()
+                    if left[0] == 0 and not aq[ui]:
+                        return
+                    L = aq[ui].pop(0)
+                ta = time.perf_counter()
+                eng.uplans[ui][L].run()
+                busy["ane"] += time.perf_counter() - ta
+                if L in taps:
+                    for s in u:
+                        if cur[s] * TP < n and want(cur[s]):
+                            m_ = min(TP, n - cur[s] * TP)
+                            f_ = np.array(eng.xb[s].np[0, :, 0, :m_], np.float16).T.copy()
+                            feats.setdefault(cur[s], {})[L] = f_ if keep_taps else hashlib.sha1(f_).hexdigest()
+                if L == L1 - 1:
+                    for s in u:
+                        if sink is not None:
+                            sink(cur[s], np.array(eng.xb[s].np[0, :, 0, :], np.float16).T.copy())
+                        if L1 == NL and cur[s] == kl:
+                            last["h"] = np.array(eng.xb[s].np[0, :, 0, cl], np.float16)
+                if L + 1 < L1:
+                    with cv:
+                        for s in u:
+                            nxt[s] = L + 1
+                        cv.notify_all()
+                    continue
+                with cv:
+                    for s in u:
+                        left[0] -= 1
+                        if cur[s] + NS < nb:
+                            start(s, cur[s] + NS)
+                        else:
+                            cur[s] = None
+                    cv.notify_all()
+        except Exception as e:  # noqa: BLE001
+            stop(e)
+
+    th = [threading.Thread(target=feeder, daemon=True), threading.Thread(target=submitter, daemon=True),
+          threading.Thread(target=waiter, daemon=True)] + \
+         [threading.Thread(target=ane, args=(ui,), daemon=True) for ui in range(len(UNITS))]
+    t0 = time.perf_counter()
+    for x in th:
+        x.start()
+    for x in th:
+        x.join()
+    if err:
+        raise err[0]
+    return {"seconds": time.perf_counter() - t0, "ane_busy_s": busy["ane"], "wait_in_s": busy["wait_in"],
+            "feats": {k: feats[k] for k in sorted(feats) if all(L in feats[k] for L in taps)},
+            "last_h": last.get("h"), "caps": caps}
+
+
+def write_kv_rows(kv_dict, starts, r0, rows):
+    """KV rows {L: (k [4, 256, m], v [4, m, 256], ks [4, m], vs [4, m])} -> positions [r0, r0 + m) of segment buffers
+    kv_dict[L] = [(k_np [4, 256, R], v_np [4, R, 256], ks_np [4, R], vs_np [4, R]) per segment] (numpy views)."""
+    for L, (k_, v_, ks_, vs_) in rows.items():
+        m = k_.shape[2]
+        for gi, (kn, vn, ksn, vsn) in enumerate(kv_dict[L]):
+            s0, s1 = starts[gi], starts[gi + 1]
+            a, b = max(r0, s0), min(r0 + m, s1)
+            if a >= b:
+                continue
+            kn[:, :, a - s0:b - s0] = k_[:, :, a - r0:b - r0]
+            vn[:, a - s0:b - s0, :] = v_[:, a - r0:b - r0, :]
+            ksn[:, a - s0:b - s0] = ks_[:, a - r0:b - r0]
+            vsn[:, a - s0:b - s0] = vs_[:, a - r0:b - r0]
+
+
+def vcopy_view(g, slot, lmax):
+    """The GPU's V copy of engine layer slot `slot` (F8=x: e4m3, 1 byte per value) as uint8 [8, lmax, 128]: the
+    layout of kernels_f8.metal f8idx(h, d, Lmax, row) = ((h * 2 + (d >> 7)) * Lmax + row) * 128 + (d & 127), i.e.
+    [KV head x 2 halves of 128 dims][row][128] (NOT [4, Lmax, 256]: that view slices other rows' bytes). Row r of
+    every head is [:, r, :]. The slot is the layer's index in the engine's own manifest."""
+    g.v8_v16_ptr.restype, g.v8_v16_ptr.argtypes = C_.c_void_p, [C_.c_int32]
+    p = g.v8_v16_ptr(slot)
+    assert p, f"no V copy for engine slot {slot}"
+    return np.ctypeslib.as_array((C_.c_uint8 * (8 * lmax * 128)).from_address(p)).reshape(8, lmax, 128)
+
+
 class StageModel:
     """The ANE side of a layer set: the build's packages holding those layers (loaded once each), their ffn / ffn2
     entries, and INT8 KV segments (KV8 layout of the served build) for their attention layers up to ctx rows."""
@@ -154,7 +370,7 @@ class V8Stage:
         os.environ["KV8"] = "1"
         if k8v16:
             os.environ["K8V16"] = "1"
-        self.k8v16 = k8v16
+        self.k8v16, self.lmax = k8v16, lmax
         os.environ.update({"V8_MANIFEST": str(gpu_manifest), "V8_KERNELS": str(Path(engine_dir) / "kernels.metal"),
                            "NT": str(2 * TP), "LMAX": str(lmax)})
         g = C_.CDLL(str(Path(engine_dir) / dylib))
@@ -218,24 +434,25 @@ class V8Stage:
             out[L] = (cb, rb)
         return out
 
-    def run_range(self, L0, L1, n, p0=0, x0=None, src=None, sink=None, reset=None, keep_taps=True):
-        """Positions [p0, p0 + n) through layers [L0, L1) of this process. x0: [n, 5120] fp16 embedding rows (L0 == 0),
-        else src(k) -> [64, 5120] fp16 residual after layer L0 - 1 for block k (64-row blocks of the padded span, may
-        block). sink(k, h) gets every block's residual after layer L1 - 1 (should not block). reset: fresh GPU state
-        (default: p0 == 0 and L0 == the process's first layer)."""
+    def run_range(self, L0, L1, n, p0=0, x0=None, src=None, sink=None, reset=None, keep_taps=True, want=None,
+                  snap_at=()):
+        """Positions [p0, p0 + n) through layers [L0, L1) of this process. x0: [n, 5120] fp16 input rows of layer L0
+        (embedding rows when L0 == 0), else src(k) -> [64, 5120] fp16 residual after layer L0 - 1 for block k (64-row
+        blocks of the padded span, may block). sink(k, h) gets every block's residual after layer L1 - 1 (must not
+        block). reset: fresh GPU state (default: p0 == 0 and L0 == the process's first layer). want(k): tap blocks.
+        snap_at: DeltaNet state captures (returned as caps)."""
         g, sm = self.g, self.sm
         LR = [L for L in sm.layers if L0 <= L < L1]
         assert LR == list(range(L0, L1)), (L0, L1, sm.layers)
         assert p0 % (2 * TP) == 0 and n > 0
         t_in = time.perf_counter()
         n_pad = -(-n // (2 * TP)) * 2 * TP
-        nv_last = n - (n_pad - 2 * TP)
         if reset is None:
             reset = p0 == 0 and L0 == sm.layers[0]
         if reset:
             self.reset()
-        if self.k8v16 and p0 > 0 and hasattr(g, "v8_kv8_v16_fill_from"):
-            assert g.v8_kv8_v16_fill_from(min(self.v16_ok, p0) // TP * TP, p0) >= 0
+        if self.k8v16 and p0 > 0 and hasattr(g, "v8_kv8_v16_fill_from") and self.v16_ok < p0:
+            assert g.v8_kv8_v16_fill_from(self.v16_ok // TP * TP, p0) >= 0
             self.v16_ok = p0
         assert p0 + n_pad <= sm.ctx, ("context too small", p0 + n_pad, sm.ctx)
         if x0 is not None:
@@ -243,167 +460,36 @@ class V8Stage:
             assert x0.shape == (n, H)
             if n_pad > n:
                 x0 = np.concatenate([x0, np.repeat(x0[-1:], n_pad - n, 0)])
+            fill = lambda k: x0[k * TP:(k + 1) * TP]  # noqa: E731
         else:
             assert src is not None
-        nb = n_pad // TP
-        kl, cl = (n - 1) // TP, (n - 1) % TP
-        last, feats = {}, {}
+            fill = src
         taps = [t for t in sm.taps if L0 <= t < L1]
-        NS = min(self.NS, nb)
-        UNITS = self.UNITS[:NS // 2]
-        cv = threading.Condition()
-        gcount = {L: 0 for L in LR}
-        cur, nxt = list(range(NS)), [None] * NS
-        aq = [[] for _ in UNITS]
-        err, left = [], [nb]
-        gq, ninfl = [], [0]
-        feedq = []
-        t_feed = [0.0]
-        busy = {"ane": 0.0, "wait_in": 0.0}
+        t_s = time.perf_counter()
+        r = schedule(self, LR, n, p0, fill, sink=sink, taps=taps, want=want, snap_at=snap_at, gdn=sm.gdn_layers,
+                     keep_taps=keep_taps)
+        self.v16_ok = max(self.v16_ok, p0 + n)
+        return {"tokens": n, "padded": n_pad - n, "layers": [L0, L1], "seconds": r["seconds"],
+                "setup_s": t_s - t_in,
+                "tok_s": n / r["seconds"], "ane_busy_s": r["ane_busy_s"], "wait_in_s": r["wait_in_s"],
+                "last_h": r["last_h"], "taps": r["feats"], "caps": r["caps"]}
 
-        def start(s, k):   # under cv: block k goes to stream s once the feeder filled it
-            cur[s] = k
-            nxt[s] = None
-            feedq.append((s, k))
-            cv.notify_all()
+    def sync(self, p0, r0, kv_rows, states):
+        """Warm continuation: this Mac's layers' KV rows [r0, p0) (written elsewhere, e.g. by decode on the other Mac)
+        and every DeltaNet state at p0. The V copy of those rows is refilled from the INT8 rows, as the single-Mac
+        engine does for decode-written rows."""
+        sm, g = self.sm, self.g
+        write_kv_rows({L: [(bk.np, bv.np, bks.np, bvs.np) for (bk, bv, bks, bvs) in segs] for L, segs in sm.kv.items()},
+                      sm.starts, r0, kv_rows)
+        self.v16_ok = min(self.v16_ok, r0)
+        if self.k8v16 and hasattr(g, "v8_kv8_v16_fill_from") and self.v16_ok < p0:
+            assert g.v8_kv8_v16_fill_from(self.v16_ok // TP * TP, p0) >= 0
+            self.v16_ok = p0
+        for L, (c_, r_) in states.items():
+            c_, r_ = np.ascontiguousarray(c_, np.float16), np.ascontiguousarray(r_, np.float16)
+            assert g.v8_set_state(L, c_.ctypes.data, r_.ctypes.data) == 0
 
-        with cv:
-            for s in range(NS):
-                start(s, s)
-
-        def stop(e):
-            err.append(e)
-            with cv:
-                left[0] = 0
-                cv.notify_all()
-
-        def feeder():
-            try:
-                while True:
-                    with cv:
-                        while not feedq and left[0] > 0:
-                            cv.wait()
-                        if not feedq:
-                            return
-                        s, k = feedq.pop(0)
-                    tw = time.perf_counter()
-                    h = x0[k * TP:(k + 1) * TP] if x0 is not None else src(k)
-                    busy["wait_in"] += time.perf_counter() - tw
-                    self.xb[s].np[0, :, 0, :] = h.T
-                    with cv:
-                        nxt[s] = L0
-                        cv.notify_all()
-            except Exception as e:  # noqa: BLE001
-                stop(e)
-
-        def submitter():
-            try:
-                while True:
-                    with cv:
-                        while True:
-                            if left[0] == 0:
-                                gq.append(None)
-                                cv.notify_all()
-                                return
-                            ready = [u for u in UNITS if all(cur[s] is not None and nxt[s] is not None for s in u)
-                                     and len({nxt[s] for s in u}) == 1 and gcount[nxt[u[0]]] == cur[u[0]]]
-                            if ready and ninfl[0] < self.inflight:
-                                u = min(ready, key=lambda u_: (cur[u_[0]], nxt[u_[0]]))
-                                L, k = nxt[u[0]], cur[u[0]]
-                                for s in u:
-                                    nxt[s] = None
-                                gcount[L] = k + len(u)
-                                ninfl[0] += 1
-                                break
-                            cv.wait()
-                    pos = p0 + k * TP
-                    if k == nb - 2 and nv_last < 2 * TP:
-                        t = g.v8_submit_pair_nv(L, self.wb[u[0]], self.wb[u[1]], self.wa[u[0]], self.wa[u[1]], pos, nv_last)
-                    else:
-                        t = g.v8_submit_pair(L, self.wb[u[0]], self.wb[u[1]], self.wa[u[0]], self.wa[u[1]], pos)
-                    if t < 0:
-                        raise RuntimeError(f"v8_submit {L} failed {t}")
-                    with cv:
-                        gq.append((t, u, L, k))
-                        cv.notify_all()
-            except Exception as e:  # noqa: BLE001
-                stop(e)
-
-        def waiter():
-            ts = (C_.c_double * 2)()
-            try:
-                while True:
-                    with cv:
-                        while not gq:
-                            cv.wait()
-                        j = gq.pop(0)
-                    if j is None:
-                        return
-                    t, u, L, _ = j
-                    if g.v8_wait2(t, ts) < 0:
-                        raise RuntimeError(f"v8_wait {L} failed")
-                    with cv:
-                        ninfl[0] -= 1
-                        aq[UNITS.index(u)].append(L)
-                        cv.notify_all()
-            except Exception as e:  # noqa: BLE001
-                stop(e)
-
-        def ane(ui):
-            u = UNITS[ui]
-            try:
-                while True:
-                    with cv:
-                        while not aq[ui] and left[0] > 0:
-                            cv.wait()
-                        if left[0] == 0 and not aq[ui]:
-                            return
-                        L = aq[ui].pop(0)
-                    ta = time.perf_counter()
-                    self.uplans[ui][L].run()
-                    busy["ane"] += time.perf_counter() - ta
-                    if L in taps:
-                        for s in u:
-                            if cur[s] * TP < n:
-                                m_ = min(TP, n - cur[s] * TP)
-                                f_ = np.array(self.xb[s].np[0, :, 0, :m_], np.float16).T.copy()
-                                feats.setdefault(cur[s], {})[L] = f_ if keep_taps else hashlib.sha1(f_).hexdigest()
-                    if L == L1 - 1:
-                        for s in u:
-                            if sink is not None:
-                                sink(cur[s], np.array(self.xb[s].np[0, :, 0, :], np.float16).T.copy())
-                            if L1 == NL and cur[s] == kl:
-                                last["h"] = np.array(self.xb[s].np[0, :, 0, cl], np.float16)
-                    if L + 1 < L1:
-                        with cv:
-                            for s in u:
-                                nxt[s] = L + 1
-                            cv.notify_all()
-                        continue
-                    with cv:
-                        for s in u:
-                            left[0] -= 1
-                            if cur[s] + NS < nb:
-                                start(s, cur[s] + NS)
-                            else:
-                                cur[s] = None
-                        cv.notify_all()
-            except Exception as e:  # noqa: BLE001
-                stop(e)
-
-        th = [threading.Thread(target=feeder, daemon=True), threading.Thread(target=submitter, daemon=True),
-              threading.Thread(target=waiter, daemon=True)] + \
-             [threading.Thread(target=ane, args=(ui,), daemon=True) for ui in range(len(UNITS))]
-        t0 = time.perf_counter()
-        for x in th:
-            x.start()
-        for x in th:
-            x.join()
-        if err:
-            raise err[0]
-        t1 = time.perf_counter()
-        self.v16_ok = p0 + n
-        tapf = {k: feats[k] for k in sorted(feats) if all(L in feats[k] for L in taps)}
-        return {"tokens": n, "padded": n_pad - n, "layers": [L0, L1], "seconds": t1 - t0, "setup_s": t0 - t_in,
-                "tok_s": n / (t1 - t0), "ane_busy_s": busy["ane"], "wait_in_s": busy["wait_in"],
-                "last_h": last.get("h"), "taps": tapf}
+    def vcopy_rows(self, p0, n):
+        """The GPU's own V copy rows [p0, p0 + n) of every attention layer: {L: uint8 [8, n, 128]}."""
+        return {L: np.array(vcopy_view(self.g, self.sm.layers.index(L), self.lmax)[:, p0:p0 + n, :])
+                for L in self.sm.att_layers}

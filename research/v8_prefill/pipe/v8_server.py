@@ -105,6 +105,9 @@ class V8Engine(S.Engine):
     def __init__(self, a, v):
         super().__init__(a)
         from v8_engine import V8Prefill
+        if os.environ.get("PP2_PEER"):   # two-Mac PP2 prefill (branch RDMA, pipe/pp2/pp2_engine.py); off unless set
+            sys.path.insert(0, str(PIPE / "pp2"))
+            from pp2_engine import V8PrefillPP2 as V8Prefill  # noqa: F811
         self.v8min, self.v8err = v.v8_min, 0
         t = time.time()
         self.v8 = V8Prefill(self.model, Path(a.model_dir), v.v8_gpu_manifest, PIPE / "engine", dylib=v.v8_dylib,

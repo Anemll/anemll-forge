@@ -78,10 +78,58 @@ every tap, KV layer and block. The rerun compares sha1 hashes instead.
 - A second smoke on the warm server: 30.63 tok/s (24 Nov: 30.07), verify 107.5 ms. Its checksum (e0d5b29e7ba45600)
   differs because a used server's prefix cache changes replies (the known history effect).
 
+## PP2 inside the server (`pipe/pp2/pp2_engine.py`, 15:08-15:25 PST)
+
+`V8PrefillPP2` subclasses the served `V8Prefill`. It runs layers 0-31 with the shared schedule, streams blocks to m6b
+and applies the handback:
+
+- B's KV rows into the bridge's INT8 KV;
+- B's own e4m3 V-copy rows into this GPU's V copy;
+- B's DeltaNet states via `v8_set_state`, before the served `_handover`;
+- taps and snapshot captures, merged in position order;
+- the head, run here.
+
+Warm continuations first push B's KV rows `[remote_ok, p0)` and its states at p0 from the bridge. The hook in
+`v8_server.py` is active only with `PP2_PEER` set, so the served server is unchanged. The test server
+(`scratchpad pp2srv/`) symlinks the served `v8_work/pipe`, except for `v8_server.py`, which differs only by the hook.
+
+**Test** (`e2e/`, then `e2e_fix/`):
+- Requests: smoke 2K (tasks 1, 8), `realistic_v1` 8K and 32K task 0, `long_agent_v1` turns 0-4 (8.6K to 18.2K, warm
+  continuations with decode in between).
+- Servers: a fresh PP2 server (`PP2_MIN=1024`), then a fresh served single-Mac server, the same requests in the same
+  order.
+
+**First window: one bug.** Smoke, 8K and 32K matched. Long-agent turn 3 differed from its first token. That turn
+started 64-aligned, so it ran locally on m6, and a local V8 run reads the e4m3 V copy that PP2 had written for layers
+32-63. The copy's real layout is `[8 half-heads, Lmax, 128]` (`kernels_f8.metal` `f8idx`), not `[4, Lmax, 256]`,
+so the handback wrote other rows. Fixed in `vcopy_view`. `PP2_CHECK=1` now decodes those rows after every PP2 run
+and compares them with INT8 V x scale. The first window's slow bridge feeds (3.0 / 4.3 s against 0.25-0.48 s) went
+away with the fix.
+
+**Second window, fixed:**
+- Every output checksum equals the single-Mac server's: smoke 9756d8d8e446b83f, 8K ac77d478f819e666, 32K
+  9d5773eec9a61b4b, long 4fd7850ec283e09c. Two fresh single-Mac runs gave the same long checksum.
+- V-copy check: 0.033-0.034 mean relative error on every PP2 run (e4m3 rounding).
+
+| Request | New tokens | Single m6 | PP2 | Speedup |
+|---|---|---|---|---|
+| 8K code prompt, cold | 7,562 | 14.3 s | 7.5 s | 1.91x |
+| 32K, on the cached 7,424-token system prompt | 24,714 | 52.6 s | 26.5 s | 1.98x |
+| long turn 0, cold | 8,622 | 16.2 s | 9.3 s | 1.74x |
+| long turn 1, warm | 1,824 | 4.1 s | 3.4 s | 1.21x |
+| long turn 2, warm | 4,404 | 8.9 s | 5.5 s | 1.62x |
+| long turn 3, warm, 64-aligned start (local) | 1,337 | 3.1 s | 3.3 s | 0.94x |
+| long turn 4, warm | 2,020 | 5.1 s | 3.8 s | 1.34x |
+| **total prefill** | | 104.3 s | 59.3 s | **1.76x** |
+
+- The warm push is small: 82 / 50 / 1,408 KV rows plus 40-63 MB, 0.05 s.
+- Decode cost per cycle is the same on both servers.
+- Forge restored with the served command after each window. The served server is listening (pid 64979).
+
 ## Next
 
-- Serving integration: a PP2 mode inside `v8_server.py`'s V8 prefill. Layers 0-31 run on the bridge; for 32-63, m6b's
-  KV rows go into the bridge's INT8 KV and its DeltaNet states into the bridge's state buffers. The e4m3 V-copy rows
-  are copied too, so later continuations stay exact. Warm follow-ups first push m6's current 32-63 state to m6b.
-  Spans under about 1-2K tokens stay local, because the fill wait costs most there.
-- Snapshots inside a PP2 span (`snap_at`): m6b captures its layers' states at the cut positions.
+- Allow 64-aligned PP2 starts (`can_start` already guards KV segment crossings): turn 3 ran local only because
+  p0 % 128 = 64.
+- The 0.4-0.6 s pipeline-fill wait caps short warm spans at 1.2-1.6x. Overlapping the warm push and the first
+  blocks, or finer blocks for the first unit, would help.
+- Pi session A/B with PP2 on (needs Anemll's OK to serve it), and a 64K/96K rung.

@@ -1,0 +1,161 @@
+{
+ "label": "pp2_real",
+ "banner": "BANNER [pp2_real] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /private/tmp/claude-501/-Users-anemll-SourceRelease-GITHUB-ML-playground-anemll-forge/e4e29b3c-8360-4ddd-8f48-0762d3ef8250/scratchpad/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /private/tmp/claude-501/-Users-anemll-SourceRelease-GITHUB-ML-playground-anemll-forge/e4e29b3c-8360-4ddd-8f48-0762d3ef8250/scratchpad/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-25 15:08:56",
+ "rungs": {
+  "8k": [
+   {
+    "t0": 1795648141.7568069,
+    "t_first": 1795648149.539356,
+    "t_last": 1795648151.911194,
+    "t_end": 1795648151.911253,
+    "ttft_s": 7.782549142837524,
+    "completion_tokens": 162,
+    "prompt_tokens": 7562,
+    "decode_tps": 67.87984411265947,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 7562,
+     "completion_tokens": 162,
+     "total_tokens": 7724,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 162,
+     "tps": 61.7,
+     "tok_verify": 7.71,
+     "accept_pct": 96,
+     "hist": "0:0% 1:0% 2:0% 3:0% 4:5% 5:5% 6:5% 7:86%",
+     "ms_cycle": 125,
+     "draft_ms": 13.0,
+     "verify_ms": 110.5,
+     "tree_cycles": 1,
+     "tree_tv": 5.0,
+     "tree_ms": 109.7,
+     "chain_cycles": 20,
+     "chain_tv": 7.85,
+     "chain_ms": 110.6,
+     "other_cycles": 0
+    },
+    "content": "```python\ndef special_factorial(n):\n    \"\"\"The Brazilian factorial is defined as:\n    brazilian_factorial(n) = n! * (n-1)! * (n-2)! * ... * 1!\n    where n > 0\n\n    For example:\n    >>> special_factorial(4)\n    288\n\n    The function will receive an integer as input and should return the special\n    factorial of this integer.\n    \"\"\"\n    result = 1\n    for i in range(1, n + 1):\n        # compute i!\n        fact = 1\n        for j in range(1, i + 1):\n            fact *= j\n        result *= fact\n    return result\n```",
+    "server_prefill": [
+     [
+      7562,
+      7.5
+     ]
+    ],
+    "sha": "978ea733a8465c73",
+    "decode_power": {
+     "samples": 2,
+     "seconds": 2.371838092803955,
+     "mean_w": {
+      "system_power": 24.385092226666927,
+      "total_power": 29.252656936645508,
+      "cpu_power": 1.8074535855277043,
+      "gpu_power": 0.007515747482491641,
+      "ane_power": 0.0,
+      "dram_power": 3.052595376968384
+     },
+     "energy_j": 69.38256603806167,
+     "net_total_w": 21.7624933719635,
+     "net_energy_j": 51.61711077401662
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 0
+   }
+  ],
+  "32k": [
+   {
+    "t0": 1795648152.2181451,
+    "t_first": 1795648179.044702,
+    "t_last": 1795648181.7951329,
+    "t_end": 1795648181.795232,
+    "ttft_s": 26.82655692100525,
+    "completion_tokens": 162,
+    "prompt_tokens": 32138,
+    "decode_tps": 58.53628409425924,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 32138,
+     "completion_tokens": 162,
+     "total_tokens": 32300,
+     "prompt_tokens_details": {
+      "cached_tokens": 7424
+     }
+    },
+    "server": {
+     "gen": 162,
+     "tps": 52.3,
+     "tok_verify": 7.36,
+     "accept_pct": 91,
+     "hist": "0:0% 1:0% 2:5% 3:5% 4:5% 5:5% 6:0% 7:82%",
+     "ms_cycle": 141,
+     "draft_ms": 12.9,
+     "verify_ms": 126.0,
+     "tree_cycles": 3,
+     "tree_tv": 4.0,
+     "tree_ms": 123.6,
+     "chain_cycles": 19,
+     "chain_tv": 7.89,
+     "chain_ms": 126.4,
+     "other_cycles": 0
+    },
+    "content": "```python\ndef special_factorial(n):\n    \"\"\"The Brazilian factorial is defined as:\n    brazilian_factorial(n) = n! * (n-1)! * (n-2)! * ... * 1!\n    where n > 0\n\n    For example:\n    >>> special_factorial(4)\n    288\n\n    The function will receive an integer as input and should return the special\n    factorial of this integer.\n    \"\"\"\n    result = 1\n    for i in range(1, n + 1):\n        # Compute i!\n        fact = 1\n        for j in range(1, i + 1):\n            fact *= j\n        result *= fact\n    return result\n```",
+    "server_prefill": [
+     [
+      24714,
+      26.4
+     ]
+    ],
+    "sha": "bd0aa220c109aa8b",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 2.7504308223724365,
+     "mean_w": {
+      "system_power": 21.83158688363496,
+      "total_power": 27.494351704915363,
+      "cpu_power": 2.9046031913631336,
+      "gpu_power": 0.014558042766699801,
+      "ane_power": 0.0,
+      "dram_power": 2.7436035871505737
+     },
+     "energy_j": 75.62131237034737,
+     "net_total_w": 20.004188140233357,
+     "net_energy_j": 55.020135637434976
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 0
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.001066207885742,
+  "mean_w": {
+   "system_power": 6.722828143912128,
+   "total_power": 7.490163564682007,
+   "cpu_power": 0.6367657939650222,
+   "gpu_power": 0.006528501626519229,
+   "ane_power": 0.0,
+   "dram_power": 0.1240411251783371
+  },
+  "energy_j": 37.4588038948682
+ },
+ "ended": "2026-11-25 15:09:42"
+}
