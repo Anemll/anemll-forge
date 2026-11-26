@@ -102,22 +102,88 @@ class V8Engine(S.Engine):
               f"({int(other.sum())} hold another prompt's rows), hidden {int((~kept).sum())}"
               f"{' -> all written back' if RING_SNAP == 'fix' else ''}")
 
-    def __init__(self, a, v):
-        super().__init__(a)
-        from v8_engine import V8Prefill
-        if os.environ.get("PP2_PEER"):   # two-Mac PP2 prefill (branch RDMA, pipe/pp2/pp2_engine.py); off unless set
-            sys.path.insert(0, str(PIPE / "pp2"))
-            from pp2_engine import V8PrefillPP2 as V8Prefill  # noqa: F811
-        self.v8min, self.v8err = v.v8_min, 0
+    def _init_tp2_only(self, a, v):
+        """Option B (TP2_ONLY=1): skip CoreAIQwen target chunks (11.6 GiB) and V8Prefill (2.5 GiB + 3 GiB KV);
+        run BOTH T=64 prefill and T=8/16 decode on the two-Mac tp2_worker daemon via Tp2Bridge."""
+        import json as _json, threading as _threading
+        mdir = Path(os.path.expanduser(a.model_dir))
+        hf = Path(os.path.expanduser(a.hf))
+        self.runtime = a.runtime
+        dpath, ddir, dcfg, need_head = None, None, None, False
+        if not a.plain:
+            from hf_release import drafter_paths, check_drafter_pair, coreai_bridge_environment
+            dpath, ddir = drafter_paths(mdir, a.draft, a.drafter)
+            target = _json.loads((mdir / "manifest.json").read_text())
+            target_cfg = _json.loads((hf / "config.json").read_text())["text_config"]
+            dcfg, _ = check_drafter_pair(dpath, ddir, target, target_cfg)
+            os.environ.update(DRAFTER=str(ddir), COREAI_DRAFTER_COMPUTE="ane")
+            a.draft = str(dpath)
+            os.environ.update(coreai_bridge_environment())
+            sys.path.insert(0, os.environ["COREAI_BRIDGE_DIR"])
+            import coreai_bridge
+            coreai_bridge.lib()
+            need_head = (Path(ddir) / "head_normw_fp16.npy").is_file() and "nohead" in dpath.name
+        sys.path.insert(0, str(PIPE / "tp2"))
+        from tp2_bridge import Tp2Bridge
         t = time.time()
-        self.v8 = V8Prefill(self.model, Path(a.model_dir), v.v8_gpu_manifest, PIPE / "engine", dylib=v.v8_dylib,
-                            streams=v.v8_streams, kv8=bool(v.v8_kv8), k8v16=bool(v.v8_k8v16), attproj_from=v.v8_attproj_from,
-                            lmax=max(self.model.ladder), log=S.log)
-        S.log(f"v8: prefill engine ready in {time.time() - t:.0f}s (V8 for new spans >= {self.v8min} tokens)")
-        self.dec8 = None
-        if v.v8_dec8:   # the decode-verify split (an 8-layer dec8 build): ANE parts around a GPU attention
-            from dec_split import DecSplit
-            self.dec8 = DecSplit(self.model, Path(a.model_dir), log=S.log).install()
+        self.model = Tp2Bridge(hf_dir=hf, model_dir=mdir, ctx=a.ctx, load_head=need_head, log=S.log)
+        self.v2 = True
+        self.drafter, self.cycles, self.verify_end = None, 0, 0.0
+        self.tm = dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0)
+        self.acc_hist = [0] * 8
+        if not a.plain:
+            import dflash2_ane_drafter as D
+            from dflash2_coreai_drafter import CoreAIDrafter
+            import rot1_runtime
+            unrot = rot1_runtime.unrotate_for(mdir)
+            nw = Path(ddir) / "head_normw_fp16.npy"
+            shared = dict(head=getattr(self.model, "head", None), normw=np.load(nw) if nw.is_file() else None)
+            self.drafter = CoreAIDrafter(dpath, dcfg, D.load_codebooks(ddir), self.model.emb, unrot=unrot, **shared)
+            S.log(f"drafter: Core AI {dpath.name}" + (" (body only, shared head)" if getattr(self.drafter, "shared", False) else ""))
+        from ngram_draft import NgramDrafter
+        from transformers import AutoTokenizer
+        self.ngram = NgramDrafter(a.ngram_draft) if self.drafter is not None and a.ngram_draft > 0 else None
+        self.tokens = None
+        self.tok = AutoTokenizer.from_pretrained(str(hf))
+        self.a = a
+        self.ctx = min(a.ctx, self.model.cap(self.model.ladder[-1]))
+        self.stops = {self.tok.convert_tokens_to_ids(t_) for t_ in ("<|im_end|>", "<|endoftext|>")} | {248044}
+        self.budgets = {} if str(a.think_budget) in ("0", "off", "") else \
+            {k: int(v_) for k, v_ in (kv.split("=") for kv in a.think_budget.split(","))}
+        self.think_stop = self.tok.encode(S.THINK_STOP, add_special_tokens=False)
+        self.think_close = self.tok.convert_tokens_to_ids("</think>")
+        self.think_forced, self.think_n = 0, None
+        self.min_p = 0.0
+        self.breakers = frozenset(i for i, t_ in enumerate(self.tok.convert_ids_to_tokens(list(range(len(self.tok)))))
+                                  if t_ and any(c in t_ for c in "\u010a:\"*"))
+        self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
+        self.gdn_states = []
+        self.fed, self.snaps = [], {}
+        self.user_hdr = self.tok.encode("<|im_start|>user", add_special_tokens=False)
+        self.lock = _threading.Lock()
+        self.v8, self.dec8, self.v8min, self.v8err = None, None, v.v8_min, 0
+        print(f"[{S.MODEL_ID}] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables)"
+              f"{' + DFlash2 ' + Path(a.draft).name if a.draft else ''} (ctx {self.ctx}) in {time.time() - t:.1f}s", flush=True)
+
+    def __init__(self, a, v):
+        if os.environ.get("TP2_ONLY") == "1":
+            self._init_tp2_only(a, v)
+        else:
+            super().__init__(a)
+            from v8_engine import V8Prefill
+            if os.environ.get("PP2_PEER"):   # two-Mac PP2 prefill (branch RDMA, pipe/pp2/pp2_engine.py); off unless set
+                sys.path.insert(0, str(PIPE / "pp2"))
+                from pp2_engine import V8PrefillPP2 as V8Prefill  # noqa: F811
+            self.v8min, self.v8err = v.v8_min, 0
+            t = time.time()
+            self.v8 = V8Prefill(self.model, Path(a.model_dir), v.v8_gpu_manifest, PIPE / "engine", dylib=v.v8_dylib,
+                                streams=v.v8_streams, kv8=bool(v.v8_kv8), k8v16=bool(v.v8_k8v16), attproj_from=v.v8_attproj_from,
+                                lmax=max(self.model.ladder), log=S.log)
+            S.log(f"v8: prefill engine ready in {time.time() - t:.0f}s (V8 for new spans >= {self.v8min} tokens)")
+            self.dec8 = None
+            if v.v8_dec8:   # the decode-verify split (an 8-layer dec8 build): ANE parts around a GPU attention
+                from dec_split import DecSplit
+                self.dec8 = DecSplit(self.model, Path(a.model_dir), log=S.log).install()
         # token bytes (byte-level BPE): the text match and the decode's UTF-8 hold-back
         self._bd = {c: b for b, c in _bytes_to_unicode().items()}
         self._added = {i: t.content for i, t in self.tok.added_tokens_decoder.items()}
@@ -391,6 +457,8 @@ class V8Engine(S.Engine):
         """KV rows [0, n) of every attention layer's segments: a copy {(chunk, name): array} (put None), or written
         back from one. {} without a segmented KV history (nothing is kept then)."""
         m = self.model
+        if getattr(m, "is_tp2_only", False):
+            return m.pull_kv_rows(n) if put is None else m.push_kv_rows(n, put)
         if not getattr(m, "kv_seg", 0) or not hasattr(m, "kv"):
             return {}
         starts = KC.seg_starts(m.kv_seg, m.cap(m.ctx))
@@ -693,11 +761,16 @@ def main():
     J = DJ.Journal({"driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "plan_sha256": "n/a",
                     "out": "server", "mode": "v8_server"}, "v8srv-%d-%d" % (os.getpid(), int(time.time())))
     dev = DJ.m6_device()
-    pkg = {"path": str(a.model_dir), "label": f"V8 server (port {a.port}): target build + drafter",
-           "files": [c["file"] for c in man["chunks"]] + [man["head"]["file"]] + ([a.draft] if a.draft else [])}
+    tp2_only = os.environ.get("TP2_ONLY") == "1"
+    pkg_files = ([man["head"]["file"]] if tp2_only else [c["file"] for c in man["chunks"]] + [man["head"]["file"]]) + (
+        [a.draft] if a.draft else []
+    )
+    pkg = {"path": str(a.model_dir),
+           "label": f"{'TP2-ONLY' if tp2_only else 'V8'} server (port {a.port}): {'head+drafter' if tp2_only else 'target build + drafter'}",
+           "files": pkg_files}
     aid = J.attempt(dev, pkg, functions=["all"], request={"compute": "ane"})
     t0 = time.time()
-    if v.v8_dec8:
+    if v.v8_dec8 and not tp2_only:
         from dec_split import patch_runtime
         patch_runtime()   # one Model per 8-layer package, the entries through the manifest's aliases
     try:
@@ -705,14 +778,14 @@ def main():
     except Exception as e:  # noqa: BLE001
         J.result(dev, aid, pkg, "failed", error=f"{type(e).__name__}: {e}"); raise
     J.result(dev, aid, pkg, "ok", model_load_s=time.time() - t0)
-    if os.environ.get("TREE") == "1":   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
+    if os.environ.get("TREE") == "1" and not tp2_only:   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
         import tree_verify
         tree_verify.install(engine, S.log)
         if os.environ.get("DUAL_PEER"):   # two-Mac dual-branch tree verify (branch RDMA, pipe/dual); off unless set
             sys.path[:0] = [str(PIPE / "dual"), str(PIPE / "pp2")]
             import dual_tree
             dual_tree.install(engine, S.log)
-    if os.environ.get("TP2_VERIFY") == "1":   # two-Mac Arch 3A 64L TP2 verifier (branch RDMA-tp2, pipe/tp2); off unless set
+    if tp2_only or os.environ.get("TP2_VERIFY") == "1":   # two-Mac Arch 3A 64L TP2 verifier (branch RDMA-tp2, pipe/tp2); off unless set
         sys.path.insert(0, str(PIPE / "tp2"))
         import tp2_verify
         tp2_verify.install(engine, S.log)
@@ -720,7 +793,7 @@ def main():
         import stream_pace
         stream_pace.install(engine, S.log)
     server = S.ThreadingHTTPServer((a.host, a.port), S.make_handler(engine))
-    print(f"[{S.MODEL_ID}] serving OpenAI API on http://{a.host}:{a.port}/v1 (V8 prefill, "
+    print(f"[{S.MODEL_ID}] serving OpenAI API on http://{a.host}:{a.port}/v1 ({'TP2-ONLY prefill+decode' if tp2_only else 'V8 prefill'}, "
           f"{'speculative ON' if a.draft else 'speculative OFF'}, ctx {a.ctx})", flush=True)
     server.serve_forever()
 

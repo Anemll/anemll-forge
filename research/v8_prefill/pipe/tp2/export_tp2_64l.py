@@ -367,7 +367,7 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
     return meta
 
 
-def export_chunk(out: Path, chunk_idx: int):
+def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bool = False):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
@@ -385,19 +385,26 @@ def export_chunk(out: Path, chunk_idx: int):
         print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] already exists -> skipping", flush=True)
         return
 
-    # Pass 1: GPU weights for both ranks + Core AI Rank 0 (4K ANE)
+    # Pass 1: GPU weights for both ranks (unless --ane-only) + Core AI Rank 0 (4K ANE)
     B.KNOWN_LUTS.clear()
     e_tp0 = []
     m0_layers, m1_layers = [], []
     for i in range(l0, l1):
         kind = "gdn" if lt[i] == "linear_attention" else "attn"
         W = B.layer_arrays(ck, i)
-        m0_layers.append(export_gpu_layer(W, i, kind, d0, 0, (ANE0_CH, 8192)))
-        m1_layers.append(export_gpu_layer(W, i, kind, d1, 1, (8192 + ANE1_CH, 17408)))
+        if not ane_only:
+            m0_layers.append(export_gpu_layer(W, i, kind, d0, 0, (ANE0_CH, 8192)))
+            m1_layers.append(export_gpu_layer(W, i, kind, d1, 1, (8192 + ANE1_CH, 17408)))
+        else:
+            m0_layers.append({"layer": i, "kind": kind, "rank": 0, "ffn_gpu_bounds": [ANE0_CH, 8192]})
+            m1_layers.append({"layer": i, "kind": kind, "rank": 1, "ffn_gpu_bounds": [8192 + ANE1_CH, 17408]})
         m0 = HalfFFN(W, i, 0, ANE0_CH, 8).eval().to(torch.float16)
         m0_16 = WrapT(m0, 16).eval()
         e_tp0.append((f"ffn_L{i}_T8", m0, ["x"], ["y"]))
         e_tp0.append((f"ffn_L{i}_T16", m0_16, ["x"], ["y"]))
+        if with_t64:
+            m0_64 = WrapT(m0, 64).eval()
+            e_tp0.append((f"ffn_L{i}_T64", m0_64, ["x"], ["y"]))
         del W
         gc.collect()
     mb0 = B.save_program(e_tp0, p0_path)
@@ -413,6 +420,9 @@ def export_chunk(out: Path, chunk_idx: int):
         m1_16 = WrapT(m1, 16).eval()
         e_tp1.append((f"ffn_L{i}_T8", m1, ["x"], ["y"]))
         e_tp1.append((f"ffn_L{i}_T16", m1_16, ["x"], ["y"]))
+        if with_t64:
+            m1_64 = WrapT(m1, 64).eval()
+            e_tp1.append((f"ffn_L{i}_T64", m1_64, ["x"], ["y"]))
         del W
         gc.collect()
     mb1 = B.save_program(e_tp1, p1_path)
@@ -420,9 +430,10 @@ def export_chunk(out: Path, chunk_idx: int):
     B.KNOWN_LUTS.clear()
     gc.collect()
 
-    meta0_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p0_path.name, "ane_mb": round(mb0, 1), "layers": m0_layers}, indent=2))
-    meta1_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p1_path.name, "ane_mb": round(mb1, 1), "layers": m1_layers}, indent=2))
-    print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s: tp0_4k={mb0:.1f}MB tp1_5k={mb1:.1f}MB", flush=True)
+    t_list = [8, 16, 64] if with_t64 else [8, 16]
+    meta0_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p0_path.name, "ane_mb": round(mb0, 1), "t_entries": t_list, "layers": m0_layers}, indent=2))
+    meta1_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p1_path.name, "ane_mb": round(mb1, 1), "t_entries": t_list, "layers": m1_layers}, indent=2))
+    print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s (T={t_list}): tp0_4k={mb0:.1f}MB tp1_5k={mb1:.1f}MB", flush=True)
 
 
 def export_heads(out: Path):
@@ -502,6 +513,22 @@ def fix_gpu_l24_63(out: Path):
     finalize(out)
 
 
+def link_existing_assets(out: Path, src: Path):
+    """Reuse unchanged gpu/ weights and head_tp{0,1}_half.aimodel via symlinks (zero duplicate disk space)."""
+    for rk in (0, 1):
+        dst_rk = out / f"tp{rk}"
+        src_rk = src / f"tp{rk}"
+        (dst_rk / "ane").mkdir(parents=True, exist_ok=True)
+        dst_gpu = dst_rk / "gpu"
+        if not dst_gpu.exists() and not dst_gpu.is_symlink():
+            dst_gpu.symlink_to((src_rk / "gpu").resolve())
+        dst_head = dst_rk / "ane" / f"head_tp{rk}_half.aimodel"
+        src_head = src_rk / "ane" / f"head_tp{rk}_half.aimodel"
+        if not dst_head.exists() and not dst_head.is_symlink() and src_head.exists():
+            dst_head.symlink_to(src_head.resolve())
+        print(f"[link tp{rk}] gpu -> {(src_rk / 'gpu').resolve()}, head -> {src_head.resolve()}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -509,12 +536,17 @@ def main():
     ap.add_argument("--head", action="store_true")
     ap.add_argument("--finalize", action="store_true")
     ap.add_argument("--fix-gpu-l24", action="store_true")
+    ap.add_argument("--with-t64", action="store_true", help="Also export shared-weight ffn_L{i}_T64 entries for Option B prefill")
+    ap.add_argument("--ane-only", action="store_true", help="Export only ANE FFN .aimodel packages (reuse existing gpu/ weights)")
+    ap.add_argument("--link-from", default=None, help="Symlink unchanged gpu/ and head_tp{0,1}_half.aimodel from an existing model64 dir")
     a = ap.parse_args()
     out = Path(os.path.expanduser(a.out))
+    if a.link_from:
+        link_existing_assets(out, Path(os.path.expanduser(a.link_from)))
     if a.fix_gpu_l24:
         fix_gpu_l24_63(out)
     if a.chunk is not None:
-        export_chunk(out, a.chunk)
+        export_chunk(out, a.chunk, with_t64=a.with_t64, ane_only=a.ane_only)
     if a.head:
         export_heads(out)
     if a.finalize:

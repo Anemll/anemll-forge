@@ -39,6 +39,7 @@ TP2_HID = 5120
 TP2_VOCAB = 248320
 TP2_NTAPS = 5
 TP2_MAX_T = 16
+TP2_PF_T = 64
 TP2_KV_MAX_CHUNK = 3840
 
 TP2_OP_PING = 1
@@ -50,6 +51,7 @@ TP2_OP_PULL_KV = 6
 TP2_OP_VERIFY = 7
 TP2_OP_COMMIT = 8
 TP2_OP_QUIT = 9
+TP2_OP_PREFILL64 = 10
 
 TP2_GDN_CS_BYTES = 3 * 5120 * 4
 TP2_GDN_S_ELEMS = 24 * 128 * 128
@@ -137,6 +139,7 @@ class Tp2Client:
         self.xfer: np.ndarray | None = None
         self.T = 8
         self.Lmax = 98304
+        self.has_pf64 = False
 
     def connect(self) -> dict:
         self.close()
@@ -157,6 +160,7 @@ class Tp2Client:
         info = self.ping()
         self.T = info["T"]
         self.Lmax = info["Lmax"]
+        self.has_pf64 = info["has_pf64"]
         return info
 
     def close(self) -> None:
@@ -200,7 +204,7 @@ class Tp2Client:
 
     def ping(self) -> dict:
         u = self._rpc(TP2_OP_PING)
-        return {"status": u[0], "T": u[1], "Lmax": u[2]}
+        return {"status": u[0], "T": u[1], "Lmax": u[2], "has_pf64": bool(u[3] & 1)}
 
     def reset(self, scrub_kv: bool = False) -> None:
         self._rpc(TP2_OP_RESET, flags=1 if scrub_kv else 0)
@@ -287,6 +291,35 @@ class Tp2Client:
     def commit(self, p0: int, commit_path) -> float:
         u = self._rpc(TP2_OP_COMMIT, p0=p0, count=len(commit_path), commit_path=commit_path)
         return float(u[39])
+
+    def prefill64(self, p0: int, emb_ht: np.ndarray, nv: int | None = None,
+                  want_logits: bool = False, want_taps: bool = False) -> dict:
+        """Run one Option B T=64 TP2 prefill block (in-place GDN + KV update, arbitrary p0, nv=1..64)."""
+        assert emb_ht.ndim == 2 and emb_ht.shape[0] == TP2_HID, emb_ht.shape
+        n_cols = int(emb_ht.shape[1])
+        nv = n_cols if nv is None else int(nv)
+        assert 1 <= nv <= TP2_PF_T and n_cols <= TP2_PF_T, (nv, n_cols)
+        buf = self.xfer[: TP2_HID * TP2_PF_T * 2].view(np.float16).reshape(TP2_HID, TP2_PF_T)
+        if n_cols == TP2_PF_T:
+            buf[:] = emb_ht
+        else:
+            buf[:, :n_cols] = emb_ht
+            buf[:, n_cols:] = 0
+        flags = (1 if want_logits else 0) | (2 if want_taps else 0)
+        u = self._rpc(TP2_OP_PREFILL64, p0=p0, count=nv, flags=flags)
+        taps = None
+        if want_taps:
+            n_el = nv * TP2_NTAPS * TP2_HID
+            taps = self.xfer[: n_el * 2].view(np.float16).reshape(nv, TP2_NTAPS * TP2_HID)
+        return {
+            "argmax": int(u[4]),
+            "maxval": float(u[20]),
+            "logits": self.logits[0] if want_logits else None,
+            "taps": taps,
+            "ms_layers": float(u[36]),
+            "ms_head": float(u[37]),
+            "ms_total": float(u[38]),
+        }
 
 
 # ---- Bridge <-> TP2 State Handover ---------------------------------------------------------------------------------
@@ -430,26 +463,38 @@ class Tp2Verifier:
         else:
             self.pc = self.sc = None
 
-        self.cli = Tp2Client(self.sock_path, self.ctrl_shm)
-        self.connected = False
-        self.down_until = 0.0
+        self.tp2_only = bool(getattr(self.mb, "is_tp2_only", False))
+        if self.tp2_only:
+            self.cli = self.mb.cli
+            self.connected = True
+            self.down_until = 0.0
+            self.tp2_dirty = False
+            self.tp2_kv_ok = 0
+            self.mb_dirty = False
+            self.mb_kv_ok = 0
+            self.req = self._req()
+        else:
+            self.cli = Tp2Client(self.sock_path, self.ctrl_shm)
+            self.connected = False
+            self.down_until = 0.0
 
-        # Bidirectional sync bookkeeping between CoreAIQwenBridge (mb) and TP2 workers:
-        #   tp2_dirty:   mb has newer GDN / KV state that TP2 has not received yet
-        #   tp2_kv_ok:   TP2 KV rows [0, tp2_kv_ok) match mb
-        #   mb_dirty:    TP2 has newer decoded GDN / KV state that mb has not received yet
-        #   mb_kv_ok:    mb KV rows [0, mb_kv_ok) match TP2
-        self.tp2_dirty = True
-        self.tp2_kv_ok = 0
-        self.mb_dirty = False
-        self.mb_kv_ok = 0
-        self.req = self._req()
+            # Bidirectional sync bookkeeping between CoreAIQwenBridge (mb) and TP2 workers:
+            #   tp2_dirty:   mb has newer GDN / KV state that TP2 has not received yet
+            #   tp2_kv_ok:   TP2 KV rows [0, tp2_kv_ok) match mb
+            #   mb_dirty:    TP2 has newer decoded GDN / KV state that mb has not received yet
+            #   mb_kv_ok:    mb KV rows [0, mb_kv_ok) match TP2
+            self.tp2_dirty = True
+            self.tp2_kv_ok = 0
+            self.mb_dirty = False
+            self.mb_kv_ok = 0
+            self.req = self._req()
 
-        self._install_state_hooks()
-        self._try_connect()
+            self._install_state_hooks()
+            self._try_connect()
         self.log(
-            f"tp2: BANNER Arch 3A 64L TP2 verifier | sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
-            f"| connected={self.connected} T={self.cli.T} Lmax={self.cli.Lmax} "
+            f"tp2: BANNER Arch 3A 64L TP2 {'ONLY (prefill+decode)' if self.tp2_only else 'verifier'} "
+            f"| sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
+            f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} Lmax={self.cli.Lmax} "
             f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'}"
         )
 
@@ -469,9 +514,9 @@ class Tp2Verifier:
         try:
             info = self.cli.connect()
             self.connected = True
-            self.tp2_dirty = True
+            self.tp2_dirty = not self.tp2_only
             self.tp2_kv_ok = 0
-            self.log(f"tp2: connected to tp2_worker_r0 (T={info['T']}, Lmax={info['Lmax']})")
+            self.log(f"tp2: connected to tp2_worker_r0 (T={info['T']}, pf64={int(info.get('has_pf64', False))}, Lmax={info['Lmax']})")
             return True
         except Exception as e:  # noqa: BLE001
             self.down_until = time.time() + self.retry_s
@@ -481,9 +526,20 @@ class Tp2Verifier:
     def _drop(self, why: str) -> None:
         self.cli.close()
         self.connected = False
-        self.tp2_dirty = True
+        self.tp2_dirty = not self.tp2_only
         self.tp2_kv_ok = 0
         self.down_until = time.time() + self.retry_s
+        if self.tp2_only:
+            self.e.fed = []
+            self.mb.pos = 0
+            self.mb.hi = 0
+            if getattr(self.e, "drafter", None) is not None:
+                try:
+                    self.e.drafter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.log(f"tp2_only: worker disconnected ({why}) -> cleared cache; retry in {self.retry_s:.0f}s")
+            return
         if self.mb_dirty:
             # Claude 04:40 finding #5: forge's state lived only on TP2; invalidate prompt cache & bridge
             # so a subsequent request cannot treat the stale pre-TP2 bridge state as valid.
@@ -510,7 +566,7 @@ class Tp2Verifier:
 
     def _ensure_mb_synced(self) -> None:
         """Pull TP2's decoded GDN + KV rows back into mb before anything reads mb."""
-        if not self.mb_dirty:
+        if self.tp2_only or not self.mb_dirty:
             return
         if not self.connected:
             raise RuntimeError("tp2: worker disconnected while mb_dirty=True (decoded state lost)")
@@ -530,7 +586,7 @@ class Tp2Verifier:
 
     def _ensure_tp2_synced(self) -> None:
         """Push mb's GDN + new KV rows [tp2_kv_ok, mb.pos) into TP2 before decode verify."""
-        if not self.tp2_dirty:
+        if self.tp2_only or not self.tp2_dirty:
             return
         mb = self.mb
         r0, r1 = int(self.tp2_kv_ok), int(mb.pos)
@@ -823,12 +879,13 @@ class Tp2Verifier:
         else:
             d.add_context(feats, np.arange(p, p + k1))
 
-        # Advance bridge position bookkeeping; mark mb dirty (lazy pull before snapshot/_feed/prefill)
+        # Advance bridge position bookkeeping; mark mb dirty (side-by-side mode only)
         mb.pos = p + k1
         mb.hi = max(int(mb.hi), mb.pos)
         mb.pending = 0
-        self.tp2_kv_ok = mb.pos
-        self.mb_dirty = True
+        if not self.tp2_only:
+            self.tp2_kv_ok = mb.pos
+            self.mb_dirty = True
 
         t4 = time.perf_counter()
         for key, dt in (("draft", t1 - t0), ("verify", t2 - t1), ("sample", t3 - t2), ("ctx", t4 - t3)):
@@ -853,7 +910,7 @@ class Tp2Verifier:
                     f"tp2: WARNING slow-ANE state detected ({out['ms_layers']:.1f} ms > {self.slow_ms:.1f} ms "
                     f"for {self._slow_streak} cycles)"
                 )
-                if self.slow_fallback:
+                if self.slow_fallback and not self.tp2_only:
                     self._ensure_mb_synced()
                     self._drop(f"slow-ANE state ({out['ms_layers']:.1f} ms)")
                     self._slow_streak = 0

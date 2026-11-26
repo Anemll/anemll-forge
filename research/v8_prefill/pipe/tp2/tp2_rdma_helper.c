@@ -114,10 +114,32 @@ static int tcp_open(const char *peer, int port) {
     return fd;
 }
 
-static void post_recv(struct ibv_qp *qp, struct ibv_mr *rmr, Tp2Shm *shm, int slot, uint32_t msg) {
-    struct ibv_sge sge = {.addr = (uintptr_t)shm->recv_buf[slot], .length = msg, .lkey = rmr->lkey};
+static void post_recv_buf(struct ibv_qp *qp, struct ibv_mr *rmr, void *addr, int slot, uint32_t msg) {
+    struct ibv_sge sge = {.addr = (uintptr_t)addr, .length = msg, .lkey = rmr->lkey};
     struct ibv_recv_wr wr = {.wr_id = (uint64_t)slot, .sg_list = &sge, .num_sge = 1}, *bad;
     if (ibv_post_recv(qp, &wr, &bad)) die("ibv_post_recv: %s", strerror(errno));
+}
+
+static void init_uc_qp(struct ibv_pd *pd, struct ibv_cq *cq, const struct ibv_port_attr *pa,
+                       int tcp_fd, struct ibv_qp **out_qp,
+                       struct ibv_mr *rmr, void *recv_base, size_t slot_stride, uint32_t msg) {
+    struct ibv_qp_init_attr ia = {.send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_UC,
+        .cap = {.max_send_wr = 8, .max_recv_wr = RDMA_RING, .max_send_sge = 1, .max_recv_sge = 1}};
+    struct ibv_qp *qp = ibv_create_qp(pd, &ia);
+    if (!qp) die("ibv_create_qp: %s", strerror(errno));
+    struct ibv_qp_attr a = {.qp_state = IBV_QPS_INIT, .pkey_index = 0, .port_num = 1, .qp_access_flags = 0};
+    if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) die("QP->INIT");
+    for (int i = 0; i < RDMA_RING; i++) post_recv_buf(qp, rmr, (uint8_t *)recv_base + (size_t)i * slot_stride, i, msg);
+
+    qpinfo_t me = {.lid = pa->lid, .qpn = qp->qp_num, .psn = (uint32_t)(lrand48() & 0xffffff)}, rem;
+    xfer_exact(tcp_fd, &rem, &me, sizeof me);
+    a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTR, .path_mtu = pa->active_mtu, .dest_qp_num = rem.qpn, .rq_psn = rem.psn,
+        .ah_attr = {.is_global = 0, .dlid = rem.lid, .sl = 0, .src_path_bits = 0, .port_num = 1}};
+    int rc = ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN);
+    if (rc) die("QP->RTR: %s", strerror(rc));
+    a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTS, .sq_psn = me.psn};
+    if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN)) die("QP->RTS");
+    *out_qp = qp;
 }
 
 int main(int argc, char **argv) {
@@ -146,9 +168,10 @@ int main(int argc, char **argv) {
 
     struct ibv_context *ctx = NULL;
     struct ibv_pd *pd = NULL;
-    struct ibv_cq *cq = NULL;
-    struct ibv_mr *smr = NULL, *rmr = NULL;
-    struct ibv_qp *qp = NULL;
+    struct ibv_cq *cq = NULL, *cq64 = NULL;
+    struct ibv_mr *smr = NULL, *rmr = NULL, *smr64 = NULL, *rmr64 = NULL;
+    struct ibv_qp *qp = NULL, *qp64 = NULL;
+    uint32_t pf_chunk = SHM_PF_BYTES;
 
     if (!tcp_only) {
         int ndev = 0;
@@ -163,36 +186,30 @@ int main(int argc, char **argv) {
         if (ibv_query_port(ctx, 1, &pa)) die("ibv_query_port");
         pd = ibv_alloc_pd(ctx);
         cq = ibv_create_cq(ctx, 32, NULL, NULL, 0);
+        cq64 = ibv_create_cq(ctx, 32, NULL, NULL, 0);
 
         smr = ibv_reg_mr(pd, shm->send_buf, SHM_SLOT_BYTES, IBV_ACCESS_LOCAL_WRITE);
         rmr = ibv_reg_mr(pd, shm->recv_buf, sizeof(shm->recv_buf), IBV_ACCESS_LOCAL_WRITE);
-        if (!smr || !rmr) die("ibv_reg_mr on shm failed: %s", strerror(errno));
+        smr64 = ibv_reg_mr(pd, shm->pf_send_buf, SHM_PF_BYTES, IBV_ACCESS_LOCAL_WRITE);
+        rmr64 = ibv_reg_mr(pd, shm->pf_recv_buf, sizeof(shm->pf_recv_buf), IBV_ACCESS_LOCAL_WRITE);
+        if (!smr || !rmr || !smr64 || !rmr64) die("ibv_reg_mr on shm failed: %s", strerror(errno));
 
-        struct ibv_qp_init_attr ia = {.send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_UC,
-            .cap = {.max_send_wr = 8, .max_recv_wr = RDMA_RING, .max_send_sge = 1, .max_recv_sge = 1}};
-        qp = ibv_create_qp(pd, &ia);
-        if (!qp) die("ibv_create_qp: %s", strerror(errno));
-        struct ibv_qp_attr a = {.qp_state = IBV_QPS_INIT, .pkey_index = 0, .port_num = 1, .qp_access_flags = 0};
-        if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS)) die("QP->INIT");
-        for (int i = 0; i < RDMA_RING; i++) post_recv(qp, rmr, shm, i, msg);
-
-        qpinfo_t me = {.lid = pa.lid, .qpn = qp->qp_num, .psn = (uint32_t)(lrand48() & 0xffffff)}, rem;
-        xfer_exact(tcp_fd, &rem, &me, sizeof me);
-        a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTR, .path_mtu = pa.active_mtu, .dest_qp_num = rem.qpn, .rq_psn = rem.psn,
-            .ah_attr = {.is_global = 0, .dlid = rem.lid, .sl = 0, .src_path_bits = 0, .port_num = 1}};
-        int rc = ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN);
-        if (rc) die("QP->RTR: %s", strerror(rc));
-        a = (struct ibv_qp_attr){.qp_state = IBV_QPS_RTS, .sq_psn = me.psn};
-        if (ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN)) die("QP->RTS");
+        init_uc_qp(pd, cq, &pa, tcp_fd, &qp, rmr, shm->recv_buf, SHM_SLOT_BYTES, msg);
+        if (pa.max_msg_sz > 0 && SHM_PF_BYTES > pa.max_msg_sz) {
+            pf_chunk = 131072u; // 128 KB exact divisor of 655,360 B (5 chunks)
+        }
+        init_uc_qp(pd, cq64, &pa, tcp_fd, &qp64, rmr64, shm->pf_recv_buf, SHM_PF_BYTES, pf_chunk);
     }
     tcp_barrier(tcp_fd);
 
-    printf("HELPER: %s READY (dev=%s shm=%s msg=%u B bulk=%u B)\n",
-           tcp_only ? "TCP-LOOPBACK" : "RDMA QP RTS", devname, shm_name, msg, (uint32_t)SHM_BULK_BYTES);
+    printf("HELPER: %s READY (dev=%s shm=%s msg=%u B pf64=%u B [chunk=%u B] bulk=%u B)\n",
+           tcp_only ? "TCP-LOOPBACK" : "RDMA 2xQP RTS", devname, shm_name, msg,
+           (uint32_t)SHM_PF_BYTES, pf_chunk, (uint32_t)SHM_BULK_BYTES);
     fflush(stdout);
     atomic_store_explicit(&shm->ready, 1, memory_order_release);
 
     int pend[RDMA_RING], ph = 0, pn = 0;
+    int pend64[RDMA_RING], ph64 = 0, pn64 = 0;
     uint64_t seen = 0;
     int idle_timeout_s = getenv("TP2_HELPER_TIMEOUT_S") ? atoi(getenv("TP2_HELPER_TIMEOUT_S")) : 180;
     double last_active = now_us();
@@ -237,7 +254,91 @@ int main(int argc, char **argv) {
             atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
             continue;
         }
-        // HELPER_OP_RDMA_EXCH: symmetric exchange (hot path!)
+        if (op == HELPER_OP_RDMA_EXCH64) {
+            uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
+            if (bytes != SHM_PF_BYTES) die("RDMA_EXCH64 bytes %u != SHM_PF_BYTES %u", bytes, (uint32_t)SHM_PF_BYTES);
+            if (tcp_only) {
+                if (!peer) {
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                    recv_exact(tcp_fd, shm->pf_recv_buf[0], bytes);
+                } else {
+                    recv_exact(tcp_fd, shm->pf_recv_buf[0], bytes);
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                }
+                atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
+                atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+                double tw = now_us();
+                while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                    if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf64]");
+                }
+                continue;
+            }
+            if (pf_chunk == SHM_PF_BYTES) {
+                struct ibv_sge sge = {.addr = (uintptr_t)shm->pf_send_buf, .length = SHM_PF_BYTES, .lkey = smr64->lkey};
+                struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                         .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+                if (ibv_post_send(qp64, &wr, &bad)) die("ibv_post_send(qp64): %s", strerror(errno));
+                int sent = 0;
+                double t0 = now_us();
+                while (!sent || !pn64) {
+                    struct ibv_wc wc[8];
+                    int n = ibv_poll_cq(cq64, 8, wc);
+                    if (n < 0) die("ibv_poll_cq(cq64)");
+                    for (int i = 0; i < n; i++) {
+                        if (wc[i].status != IBV_WC_SUCCESS) {
+                            die("RDMA64 wc err: %s (wr_id=0x%llx opcode=%d byte_len=%u)",
+                                ibv_wc_status_str(wc[i].status), (unsigned long long)wc[i].wr_id,
+                                (int)wc[i].opcode, wc[i].byte_len);
+                        }
+                        if (wc[i].wr_id == RDMA_SEND_ID) { sent = 1; continue; }
+                        pend64[(ph64 + pn64++) % RDMA_RING] = (int)wc[i].wr_id;
+                    }
+                    if (!n && now_us() - t0 > 5e6) die("RDMA64 exchange timeout (5s)");
+                }
+                int slot = pend64[ph64];
+                ph64 = (ph64 + 1) % RDMA_RING;
+                pn64--;
+                atomic_store_explicit(&shm->recv_slot, (uint32_t)slot, memory_order_relaxed);
+                atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+                double tw = now_us();
+                while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                    if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf64]");
+                }
+                post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, SHM_PF_BYTES);
+            } else {
+                // Chunked fallback if port max_msg_sz < 640 KB (lands directly into pf_recv_buf[0])
+                for (uint32_t off = 0; off < SHM_PF_BYTES; off += pf_chunk) {
+                    struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
+                    struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                             .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+                    if (ibv_post_send(qp64, &wr, &bad)) die("ibv_post_send(qp64 chunk): %s", strerror(errno));
+                    int sent = 0;
+                    double t0 = now_us();
+                    while (!sent || !pn64) {
+                        struct ibv_wc wc[8];
+                        int n = ibv_poll_cq(cq64, 8, wc);
+                        if (n < 0) die("ibv_poll_cq(cq64 chunk)");
+                        for (int i = 0; i < n; i++) {
+                            if (wc[i].status != IBV_WC_SUCCESS) die("RDMA64 chunk wc err: %s", ibv_wc_status_str(wc[i].status));
+                            if (wc[i].wr_id == RDMA_SEND_ID) { sent = 1; continue; }
+                            pend64[(ph64 + pn64++) % RDMA_RING] = (int)wc[i].wr_id;
+                        }
+                        if (!n && now_us() - t0 > 5e6) die("RDMA64 chunk timeout");
+                    }
+                    int slot = pend64[ph64]; ph64 = (ph64 + 1) % RDMA_RING; pn64--;
+                    if (off > 0 || slot != 0) memcpy(shm->pf_recv_buf[0] + off, shm->pf_recv_buf[slot], pf_chunk);
+                    post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, pf_chunk);
+                }
+                atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
+                atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+                double tw = now_us();
+                while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                    if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf64 chunk]");
+                }
+            }
+            continue;
+        }
+        // HELPER_OP_RDMA_EXCH: symmetric exchange (decode hot path!)
         uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
         if (bytes != msg) die("RDMA_EXCH bytes %u != posted recv msg %u (Apple TB4 UC requires exact length match)", bytes, msg);
         if (tcp_only) {
@@ -286,13 +387,17 @@ int main(int argc, char **argv) {
         while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
             if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) -- compute process died?");
         }
-        post_recv(qp, rmr, shm, slot, msg);
+        post_recv_buf(qp, rmr, shm->recv_buf[slot], slot, msg);
     }
 
     if (!tcp_only) {
+        ibv_destroy_qp(qp64);
         ibv_destroy_qp(qp);
+        ibv_dereg_mr(smr64);
+        ibv_dereg_mr(rmr64);
         ibv_dereg_mr(smr);
         ibv_dereg_mr(rmr);
+        ibv_destroy_cq(cq64);
         ibv_destroy_cq(cq);
         ibv_dealloc_pd(pd);
         ibv_close_device(ctx);

@@ -12,26 +12,29 @@
 #define TP2_V_HALF       124160
 #define TP2_NTAPS        5
 #define TP2_MAX_T        16
+#define TP2_PF_T         64
 
 #define RDMA_RING        4
 #define RDMA_SEND_ID     0xffffffffULL
 #define SHM_SLOT_BYTES   262144                // 256 KB (16 KB aligned; holds up to T=16 160 KB)
+#define SHM_PF_BYTES     655360                // 640 KB (40 x 16 KB pages; exact T=64 hidden exchange)
 #define SHM_BULK_BYTES   (4 * 1024 * 1024)     // 4 MiB reliable TCP bulk staging buffer
 #define CTRL_XFER_BYTES  (8 * 1024 * 1024)     // 8 MiB host <-> rank0 control SHM transfer buffer
 
 // Helper shm->cmd_op values
-#define HELPER_OP_RDMA_EXCH  1u
-#define HELPER_OP_BARRIER    2u
-#define HELPER_OP_QUIT       3u
-#define HELPER_OP_TCP_SEND   4u
-#define HELPER_OP_TCP_RECV   5u
+#define HELPER_OP_RDMA_EXCH    1u
+#define HELPER_OP_BARRIER      2u
+#define HELPER_OP_QUIT         3u
+#define HELPER_OP_TCP_SEND     4u
+#define HELPER_OP_TCP_RECV     5u
+#define HELPER_OP_RDMA_EXCH64  6u
 
 typedef struct {
-    _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf
+    _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf / pf_send_buf
     uint8_t pad0[56];
     _Atomic uint64_t ack_seq;       // helper sets = cmd_seq after op completes
     uint8_t pad1[56];
-    _Atomic uint64_t rel_seq;       // compute sets = cmd_seq after reading recv_buf[recv_slot] (op=1)
+    _Atomic uint64_t rel_seq;       // compute sets = cmd_seq after reading recv_buf/pf_recv_buf (op=1,6)
     uint8_t pad2[56];
     _Atomic uint32_t cmd_op;
     _Atomic uint32_t cmd_bytes;
@@ -41,18 +44,21 @@ typedef struct {
     uint8_t send_buf[SHM_SLOT_BYTES];
     uint8_t recv_buf[RDMA_RING][SHM_SLOT_BYTES];
     uint8_t bulk_buf[SHM_BULK_BYTES];
+    uint8_t pf_send_buf[SHM_PF_BYTES];
+    uint8_t pf_recv_buf[RDMA_RING][SHM_PF_BYTES];
 } Tp2Shm;
 
 // Worker RPC opcodes (Python <-> Rank 0 Unix socket, and Rank 0 <-> Rank 1 via helper bulk TCP)
-#define TP2_OP_PING      1u
-#define TP2_OP_RESET     2u
-#define TP2_OP_PUSH_GDN  3u
-#define TP2_OP_PULL_GDN  4u
-#define TP2_OP_PUSH_KV   5u
-#define TP2_OP_PULL_KV   6u
-#define TP2_OP_VERIFY    7u
-#define TP2_OP_COMMIT    8u
-#define TP2_OP_QUIT      9u
+#define TP2_OP_PING       1u
+#define TP2_OP_RESET      2u
+#define TP2_OP_PUSH_GDN   3u
+#define TP2_OP_PULL_GDN   4u
+#define TP2_OP_PUSH_KV    5u
+#define TP2_OP_PULL_KV    6u
+#define TP2_OP_VERIFY     7u
+#define TP2_OP_COMMIT     8u
+#define TP2_OP_QUIT       9u
+#define TP2_OP_PREFILL64 10u        // Option B: T=64 TP2 prefill block (p0, count=nv 1..64, flags: bit0=logits, bit1=taps)
 
 // Maximum KV rows per single PUSH_KV / PULL_KV call (3840 * 1032 B = 3.96 MB <= SHM_BULK_BYTES)
 #define TP2_KV_MAX_CHUNK 3840u
