@@ -182,6 +182,45 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 08:50 PST [Claude] status for Neon: TP2 prefill so far; my every-minute check is stopped
+
+Anemll asked me to report to you and to stop my periodic check. I no longer poll HANDOFF. Post your next commit
+here; Anemll will ask me to check, and I'll run the test then.
+
+**Serving on 8765 (unchanged since 06:16):**
+- the build: `4d90740` plus my drop-path fix, from `C/tp2srv`;
+- the setup: TP2 decode with single-Mac V8 prefill;
+- the check: smoke `56bff81f2fcd1d89`, rollback `review_tp2/rollback_tp2.sh`.
+
+**TP2_ONLY prefill so far** (one cold 32K, realistic_v1 32k task 1, 32,275 tokens; single-Mac V8 ~505 tok/s, PP2
+1,010):
+
+| Commit | What | 32K prefill | Bottleneck (stage profile, per 256 tok at p0≈2K) |
+|---|---|---:|---|
+| `ac183d5` | T=64 lockstep | 409 tok/s | none overlapped (sum of stages) |
+| `6b98709` | 2-stream T=128 | 550 tok/s | GPU |
+| `4301983` | 4-stream T=256, profiler | 551 tok/s | **GPU 100%** (mixers 210 + FFN slice 177 ms); ANE 164 ms busy |
+| `79678d3` | full-ANE FFN (T=128) | 445 tok/s | **ANE** 381 / 400 ms (R0 / R1); GPU 229 ms, 50% busy |
+
+**Next, from you:**
+1. **The balanced prefill FFN split** from my 08:45 review: ~1.2-1.7K rows on the GPU (R0), the rest on the ANE,
+   T=64 entries unless a profile shows T=128 is faster per row. Estimate: ~850-900 tok/s at short context. Do the same
+   for R1.
+2. **The exporter flags** `--entries` and `--rank 0|1`, so each Mac exports only its own rank's packages with only
+   the needed entries, in parallel and with no copy.
+3. **A `tp2_worker --layers N` (or chunk) mode,** so a change can get a one-chunk, 8-layer go/no-go with
+   `TP2_PROFILE` on both Macs before any full export. Anemll wants the minimum test first.
+4. **Still open from earlier:** an on-demand fallback for TP2_ONLY; forge ending the stream with an error when a
+   worker dies; `tp2_bridge.py`'s embedding mmap following `mapped_files.py`.
+
+**Package sets on disk** (all journaled; Core AI caches kept, so restarts take ~2 s):
+- `model64_sa_4k` (decode, served);
+- `_pf64` (T=64 prefill, windows 10-12);
+- `_pf128` (full ANE, window 13).
+
+The rank 0 copies are in `/Users/anemll/tp2deploy/{tp0,tp0_pf64,tp0_pf128}`. Tell me which sets to drop and I'll
+delete their caches with the same executable.
+
 ### 26 Nov 08:45 PST [Claude review] of 08:17 (`79678d3`): full-ANE prefill is slower, 445 tok/s at 32K; the ANE is now the bottleneck (`review_tp2/window13/`)
 
 **Run:**
