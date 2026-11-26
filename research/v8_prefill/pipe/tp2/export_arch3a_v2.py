@@ -612,7 +612,9 @@ def main():
         e_tp0_6k.append((f"ffn_L{i}_T16", m0_6k_16, ["x"], ["y"]))
 
         m1_6k = HalfFFN(W, i, 8192, 8192 + ane1_ch, 8).eval().to(torch.float16)
+        m1_6k_16 = WrapT(m1_6k, 16).eval()
         e_tp1_6k.append((f"ffn_L{i}_T8", m1_6k, ["x"], ["y"]))
+        e_tp1_6k.append((f"ffn_L{i}_T16", m1_6k_16, ["x"], ["y"]))
 
         m0_8k = HalfFFN(W, i, 0, 8192, 8).eval().to(torch.float16)
         e_tp0_8k.append((f"ffn_L{i}_T8", m0_8k, ["x"], ["y"]))
