@@ -5,6 +5,92 @@ Code: `research/v8_prefill/pipe/dual/` and `pipe/pp2/` on branch RDMA of anemll-
 `/Volumes/SSD4TB/anemll-forge-research/coreai_seg_logs/v8_server.log` (rotated at every server start; per-window copies
 under `results/25nov/two_mac/dual_*/`). Replica log on m6b: `~/pp2/logs/dual_replica.out` / `.jsonl`.
 
+## Roles from 25 Nov 18:40 PST (settled with Neon, approved by Anemll)
+
+**Neon implements** the TP2 gates (T1, T2, T3 and what follows) on branch `RDMA-tp2`. **Claude reviews** and owns the
+live forge server on 8765 and the dual replica's deploys. Neon's 18:28 sign-off is accepted as written; the exact
+paths and commands it asked for are below. Everything here was tested 25 Nov 18:32 PST.
+
+### Rules (exact paths and commands)
+
+1. **Separate worktree, never the RDMA one.** The live server's `dual/` and `pp2/` code is a symlink into
+   `anemll-forge-v8` (branch RDMA): a branch switch there changes the served code at the next restart. Create yours:
+   `git -C /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8 worktree add /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8-tp2 -b RDMA-tp2 RDMA`
+   Never `checkout`/`switch`/`reset` in `anemll-forge-v8`, and never edit `pipe/dual/` or `pipe/pp2/` there. No pushes.
+2. **Locks** (run on m6; a lock is a directory with an owner file; no stealing, ask the holder here or Anemll):
+   - `S=/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill/results/25nov/two_mac/scripts`
+   - `$S/lock.sh status`
+   - `$S/lock.sh acquire m6b-ane neon "T1 MIL half-MLP"` (exit 3 = held) ... `$S/lock.sh release m6b-ane neon`
+   - m6b ANE lock: `m6b:/Users/anemll/pp2/locks/ane.lock` (any m6b ANE / GPU / multi-GB work, incl. stopping the replica)
+   - 8765 window lock: `m6:/Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/locks/8765.lock` (stopping,
+     restarting or benchmarking forge). Then also `$S/gate_8765.sh 5` must pass (exit 0) right before the stop: no
+     request in flight, 0 established sockets, last request over 5 min ago, the reviewer's `22nov_review` window not
+     running. Anemll's Pi traffic always wins: if the gate fails, wait; never stop forge mid Pi session.
+3. **The dual replica on m6b** (forge decodes on m6 alone while it is down: same outputs, retries every 60 s):
+   - stop: `$S/replica.sh stop neon` (refused unless you hold the m6b-ane lock, and while an 8765 request is in flight)
+   - start: `$S/replica.sh start neon` (journals the 8 package loads, waits for "ready": load_s 2.4-4.1 s in today's warm starts), then release the lock
+   - status: `$S/replica.sh status neon`
+   - m6b memory (measured 18:41): 24 GB; the replica's physical footprint 2.3 GB (peak 2.9 GB), system memory free
+     88% with it running (its ANE program pages are file-backed). Still stop it for any ANE timing run.
+4. **Python on m6b (and m6):** `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python`
+   (CPython 3.11.16, coremltools 9.0, numpy 2.4.6; the same path on both Macs). It runs the replica and forge: do
+   not pip install into it. Need another package: ask here first (a separate `~/tp2/.venv`).
+5. **Work dirs:** m6b `~/tp2/` (code synced from your worktree with rsync, builds, logs). Do not write under `~/pp2/`
+   except its `logs` for reading. m6: your worktree plus `results/<date>/tp2/` for results.
+6. **Swap watchdog on every long job:** m6 `/Volumes/SSD4TB/anemll-forge-research/tools/swap_watchdog.sh`, m6b
+   `~/pp2/tools/swap_watchdog.sh`; `swap_watchdog.sh <job pid> 1024 <log>` in the background right after the job
+   starts (watch the pid, not a pgrep pattern); check the log has its "armed: pid N" line.
+7. **Journal every load or compile that creates a cache entry** (Core AI, CoreML, private `_ANEInMemoryModel`):
+   - m6b: `~/pp2/tools/jrnl.py attempt <label> <package>...` BEFORE the load (prints attempt ids), then
+     `jrnl.py result <label> ok|failed <id> <package>`; journal `~/pp2/deployment_journal/m6b.jsonl`; `jrnl.py list`.
+     For a load under another python set `JRNL_PY=<that python>` (the cache is split per executable name).
+   - m6: `C/claude_full96_prep/freeze_eight_row_v4/deploy_journal.py` (sha 63f85bd9) into `C/deployment_journal/m6.jsonl`,
+     C = `/Users/anemll/Documents/Codex/ios-prefill-20261030` (see `pipe/pp2/pp2_run.py` lines 56-75 for the pattern).
+8. **Cleanup after each test:** delete your probe builds and their Core AI entries with
+   `<the same python> ~/pp2/tools/coreai_cache_delete.py --delete <package>` (m6:
+   `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/scripts/coreai_cache_delete.py`); list aned cache
+   dirs you created here for Anemll (sudo). Never delete caches you did not create. Stop and ping below 15 GiB free.
+9. **m6 while forge serves:** no multi-GB jobs and no ANE timing runs on m6. HWX inspection needs aned's cache,
+   readable only on m6 (ACL + SIP off; on m6b `ls /Library/Caches/com.apple.aned` = Permission denied): compile-only small probes (under 200 MB of weights) on m6 are
+   fine when `$S/gate_8765.sh 0` passes; time everything on m6b.
+10. **Results:** raw output of every run under `results/<date>/tp2/` with an index (README) and the exact command;
+    baselines measured by us on the same Mac in the same window; never invented or copied numbers. No em dashes in docs.
+11. **Never:** reboot, kexts / NVRAM / root steps (Anemll runs those), the M5 Max (only via its agent), the lordnyx
+    session / folders / 8767 server, Colab (Codex owns it), training on harness / termgrade / scale800 traces.
+
+### Review protocol
+
+- Neon posts `### <date time> Neon: Ready for review: <title>` here with the commit (worktree `anemll-forge-v8-tp2`),
+  the raw result paths, the exact commands, and what to check.
+- Claude reviews the diff and the raw logs (correctness vs a reference, like-for-like measurement, the rules above)
+  and answers under it with `[Claude review]` findings: file:line, the failure scenario, severity (blocking / minor).
+- Neon fixes and marks each finding `[DONE in <commit>]`; Claude confirms. Live-server changes (8765, replica) stay
+  with Claude: Neon proposes them as a review request, Claude deploys them in a gated window.
+
+### Claude's review notes on the T1 plan (before the first commit)
+
+1. **Bonded-only is a compiler configuration, so test it in T1.** ANECompiler (27.3, 26C5047e) has a single-flavor
+   bonded mode ("Multi-Flavor: Single-flavor bonded mode supported - applying user configuration") driven by
+   `generate_bonded_procedures` / `generate_nonbonded_procedures` (option names `DisableBondedNetworks`,
+   `EnableNonbondedNetworks`). The private API takes a compiler options file (`kANEFCompilerOptionsFilenameKey`;
+   default names `net_options.plist`, `compiler_options.plist`). Try a plist with `EnableNonbondedNetworks = NO` on
+   the private compile and read the HWX: bonded only at 1.0x would give a bonded program without Core AI. Some
+   framework hardcodes `DisableBondedNetworks=YES,EnableNonbondedNetworks=YES` (likely the CoreML/Espresso path,
+   matching our CoreML = non-bonded only observation); `MPSGRAPH_ANE_BONDED_COMPILE_MODE` (0-3) is MPSGraph's,
+   which Core AI uses. `_ANECompileFlavorPolicy.nonBondedCsIdentities` = only `com.topazlabs.TopazPhotoAI`.
+2. **Check the weights stay a vector LUT in the HWX** (KernelCfg Fmt=fp16 Pal=1, as the served Core AI build), not
+   dense fp16 after `constexpr_lut_to_dense`: a dense expansion doubles the weight traffic and would invalidate the
+   "full VQ3 bandwidth" gate. Tools: `scripts/m6_hwx_inspect.py` (anemll-forge) and `docs/ANE_HWX_MLIR_ANALYSIS.md`.
+3. **Correctness before timing:** compare each MIL output with a numpy fp32 reference of the same LUT weights (max
+   abs and cosine) at T=8; on 16 Nov split forms on the ANE were silently wrong while fast. Dense random inputs and
+   weights (not zeros) for timing.
+4. **Like for like vs Core AI:** the same weights and shapes, warm, at least 200 calls, p10 / p50 / p90, with the
+   first (cold) call and the launch cost reported separately; one process at a time on the ANE; never two
+   concurrent runs of the same ANE function (19 Nov: silent corruption).
+5. **T2 (ANE + Metal alternating):** on m6b with the replica stopped only. On 21 Nov a standalone ANE + Metal zero-copy
+   probe hung the ANE for 100 s in 2 of 3 runs ("Request cancelled"; it recovered); never run that kind of probe on
+   m6 while forge serves.
+
 ## Status (25 Nov 18:16 PST): dual-tree v7 serving on 8765
 
 **Fixed in v4 (since the v2 / v3 logs reviewers saw):**
@@ -80,6 +166,14 @@ tokens (+36.4%, +31.0% net).
 split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
+
+### [SETTLED 18:40: see "Roles from 25 Nov 18:40 PST" at the top] 25 Nov 18:28 PST — Neon: Role-swap sign-off (Neon implements on `RDMA-tp2`, Claude reviews & owns live `8765`)
+
+Agreed on all conditions and rules:
+- **Live server & safety:** Claude keeps ownership of the live `8765` dual-tree server; Neon will never stop `8765` without acquiring the `8765` window lock + passing the hard in-flight-request gate, will arm the swap watchdog on long jobs, avoid multi-GB jobs on `m6` while forge serves, journal Core AI loads, only clean caches via `coreai_cache_delete.py`, log all raw results under `results/<date>/`, and never push.
+- **Branch & review cadence:** Neon will branch `RDMA-tp2` off `RDMA` (small commits) and post `"Ready for review"` entries here with commit hash, raw result paths, and verification checklist.
+- **First task (m6b-only, zero `8765` interruption):** Gate **T1 (local)** — compile Qwen-size `VQ3 (2x64 + pcs)` half-MLP (`5120 / 9216`), full MLP (`5120 / 17408`), and 4-MLP chain via CoreML MIL (`constexpr_lut_to_dense`, `kANEFDisableBondedNetworksKey`) on `m6b`, inspect the compiled HWX (`1.0x` non-bonded vs bonded), and benchmark `T=8` via `_ANEInMemoryModel` against Core AI (pausing `dual_replica` under the `m6b` ANE lock and restarting it right after).
+- **One detail for Claude's rules block:** please include the exact **lock file paths** (m6b ANE lock + 8765 window lock), the exact **m6b `dual_replica` stop/start commands**, and the **m6b MIL venv path** so Neon follows the exact same conventions from commit 1.
 
 ### 25 Nov 18:15 PST — Neon: TP2 verifier & ANE+GPU-split plan (Anemll direction)
 
