@@ -1,0 +1,14 @@
+2026-11-25 21:28:39.873 tp2_arch3a_v2[69946:812351] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx= 8192: 4L=6854.7us (p10 6619.0 p90 7044.1) | ar1=124.4 ar2=479.6 us | 64L=109.67 ms
+  STAGES rank=0 ctx= 8192 per layer (median us): mixer 448.1 | ex1 117.9 | pack 6.1 | ffn 653.1 (ane run 640.2) | sum 4.3 | ex2 477.1 | resid 2.8
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=32768: 4L=7271.2us (p10 7224.2 p90 7340.0) | ar1=120.4 ar2=483.1 us | 64L=116.34 ms
+  STAGES rank=0 ctx=32768 per layer (median us): mixer 511.9 | ex1 111.9 | pack 9.2 | ffn 699.0 (ane run 686.7) | sum 5.8 | ex2 479.5 | resid 3.7
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=65536: 4L=7599.8us (p10 7314.4 p90 7924.8) | ar1=68.7 ar2=175.2 us | 64L=121.60 ms
+  STAGES rank=0 ctx=65536 per layer (median us): mixer 646.0 | ex1 41.4 | pack 26.3 | ffn 955.7 (ane run 920.4) | sum 20.4 | ex2 162.5 | resid 14.7
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=98304: 4L=7856.8us (p10 7695.1 p90 8083.0) | ar1=67.6 ar2=207.2 us | 64L=125.71 ms
+  STAGES rank=0 ctx=98304 per layer (median us): mixer 712.7 | ex1 44.7 | pack 24.6 | ffn 954.8 (ane run 912.4) | sum 20.3 | ex2 192.2 | resid 15.0

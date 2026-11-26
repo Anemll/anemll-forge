@@ -32,7 +32,7 @@ FORGE_STOPPED=0
 restore() {
   say "restore: caches, forge, replica, locks"
   for p in "${P6[@]}"; do $BIN/tp2_arch3a_v2 --delete-cache $BIN/libcoreai_del.dylib $p 2>&1 | grep DELETE_CACHE; done
-  "${SSH[@]}" 'pkill -f "review_bin/tp2_arch3a_v2" 2>/dev/null; cd ~/tp2/review_bin && for p in '"${PB[*]}"'; do ./tp2_arch3a_v2 --delete-cache ~/tp2/arch3a_4l/libcoreai_del.dylib $p 2>&1 | grep DELETE_CACHE; done'
+  "${SSH[@]}" 'pkill -f "tp2_arch3a_v2 --" 2>/dev/null; cd ~/tp2/review_bin && for p in '"${PB[*]}"'; do ./tp2_arch3a_v2 --delete-cache ~/tp2/arch3a_4l/libcoreai_del.dylib $p 2>&1 | grep DELETE_CACHE; done'
   if (( FORGE_STOPPED )); then
     cd $SRV && nohup ./start_dual.sh > $O/forge_launcher.out 2>&1 &
     for i in {1..90}; do lsof -nP -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1 && break; sleep 2; done
@@ -63,7 +63,7 @@ for T in 8 16; do
   if kill -0 $R0 2>/dev/null; then say "rank 0 still running after 8 min: killing"; kill -TERM $R0; ok=failed; fi
   wait $R0; rc0=$?
   for i in {1..30}; do kill -0 $R1 2>/dev/null || break; sleep 1; done
-  kill -0 $R1 2>/dev/null && { say "rank 1 left running: killing"; "${SSH[@]}" 'pkill -f "review_bin/tp2_arch3a_v2"'; kill $R1 2>/dev/null; }
+  kill -0 $R1 2>/dev/null && { say "rank 1 left running: killing"; "${SSH[@]}" 'pkill -f "tp2_arch3a_v2 --"'; kill $R1 2>/dev/null; }
   say "T=$T done: rank 0 exit $rc0"; (( rc0 == 0 )) || ok=failed
   tail -3 $O/rank0_T${T}_m6.log
 done

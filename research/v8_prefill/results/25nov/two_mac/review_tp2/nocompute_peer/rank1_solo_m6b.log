@@ -1,0 +1,4 @@
+  STAGES reset=1 rank=1 ctx= 8192 per layer (median us): mixer 435.2 | ex1 23.0 | pack 8.0 | ffn 610.2 (ane run 601.7) | sum 4.4 | ex2 23.0 | resid 2.2
+  STAGES reset=1 rank=1 ctx=32768 per layer (median us): mixer 492.3 | ex1 23.0 | pack 8.1 | ffn 581.2 (ane run 572.2) | sum 4.2 | ex2 23.0 | resid 2.1
+  STAGES reset=1 rank=1 ctx=65536 per layer (median us): mixer 562.8 | ex1 23.0 | pack 6.9 | ffn 639.1 (ane run 631.9) | sum 4.2 | ex2 23.0 | resid 2.1
+  STAGES reset=1 rank=1 ctx=98304 per layer (median us): mixer 630.9 | ex1 23.0 | pack 8.1 | ffn 627.0 (ane run 619.1) | sum 4.2 | ex2 23.0 | resid 2.1

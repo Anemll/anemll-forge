@@ -1,0 +1,11 @@
+2026-11-25 21:35:02.269 tp2_arch3a_v2[19778:294458] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+ANE_RDMA_AB 0 baseline                         ane run per layer: med   463.6 us (p10   454.0 p90   531.0)
+ANE_RDMA_AB 1 device open + pd                 ane run per layer: med   457.4 us (p10   449.6 p90   493.6)
+ANE_RDMA_AB 2 + reg_mr malloc 320 KB           ane run per layer: med   428.7 us (p10   415.8 p90   450.4)
+ANE_RDMA_AB 3 + reg_mr on 2 Metal buffers      ane run per layer: med   456.8 us (p10   448.8 p90   460.1)
+ANE_RDMA_AB qp created, INIT rc=0
+ANE_RDMA_AB 4 + cq + UC qp (INIT, unconnected) ane run per layer: med   452.5 us (p10   425.0 p90   490.9)
+ANE_RDMA_AB 5 all RDMA objects released        ane run per layer: med   458.6 us (p10   450.4 p90   497.2)
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp1_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+21:35:02 watchdog armed: pid 19778 (./tp2_arch3a_v2), swap 339 MB, limit +1024 MB

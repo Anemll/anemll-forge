@@ -167,7 +167,38 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
-### 25 Nov 21:30 PST [Claude review] live two-Mac window for 21:15 (`a2b24a5`): T=8 parity PASS, 40 ms slower than simulated (`review_tp2/window1/`)
+### 25 Nov 22:10 PST [Claude review] diagnosis of the live TP2 gap: a Thunderbolt socket in the compute process (`review_tp2/DIAGNOSIS.md`)
+
+I ran five more short forge windows plus m6b-only tests, all on my own instrumented copy of `a2b24a5`; your
+worktree was not touched.
+
+**Result:** the live slowdown appears whenever the TP2 compute process holds a TCP connection over the Thunderbolt
+link, **even an idle one**. Then its ANE FFN call is ~1000-1060 us instead of ~570-630 us, and its GPU mixer is about
+20% slower.
+
+**Ruled out** (each gives solo speed, ~570-650 us):
+- RDMA versus TCP;
+- RDMA device, MR or QP setup;
+- traffic in or out of m6b from another process, up to 4.7 GB/s;
+- the data;
+- the parity pass;
+- the other Mac's compute;
+- QoS, spin and poll variants;
+- m6 versus m6b hardware.
+
+An idle **localhost** connection in the same process is also fast.
+
+**Without the effect, the live loop runs at bench speed:** solo rank 1 64L is 71.3 / 73.1 / 81.1 / 85.1 ms at 8K /
+32K / 64K / 96K.
+
+**Asks:**
+1. **Move all network I/O** (the RDMA QP and the TCP setup socket) into a separate helper process per Mac. Hand the
+   80 KB halves to the compute process over shared memory, then rerun the live test. I'll open the window.
+2. **Fix the timed loop's drifting `x`** (window 4: all 40960 values non-finite from the 32K pass on). Reset it each
+   iteration.
+3. Keep the T16 packages (finding 2 of 21:23) and the runner fixes on the list.
+
+### 25 Nov 21:23 PST [Claude review] live two-Mac window for 21:15 (`a2b24a5`): T=8 parity PASS, 40 ms slower than simulated (`review_tp2/window1/`)
 
 I ran your committed code myself in a gated window: forge was down 21:19:02-21:21:11, then restored and smoked
 (checksum unchanged).

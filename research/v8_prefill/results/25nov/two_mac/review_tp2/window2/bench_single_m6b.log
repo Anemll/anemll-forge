@@ -1,0 +1,24 @@
+2026-11-25 21:28:45.003 tp2_arch3a_v2[19215:289473] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-25 21:28:48.501 tp2_arch3a_v2[19215:289591] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== BENCH_V2 [sa_4k]: Pure ANE_8K vs Real Hybrid ANE_6K||GPU_2K(R0) & ANE_6K||GPU_3K(R1), T=8 & T=16 (iters=60) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+FFN_PURE_ANE8K_R0_T8   [sa_4k]: med  741.0 us/L (p10 613.8 p90 945.1) | 64L=47.43 ms
+FFN_GPU_VQ3_R0_4KCH_ALONE [sa_4k]: wall 450.8 us/L (hw 341.6 us/L)
+FFN_GPU_VQ3_R1_4KCH_ALONE [sa_4k]: wall 436.7 us/L (hw 346.5 us/L)
+FFN_HYB_R0_4K+4K_T8   [sa_4k]: wall 542.3 us/L (p10 530.4 p90 568.4 | ANE 505.1 GPUhw 455.4) | 64L=34.71 ms
+FFN_HYB_R1_5K+4K_T8   [sa_4k]: wall 580.6 us/L (p10 575.2 p90 616.2 | ANE 569.5 GPUhw 473.8) | 64L=37.16 ms
+FFN_HYB_R0_4K+4K_T16  [sa_4k]: wall 566.8 us/L (p10 552.0 p90 628.1 | ANE 504.2 GPUhw 477.3) | 64L=36.28 ms
+ARCH3A_HYB_R0_TREE8 [sa_4k] ctx= 8192: 4L=4230.8us (p10 4196.8 p90 4258.3) | 64L=67.69 ms
+ARCH3A_HYB_R0_TREE8 [sa_4k] ctx=32768: 4L=4451.8us (p10 4344.8 p90 4502.0) | 64L=71.23 ms
+ARCH3A_HYB_R0_TREE8 [sa_4k] ctx=65536: 4L=4879.0us (p10 4852.8 p90 4916.2) | 64L=78.06 ms
+ARCH3A_HYB_R0_TREE8 [sa_4k] ctx=98304: 4L=5142.8us (p10 5122.4 p90 5188.8) | 64L=82.28 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx= 8192: 4L=4381.2us (p10 4346.8 p90 4436.0) | 64L=70.10 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=32768: 4L=4539.2us (p10 4489.1 p90 4671.4) | 64L=72.63 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=65536: 4L=5078.3us (p10 5044.6 p90 5324.1) | 64L=81.25 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=98304: 4L=5290.5us (p10 5246.5 p90 5333.8) | 64L=84.65 ms
+ARCH3A_HYB_R0_T16   [sa_4k] ctx= 8192: 4L=4565.2us (p10 4488.8 p90 4618.2) | 64L=73.04 ms
+ARCH3A_HYB_R0_T16   [sa_4k] ctx=32768: 4L=5051.3us (p10 4920.2 p90 5146.6) | 64L=80.82 ms
+ARCH3A_HYB_R0_T16   [sa_4k] ctx=65536: 4L=5495.4us (p10 5445.0 p90 5557.6) | 64L=87.93 ms
+ARCH3A_HYB_R0_T16   [sa_4k] ctx=98304: 4L=5931.0us (p10 5860.5 p90 5975.5) | 64L=94.90 ms
+COMMIT_64L_STATE (48 GDN + 16 KV): wall 1284.0 us (hw 1144.0 us) = 1.28 ms

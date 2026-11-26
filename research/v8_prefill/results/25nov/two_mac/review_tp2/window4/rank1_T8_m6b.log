@@ -1,0 +1,31 @@
+2026-11-25 21:33:10.050 tp2_arch3a_v2[19611:292981] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_TP2 [sa_4k] rank=1 dev=rdma_en2 peer=LISTEN T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+RDMA: listening on TCP port 18618...
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+LIVE_RDMA_RESETX [sa_4k] rank=1 T= 8 ctx= 8192: 4L=6823.1us (p10 6061.2 p90 6899.6) | ar1=50.9 ar2=37.2 us | 64L=109.17 ms
+  STAGES reset=1 rank=1 ctx= 8192 per layer (median us): mixer 528.9 | ex1 19.8 | pack 31.1 | ffn 1061.5 (ane run 1010.1) | sum 24.0 | ex2 19.5 | resid 17.7
+  XSTATE reset=1 rank=1 ctx= 8192: max|x| 432.8, non-finite 0 of 40960
+LIVE_RDMA_RESETX [sa_4k] rank=1 T= 8 ctx=32768: 4L=7282.2us (p10 7114.0 p90 7369.8) | ar1=55.3 ar2=37.3 us | 64L=116.51 ms
+  STAGES reset=1 rank=1 ctx=32768 per layer (median us): mixer 585.7 | ex1 24.4 | pack 31.1 | ffn 1114.3 (ane run 1064.7) | sum 24.0 | ex2 19.6 | resid 17.7
+  XSTATE reset=1 rank=1 ctx=32768: max|x| 457.5, non-finite 0 of 40960
+LIVE_RDMA_RESETX [sa_4k] rank=1 T= 8 ctx=65536: 4L=7569.9us (p10 7502.0 p90 7678.2) | ar1=55.3 ar2=37.3 us | 64L=121.12 ms
+  STAGES reset=1 rank=1 ctx=65536 per layer (median us): mixer 658.7 | ex1 24.3 | pack 31.1 | ffn 1111.8 (ane run 1063.0) | sum 24.1 | ex2 19.6 | resid 17.7
+  XSTATE reset=1 rank=1 ctx=65536: max|x| 463.8, non-finite 0 of 40960
+LIVE_RDMA_RESETX [sa_4k] rank=1 T= 8 ctx=98304: 4L=7848.0us (p10 7759.2 p90 7953.4) | ar1=58.5 ar2=37.3 us | 64L=125.57 ms
+  STAGES reset=1 rank=1 ctx=98304 per layer (median us): mixer 727.2 | ex1 27.3 | pack 31.1 | ffn 1111.2 (ane run 1061.9) | sum 24.0 | ex2 19.6 | resid 17.7
+  XSTATE reset=1 rank=1 ctx=98304: max|x| 466.0, non-finite 0 of 40960
+LIVE_RDMA_DRIFTX [sa_4k] rank=1 T= 8 ctx= 8192: 4L=6792.3us (p10 6126.0 p90 6932.0) | ar1=51.9 ar2=37.3 us | 64L=108.68 ms
+  STAGES reset=0 rank=1 ctx= 8192 per layer (median us): mixer 525.7 | ex1 21.0 | pack 31.1 | ffn 1051.7 (ane run 1002.7) | sum 24.0 | ex2 19.6 | resid 17.7
+  XSTATE reset=0 rank=1 ctx= 8192: max|x| 60640.0, non-finite 0 of 40960
+LIVE_RDMA_DRIFTX [sa_4k] rank=1 T= 8 ctx=32768: 4L=7272.0us (p10 7227.0 p90 7361.4) | ar1=51.1 ar2=37.3 us | 64L=116.35 ms
+  STAGES reset=0 rank=1 ctx=32768 per layer (median us): mixer 585.3 | ex1 19.9 | pack 31.1 | ffn 1116.6 (ane run 1066.6) | sum 24.1 | ex2 19.6 | resid 17.7
+  XSTATE reset=0 rank=1 ctx=32768: max|x| 0.0, non-finite 40960 of 40960
+LIVE_RDMA_DRIFTX [sa_4k] rank=1 T= 8 ctx=65536: 4L=7548.4us (p10 7313.6 p90 7707.3) | ar1=55.7 ar2=37.3 us | 64L=120.77 ms
+  STAGES reset=0 rank=1 ctx=65536 per layer (median us): mixer 658.9 | ex1 24.7 | pack 31.1 | ffn 1109.7 (ane run 1060.5) | sum 24.1 | ex2 19.6 | resid 17.7
+  XSTATE reset=0 rank=1 ctx=65536: max|x| 0.0, non-finite 40960 of 40960
+LIVE_RDMA_DRIFTX [sa_4k] rank=1 T= 8 ctx=98304: 4L=7847.0us (p10 7740.2 p90 8047.0) | ar1=60.9 ar2=37.3 us | 64L=125.55 ms
+  STAGES reset=0 rank=1 ctx=98304 per layer (median us): mixer 726.7 | ex1 29.5 | pack 31.1 | ffn 1109.2 (ane run 1060.2) | sum 24.0 | ex2 19.6 | resid 17.7
+  XSTATE reset=0 rank=1 ctx=98304: max|x| 0.0, non-finite 40960 of 40960

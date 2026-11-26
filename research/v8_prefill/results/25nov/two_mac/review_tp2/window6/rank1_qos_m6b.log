@@ -1,0 +1,20 @@
+
+=== RDMA_TP2 [sa_4k] rank=1 dev=rdma_en2 peer=LISTEN T=8 iters=80 ===
+RDMA: listening on TCP port 18662...
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+QOS user-interactive rc=0
+variant: tcpspin=0 spin_us=0 qos=1
+TCP mode: all RDMA objects released; exchanges over the TCP socket
+LIVE_TCP_RESETX  [sa_4k] rank=1 T= 8 ctx= 8192: 4L=8066.2us (p10 6685.9 p90 9068.7) | ar1=180.7 ar2=75.3 us | 64L=129.06 ms
+  STAGES reset=1 rank=1 ctx= 8192 per layer (median us): mixer 543.1 | ex1 151.2 | pack 34.0 | ffn 1167.9 (ane run 1111.3) | sum 24.4 | ex2 54.4 | resid 20.9
+  XSTATE reset=1 rank=1 ctx= 8192: max|x| 432.8, non-finite 0 of 40960 | ANE input L3: max 434.5, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=1 T= 8 ctx=32768: 4L=8052.0us (p10 7886.7 p90 8359.6) | ar1=270.9 ar2=81.7 us | 64L=128.83 ms
+  STAGES reset=1 rank=1 ctx=32768 per layer (median us): mixer 599.9 | ex1 237.5 | pack 33.4 | ffn 1027.4 (ane run 974.7) | sum 24.7 | ex2 61.3 | resid 20.8
+  XSTATE reset=1 rank=1 ctx=32768: max|x| 457.5, non-finite 0 of 40960 | ANE input L3: max 459.0, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=1 T= 8 ctx=65536: 4L=8823.5us (p10 7287.7 p90 9585.7) | ar1=268.6 ar2=75.0 us | 64L=141.18 ms
+  STAGES reset=1 rank=1 ctx=65536 per layer (median us): mixer 669.9 | ex1 238.6 | pack 32.5 | ffn 1194.9 (ane run 1153.0) | sum 24.2 | ex2 54.2 | resid 20.0
+  XSTATE reset=1 rank=1 ctx=65536: max|x| 463.8, non-finite 0 of 40960 | ANE input L3: max 465.0, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=1 T= 8 ctx=98304: 4L=8467.7us (p10 7521.4 p90 8922.6) | ar1=196.0 ar2=130.2 us | 64L=135.48 ms
+  STAGES reset=1 rank=1 ctx=98304 per layer (median us): mixer 738.1 | ex1 165.1 | pack 32.1 | ffn 981.8 (ane run 933.8) | sum 24.2 | ex2 110.8 | resid 19.3
+  XSTATE reset=1 rank=1 ctx=98304: max|x| 466.0, non-finite 0 of 40960 | ANE input L3: max 467.2, non-finite 0

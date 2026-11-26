@@ -1,0 +1,22 @@
+2026-11-25 21:31:11.923 tp2_arch3a_v2[71148:817528] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx= 8192: 4L=6823.6us (p10 6772.5 p90 6958.9) | ar1=121.6 ar2=478.9 us | 64L=109.18 ms
+  STAGES simnet=0 rank=0 ctx= 8192 per layer (median us): mixer 450.6 | ex1 113.2 | pack 7.6 | ffn 650.6 (ane run 639.8) | sum 5.2 | ex2 475.7 | resid 3.3
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=32768: 4L=7271.2us (p10 6911.0 p90 7357.2) | ar1=94.9 ar2=335.0 us | 64L=116.34 ms
+  STAGES simnet=0 rank=0 ctx=32768 per layer (median us): mixer 526.9 | ex1 80.1 | pack 12.5 | ffn 801.8 (ane run 780.1) | sum 9.6 | ex2 326.2 | resid 6.7
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=65536: 4L=7560.1us (p10 7340.2 p90 7683.3) | ar1=72.8 ar2=218.8 us | 64L=120.96 ms
+  STAGES simnet=0 rank=0 ctx=65536 per layer (median us): mixer 623.4 | ex1 52.6 | pack 19.3 | ffn 928.0 (ane run 892.4) | sum 15.0 | ex2 204.7 | resid 11.0
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=98304: 4L=7860.1us (p10 7769.7 p90 7978.9) | ar1=57.0 ar2=168.0 us | 64L=125.76 ms
+  STAGES simnet=0 rank=0 ctx=98304 per layer (median us): mixer 730.6 | ex1 26.9 | pack 27.5 | ffn 992.2 (ane run 943.9) | sum 21.4 | ex2 152.8 | resid 15.8
+LIVE_SIMNET    [sa_4k] rank=0 T= 8 ctx= 8192: 4L=6425.3us (p10 5930.4 p90 6624.7) | ar1=53.8 ar2=40.5 us | 64L=102.81 ms
+  STAGES simnet=1 rank=0 ctx= 8192 per layer (median us): mixer 525.5 | ex1 23.1 | pack 30.8 | ffn 959.5 (ane run 909.9) | sum 24.1 | ex2 23.1 | resid 17.4
+LIVE_SIMNET    [sa_4k] rank=0 T= 8 ctx=32768: 4L=6613.6us (p10 5479.2 p90 7020.3) | ar1=49.2 ar2=37.8 us | 64L=105.82 ms
+  STAGES simnet=1 rank=0 ctx=32768 per layer (median us): mixer 571.1 | ex1 23.1 | pack 26.1 | ffn 972.7 (ane run 928.3) | sum 20.4 | ex2 23.1 | resid 14.7
+LIVE_SIMNET    [sa_4k] rank=0 T= 8 ctx=65536: 4L=7107.5us (p10 6322.2 p90 7339.1) | ar1=53.1 ar2=39.8 us | 64L=113.72 ms
+  STAGES simnet=1 rank=0 ctx=65536 per layer (median us): mixer 655.8 | ex1 23.1 | pack 30.0 | ffn 1002.8 (ane run 955.2) | sum 23.0 | ex2 23.1 | resid 16.7
+LIVE_SIMNET    [sa_4k] rank=0 T= 8 ctx=98304: 4L=7493.2us (p10 7148.8 p90 7719.5) | ar1=54.0 ar2=40.6 us | 64L=119.89 ms
+  STAGES simnet=1 rank=0 ctx=98304 per layer (median us): mixer 732.3 | ex1 23.1 | pack 30.9 | ffn 1018.7 (ane run 969.6) | sum 24.1 | ex2 23.1 | resid 17.5

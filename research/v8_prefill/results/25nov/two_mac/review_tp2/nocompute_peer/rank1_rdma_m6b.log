@@ -1,0 +1,9 @@
+
+=== RDMA_TP2 [sa_4k] rank=1 dev=rdma_en2 peer=LISTEN T=8 iters=80 ===
+RDMA: listening on TCP port 18674...
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+variant: tcpspin=0 spin_us=0 qos=0
+tp2_arch3a_v2: tcp recv
+LIVE_RDMA_RESETX [sa_4k] rank=1 T= 8 ctx= 8192: 4L=6797.5us (p10 6350.2 p90 6919.8) | ar1=50.7 ar2=37.9 us | 64L=108.76 ms
+  STAGES reset=1 rank=1 ctx= 8192 per layer (median us): mixer 529.1 | ex1 19.7 | pack 31.0 | ffn 1056.1 (ane run 1005.7) | sum 25.1 | ex2 19.6 | resid 18.3
+  XSTATE reset=1 rank=1 ctx= 8192: max|x| 16.5, non-finite 0 of 40960 | ANE input L3: max 16.5, non-finite 0

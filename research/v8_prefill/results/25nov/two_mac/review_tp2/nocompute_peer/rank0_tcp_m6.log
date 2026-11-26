@@ -1,0 +1,6 @@
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=8 iters=80 ===
+NOCOMPUTE peer: exchanges only
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+variant: tcpspin=0 spin_us=0 qos=0
+TCP mode: all RDMA objects released; exchanges over the TCP socket

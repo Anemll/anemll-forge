@@ -1,0 +1,20 @@
+2026-11-25 21:57:00.099 tp2_arch3a_v2[81158:854415] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+variant: tcpspin=0 spin_us=0 qos=0
+TCP mode: all RDMA objects released; exchanges over the TCP socket
+LIVE_TCP_RESETX  [sa_4k] rank=0 T= 8 ctx= 8192: 4L=7900.6us (p10 7537.0 p90 9163.8) | ar1=107.6 ar2=399.3 us | 64L=126.41 ms
+  STAGES reset=1 rank=0 ctx= 8192 per layer (median us): mixer 520.4 | ex1 81.6 | pack 28.5 | ffn 964.1 (ane run 911.9) | sum 20.7 | ex2 388.1 | resid 17.5
+  XSTATE reset=1 rank=0 ctx= 8192: max|x| 432.8, non-finite 0 of 40960 | ANE input L3: max 434.5, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=0 T= 8 ctx=32768: 4L=7480.5us (p10 6850.8 p90 9306.4) | ar1=104.9 ar2=422.5 us | 64L=119.69 ms
+  STAGES reset=1 rank=0 ctx=32768 per layer (median us): mixer 544.9 | ex1 77.0 | pack 23.0 | ffn 800.8 (ane run 763.6) | sum 14.9 | ex2 411.7 | resid 13.4
+  XSTATE reset=1 rank=0 ctx=32768: max|x| 457.5, non-finite 0 of 40960 | ANE input L3: max 459.0, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=0 T= 8 ctx=65536: 4L=7977.2us (p10 7223.7 p90 8989.7) | ar1=123.2 ar2=313.2 us | 64L=127.64 ms
+  STAGES reset=1 rank=0 ctx=65536 per layer (median us): mixer 649.8 | ex1 88.2 | pack 28.1 | ffn 915.7 (ane run 872.8) | sum 20.5 | ex2 304.4 | resid 16.1
+  XSTATE reset=1 rank=0 ctx=65536: max|x| 463.8, non-finite 0 of 40960 | ANE input L3: max 465.0, non-finite 0
+LIVE_TCP_RESETX  [sa_4k] rank=0 T= 8 ctx=98304: 4L=8644.5us (p10 7431.0 p90 9855.6) | ar1=126.9 ar2=355.4 us | 64L=138.31 ms
+  STAGES reset=1 rank=0 ctx=98304 per layer (median us): mixer 733.7 | ex1 99.8 | pack 29.0 | ffn 969.6 (ane run 913.4) | sum 21.3 | ex2 343.2 | resid 16.7
+  XSTATE reset=1 rank=0 ctx=98304: max|x| 466.0, non-finite 0 of 40960 | ANE input L3: max 467.2, non-finite 0

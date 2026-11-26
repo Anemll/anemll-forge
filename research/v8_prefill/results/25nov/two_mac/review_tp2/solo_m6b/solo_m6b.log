@@ -1,0 +1,28 @@
+=== solo live loop, rank 1 package ===
+SOLO mode: no peer
+LIVE_SOLO_RESETX [sa_4k] rank=1 T= 8 ctx= 8192: 4L=4456.2us (p10 4328.1 p90 4670.5) | ar1=30.9 ar2=25.2 us | 64L=71.30 ms
+  STAGES reset=1 rank=1 ctx= 8192 per layer (median us): mixer 443.9 | ex1 23.0 | pack 7.9 | ffn 610.7 (ane run 602.4) | sum 4.1 | ex2 23.0 | resid 2.2
+LIVE_SOLO_RESETX [sa_4k] rank=1 T= 8 ctx=32768: 4L=4568.7us (p10 4495.5 p90 4608.4) | ar1=30.3 ar2=25.1 us | 64L=73.10 ms
+  STAGES reset=1 rank=1 ctx=32768 per layer (median us): mixer 499.2 | ex1 23.0 | pack 7.3 | ffn 582.9 (ane run 566.4) | sum 4.0 | ex2 23.0 | resid 2.1
+LIVE_SOLO_RESETX [sa_4k] rank=1 T= 8 ctx=65536: 4L=5065.7us (p10 5045.8 p90 5112.1) | ar1=30.2 ar2=25.1 us | 64L=81.05 ms
+  STAGES reset=1 rank=1 ctx=65536 per layer (median us): mixer 571.3 | ex1 23.0 | pack 7.2 | ffn 636.1 (ane run 628.6) | sum 3.9 | ex2 23.0 | resid 2.1
+LIVE_SOLO_RESETX [sa_4k] rank=1 T= 8 ctx=98304: 4L=5320.6us (p10 5265.8 p90 5429.8) | ar1=31.3 ar2=25.1 us | 64L=85.13 ms
+  STAGES reset=1 rank=1 ctx=98304 per layer (median us): mixer 640.8 | ex1 23.0 | pack 8.2 | ffn 628.6 (ane run 621.3) | sum 4.0 | ex2 23.0 | resid 2.1
+=== solo live loop, rank 0 package ===
+LIVE_SOLO_RESETX [sa_4k] rank=0 T= 8 ctx= 8192: 4L=4216.0us (p10 4152.5 p90 4342.1) | ar1=30.4 ar2=25.4 us | 64L=67.46 ms
+  STAGES reset=1 rank=0 ctx= 8192 per layer (median us): mixer 441.3 | ex1 23.0 | pack 7.4 | ffn 553.2 (ane run 529.6) | sum 4.1 | ex2 23.0 | resid 2.3
+LIVE_SOLO_RESETX [sa_4k] rank=0 T= 8 ctx=32768: 4L=4419.4us (p10 4380.9 p90 4462.3) | ar1=31.1 ar2=25.1 us | 64L=70.71 ms
+  STAGES reset=1 rank=0 ctx=32768 per layer (median us): mixer 500.4 | ex1 23.0 | pack 8.1 | ffn 544.2 (ane run 502.2) | sum 3.9 | ex2 23.0 | resid 2.1
+LIVE_SOLO_RESETX [sa_4k] rank=0 T= 8 ctx=65536: 4L=4867.2us (p10 4747.9 p90 4903.3) | ar1=29.7 ar2=25.1 us | 64L=77.88 ms
+  STAGES reset=1 rank=0 ctx=65536 per layer (median us): mixer 569.8 | ex1 23.0 | pack 6.5 | ffn 587.8 (ane run 564.9) | sum 4.0 | ex2 23.0 | resid 2.1
+LIVE_SOLO_RESETX [sa_4k] rank=0 T= 8 ctx=98304: 4L=5149.5us (p10 5123.6 p90 5178.9) | ar1=31.2 ar2=25.1 us | 64L=82.39 ms
+  STAGES reset=1 rank=0 ctx=98304 per layer (median us): mixer 641.2 | ex1 23.0 | pack 8.2 | ffn 585.1 (ane run 566.3) | sum 4.0 | ex2 23.0 | resid 2.1
+=== bench-single, same process type ===
+FFN_HYB_R1_5K+4K_T8   [sa_4k]: wall 577.5 us/L (p10 573.8 p90 584.4 | ANE 566.1 GPUhw 471.6) | 64L=36.96 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx= 8192: 4L=4377.0us (p10 4352.8 p90 4430.1) | 64L=70.03 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=32768: 4L=4535.4us (p10 4502.6 p90 4566.7) | 64L=72.57 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=65536: 4L=5024.4us (p10 4874.2 p90 5067.4) | 64L=80.39 ms
+ARCH3A_HYB_R1_TREE8 [sa_4k] ctx=98304: 4L=5274.4us (p10 5242.4 p90 5319.4) | 64L=84.39 ms
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp0_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp1_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp0_ffn8k_sa_4k_L00-03.aimodel -> rc=0 ok

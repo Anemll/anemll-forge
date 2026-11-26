@@ -1,0 +1,31 @@
+21:36:58 build: m6 + m6b from 6d899e49 (a2b24a5 + stage timers)
+6d899e49
+m6b-built
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+gate ok (idle >= 5 min, no request in flight, no connections)
+21:37:00 stopping forge pid 72136
+replica stopped
+21:37:04 rdma: rank 1 listening on m6b port 18630
+21:37:12 rdma done: rank 0 exit 0
+LIVE_RDMA_RESETX [sa_4k] rank=0 T= 8 ctx=98304: 4L=8002.2us (p10 7828.6 p90 8587.8) | ar1=65.3 ar2=163.6 us | 64L=128.04 ms
+  STAGES reset=1 rank=0 ctx=98304 per layer (median us): mixer 730.6 | ex1 33.9 | pack 31.1 | ffn 1017.6 (ane run 969.7) | sum 24.2 | ex2 145.5 | resid 17.8
+  XSTATE reset=1 rank=0 ctx=98304: max|x| 466.0, non-finite 0 of 40960
+21:37:12 tcp: rank 1 listening on m6b port 18631
+21:37:19 tcp done: rank 0 exit 0
+LIVE_TCP_RESETX  [sa_4k] rank=0 T= 8 ctx=98304: 4L=8608.7us (p10 7699.2 p90 9016.7) | ar1=148.9 ar2=679.7 us | 64L=137.74 ms
+  STAGES reset=1 rank=0 ctx=98304 per layer (median us): mixer 648.1 | ex1 143.8 | pack 5.1 | ffn 667.0 (ane run 658.3) | sum 3.9 | ex2 674.0 | resid 4.6
+  XSTATE reset=1 rank=0 ctx=98304: max|x| 466.0, non-finite 0 of 40960
+21:37:19 runs: ok
+21:37:19 restore: caches, forge, replica, locks
+DELETE_CACHE /tmp/arch3a_v2_4k/sa_4k/tp0_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /tmp/arch3a_v2_4k/sa_4k/tp1_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp0_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp1_ffn6k_sa_4k_L00-03.aimodel -> rc=0 ok
+21:37:23 forge back: pid 73858
+replica start: ok
+{"event": "ready", "load_s": 2.4, "ctx": 8192, "ladder": [8192, 16384, 32768, 65536, 98304], "P": 8, "t8": [8192, 16384, 32768, 65536], "port": 18766, "utc": "2026-11-26T05:37:26Z"}
+m6b-ane: released by claude
+8765: released by claude
+window exit 0
