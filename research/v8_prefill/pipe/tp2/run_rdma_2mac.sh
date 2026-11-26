@@ -58,18 +58,32 @@ cleanup() {
   pkill -f "$M6_BIN/tp2_rdma_helper" 2>/dev/null || true
   pkill -f "$M6_BIN/tp2_arch3a_v2" 2>/dev/null || true
   "${M6B_SSH[@]}" 'pkill -f "tp2/arch3a_v2/tp2_rdma_helper" 2>/dev/null || true; pkill -f "tp2/arch3a_v2/tp2_arch3a_v2" 2>/dev/null || true' || true
-  $M6_BIN/tp2_arch3a_v2 --delete-cache $M6_BIN/libcoreai_del.dylib "$P6" 2>&1 | grep DELETE_CACHE || true
-  "${M6B_SSH[@]}" "~/tp2/arch3a_v2/tp2_arch3a_v2 --delete-cache ~/tp2/arch3a_4l/libcoreai_del.dylib $PB" 2>&1 | grep DELETE_CACHE || true
+  {
+    echo "--- m6 DELETE_CACHE ---"
+    $M6_BIN/tp2_arch3a_v2 --delete-cache $M6_BIN/libcoreai_del.dylib "$P6" 2>&1 | grep DELETE_CACHE || true
+    echo "--- m6b DELETE_CACHE ---"
+    "${M6B_SSH[@]}" "~/tp2/arch3a_v2/tp2_arch3a_v2 --delete-cache ~/tp2/arch3a_4l/libcoreai_del.dylib $PB" 2>&1 | grep DELETE_CACHE || true
+  } | tee "$RES/delete_cache.log"
   if (( FORGE_STOPPED )); then
-    (cd $SRV && nohup ./start_dual.sh > $RES/forge_launcher.out 2>&1 &)
+    # Start forge detached in its own session so caller shell teardown cannot kill it (Claude review 01:50 #1).
+    # Do NOT arm plain swap_watchdog.sh on forge: start_dual.sh already arms forge_watchdog.sh (#2).
+    $PY -c "import subprocess; f=open('$RES/forge_launcher.out','wb'); subprocess.Popen(['./start_dual.sh'], cwd='$SRV', stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)"
     for i in {1..90}; do lsof -nP -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1 && break; sleep 2; done
     np=$(lsof -nP -t -iTCP:8765 -sTCP:LISTEN | head -1)
-    say "forge back: pid $np"
-    nohup $WD $np 1024 /Volumes/SSD4TB/anemll-forge-research/coreai_seg_logs/watchdog_v8_server.log >/dev/null 2>&1 &
+    say "forge back: pid $np (verifying still listening after 30s)"
+    sleep 30
+    np2=$(lsof -nP -t -iTCP:8765 -sTCP:LISTEN | head -1)
+    say "forge 30s check: pid $np2"
   fi
   $S/replica.sh start neon || true
   $S/lock.sh release m6b-ane neon || true
   $S/lock.sh release 8765 neon || true
+  if (( FORGE_STOPPED )); then
+    say "running 2K smoke check against restored 8765..."
+    (cd /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill && \
+      $PY bench_tree/tree_bench.py --prompts bench_tree/smoke_2k_v1.json --rungs 2k --tasks 1,8) > "$RES/forge_smoke.log" 2>&1 || true
+    tail -n 10 "$RES/forge_smoke.log"
+  fi
 }
 trap cleanup EXIT
 
@@ -113,11 +127,21 @@ for T in 8 16; do
   if kill -0 $R0 2>/dev/null; then say "T=$T rank0 timeout -> kill"; kill -TERM $R0; ok=failed; fi
   wait $R0; rc0=$?
   for i in {1..20}; do kill -0 $R1 2>/dev/null || break; sleep 1; done
-  kill -0 $R1 2>/dev/null && { "${M6B_SSH[@]}" 'pkill -f "tp2/arch3a_v2/tp2_arch3a_v2"'; kill $R1 2>/dev/null; }
+  if kill -0 $R1 2>/dev/null; then
+    "${M6B_SSH[@]}" 'pkill -f "tp2/arch3a_v2/tp2_arch3a_v2"'
+    kill $R1 2>/dev/null || true
+    rc1=124
+  else
+    wait $R1; rc1=$?
+  fi
   kill $H0 2>/dev/null || true
   kill $H1 2>/dev/null || true
-  say "T=$T finished (rc0=$rc0)"
-  (( rc0 == 0 )) || ok=failed
+  say "T=$T finished (rc0=$rc0 rc1=$rc1)"
+  (( rc0 == 0 && rc1 == 0 )) || ok=failed
+  if (( T == 8 )); then
+    grep -q '\[PASS\]' $RES/rank0_T${T}_m6.log && grep -q '\[PASS\]' $RES/rank1_T${T}_m6b.log || ok=failed
+  fi
+  grep -q 'nan=0' $RES/rank0_T${T}_m6.log && grep -q 'nan=0' $RES/rank1_T${T}_m6b.log || ok=failed
   cat $RES/rank0_T${T}_m6.log
   cat $RES/rank1_T${T}_m6b.log
 done

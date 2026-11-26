@@ -25,7 +25,7 @@ import torch.nn as nn
 V02 = "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02"
 PIPE = str(Path(__file__).resolve().parents[1])
 V8DIR = str(Path(__file__).resolve().parents[2] / "v8")
-sys.path[:0] = [V02 + "/coreai", V02 + "/scripts", PIPE, V8DIR]
+sys.path[:0] = [V02 + "/coreai", V02 + "/scripts", str(Path(__file__).resolve().parent), PIPE, V8DIR]
 
 os.environ.setdefault("EXPORT_DIR", os.path.expanduser("~/Models/vq27b/export/release_vq3pA_mixh_s600_k1_mat"))
 os.environ.setdefault("MODEL", "/Volumes/SSD4TB/Qwen3.8-27B")
@@ -37,7 +37,7 @@ import ref_layers as REF  # noqa: E402
 
 HID = 5120
 INTER = 17408
-EMBED_NPY = "/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model/embed_tokens_fp16.npy"
+EMBED_NPY = os.path.expanduser(os.environ.get("EMBED_NPY", "/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model/embed_tokens_fp16.npy"))
 
 # Non-trivial branched tree8 (root 0, 3 branches, max depth 3)
 TREE_PARENT = [-1, 0, 1, 2, 0, 4, 1, 6]

@@ -1,0 +1,6 @@
+--- Build binaries on m6b ---
+tp2_arch3a_v2.m:205:20: warning: unused function 'unpackANE' [-Wunused-function]
+  205 | static inline void unpackANE(const _Float16 *y_ane, int64_t sc, _Float16 *dst, int T) {
+      |                    ^~~~~~~~~
+1 warning generated.
+/dev/disk3s1s1   460Gi    13Gi   306Gi     5%    493k  3.2G    0%   /

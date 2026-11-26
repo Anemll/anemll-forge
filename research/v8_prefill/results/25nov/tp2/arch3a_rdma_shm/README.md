@@ -16,7 +16,7 @@ Closes Blocking Finding #1 (real two-Mac RDMA AllReduce) and Claude's 22:10 PST 
 ### 2. Moving TB4 Sockets into `tp2_rdma_helper` Recovers the Full `-40 to -44 ms`
 Zero-copy POSIX shared memory (`newBufferWithBytesNoCopy` on `shm->send_buf` + `ibv_reg_mr` on `shm->send_buf`/`shm->recv_buf` inside `tp2_rdma_helper`) keeps zero Thunderbolt sockets in the compute process and delivers `19.0-22.6 us` per 80 KB exchange (`36.4-44.7 us` per 160 KB `T=16` exchange):
 
-| `sa_4k` 4L x 16 = 64L (`iters=80`) | Window 1 (TB socket in proc) | Simulated single-Mac (`a2b24a5`) | **Live 2-Mac RDMA SHM (`T=8`)** | Delta vs sim | **Live 2-Mac RDMA SHM (`T=16`, `2x` width)** |
+| `sa_4k` 4L x 16 = 64L projected (`iters=80`) | Window 1 (TB socket in proc) | Simulated single-Mac (`a2b24a5`) | **Live 2-Mac RDMA SHM (`T=8`, projected 64L)** | Delta vs sim | **Live 2-Mac RDMA SHM (`T=16`, `2x` tree width, projected 64L)** |
 |---:|---:|---:|---:|---:|---:|
 | `8K` | `112.59 ms` | `70.03 ms` | **`70.10 ms`** (`p10 68.8 / p90 71.5`) | `+0.07 ms` | **`77.65 ms`** (`p10 76.5 / p90 78.4`) |
 | `32K` | `117.06 ms` | `72.42 ms` | **`72.89 ms`** (`p10 72.5 / p90 73.6`) | `+0.47 ms` | **`84.72 ms`** (`p10 84.1 / p90 86.5`) |
@@ -31,11 +31,11 @@ Per-layer stage breakdown (`T=8`, `us/L` median):
 ### 3. Like-for-Like End-to-End Verify Budget (`sa_p64` Served Build, Live Two-Mac RDMA)
 Live two-Mac `sa_4k` 64L (`T=8`) + unsplit single-Mac `head_T8` (`4.22 ms`) + measured 64L GPU state commit (`1.28 ms`) + embed (`0.014 ms`), compared against same-Mac `m6b` served `v8_dec8ts_sa` (`build_sa` `tree8` + commit from `arch3a_v2_run.log`):
 
-| Context | **Live 2-Mac TP2 (`T=8`, unsplit head)** | Single-Mac `build_sa` (`tree8` + commit) | **Live Ratio** | Live 2-Mac `T=16` (+head+commit) |
+| Context | **Live 2-Mac TP2 (`T=8` proj 64L, unsplit head)** | Single-Mac `build_sa` (`tree8` + commit) | **Live Ratio** | Live 2-Mac `T=16` proj 64L (+head+commit) |
 |---:|---:|---:|---:|---:|
-| `8K` | **`75.61 ms`** | `107.72 ms` | **`1.42x`** | `83.16 ms` (`2x` tree tokens) |
-| `32K` | **`78.40 ms`** | `119.23 ms` | **`1.52x`** | `90.23 ms` (`2x` tree tokens) |
-| `64K` | **`86.35 ms`** | `133.87 ms` | **`1.55x`** | `97.76 ms` (`2x` tree tokens) |
+| `8K` | **`75.61 ms`** | `107.72 ms` | **`1.42x`** | `83.16 ms` (`2x` tree width) |
+| `32K` | **`78.40 ms`** | `119.23 ms` | **`1.52x`** | `90.23 ms` (`2x` tree width) |
+| `64K` | **`86.35 ms`** | `133.87 ms` | **`1.55x`** | `97.76 ms` (`2x` tree width) |
 | `96K` | `90.72 ms` | *(no single-Mac `t8_96k` entry)* | - | `105.08 ms` |
 
 Note: `ex2` shows Rank 0 still waits `36-51 us/L` (`~2.3-3.3 ms / 64L`) on Rank 1's `5K ANE + 4K GPU` FFN, and `head_T8` (`4.22 ms`) is currently unsplit. Both are straightforward follow-ups when scaling to 64 layers (along with the token-level greedy-match / accept-rate parity gate required before 64L serving).

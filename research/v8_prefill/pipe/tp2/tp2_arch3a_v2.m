@@ -623,10 +623,10 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
     P->LP = allocBuf(dev, (size_t)2 * maxNC * qsp * 16 * 4);
     P->cs = allocBuf(dev, T * 64 * 2 * 4);
     P->dummy = allocBuf(dev, 256);
-    P->ffn_g32 = allocBuf(dev, 4096 * T * 4);
-    P->ffn_u32 = allocBuf(dev, 4096 * T * 4);
-    P->ffn_a32 = allocBuf(dev, 4096 * T * 4);
-    P->ffn_arot = allocBuf(dev, 4096 * T * 2);
+    P->ffn_g32 = allocBuf(dev, 9216 * T * 4);
+    P->ffn_u32 = allocBuf(dev, 9216 * T * 4);
+    P->ffn_a32 = allocBuf(dev, 9216 * T * 4);
+    P->ffn_arot = allocBuf(dev, 9216 * T * 2);
     P->ffn_y16 = allocBuf(dev, HID * T * 2);
     P->mix_y16 = allocBuf(dev, HID * T * 2);
     P->ka_buf = allocBuf(dev, 4096);
@@ -1137,10 +1137,11 @@ static void runBenchSingle(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *m
     void *m0_8k = CAI.model_load([dataDir stringByAppendingFormat:@"/tp0_ffn8k_%@_L00-03.aimodel", tag].UTF8String, 0, 1, err, sizeof err);
     if (!m0_6k || !m1_6k || !m0_8k) die("CAI load bench: %s", err);
 
-    ANE4 a0_6k_8, a0_6k_16, a1_6k_8, a0_8k_8;
+    ANE4 a0_6k_8, a0_6k_16, a1_6k_8, a1_6k_16, a0_8k_8;
     loadANE4FromModel(m0_6k, &a0_6k_8, @"_T8".UTF8String, 8);
     loadANE4FromModel(m0_6k, &a0_6k_16, @"_T16".UTF8String, 16);
     loadANE4FromModel(m1_6k, &a1_6k_8, @"_T8".UTF8String, 8);
+    loadANE4FromModel(m1_6k, &a1_6k_16, @"_T16".UTF8String, 16);
     loadANE4FromModel(m0_8k, &a0_8k_8, @"_T8".UTF8String, 8);
 
     // Start keep-alive thread
@@ -1197,16 +1198,18 @@ static void runBenchSingle(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *m
                rk, L[0].F_gpu / 1024, tag.UTF8String, ts[iters/2], tg[iters/2]);
     }
 
-    // Real Hybrid ANE || GPU (R0 T=8, R1 T=8, R0 T=16)
-    for (int mode = 0; mode < 3; mode++) {
-        LayerGPU *L = (mode == 1) ? L1 : L0;
-        PipeT *P = (mode == 2) ? &P16 : &P8;
-        ANE4 *A = (mode == 0) ? &a0_6k_8 : (mode == 1 ? &a1_6k_8 : &a0_6k_16);
-        id<MTLBuffer> xb = (mode == 2) ? x16 : x8;
-        _Float16 *sb = (mode == 2) ? send16 : send8;
-        int Tv = (mode == 2) ? 16 : 8;
+    // Real Hybrid ANE || GPU (R0 T=8, R1 T=8, R0 T=16, R1 T=16)
+    for (int mode = 0; mode < 4; mode++) {
+        int rk = (mode == 1 || mode == 3) ? 1 : 0;
+        int is16 = (mode >= 2);
+        LayerGPU *L = rk ? L1 : L0;
+        PipeT *P = is16 ? &P16 : &P8;
+        ANE4 *A = (mode == 0) ? &a0_6k_8 : (mode == 1 ? &a1_6k_8 : (mode == 2 ? &a0_6k_16 : &a1_6k_16));
+        id<MTLBuffer> xb = is16 ? x16 : x8;
+        _Float16 *sb = is16 ? send16 : send8;
+        int Tv = is16 ? 16 : 8;
         uint32_t gpuK = L[0].F_gpu / 1024;
-        uint32_t aneK = ((mode == 1) ? 9 : 8) - gpuK;
+        uint32_t aneK = (rk ? 9 : 8) - gpuK;
         for (int it = -10; it < iters; it++) {
             double t0 = now_us(), hw = 0, an = 0;
             for (int i = 0; i < 4; i++) {
@@ -1225,7 +1228,7 @@ static void runBenchSingle(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *m
         }
         qsort(ts, iters, sizeof(double), cmpd); qsort(tg, iters, sizeof(double), cmpd); qsort(ta, iters, sizeof(double), cmpd);
         printf("FFN_HYB_R%d_%uK+%uK_T%-2d  [%s]: wall %5.1f us/L (p10 %5.1f p90 %5.1f | ANE %5.1f GPUhw %5.1f) | 64L=%5.2f ms\n",
-               mode == 1 ? 1 : 0, aneK, gpuK, Tv, tag.UTF8String, ts[iters/2], ts[iters/10], ts[iters*9/10], ta[iters/2], tg[iters/2], ts[iters/2]*64.0/1e3);
+               rk, aneK, gpuK, Tv, tag.UTF8String, ts[iters/2], ts[iters/10], ts[iters*9/10], ta[iters/2], tg[iters/2], ts[iters/2]*64.0/1e3);
     }
 
     // 2. Full 4-layer Tree8 & T=16 Arch 3A loop with REAL Hybrid FFN (R0, R1, and R0 T=16) + 2x23us sim RDMA

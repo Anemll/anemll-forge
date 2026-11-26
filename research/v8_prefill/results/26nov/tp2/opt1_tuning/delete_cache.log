@@ -1,0 +1,9 @@
+=== DELETE_CACHE (all 8 opt1 probe packages, same executables) ===
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp0_ffn6k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp1_ffn6k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp0_ffn8k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp0_ffn6k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp1_ffn6k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp0_ffn8k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/tp2_head/head_tp0_half.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/tp2_head/head_tp0_ane64k.aimodel -> rc=0 ok

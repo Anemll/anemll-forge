@@ -16,6 +16,7 @@
 #include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <signal.h>
 #include <stdalign.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -160,9 +161,27 @@ int main(int argc, char **argv) {
 
     int pend[RDMA_RING], ph = 0, pn = 0;
     uint64_t seen = 0;
+    int idle_timeout_s = getenv("TP2_HELPER_TIMEOUT_S") ? atoi(getenv("TP2_HELPER_TIMEOUT_S")) : 180;
+    int watch_pid = (argc >= 7) ? atoi(argv[6]) : 0;
+    double last_active = now_us();
     for (;;) {
         uint64_t seq = atomic_load_explicit(&shm->cmd_seq, memory_order_acquire);
-        if (seq == seen) continue;
+        if (seq == seen) {
+            double idle_us = now_us() - last_active;
+            if (idle_us > 50000.0) {
+                if (watch_pid > 0 && kill(watch_pid, 0) != 0 && errno == ESRCH) {
+                    fprintf(stderr, "HELPER: compute pid %d exited -> shutting down cleanly\n", watch_pid);
+                    break;
+                }
+                if (idle_timeout_s > 0 && idle_us > (double)idle_timeout_s * 1e6) {
+                    fprintf(stderr, "HELPER: idle timeout (%ds) -> shutting down cleanly\n", idle_timeout_s);
+                    break;
+                }
+                usleep(1000);  // sleep 1ms when idle >50ms so we don't burn a core between requests
+            }
+            continue;
+        }
+        last_active = now_us();
         seen = seq;
         uint32_t op = atomic_load_explicit(&shm->cmd_op, memory_order_relaxed);
         if (op == 3) {
@@ -198,7 +217,10 @@ int main(int argc, char **argv) {
         atomic_store_explicit(&shm->recv_slot, (uint32_t)slot, memory_order_relaxed);
         atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
         // Wait for compute process to finish reading recv_buf[slot] (~2-6 us) before re-posting recv slot
-        while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {}
+        double tw = now_us();
+        while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+            if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) -- compute process died?");
+        }
         post_recv(qp, rmr, shm, slot, msg);
     }
 

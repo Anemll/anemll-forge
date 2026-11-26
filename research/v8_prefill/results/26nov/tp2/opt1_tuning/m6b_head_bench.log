@@ -1,0 +1,34 @@
+Core AI load: full=0.00s  half=0.00s  ane64k=0.00s
+BASELINE single-Mac full head_T8 (248,320 rows ANE): med=4.208 ms (p10=4.195 p90=4.255) [151.1 GB/s]
+
+=== TP2 VOCAB-SPLIT LM HEAD (T=8, half_vocab=124160) ===
+  1. Pure ANE half (124,160)     rel=0.00058 cos=1.000000 argmax=8/8 (max_tie_gap=0.00000) [PASS]
+  2. Pure GPU half (124,160)     rel=0.00030 cos=1.000000 argmax=7/8 (max_tie_gap=0.00347) [PASS]
+     GPU fused TG-argmax (fp32): 8/8 (max_gap=0.00000) [PASS]
+  3. Hybrid ANE64K || GPU60K     rel=0.00046 cos=1.000000 argmax=7/8 (max_tie_gap=0.00347) [PASS]
+  TIMING T=8 (iters=80, med / p10 / p90):
+    1. Pure ANE half (124,160):      2.220 ms (2.211 / 2.228) [143.2 GB/s]
+    2a. Pure GPU half (w/ logits):   2.563 ms (2.556 / 2.571) [124.0 GB/s]
+    2b. Pure GPU half (argmax-only): 2.559 ms (2.545 / 2.568) [124.2 GB/s]
+    3. Hybrid ANE64K || GPU60K:      2.143 ms (2.135 / 2.172) [ane=1.989 ms, gpu_hw=2.052 ms] [148.3 GB/s eff]
+
+=== TP2 VOCAB-SPLIT LM HEAD (T=16, half_vocab=124160) ===
+  1. Pure ANE half (124,160)     rel=0.00062 cos=1.000000 argmax=16/16 (max_tie_gap=0.00000) [PASS]
+  2. Pure GPU half (124,160)     rel=0.00030 cos=1.000000 argmax=15/16 (max_tie_gap=0.00347) [PASS]
+     GPU fused TG-argmax (fp32): 16/16 (max_gap=0.00000) [PASS]
+  3. Hybrid ANE64K || GPU60K     rel=0.00049 cos=1.000000 argmax=15/16 (max_tie_gap=0.00347) [PASS]
+  TIMING T=16 (iters=80, med / p10 / p90):
+    1. Pure ANE half (124,160):      2.223 ms (2.211 / 2.237) [143.0 GB/s]
+    2a. Pure GPU half (w/ logits):   2.626 ms (2.611 / 2.633) [121.0 GB/s]
+    2b. Pure GPU half (argmax-only): 2.623 ms (2.617 / 2.632) [121.2 GB/s]
+    3. Hybrid ANE64K || GPU60K:      2.186 ms (2.178 / 2.221) [ane=2.018 ms, gpu_hw=2.093 ms] [145.4 GB/s eff]
+=== DELETE_CACHE (all 8 opt1 probe packages, same executables) ===
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp0_ffn6k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp1_ffn6k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal1/tp0_ffn8k_sa_bal1_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp0_ffn6k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp1_ffn6k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/sa_bal2/tp0_ffn8k_sa_bal2_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/tp2_head/head_tp0_half.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/opt1/data/tp2_head/head_tp0_ane64k.aimodel -> rc=0 ok
+/dev/disk3s1s1   460Gi    13Gi   306Gi     5%    493k  3.2G    0%   /

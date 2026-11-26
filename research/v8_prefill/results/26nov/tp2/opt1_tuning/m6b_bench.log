@@ -1,0 +1,106 @@
+=== PART A: sa_bal1 (R0: 4K+4K, R1: 4K ANE + 5K GPU) ===
+
+=== VERIFY_REAL [sa_bal1]: p0=256 Real Embeddings + Branched Tree8 + Hybrid ANE_6K||GPU_2K/3K + GDN Commit + p0=8192 KV ===
+  L0 tree8 p0=256 mix_delta            rel=0.00016  cos=1.000000  max_abs=0.0040  [PASS]
+  L0 non-prefix commit_S tp0           rel=0.00003  cos=1.000000  max_abs=0.0006  [PASS]
+  L0 GPU VQ3 2x64 4Kch slice           rel=0.00092  cos=1.000000  max_abs=0.0005  [PASS]
+  L0 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00813  cos=0.999967  max_abs=0.0026  [PASS]
+  L0 cumulative after_layer            rel=0.00082  cos=1.000000  max_abs=0.0069  [PASS]
+  L1 tree8 p0=256 mix_delta            rel=0.00286  cos=0.999996  max_abs=0.0042  [PASS]
+  L1 non-prefix commit_S tp0           rel=0.00087  cos=1.000000  max_abs=0.0003  [PASS]
+  L1 GPU VQ3 2x64 4Kch slice           rel=0.00345  cos=0.999994  max_abs=0.0003  [PASS]
+  L1 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00653  cos=0.999980  max_abs=0.0017  [PASS]
+  L1 cumulative after_layer            rel=0.00114  cos=0.999999  max_abs=0.0092  [PASS]
+  L2 tree8 p0=256 mix_delta            rel=0.00480  cos=0.999988  max_abs=0.0138  [PASS]
+  L2 non-prefix commit_S tp0           rel=0.00184  cos=0.999998  max_abs=0.0008  [PASS]
+  L2 GPU VQ3 2x64 4Kch slice           rel=0.00227  cos=0.999997  max_abs=0.0099  [PASS]
+  L2 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00325  cos=0.999995  max_abs=0.0128  [PASS]
+  L2 cumulative after_layer            rel=0.00207  cos=0.999998  max_abs=0.0115  [PASS]
+  L3 tree8 p0=256 mix_delta            rel=0.00198  cos=0.999998  max_abs=0.0365  [PASS]
+  L3 GPU VQ3 2x64 4Kch slice           rel=0.00467  cos=0.999989  max_abs=0.0010  [PASS]
+  L3 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00615  cos=0.999982  max_abs=0.0040  [PASS]
+  L3 cumulative after_layer            rel=0.00159  cos=0.999999  max_abs=0.0382  [PASS]
+  L3 FULL p0=8192 nc=8 tree8 KV        rel=0.00598  cos=0.999982  max_abs=0.0157  [PASS]
+VERIFY_REAL [sa_bal1]: PASS
+2026-11-26 01:55:45.012 tp2_arch3a_v2[27683:434916] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== BENCH_V2 [sa_bal1]: Pure ANE_8K vs Real Hybrid ANE_6K||GPU_2K(R0) & ANE_6K||GPU_3K(R1), T=8 & T=16 (iters=80) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+FFN_PURE_ANE8K_R0_T8   [sa_bal1]: med  624.6 us/L (p10 600.0 p90 720.8) | 64L=39.98 ms
+FFN_GPU_VQ3_R0_4KCH_ALONE [sa_bal1]: wall 452.2 us/L (hw 351.8 us/L)
+FFN_GPU_VQ3_R1_5KCH_ALONE [sa_bal1]: wall 511.2 us/L (hw 424.2 us/L)
+FFN_HYB_R0_4K+4K_T8   [sa_bal1]: wall 558.5 us/L (p10 537.1 p90 564.8 | ANE 536.6 GPUhw 450.7) | 64L=35.75 ms
+FFN_HYB_R1_4K+5K_T8   [sa_bal1]: wall 612.6 us/L (p10 609.4 p90 615.2 | ANE 466.0 GPUhw 534.5) | 64L=39.20 ms
+FFN_HYB_R0_4K+4K_T16  [sa_bal1]: wall 552.5 us/L (p10 543.4 p90 565.2 | ANE 495.7 GPUhw 466.9) | 64L=35.36 ms
+FFN_HYB_R1_4K+5K_T16  [sa_bal1]: wall 653.9 us/L (p10 651.0 p90 657.9 | ANE 492.9 GPUhw 563.9) | 64L=41.85 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal1] ctx= 8192: 4L=4226.8us (p10 4129.0 p90 4270.8) | 64L=67.63 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal1] ctx=32768: 4L=4392.0us (p10 4344.4 p90 4437.0) | 64L=70.27 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal1] ctx=65536: 4L=4882.4us (p10 4858.4 p90 4922.0) | 64L=78.12 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal1] ctx=98304: 4L=5123.2us (p10 4995.7 p90 5188.1) | 64L=81.97 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal1] ctx= 8192: 4L=4472.5us (p10 4436.6 p90 4520.3) | 64L=71.56 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal1] ctx=32768: 4L=4732.8us (p10 4672.4 p90 4775.4) | 64L=75.73 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal1] ctx=65536: 4L=5084.5us (p10 5042.7 p90 5120.1) | 64L=81.35 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal1] ctx=98304: 4L=5363.0us (p10 5313.0 p90 5407.8) | 64L=85.81 ms
+ARCH3A_HYB_R0_T16   [sa_bal1] ctx= 8192: 4L=4566.0us (p10 4494.5 p90 4624.4) | 64L=73.06 ms
+ARCH3A_HYB_R0_T16   [sa_bal1] ctx=32768: 4L=5091.2us (p10 4911.2 p90 5161.0) | 64L=81.46 ms
+ARCH3A_HYB_R0_T16   [sa_bal1] ctx=65536: 4L=5489.0us (p10 5417.0 p90 5558.0) | 64L=87.82 ms
+ARCH3A_HYB_R0_T16   [sa_bal1] ctx=98304: 4L=5947.3us (p10 5896.2 p90 5996.8) | 64L=95.16 ms
+COMMIT_64L_STATE (48 GDN + 16 KV): wall 1295.3 us (hw 1150.7 us) = 1.30 ms
+=== PART B: sa_bal2 (R0: 3K ANE + 5K GPU, R1: 3K ANE + 6K GPU) ===
+2026-11-26 01:55:54.277 tp2_arch3a_v2[27714:435104] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 01:55:56.757 tp2_arch3a_v2[27714:435212] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== VERIFY_REAL [sa_bal2]: p0=256 Real Embeddings + Branched Tree8 + Hybrid ANE_6K||GPU_2K/3K + GDN Commit + p0=8192 KV ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+  L0 tree8 p0=256 mix_delta            rel=0.00016  cos=1.000000  max_abs=0.0040  [PASS]
+  L0 non-prefix commit_S tp0           rel=0.00003  cos=1.000000  max_abs=0.0006  [PASS]
+  L0 GPU VQ3 2x64 5Kch slice           rel=0.00090  cos=1.000000  max_abs=0.0004  [PASS]
+  L0 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00706  cos=0.999975  max_abs=0.0025  [PASS]
+  L0 cumulative after_layer            rel=0.00074  cos=1.000000  max_abs=0.0071  [PASS]
+  L1 tree8 p0=256 mix_delta            rel=0.00318  cos=0.999995  max_abs=0.0059  [PASS]
+  L1 non-prefix commit_S tp0           rel=0.00082  cos=1.000000  max_abs=0.0002  [PASS]
+  L1 GPU VQ3 2x64 5Kch slice           rel=0.00345  cos=0.999995  max_abs=0.0013  [PASS]
+  L1 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00620  cos=0.999983  max_abs=0.0051  [PASS]
+  L1 cumulative after_layer            rel=0.00106  cos=0.999999  max_abs=0.0086  [PASS]
+  L2 tree8 p0=256 mix_delta            rel=0.00603  cos=0.999982  max_abs=0.0270  [PASS]
+  L2 non-prefix commit_S tp0           rel=0.00237  cos=0.999998  max_abs=0.0014  [PASS]
+  L2 GPU VQ3 2x64 5Kch slice           rel=0.00247  cos=0.999997  max_abs=0.0124  [PASS]
+  L2 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00314  cos=0.999995  max_abs=0.0128  [PASS]
+  L2 cumulative after_layer            rel=0.00200  cos=0.999998  max_abs=0.0177  [PASS]
+  L3 tree8 p0=256 mix_delta            rel=0.00191  cos=0.999998  max_abs=0.0326  [PASS]
+  L3 GPU VQ3 2x64 5Kch slice           rel=0.00472  cos=0.999989  max_abs=0.0011  [PASS]
+  L3 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00574  cos=0.999985  max_abs=0.0035  [PASS]
+  L3 cumulative after_layer            rel=0.00143  cos=0.999999  max_abs=0.0373  [PASS]
+  L3 FULL p0=8192 nc=8 tree8 KV        rel=0.00598  cos=0.999982  max_abs=0.0157  [PASS]
+VERIFY_REAL [sa_bal2]: PASS
+2026-11-26 01:56:07.371 tp2_arch3a_v2[27754:435423] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== BENCH_V2 [sa_bal2]: Pure ANE_8K vs Real Hybrid ANE_6K||GPU_2K(R0) & ANE_6K||GPU_3K(R1), T=8 & T=16 (iters=80) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+FFN_PURE_ANE8K_R0_T8   [sa_bal2]: med  765.2 us/L (p10 642.1 p90 1125.4) | 64L=48.97 ms
+FFN_GPU_VQ3_R0_5KCH_ALONE [sa_bal2]: wall 524.6 us/L (hw 426.4 us/L)
+FFN_GPU_VQ3_R1_6KCH_ALONE [sa_bal2]: wall 587.4 us/L (hw 474.2 us/L)
+FFN_HYB_R0_3K+5K_T8   [sa_bal2]: wall 611.3 us/L (p10 608.6 p90 617.1 | ANE 467.3 GPUhw 522.7) | 64L=39.12 ms
+FFN_HYB_R1_3K+6K_T8   [sa_bal2]: wall 668.9 us/L (p10 658.5 p90 686.5 | ANE 444.9 GPUhw 583.5) | 64L=42.81 ms
+FFN_HYB_R0_3K+5K_T16  [sa_bal2]: wall 628.3 us/L (p10 625.9 p90 639.7 | ANE 403.8 GPUhw 552.7) | 64L=40.21 ms
+FFN_HYB_R1_3K+6K_T16  [sa_bal2]: wall 690.6 us/L (p10 679.3 p90 709.0 | ANE 413.0 GPUhw 612.3) | 64L=44.20 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal2] ctx= 8192: 4L=4467.5us (p10 4435.9 p90 4494.7) | 64L=71.48 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal2] ctx=32768: 4L=4695.3us (p10 4624.5 p90 4754.5) | 64L=75.12 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal2] ctx=65536: 4L=5035.1us (p10 4999.1 p90 5064.0) | 64L=80.56 ms
+ARCH3A_HYB_R0_TREE8 [sa_bal2] ctx=98304: 4L=5299.1us (p10 5225.5 p90 5362.5) | 64L=84.79 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal2] ctx= 8192: 4L=4653.4us (p10 4598.8 p90 4754.6) | 64L=74.45 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal2] ctx=32768: 4L=4902.1us (p10 4859.0 p90 4990.8) | 64L=78.43 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal2] ctx=65536: 4L=5169.3us (p10 5117.3 p90 5242.2) | 64L=82.71 ms
+ARCH3A_HYB_R1_TREE8 [sa_bal2] ctx=98304: 4L=5464.5us (p10 5404.3 p90 5517.9) | 64L=87.43 ms
+ARCH3A_HYB_R0_T16   [sa_bal2] ctx= 8192: 4L=4869.8us (p10 4828.0 p90 4911.7) | 64L=77.92 ms
+ARCH3A_HYB_R0_T16   [sa_bal2] ctx=32768: 4L=5274.2us (p10 5243.5 p90 5308.7) | 64L=84.39 ms
+ARCH3A_HYB_R0_T16   [sa_bal2] ctx=65536: 4L=5701.9us (p10 5586.0 p90 5759.8) | 64L=91.23 ms
+ARCH3A_HYB_R0_T16   [sa_bal2] ctx=98304: 4L=6163.5us (p10 6123.7 p90 6212.1) | 64L=98.62 ms
+COMMIT_64L_STATE (48 GDN + 16 KV): wall 1287.6 us (hw 1143.0 us) = 1.29 ms
+=== PART C: TP2 Vocab-Split LM Head (Full ANE vs Half ANE vs Half GPU vs Hybrid ANE||GPU) ===
+2026-11-26 01:56:26.498 tp2_head_bench[27806:435759] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 01:56:27.799 tp2_head_bench[27806:435809] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 01:56:37.705 tp2_head_bench[27806:435990] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+Core AI load: full=1.30s  half=9.91s  ane64k=10.54s
+cai_function_load main: no function 'main' in /Users/anemll/pp2/head/head_T8.aimodel (have ["h8"])
