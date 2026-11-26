@@ -102,9 +102,7 @@ class HalfFFN(nn.Module):
     def example(self):
         return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,)
 
-    def forward(self, x):
-        h = B.rms_hidden(x, self.ln2)
-        h = self.rin(h)
+    def forward_from_h(self, h):
         if not self.lr:
             a = self.rmid(B.silu(self.g(h), B.MLP_SILU) * self.u(h))
             return self.d(a)
@@ -112,6 +110,45 @@ class HalfFFN(nn.Module):
         u_out = self.u(h) + self.lua(self.lub(h))
         a = self.rmid(B.silu(g_out, B.MLP_SILU) * u_out)
         return self.d(a) + self.lda(self.ldb(a))
+
+    def forward(self, x):
+        h = B.rms_hidden(x, self.ln2)
+        h = self.rin(h)
+        return self.forward_from_h(h)
+
+
+class FullHalfFFN(nn.Module):
+    """Full rank half-FFN (8K on R0, 9K on R1) for prefill T=128/T=64 with 0K GPU FFN.
+
+    Shares 100% of m_lo's (4K/5K) weights with decode ffn_L*_T8/T16 inside the same .aimodel!
+    """
+
+    def __init__(self, m_lo: HalfFFN, m_hi: HalfFFN, T_val: int):
+        super().__init__()
+        self.m_lo = m_lo
+        self.m_hi = m_hi
+        self.T = T_val
+
+    def example(self):
+        return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,)
+
+    def forward(self, x):
+        h = B.rms_hidden(x, self.m_lo.ln2)
+        h = self.m_lo.rin(h)
+        return self.m_lo.forward_from_h(h) + self.m_hi.forward_from_h(h)
+
+
+class WrapFullT(nn.Module):
+    def __init__(self, mod: FullHalfFFN, T_val: int):
+        super().__init__()
+        self.mod = mod
+        self.T = T_val
+
+    def example(self):
+        return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,)
+
+    def forward(self, x):
+        return self.mod(x)
 
 
 class WrapT(nn.Module):
@@ -367,7 +404,7 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
     return meta
 
 
-def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bool = False):
+def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_full: bool = False, ane_only: bool = False):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
@@ -385,7 +422,7 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bo
         print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] already exists -> skipping", flush=True)
         return
 
-    # Pass 1: GPU weights for both ranks (unless --ane-only) + Core AI Rank 0 (4K ANE)
+    # Pass 1: GPU weights for both ranks (unless --ane-only) + Core AI Rank 0 (4K decode + optional 8K full-ANE prefill)
     B.KNOWN_LUTS.clear()
     e_tp0 = []
     m0_layers, m1_layers = [], []
@@ -402,9 +439,15 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bo
         m0_16 = WrapT(m0, 16).eval()
         e_tp0.append((f"ffn_L{i}_T8", m0, ["x"], ["y"]))
         e_tp0.append((f"ffn_L{i}_T16", m0_16, ["x"], ["y"]))
-        if with_t64:
+        if with_t64 or with_pf128_full:
             m0_64 = WrapT(m0, 64).eval()
             e_tp0.append((f"ffn_L{i}_T64", m0_64, ["x"], ["y"]))
+        if with_pf128_full:
+            m0_hi = HalfFFN(W, i, ANE0_CH, 8192, 128).eval().to(torch.float16)
+            m0_pf128 = FullHalfFFN(m0, m0_hi, 128).eval()
+            m0_pf64 = WrapFullT(m0_pf128, 64).eval()
+            e_tp0.append((f"ffn_pf_L{i}_T128", m0_pf128, ["x"], ["y"]))
+            e_tp0.append((f"ffn_pf_L{i}_T64", m0_pf64, ["x"], ["y"]))
         del W
         gc.collect()
     mb0 = B.save_program(e_tp0, p0_path)
@@ -412,7 +455,7 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bo
     B.KNOWN_LUTS.clear()
     gc.collect()
 
-    # Pass 2: Core AI Rank 1 (5K ANE) -- separate pass keeps peak RAM < 4.5 GB!
+    # Pass 2: Core AI Rank 1 (5K decode + optional 9K full-ANE prefill) -- separate pass keeps peak RAM < 5 GB!
     e_tp1 = []
     for i in range(l0, l1):
         W = B.layer_arrays(ck, i)
@@ -420,9 +463,15 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bo
         m1_16 = WrapT(m1, 16).eval()
         e_tp1.append((f"ffn_L{i}_T8", m1, ["x"], ["y"]))
         e_tp1.append((f"ffn_L{i}_T16", m1_16, ["x"], ["y"]))
-        if with_t64:
+        if with_t64 or with_pf128_full:
             m1_64 = WrapT(m1, 64).eval()
             e_tp1.append((f"ffn_L{i}_T64", m1_64, ["x"], ["y"]))
+        if with_pf128_full:
+            m1_hi = HalfFFN(W, i, 8192 + ANE1_CH, INTER, 128).eval().to(torch.float16)
+            m1_pf128 = FullHalfFFN(m1, m1_hi, 128).eval()
+            m1_pf64 = WrapFullT(m1_pf128, 64).eval()
+            e_tp1.append((f"ffn_pf_L{i}_T128", m1_pf128, ["x"], ["y"]))
+            e_tp1.append((f"ffn_pf_L{i}_T64", m1_pf64, ["x"], ["y"]))
         del W
         gc.collect()
     mb1 = B.save_program(e_tp1, p1_path)
@@ -430,10 +479,10 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, ane_only: bo
     B.KNOWN_LUTS.clear()
     gc.collect()
 
-    t_list = [8, 16, 64] if with_t64 else [8, 16]
+    t_list = [8, 16, 64, "pf64", "pf128"] if with_pf128_full else ([8, 16, 64] if with_t64 else [8, 16])
     meta0_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p0_path.name, "ane_mb": round(mb0, 1), "t_entries": t_list, "layers": m0_layers}, indent=2))
     meta1_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p1_path.name, "ane_mb": round(mb1, 1), "t_entries": t_list, "layers": m1_layers}, indent=2))
-    print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s (T={t_list}): tp0_4k={mb0:.1f}MB tp1_5k={mb1:.1f}MB", flush=True)
+    print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s (T={t_list}): tp0={mb0:.1f}MB tp1={mb1:.1f}MB", flush=True)
 
 
 def export_heads(out: Path):
@@ -537,6 +586,7 @@ def main():
     ap.add_argument("--finalize", action="store_true")
     ap.add_argument("--fix-gpu-l24", action="store_true")
     ap.add_argument("--with-t64", action="store_true", help="Also export shared-weight ffn_L{i}_T64 entries for Option B prefill")
+    ap.add_argument("--with-pf128-full", action="store_true", help="Also export full-half-FFN (8K/9K) ffn_pf_L{i}_T128 + T64 entries (0K GPU FFN in prefill!)")
     ap.add_argument("--ane-only", action="store_true", help="Export only ANE FFN .aimodel packages (reuse existing gpu/ weights)")
     ap.add_argument("--link-from", default=None, help="Symlink unchanged gpu/ and head_tp{0,1}_half.aimodel from an existing model64 dir")
     a = ap.parse_args()
@@ -546,7 +596,7 @@ def main():
     if a.fix_gpu_l24:
         fix_gpu_l24_63(out)
     if a.chunk is not None:
-        export_chunk(out, a.chunk, with_t64=a.with_t64, ane_only=a.ane_only)
+        export_chunk(out, a.chunk, with_t64=a.with_t64, with_pf128_full=a.with_pf128_full, ane_only=a.ane_only)
     if a.head:
         export_heads(out)
     if a.finalize:

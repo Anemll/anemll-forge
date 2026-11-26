@@ -1255,15 +1255,17 @@ kernel void gdn_rec_pf64(device const float *q [[buffer(0)]],
 }
 
 // Block-64 INT8 FlashAttention over contiguous TP2 K8/KS/V8/VS (2 KV heads, 12 Q heads = 6*64=384 rows/KV-head).
-// Tile width TK = 1024 keys; each tile runs: qk8_pf64 -> softmax8_pf64 -> pv8_pf64 -> merge_pf64.
+// FP16-rate PV via on-chip V8*VS -> threadgroup half dequant (V8 attn_pv8d pattern: 0 extra KV RAM, 2x faster PV!).
+// Tile width TK = 1024 keys; each tile runs: qk8_pf64 (folds KS) -> softmax8_pf64 -> pv8d_pf64 -> merge_pf64.
 // Grid for attn_qk8_pf64: ((n + 63) / 64, 6, 2) x 128 threads.
 kernel void attn_qk8_pf64(device int8_t *Q8 [[buffer(0)]],
                           device int8_t *K8 [[buffer(1)]],
                           device half *S [[buffer(2)]],
                           device const float *QS [[buffer(3)]],
-                          constant uint &Lmax [[buffer(4)]],
-                          constant uint &a [[buffer(5)]],
-                          constant uint &TK [[buffer(6)]],
+                          device const half *KS [[buffer(4)]],
+                          constant uint &Lmax [[buffer(5)]],
+                          constant uint &a [[buffer(6)]],
+                          constant uint &TK [[buffer(7)]],
                           uint3 tg [[threadgroup_position_in_grid]]) {
     uint kt = tg.x, rt = tg.y, gh = tg.z;
     uint r0 = gh * 384 + rt * 64;
@@ -1275,42 +1277,38 @@ kernel void attn_qk8_pf64(device int8_t *Q8 [[buffer(0)]],
     matmul2d<d, execution_simdgroups<4>> op;
     auto cI = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), int32_t>();
     op.run(tQ, tK, cI);
+    device const half *ks = KS + (ulong)gh * Lmax + a + kt * 64;
     for (uint16_t i = 0; i < cI.get_capacity(); ++i) {
         if (!cI.is_valid_element(i)) continue;
         auto ix = cI.get_multidimensional_index(i);
         uint key = ix[0], row = ix[1];
-        S[(r0 + row) * TK + kt * 64 + key] = half(float(cI[i]) * QS[r0 + row]);
+        S[(r0 + row) * TK + kt * 64 + key] = half(float(cI[i]) * QS[r0 + row] * float(ks[key]));
     }
 }
 
-// Single-read register-cached softmax (TK <= 1024, arbitrary n = 1..1024; 1 DRAM read + 1 DRAM write of S!).
+// Single-read register-cached softmax over already-KS-scaled scores (zero-pads up to next 64-key boundary for pv8d!).
 // Grid: (768, 1, 1) x 256 threads.
 kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
                                device float *st [[buffer(1)]],
-                               device const half *KS [[buffer(2)]],
-                               device const half *VS [[buffer(3)]],
-                               constant uint &Lmax [[buffer(4)]],
-                               constant uint &a [[buffer(5)]],
-                               constant uint &n [[buffer(6)]],
-                               constant uint &p0 [[buffer(7)]],
-                               constant uint &TK [[buffer(8)]],
+                               constant uint &a [[buffer(2)]],
+                               constant uint &n [[buffer(3)]],
+                               constant uint &p0 [[buffer(4)]],
+                               constant uint &TK [[buffer(5)]],
                                uint r [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint sl [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[8];
     device half *row = S + r * TK;
-    uint gh = r / 384;
-    device const half *ks = KS + (ulong)gh * Lmax + a;
-    device const half *vs = VS + (ulong)gh * Lmax + a;
     int lim = int(p0 + (r & 63u) + 1) - int(a);
     uint nv = uint(clamp(lim, 0, int(n)));
+    uint n_pad = (n + 63u) & ~63u;
     float sv[4];
     float m = -INFINITY;
     #pragma unroll
     for (uint k = 0; k < 4; k++) {
         uint j = tid + 256u * k;
-        float x = (j < nv) ? (float(row[j]) * float(ks[j])) : -INFINITY;
+        float x = (j < nv) ? float(row[j]) : -INFINITY;
         sv[k] = x;
         m = max(m, x);
     }
@@ -1324,9 +1322,9 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
     #pragma unroll
     for (uint k = 0; k < 4; k++) {
         uint j = tid + 256u * k;
-        if (j >= n) break;
+        if (j >= n_pad) break;
         float e = (j < nv && m > -INFINITY) ? exp(sv[k] - m) : 0.0f;
-        row[j] = half(e * float(vs[j]) * 4096.0f);
+        row[j] = half(e);
         s += e;
     }
     s = simd_sum(s);
@@ -1336,32 +1334,59 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
         float tot = 0.0f;
         for (uint i = 0; i < 8; i++) tot += part[i];
         st[2 * r] = m;
-        st[2 * r + 1] = tot * 4096.0f;
+        st[2 * r + 1] = tot;
     }
 }
 
-// 48-TG PV (64 rows x 64 head-dims per TG, 4 simdgroups -> 7.2x faster than 12-TG 64x256!).
-// Grid: (4, 6, 2) x 128 threads.
+// FP16-rate PV via on-chip V8*VS -> threadgroup half Vt[64*128] dequant (V8 attn_pv8d, 0 extra KV RAM!).
+// Grid: (2, 6, 2) x 128 threads. Handles arbitrary n = 1..TK via bounds check on Vt + zero-padded P.
 kernel void attn_pv8_pf64(device half *P [[buffer(0)]],
-                          device int8_t *V8 [[buffer(1)]],
+                          device const int8_t *V8 [[buffer(1)]],
                           device float *O [[buffer(2)]],
-                          constant uint &Lmax [[buffer(3)]],
-                          constant uint &a [[buffer(4)]],
-                          constant uint &n [[buffer(5)]],
-                          constant uint &TK [[buffer(6)]],
-                          uint3 tg [[threadgroup_position_in_grid]]) {
+                          device const half *VS [[buffer(3)]],
+                          constant uint &Lmax [[buffer(4)]],
+                          constant uint &a [[buffer(5)]],
+                          constant uint &n [[buffer(6)]],
+                          constant uint &TK [[buffer(7)]],
+                          uint3 tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half Vt[64 * 128];
     uint dt = tg.x, rt = tg.y, gh = tg.z;
     uint r0 = gh * 384 + rt * 64;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tP(P + r0 * TK, dextents<int32_t, 2>(int(n), 64),
-                                                                array<int32_t, 2>{1, int(TK)});
-    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(V8 + ((ulong)gh * Lmax + a) * 256 + dt * 64,
-                                                                  dextents<int32_t, 2>(64, int(n)),
-                                                                  array<int32_t, 2>{1, 256});
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(O + r0 * 256 + dt * 64, dextents<int32_t, 2>(64, 64),
-                                                                 array<int32_t, 2>{1, 256});
-    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+    device const int8_t *vb = V8 + ((ulong)gh * Lmax + a) * 256 + dt * 128;
+    device const half *vsb = VS + (ulong)gh * Lmax + a;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tV(Vt, dextents<int32_t, 2>(128, 64));
+    constexpr auto d = matmul2d_descriptor(64, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<d, execution_simdgroups<4>> op;
-    op.run(tP, tV, tO);
+    using TPt = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+    auto cO = op.template get_destination_cooperative_tensor<TPt, decltype(tV), float>();
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    for (uint k0 = 0; k0 < n; k0 += 64) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 64 * 128 / 4; i += 128) {
+            uint key = (i * 4) >> 7, c = (i * 4) & 127u;
+            uint kk = k0 + key;
+            if (kk < n) {
+                char4 v4 = *(device const char4 *)(vb + (ulong)kk * 256 + c);
+                float sc = float(vsb[kk]);
+                Vt[key * 128 + c]     = half(float(v4.x) * sc);
+                Vt[key * 128 + c + 1] = half(float(v4.y) * sc);
+                Vt[key * 128 + c + 2] = half(float(v4.z) * sc);
+                Vt[key * 128 + c + 3] = half(float(v4.w) * sc);
+            } else {
+                Vt[key * 128 + c] = half(0.0f); Vt[key * 128 + c + 1] = half(0.0f);
+                Vt[key * 128 + c + 2] = half(0.0f); Vt[key * 128 + c + 3] = half(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        TPt tP(P + r0 * TK + k0, dextents<int32_t, 2>(64, 64), array<int32_t, 2>{1, int(TK)});
+        op.run(tP, tV, cO);
+    }
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+        if (!cO.is_valid_element(i)) continue;
+        auto ix = cO.get_multidimensional_index(i);
+        O[(r0 + ix[1]) * 256 + dt * 128 + ix[0]] = cO[i];
+    }
 }
 
 // Online softmax tile merge + final gate into on[(h*256+d)*64 + t].
