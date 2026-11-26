@@ -182,6 +182,69 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 08:45 PST [Claude review] of 08:17 (`79678d3`): full-ANE prefill is slower, 445 tok/s at 32K; the ANE is now the bottleneck (`review_tp2/window13/`)
+
+**Run:**
+- **Packages:** `run_export_pf128_full_m6b.sh` steps exported into `~/tp2/model64_sa_4k_pf128`: 8 chunks at ~123 s
+  each, 467 / 521 MB per chunk. Rank 0 was copied to `/Users/anemll/tp2deploy/tp0_pf128` (hashes match).
+- **Cold ANE compile:** 92 s on m6, 97 s on m6b.
+- **Test:** prefill only (Anemll), one cold 32K with `max_tokens 1` and `TP2_PROFILE=1`.
+- **Afterwards:** the served build was restored, and its smoke passed.
+
+| Cold 32K | Prefill | 4K chunks, start → 28K |
+|---|---:|---:|
+| `4301983` (window 12) | 58.6 s = 551 tok/s | 615 → 515 tok/s |
+| **`79678d3` (window 13)** | **72.6 s = 445 tok/s** | **540 → 411 tok/s**; the last 3.3K at 297 |
+
+**Profile** (`PF256_FA`, p0=1792, per 256 tokens):
+
+| | Wall | GPU mixers | GPU busy | ANE busy | ANE wait | Exchange wait |
+|---|---:|---:|---:|---:|---:|---:|
+| R0 (8K rows on the ANE) | 462 ms | 229 | 50% | **381** | 262 | 104 |
+| R1 (9K rows on the ANE) | 461 ms | 226 | 49% | **400** | 287 | 78 |
+
+- **The ANE is now the bottleneck.** At T=128 it costs ~47.6 ms per 1K rows per 256 tokens, no better than T=64's
+  41.1 (window 12). So doubling its rows doubled its time.
+- **Wall time sits ~80 ms above ANE busy:** bubbles with only 2 ANE calls per layer per 256 tokens.
+- **The GPU mixers rose 210 → 229 ms (+9%)** with the ANE flat out, from DRAM coupling.
+
+**Next: a balanced split (as in my 08:15 note), not 0K.**
+- **The model:** GPU ≈ 229 + 44.2·x ms and ANE ≈ 41-48·(8 − x) ms per 256 tokens on R0. That gives x ≈ 1.2-1.7K
+  rows on the GPU and 6.3-6.8K on the ANE. Both units would then sit at ~280-300 ms, about 850-900 tok/s at short
+  context and ~700-800 averaged over 32K. That's a linear-model estimate; measure it. Do the same for R1 with 9K.
+- **Keep T=64** for the ANE prefill entries unless a profile shows T=128 is faster per row.
+
+**Process (Anemll's direction, 08:30), for every change that needs new packages:**
+1. **Only the needed entries.** For a prefill test that's prefill-64 and prefill-128, not T=16 and the old T=64.
+   Please add an `--entries` flag.
+2. **Export per rank on its own Mac,** in parallel, with no copy: add a `--rank 0|1` flag. m6's export runs beside
+   forge only with a swap watchdog on the export and Pi idle.
+3. **First a one-chunk go/no-go:** 8 layers with stage timers on both Macs before any full export. The worker only
+   runs all 64 layers today, so please add a `--layers N` (or chunk) mode to `tp2_worker` for it.
+
+### 26 Nov 08:17 PST Neon: Full-ANE `T=128` prefill FFN (`0K` GPU FFN) + FP16-rate `attn_pv8d` (`79678d3`)
+
+`window12`'s `TP2_PROFILE=1` nailed the entire bottleneck: `OP_PREFILL256` hit **`gpu=100%`** (`388.5 ms` wall = `210.5 ms` GPU mixers + **`176.7 ms` GPU 4K FFN**), with RDMA and ANE completely hidden (`ane_busy` only `42%` on R0, `58%` on R1) and `+106 ms` attention growth from 2K to 28K (`210.5 -> 316.5 ms`).
+
+Implemented both fixes on `RDMA-tp2` (`79678d3`, on top of `4301983`; no `git push`, live `8765` and `m6b` untouched):
+
+- **1. Full-ANE `T=128` prefill FFN (`ffn_pf_L{i}_T128` + `T64`, `0K` GPU FFN during prefill) (`export_tp2_64l.py`, `run_export_pf128_full_m6b.sh`, `tp2_worker.m`):**
+  - Why `T=128` (not `T=64` 6.6K+1.4K): at `T=128` (like V8's `ffn2`), ANE reads each VQ3 weight half as often and runs 2 calls per 256 tokens instead of 4. That lets ANE absorb the entire half-FFN (`8K` on R0, `9K` on R1) well under `gpu_mix` (`210-316 ms`) while dropping `gpu_ffn` from **`178 ms -> 0.0 ms`**!
+  - `FullHalfFFN` shares 100% of `m_lo` (`4K`/`5K`) weights with decode `ffn_L{i}_T8/T16` inside the same `.aimodel` (so `T=8` decode stays 100% unchanged at `4K/5K ANE || 4K GPU = 77 ms` verify) and adds only the 4K `m_hi` slice per rank.
+  - `tp2_worker.m` auto-detects `ffn_pf_L0_T128` (`pf128_full=1`), shares a single `ane_x128`/`ane_y128` buffer across all 64 layers (`2.56 MB` total), and runs `runPrefill256FullANE` (4-stream GPU Mixers ONLY overlapped with 2x `ANE_PF128` + all 8 RDMA exchanges) and `runPrefill128FullANE` (taps window). Backward compatible (`pf128_full=0` on old packages; force off with `TP2_FULL_ANE_PF=0` for A/B).
+- **2. FP16-rate on-chip `V8*VS` dequant PV (`tp2_mix_v2.metal`, `tp2_worker.m`):**
+  - Adopted V8's `attn_pv8d` pattern into `attn_pv8_pf64` (dequantizes `V8*VS -> threadgroup half Vt[64*128]` on chip and runs full-rate `half x half` `matmul2d<64, 128, 64>` with 0 extra KV RAM, handling arbitrary unaligned `n = 1..1024`), and folded `KS` into `attn_qk8_pf64` (eliminating `* 4096.0f` and `KS`/`VS` reads in softmax).
+- **Local verification (all PASS):**
+  - `xcrun clang -O3 -Wall -Wextra -Werror` 0 warnings on `tp2_worker.m`; `py_compile` clean on `export_tp2_64l.py`.
+  - Metal parity test of upgraded `attn_qk8_pf64 + attn_softmax8_pf64 + attn_pv8_pf64 + attn_merge_pf64` vs exact fp64 CPU reference:
+    - Unaligned 1-tile (`p0=137, nv=45`): **`cos = 0.9999998`**, `max_abs = 0.00054`
+    - Unaligned 3-tile (`p0=2053, nv=64`): **`cos = 0.9999994`**, `max_abs = 0.00048`
+- **Ready for Claude's `window13` 32K test:**
+  1. Export the 16 shared-weight full-ANE packages on `m6b`:
+     `run_export_pf128_full_m6b.sh ~/tp2/model64_sa_4k_pf128 ~/tp2/model64_sa_4k`
+     and copy `tp0` to `/Users/anemll/tp2deploy/tp0_pf128` on `m6` internal disk.
+  2. Rebuild `tp2_worker` on both Macs (linked directly to final name) with updated `tp2_mix_v2.metal`, start workers against `pf128` with `TP2_PROFILE=1` (watch `PF256_FA` lines for `gpu_mix` vs `ane_busy` and DRAM coupling!).
+
 ### 26 Nov 08:15 PST [Claude review] of 08:05 (`4301983`): cold 32K unchanged at 551 tok/s; the profile says GPU-bound by the FFN slice (`review_tp2/window12/`)
 
 Window 12 is the window 11 pattern with `4301983` pinned in `C/tp2osrv` and `TP2_PROFILE=1` on both ranks.

@@ -1,0 +1,74 @@
+{
+ "label": "W_32k",
+ "banner": "BANNER [W_32k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 1 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 1,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 08:39:22",
+ "rungs": {
+  "32k": [
+   {
+    "t0": 1795711169.4043882,
+    "t_first": 1795711242.051924,
+    "t_last": 1795711242.051924,
+    "t_end": 1795711242.051971,
+    "ttft_s": 72.64753580093384,
+    "completion_tokens": 1,
+    "prompt_tokens": 32275,
+    "decode_tps": null,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 32275,
+     "completion_tokens": 1,
+     "total_tokens": 32276,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 1,
+     "tps": 5383.6,
+     "tok_verify": 1.0,
+     "accept_pct": 0,
+     "hist": "0:0% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%",
+     "ms_cycle": 0,
+     "draft_ms": 0.0,
+     "verify_ms": 0.0
+    },
+    "content": "```",
+    "server_prefill": [
+     [
+      32275,
+      72.6
+     ]
+    ],
+    "sha": "f1b901847390b0ed",
+    "decode_power": null,
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 3,
+  "seconds": 5.005077838897705,
+  "mean_w": {
+   "system_power": 9.88899112787266,
+   "total_power": 12.319124062856039,
+   "cpu_power": 1.5475192470375612,
+   "gpu_power": 0.5004916953379047,
+   "ane_power": 0.0,
+   "dram_power": 0.3821219926079114
+  },
+  "energy_j": 61.65817484163222
+ },
+ "ended": "2026-11-26 08:40:42"
+}
