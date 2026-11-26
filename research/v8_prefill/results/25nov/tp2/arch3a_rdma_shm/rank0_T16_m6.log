@@ -1,0 +1,11 @@
+
+=== RDMA_SHM [sa_4k] rank=0 shm=/tp2_shm_16_32651 T=16 iters=80 ===
+SHM zero-copy Metal buffer attached OK (msg=163840 B, ZERO sockets in compute proc)
+LIVE_2MAC_SHM [sa_4k] rank=0 T=16 ctx= 8192: 4L=4852.7us (p10 4781.0 p90 4900.8) | nan=0 | 64L=77.64 ms
+  STAGES rank=0 T=16 ctx= 8192 (us/L): mix=503.8 ex1= 44.4 pk= 7.4 | ffn=570.4(ane=529.7 g=478.2) sm= 5.1 ex2= 74.9 rs= 4.5
+LIVE_2MAC_SHM [sa_4k] rank=0 T=16 ctx=32768: 4L=5294.2us (p10 5254.0 p90 5406.2) | nan=0 | 64L=84.71 ms
+  STAGES rank=0 T=16 ctx=32768 (us/L): mix=593.3 ex1= 43.7 pk= 7.5 | ffn=601.5(ane=570.2 g=458.4) sm= 5.2 ex2= 69.4 rs= 4.5
+LIVE_2MAC_SHM [sa_4k] rank=0 T=16 ctx=65536: 4L=5766.0us (p10 5697.5 p90 5822.4) | nan=0 | 64L=92.26 ms
+  STAGES rank=0 T=16 ctx=65536 (us/L): mix=703.7 ex1= 42.2 pk= 7.4 | ffn=597.9(ane=568.5 g=461.1) sm= 5.2 ex2= 80.3 rs= 4.5
+LIVE_2MAC_SHM [sa_4k] rank=0 T=16 ctx=98304: 4L=6223.5us (p10 6153.1 p90 6288.2) | nan=0 | 64L=99.58 ms
+  STAGES rank=0 T=16 ctx=98304 (us/L): mix=816.8 ex1= 41.4 pk= 7.5 | ffn=598.9(ane=574.0 g=460.7) sm= 5.2 ex2= 79.4 rs= 4.5

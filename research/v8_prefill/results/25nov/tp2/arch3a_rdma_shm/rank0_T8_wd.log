@@ -1,0 +1,2 @@
+01:31:28 watchdog armed: pid 32759 (/tmp/tp2_m6_bin/tp2_arch3a_v2), swap 854 MB, limit +1024 MB
+01:31:32 watchdog done: pid 32759 exited, swap 854 -> 854 MB (peak 854)

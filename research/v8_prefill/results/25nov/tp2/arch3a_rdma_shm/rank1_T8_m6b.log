@@ -1,0 +1,14 @@
+2026-11-26 01:31:27.550 tp2_arch3a_v2[26103:418109] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_SHM [sa_4k] rank=1 shm=/tp2_shm_8_32651 T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+SHM zero-copy Metal buffer attached OK (msg=81920 B, ZERO sockets in compute proc)
+  LIVE_2MAC_SHM L3 after_layer         rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+LIVE_2MAC_SHM [sa_4k] rank=1 T= 8 ctx= 8192: 4L=4381.0us (p10 4300.0 p90 4466.9) | nan=0 | 64L=70.10 ms
+  STAGES rank=1 T= 8 ctx= 8192 (us/L): mix=436.8 ex1= 22.6 pk= 5.4 | ffn=603.4(ane=590.5 g=475.9) sm= 4.0 ex2= 19.1 rs= 2.8
+LIVE_2MAC_SHM [sa_4k] rank=1 T= 8 ctx=32768: 4L=4555.7us (p10 4533.7 p90 4601.4) | nan=0 | 64L=72.89 ms
+  STAGES rank=1 T= 8 ctx=32768 (us/L): mix=497.2 ex1= 21.7 pk= 5.5 | ffn=587.5(ane=561.5 g=482.0) sm= 4.0 ex2= 19.0 rs= 2.8
+LIVE_2MAC_SHM [sa_4k] rank=1 T= 8 ctx=65536: 4L=5052.5us (p10 4983.4 p90 5086.7) | nan=0 | 64L=80.84 ms
+  STAGES rank=1 T= 8 ctx=65536 (us/L): mix=568.6 ex1= 21.1 pk= 5.4 | ffn=641.9(ane=628.1 g=441.4) sm= 4.0 ex2= 19.0 rs= 2.8
+LIVE_2MAC_SHM [sa_4k] rank=1 T= 8 ctx=98304: 4L=5325.6us (p10 5288.4 p90 5375.3) | nan=0 | 64L=85.21 ms
+  STAGES rank=1 T= 8 ctx=98304 (us/L): mix=639.1 ex1= 21.7 pk= 5.6 | ffn=636.5(ane=623.3 g=448.9) sm= 4.0 ex2= 19.0 rs= 2.8
