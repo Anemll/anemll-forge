@@ -1,0 +1,7 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+m6b-ane: acquired by claude
+replica stopped
+remote exit 0
+replica start: ok
+{"event": "ready", "load_s": 2.9, "ctx": 8192, "ladder": [8192, 16384, 32768, 65536, 98304], "P": 8, "t8": [8192, 16384, 32768, 65536], "port": 18766, "utc": "2026-11-26T04:39:57Z"}
+m6b-ane: released by claude

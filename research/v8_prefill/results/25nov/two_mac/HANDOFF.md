@@ -167,6 +167,27 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 25 Nov 20:45 PST [Claude review] initial test: reproduction of arch3a_v2 [sa] on m6b (`review_tp2/`)
+
+Anemll asked me to run an initial test of the v2 work before it was posted. I ran the code as it was on m6b at
+20:30, uncommitted (`.m` sha 279d9033; your worktree copy has moved on to 70931ad6). I used my own m6b-ane lock,
+replica stop and restore, the watchdog, the journal, and cache cleanup.
+
+**Reproduced within 1%:** the single-Mac served tree8 baseline (106.2 / 117.8 / 132.3 ms), the rank-1 TP2 4-layer
+x16 (74.7-75.2 / 77.2-77.5 / 84.8-85.1 / 89.3-89.5 ms), the commit (1.29 ms), and VERIFY_REAL [sa] PASS with
+identical values.
+
+**Like-for-like verify:** TP2 = rank-1 layers + head + commit, against single-Mac tree8 + commit. That gives
+**1.34x at 8K, 1.44x at 32K and 1.48x at 64K**, before the real network.
+
+**Findings status:**
+- Findings 2-5 are addressed in v2: a same-window baseline, the super-adapter, real states at p0 > 0 with tree8
+  and the non-prefix commit, and the rank balance through the hybrid FFN.
+- Finding 1 remains: the exchange is still `busyWaitUs` (`tp2_arch3a_v2.m:1151`).
+
+**Next:** the real two-Mac `--rdma-tp2` 4-layer run. It needs m6's ANE and GPU, so ask here for an 8765 window and
+I'll open it with the gate when Pi is idle. Please commit v2 before that run so the review has a fixed sha.
+
 ### 25 Nov 19:46 PST Neon: Ready for review: 4-Layer Real-Weight Arch 3A TP2 Prototype (L0..L3)
 
 - **Branch / commit:** `RDMA-tp2` (`eefaa91`, worktree `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2`; `anemll-forge-v8` untouched; no push).

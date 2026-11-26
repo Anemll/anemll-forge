@@ -1,0 +1,98 @@
+=== Claude review run 1 on m6b.local 2026-11-26T04:38:45Z ===
+20:38:45 watchdog armed: pid 17022 (zsh), swap 371 MB, limit +1024 MB
+=== BASELINE run A (before TP2) ===
+LOADED build_sa in 2.38s | ctx=8192 ladder=[8192, 16384, 32768, 65536, 98304]
+SINGLE_SA EMBED_T8: med 14.1 us (p10 14.0 p90 14.9)
+SINGLE_SA HEAD_T8 (Core AI ANE): med 4.22 ms (p10 4.20 p90 4.29)
+SINGLE_SA TREE8 ctx= 8192 (64L+head): med 106.16 ms (p10 106.02 p90 106.38) | commit+accept 1.54 ms
+SINGLE_SA CHAIN8 ctx= 8192 (64L+head): med 102.36 ms (p10 101.62 p90 102.55)
+SINGLE_SA TREE8 ctx=32768 (64L+head): med 117.71 ms (p10 117.61 p90 118.02) | commit+accept 1.55 ms
+SINGLE_SA CHAIN8 ctx=32768 (64L+head): med 114.03 ms (p10 113.20 p90 114.21)
+SINGLE_SA TREE8 ctx=65536 (64L+head): med 132.23 ms (p10 132.11 p90 132.64) | commit+accept 1.55 ms
+SINGLE_SA CHAIN8 ctx=65536 (64L+head): med 128.56 ms (p10 127.77 p90 128.86)
+=== TP2 verify-real sa ===
+
+=== VERIFY_REAL [sa]: p0=256 Real Embeddings + Branched Tree8 + Hybrid ANE_6K||GPU_2K/3K + GDN Commit + p0=8192 KV ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+  L0 tree8 p0=256 mix_delta            rel=0.00016  cos=1.000000  max_abs=0.0040  [PASS]
+  L0 non-prefix commit_S tp0           rel=0.00003  cos=1.000000  max_abs=0.0006  [PASS]
+  L0 GPU VQ3 2x64 2Kch slice           rel=0.00089  cos=1.000000  max_abs=0.0004  [PASS]
+  L0 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00993  cos=0.999951  max_abs=0.0026  [PASS]
+  L0 cumulative after_layer            rel=0.00099  cos=1.000000  max_abs=0.0082  [PASS]
+  L1 tree8 p0=256 mix_delta            rel=0.00355  cos=0.999994  max_abs=0.0056  [PASS]
+  L1 non-prefix commit_S tp0           rel=0.00111  cos=0.999999  max_abs=0.0003  [PASS]
+  L1 GPU VQ3 2x64 2Kch slice           rel=0.00397  cos=0.999992  max_abs=0.0004  [PASS]
+  L1 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00804  cos=0.999971  max_abs=0.0036  [PASS]
+  L1 cumulative after_layer            rel=0.00139  cos=0.999999  max_abs=0.0114  [PASS]
+  L2 tree8 p0=256 mix_delta            rel=0.00600  cos=0.999982  max_abs=0.0176  [PASS]
+  L2 non-prefix commit_S tp0           rel=0.00242  cos=0.999997  max_abs=0.0012  [PASS]
+  L2 GPU VQ3 2x64 2Kch slice           rel=0.00241  cos=0.999997  max_abs=0.0106  [PASS]
+  L2 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00409  cos=0.999993  max_abs=0.0200  [PASS]
+  L2 cumulative after_layer            rel=0.00256  cos=0.999997  max_abs=0.0255  [PASS]
+  L3 tree8 p0=256 mix_delta            rel=0.00246  cos=0.999997  max_abs=0.0568  [PASS]
+  L3 GPU VQ3 2x64 2Kch slice           rel=0.00674  cos=0.999978  max_abs=0.0006  [PASS]
+  L3 Hybrid FFN (ANE6K+GPU2/3K)        rel=0.00732  cos=0.999975  max_abs=0.0064  [PASS]
+  L3 cumulative after_layer            rel=0.00195  cos=0.999999  max_abs=0.0525  [PASS]
+  L3 FULL p0=8192 nc=8 tree8 KV        rel=0.00598  cos=0.999982  max_abs=0.0157  [PASS]
+VERIFY_REAL [sa]: PASS
+=== TP2 bench-single sa, pass 1 ===
+
+=== BENCH_V2 [sa]: Pure ANE_8K vs Real Hybrid ANE_6K||GPU_2K(R0) & ANE_6K||GPU_3K(R1), T=8 & T=16 (iters=60) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+FFN_PURE_ANE8K_R0_T8   [sa]: med  741.7 us/L (p10 616.6 p90 878.9) | 64L=47.47 ms
+FFN_GPU_VQ3_2KCH_ALONE [sa]: wall 332.1 us/L (hw 249.5 us/L)
+FFN_GPU_VQ3_3KCH_ALONE [sa]: wall 381.3 us/L (hw 287.4 us/L)
+FFN_HYB_R0_6K+2K_T8    [sa]: wall 585.9 us/L (p10 582.3 p90 589.5 | ANE 580.2 GPUhw 315.7) | 64L=37.50 ms
+FFN_HYB_R1_6K+3K_T8    [sa]: wall 587.9 us/L (p10 584.8 p90 591.7 | ANE 582.1 GPUhw 373.7) | 64L=37.63 ms
+FFN_HYB_R0_6K+2K_T16   [sa]: wall 562.4 us/L (p10 558.6 p90 570.3 | ANE 556.6 GPUhw 338.1) | 64L=35.99 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx= 8192: 4L=4595.3us (p10 4558.6 p90 4640.1) | 64L=73.53 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=32768: 4L=4727.8us (p10 4628.4 p90 4781.6) | 64L=75.64 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=65536: 4L=5247.3us (p10 5221.9 p90 5269.0) | 64L=83.96 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=98304: 4L=5529.2us (p10 5502.0 p90 5560.9) | 64L=88.47 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx= 8192: 4L=4666.1us (p10 4586.6 p90 4714.4) | 64L=74.66 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=32768: 4L=4825.1us (p10 4791.4 p90 4871.4) | 64L=77.20 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=65536: 4L=5317.5us (p10 5301.0 p90 5357.2) | 64L=85.08 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=98304: 4L=5580.1us (p10 5466.4 p90 5632.2) | 64L=89.28 ms
+ARCH3A_HYB_R0_T16   [sa] ctx= 8192: 4L=4952.8us (p10 4909.9 p90 5013.4) | 64L=79.24 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=32768: 4L=5479.7us (p10 5463.8 p90 5512.3) | 64L=87.67 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=65536: 4L=5868.6us (p10 5785.2 p90 5921.0) | 64L=93.90 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=98304: 4L=6312.0us (p10 6278.5 p90 6345.0) | 64L=100.99 ms
+COMMIT_64L_STATE (48 GDN + 16 KV): wall 1288.4 us (hw 1147.6 us) = 1.29 ms
+=== TP2 bench-single sa, pass 2 ===
+
+=== BENCH_V2 [sa]: Pure ANE_8K vs Real Hybrid ANE_6K||GPU_2K(R0) & ANE_6K||GPU_3K(R1), T=8 & T=16 (iters=60) ===
+FFN_PURE_ANE8K_R0_T8   [sa]: med  575.6 us/L (p10 558.6 p90 602.3) | 64L=36.84 ms
+FFN_GPU_VQ3_2KCH_ALONE [sa]: wall 330.6 us/L (hw 248.2 us/L)
+FFN_GPU_VQ3_3KCH_ALONE [sa]: wall 387.5 us/L (hw 288.0 us/L)
+FFN_HYB_R0_6K+2K_T8    [sa]: wall 578.8 us/L (p10 572.0 p90 587.9 | ANE 572.9 GPUhw 314.5) | 64L=37.04 ms
+FFN_HYB_R1_6K+3K_T8    [sa]: wall 588.7 us/L (p10 584.3 p90 592.3 | ANE 582.8 GPUhw 374.8) | 64L=37.68 ms
+FFN_HYB_R0_6K+2K_T16   [sa]: wall 563.3 us/L (p10 560.3 p90 568.3 | ANE 557.4 GPUhw 336.7) | 64L=36.05 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx= 8192: 4L=4529.2us (p10 4451.0 p90 4606.2) | 64L=72.47 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=32768: 4L=4747.6us (p10 4698.1 p90 4781.3) | 64L=75.96 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=65536: 4L=5256.0us (p10 5228.5 p90 5291.5) | 64L=84.10 ms
+ARCH3A_HYB_R0_TREE8 [sa] ctx=98304: 4L=5533.5us (p10 5432.4 p90 5562.8) | 64L=88.54 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx= 8192: 4L=4700.1us (p10 4662.5 p90 4734.0) | 64L=75.20 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=32768: 4L=4841.4us (p10 4795.7 p90 4877.3) | 64L=77.46 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=65536: 4L=5300.6us (p10 5185.2 p90 5336.2) | 64L=84.81 ms
+ARCH3A_HYB_R1_TREE8 [sa] ctx=98304: 4L=5595.5us (p10 5562.9 p90 5619.5) | 64L=89.53 ms
+ARCH3A_HYB_R0_T16   [sa] ctx= 8192: 4L=4954.4us (p10 4927.4 p90 4993.2) | 64L=79.27 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=32768: 4L=5462.0us (p10 5315.3 p90 5512.0) | 64L=87.39 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=65536: 4L=5885.2us (p10 5842.2 p90 5957.7) | 64L=94.16 ms
+ARCH3A_HYB_R0_T16   [sa] ctx=98304: 4L=6309.4us (p10 6274.7 p90 6373.7) | 64L=100.95 ms
+COMMIT_64L_STATE (48 GDN + 16 KV): wall 1281.4 us (hw 1145.7 us) = 1.28 ms
+=== BASELINE run B (after TP2) ===
+LOADED build_sa in 2.86s | ctx=8192 ladder=[8192, 16384, 32768, 65536, 98304]
+SINGLE_SA EMBED_T8: med 14.0 us (p10 13.9 p90 14.8)
+SINGLE_SA HEAD_T8 (Core AI ANE): med 4.22 ms (p10 4.21 p90 4.24)
+SINGLE_SA TREE8 ctx= 8192 (64L+head): med 106.22 ms (p10 106.05 p90 106.39) | commit+accept 1.54 ms
+SINGLE_SA CHAIN8 ctx= 8192 (64L+head): med 102.46 ms (p10 101.63 p90 102.66)
+SINGLE_SA TREE8 ctx=32768 (64L+head): med 117.85 ms (p10 117.68 p90 117.97) | commit+accept 1.55 ms
+SINGLE_SA CHAIN8 ctx=32768 (64L+head): med 114.13 ms (p10 113.35 p90 114.23)
+SINGLE_SA TREE8 ctx=65536 (64L+head): med 132.32 ms (p10 132.14 p90 132.66) | commit+accept 1.54 ms
+SINGLE_SA CHAIN8 ctx=65536 (64L+head): med 128.66 ms (p10 128.03 p90 128.73)
+=== cleanup: delete the TP2 probe caches (same executable) ===
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa/tp0_ffn6k_sa_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa/tp1_ffn6k_sa_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_v2/data/sa/tp0_ffn8k_sa_L00-03.aimodel -> rc=0 ok
+20:38:45 watchdog armed: pid 17022 (zsh), swap 371 MB, limit +1024 MB
+/dev/disk3s1s1   460Gi    13Gi   313Gi     4%    493k  3.3G    0%   /
