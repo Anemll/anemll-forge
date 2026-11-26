@@ -1,0 +1,65 @@
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1125 21:04:24.034000 60246 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+[base_4k] Loaded real embeddings: hist=torch.Size([256, 5120]) rms=0.0144 max=0.245
+=== [base_4k] Layer 0 (gdn) ===
+=== [base_4k] Layer 1 (gdn) ===
+=== [base_4k] Layer 2 (gdn) ===
+=== [base_4k] Layer 3 (attn) ===
+  computing L3 full p0=8192 multi-chunk tree8 FP32 reference...
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 8 program(s) to Core AI
+   saved tp0_ffn6k_base_4k_L00-03.aimodel: 104 MB
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 4 program(s) to Core AI
+   saved tp1_ffn6k_base_4k_L00-03.aimodel: 129 MB
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 4 program(s) to Core AI
+   saved tp0_ffn8k_base_4k_L00-03.aimodel: 203 MB
+[base_4k] DONE in 133.3s: tp0_6k=104.0MB tp1_6k=128.6MB tp0_8k=202.6MB
+      134.67 real        66.45 user         3.01 sys
+          7276216320  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              595049  page reclaims
+              365857  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                5401  voluntary context switches
+              113851  involuntary context switches
+       2141807630892  instructions retired
+        312558325016  cycles elapsed
+          6573841056  peak memory footprint

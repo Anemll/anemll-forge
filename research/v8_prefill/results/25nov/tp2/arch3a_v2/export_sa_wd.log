@@ -1,0 +1,2 @@
+20:19:23 watchdog armed: pid 44210 (/usr/bin/time), swap 974 MB, limit +1024 MB
+20:20:53 watchdog done: pid 44210 exited, swap 974 -> 974 MB (peak 974)

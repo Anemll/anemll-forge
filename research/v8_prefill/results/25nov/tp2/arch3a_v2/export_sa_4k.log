@@ -1,0 +1,233 @@
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1125 21:06:38.691000 61293 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+[sa_4k] Loaded real embeddings: hist=torch.Size([256, 5120]) rms=0.0144 max=0.245
+=== [sa_4k] Layer 0 (gdn) ===
+=== [sa_4k] Layer 1 (gdn) ===
+=== [sa_4k] Layer 2 (gdn) ===
+=== [sa_4k] Layer 3 (attn) ===
+  computing L3 full p0=8192 multi-chunk tree8 FP32 reference...
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 8 program(s) to Core AI
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+   saved tp0_ffn6k_sa_4k_L00-03.aimodel: 125 MB
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 4 program(s) to Core AI
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+   saved tp1_ffn6k_sa_4k_L00-03.aimodel: 152 MB
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 4 program(s) to Core AI
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+   saved tp0_ffn8k_sa_4k_L00-03.aimodel: 233 MB
+[sa_4k] DONE in 182.0s: tp0_6k=125.2MB tp1_6k=152.2MB tp0_8k=233.3MB
+      183.23 real        73.27 user         2.34 sys
+          8147107840  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              676841  page reclaims
+              230848  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                4841  voluntary context switches
+               73657  involuntary context switches
+       2328205774982  instructions retired
+        342118112907  cycles elapsed
+          6668081944  peak memory footprint
