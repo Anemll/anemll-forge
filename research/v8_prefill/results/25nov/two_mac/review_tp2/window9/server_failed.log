@@ -1,0 +1,50 @@
+[05:53:47] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-26 05:53:47  pid 94739  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_u15_data600_mat, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[05:53:49] ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[05:53:49] model: ANEMLL Qwen3.8-27B release 0.2 (weights release_vq3pA_mixh_s600_k1_mat)
+[05:53:49] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[05:53:49] KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+[05:53:49] KV history in segments of [8192, 8192, 16384, 32768, 32768] rows: a longer context binds more segments, nothing is copied
+[05:53:50] [ANE compile] all 18 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+[05:53:50] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[05:53:50] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[05:53:51] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[05:53:52] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[05:53:53] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, drafting with the target's head)
+[qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from v8_dec8ts_sa (ctx 98304) in 4s
+[05:55:47] v8: GPU engine libgpu_v8_f8q_uwlr.dylib, 64 layers, 8 streams, KV INT8 (ANE cache, KV8)
+[05:55:47] v8: variant F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057
+[05:55:47] v8: DeltaNet state handover on the GPU (48 layers x 2 sets wrapped)
+[05:55:47] v8: prefill engine ready in 114s (V8 for new spans >= 256 tokens)
+dec_init: attention kernel dec_attn_r4
+[05:55:47] dec8: BANNER decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto
+[05:55:47] dec8: decode GPU engine /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744ca, kernels dec_kernels_tree.metal 674918fb1e682a2c; keep-alive hold 60 ms (DEC_KA_HOLD_MS), switch /Volumes/SSD4TB/anemll-forge-research/contention/ctl/ka
+[05:55:47] dec8: split verify ready (8 packages: dva -> GPU -> dvba -> GPU -> dvb), mode auto, 64K entry up to 0 keys
+[05:55:47] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[05:55:47] tree: BANNER mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off
+[05:55:47] slice: BANNER sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[05:56:17] tp2: connect failed (TimeoutError: timed out); retry in 30s
+[05:56:17] tp2: BANNER Arch 3A 64L TP2 verifier | sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 | connected=False T=8 Lmax=98304 | tree=on sampled=on
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (V8 prefill, speculative ON, ctx 98304)

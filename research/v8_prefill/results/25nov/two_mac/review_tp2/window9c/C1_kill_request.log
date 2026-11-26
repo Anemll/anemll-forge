@@ -1,0 +1,28 @@
+elapsed 12.1s chars 2328 finish length error None
+--- tail ---
+ Implementation
+
+```python
+class HashMap:
+    """
+    A hash map implementation using separate chaining for collision resolution.
+    
+    Time Complexity (average case):
+        - get:    O(1)
+        - put:    O(1)
+        - delete: O(1)
+    Time Complexity (worst case, all collisions):
+        - get:    O(n)
+        - put:    O(n)
+        - delete: O(n)
+    Space Complexity: O(n)
+    """
+
+    # Load factor threshold for resizing
+    LOAD_FACTOR_THRESHOLD = 0.75
+
+    def __init__(self, initial_capacity=16):
+        """
+        Initialize the hash map with an empty array of buckets.
+        
+

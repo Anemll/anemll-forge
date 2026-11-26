@@ -1,0 +1,34 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+05:53:35 MEM before: total = 4096.00M  used = 2924.19M  free = 1171.81M  (encrypted) | System-wide memory free percentage: 70%
+  pid 71958 python Footprint: 7130 MB (16384 bytes per page)
+  pid 73910 tp2_worker Footprint: 5386 MB (16384 bytes per page)
+  m6b worker 42310 Footprint: 5369 MB (16384 bytes per page) | System-wide memory free percentage: 89%
+gate ok (idle >= 0 min, no request in flight, no connections)
+05:53:35 stopping forge pid 71958
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+13ee67c1b86c
+m6b helper 43848 worker 43849
+m6 helper 94666 worker 94667
+05:53:45 workers: rank 0: ok after 2 s
+WORKER LOAD Rank 0 (64L, T=8, Lmax=98304): ANE=0.17s  GPU=0.17s
+MEM [worker_after_load       ]: phys_footprint=1.68 GiB  rss=1.68 GiB | host wired=4.96 GiB  free=7.22 GiB
+WORKER R0: READY sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 (T=8 Lmax=98304)
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.13 GiB  free=5.66 GiB
+tp2_worker: func ffn_L0_T8: nilError
+05:53:45 MEM workers: total = 2048.00M  used = 781.56M  free = 1266.44M  (encrypted) | System-wide memory free percentage: 80%
+  pid 94667 tp2_worker Footprint: 1733 MB (16384 bytes per page)
+05:56:33 forge pid 94739
+05:56:33 new forge bring-up failed
+05:56:33 === restoring the previous TP2 build (0428) ===
+05:56:33 stopping forge pid 94739
+ConnectionRefusedError: [Errno 61] Connection refused
+workers: m6b clear
+workers: m6 clear
+05:57:34 forge pid 95796
+05:57:34 previous TP2 build serving
+m6b-ane: released by claude
+8765: released by claude

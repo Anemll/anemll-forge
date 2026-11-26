@@ -1,0 +1,9 @@
+BANNER [T_cold] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[T_cold] warmup ttft 0.35s
+[T_cold] idle 14.3 W
+[T_cold] 8k code humaneval-t0:1 prompt 7699 ttft 17.8s | gen 320 87.3 tok/s | 7.80 tok/verify, cycle 91 ms (verify 76.3) | 37.4 W | sha 1681b92d273f64ad
+[T_cold] 8k SUMMARY tok/s 87.28 (token-weighted), tok/verify 7.800, output checksum ca7b5ee3254b2679
+[T_cold] 32k code humaneval-t0:1 prompt 32275 ttft 79.0s | gen 320 82.3 tok/s | 7.80 tok/verify, cycle 97 ms (verify 81.6) | 38.8 W | sha 1681b92d273f64ad
+[T_cold] 32k SUMMARY tok/s 82.32 (token-weighted), tok/verify 7.800, output checksum ca7b5ee3254b2679
+[T_cold] 64k code humaneval-t0:1 prompt 65043 ttft 171.9s | gen 320 76.3 tok/s | 7.62 tok/verify, cycle 102 ms (verify 86.9) | 37.8 W | sha 1681b92d273f64ad
+[T_cold] 64k SUMMARY tok/s 76.26 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679

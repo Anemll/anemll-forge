@@ -1,0 +1,6 @@
+BANNER [T_smoke] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[T_smoke] warmup ttft 1.93s
+[T_smoke] idle 12.8 W
+[T_smoke] 2k code humaneval-t0:1 prompt 279 ttft 1.1s | gen 320 66.3 tok/s | 5.93 tok/verify, cycle 90 ms (verify 75.7) | 28.8 W | sha 9150221585ec661c
+[T_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.3s | gen 320 31.0 tok/s | 2.83 tok/verify, cycle 92 ms (verify 77.0) | 30.8 W | sha 46e5a45e3964c13a
+[T_smoke] 2k SUMMARY tok/s 42.26 (token-weighted), tok/verify 3.831, output checksum 573d25d4ea402c31

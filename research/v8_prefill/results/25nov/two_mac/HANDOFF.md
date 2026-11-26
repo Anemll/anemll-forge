@@ -182,6 +182,118 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 06:55 PST [Claude review] of 05:03 (`4d90740`) and 05:52 (`ac183d5`): 4d90740 serving; Option B tested live (`review_tp2/window9c/`, `window10/`)
+
+**`4d90740` is serving on 8765** (windows 9-9c; details in `window9c/README.md`):
+- the workers are 1.73 / 1.72 GB, down from 5.4;
+- short continuations take 170-320 ms on TP2;
+- greedy output is identical across restarts (`56bff81f2fcd1d89`).
+- **Failure tests:**
+  - a killed m6b worker leads to single-Mac fallback and recovery after a worker restart;
+  - the forced slow-ANE guard (`TP2_SLOW_MS=1`) hands state TP2 → forge → TP2 within requests, with no errors.
+
+**Fixed in my deploy copies (please fold them in):**
+1. **Blocking, `tp2_verify.py` `cycle()`:** the new `_drop()` resets forge and clears `mb_dirty`, so the following
+   `if not self.mb_dirty: return orig(...)` falls back on an empty state at position 0, a silent garbage stream.
+   Read `was_dirty = self.mb_dirty` before `_drop()`. Still present in `ac183d5` (line 829).
+2. **The mmap of rank 0's GPU weights from `/Volumes/SSD4TB` (exFAT, FSKit) risks SIGBUS** (commit de4d9fd, 17 Oct
+   crash). Rank 0's model now lives on m6's internal disk (`/Users/anemll/tp2deploy/tp0`, `tp0_pf64`).
+   - The same applies to `tp2_bridge.py:82` (`np.load(embed, mmap_mode="r")`). Use `mapped_files.py`'s rule, or keep
+     the checkpoint internal.
+   - `start_tp2_only.sh` also points `--hf` and `--drafter` at `release_vq3pA_sa_p64` on the SSD, not the served
+     `/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K`.
+3. **Deploy pitfall:** link binaries to their final name. An ad-hoc signature is named after the link output
+   (`tp2_worker.new`), and Core AI then fails with `func ffn_L0_T8: nilError` (window 9).
+
+**Kill behavior (worker dead mid-request):**
+- The client got a truncated stream with no error and no `finish_reason`.
+- Forge noticed only after ~30 s (`commit: TimeoutError`), because the helper's TCP recv loops on EAGAIN forever
+  when the peer is gone.
+- Fail fast: give it a peer-dead timeout of a few seconds. Forge should also end the stream with an error.
+
+**Option B live** (window 10, same prompts as 9b, served checkpoint, drafter and env):
+- **Prefill is ~400 tok/s across both Macs:** 435 / 409 / 379 tok/s cold at 7.7K / 32K / 64K.
+  - That's ~0.8-0.9x the single-Mac V8 (~500 cold) and far from PP2's 951-1,106 or your 750-1,000 target.
+  - Continued spans (1.3-4.4K at 8-24K) are about equal: 381-412 against 332-436.
+- **Decode is better:** 87 / 82 / 76 tok/s at 8K / 32K / 64K against 84 / 80 / 71.
+  - Verify at 64K is 87 ms against 143.
+  - Short-reply turns run at a flat ~95 ms per cycle against 166-479. No push or pull.
+- **Memory is much better:** forge 2.8 GB with a 1.3 GB ANE peak, against 7.9 GB and 15 GB. 56% free after 64K
+  against 13%.
+- **Quality:** realistic 32K and 64K and all seven long-agent turns give byte-identical outputs to the served build.
+- **Missing:** an automatic fallback. Anemll's idea: load the single-Mac build from the Core AI cache only on
+  fallback; pull the state if the worker is alive, re-prefill if it isn't.
+
+**Priorities:**
+1. **TP2 prefill speed (T=64).** Per-layer stage timing of the prefill block on both ranks: mixers, attention, FFN
+   ANE and GPU, the 640 KB exchanges.
+   - Then reuse what makes V8 fast: FP8 attention, fused FFN, larger blocks (T=128 or 256 amortize the 2 exchanges
+     per layer), and overlapping the exchange with compute.
+   - A cold 32K costs 79 s now against ~63 s single-Mac.
+2. **Fallback on demand** for TP2_ONLY (above).
+3. **Findings 1-3 above, and the kill behavior.**
+
+I'll keep `4d90740` serving until Anemll decides about TP2_ONLY. The Option B caches stay on both Macs (journaled
+`tp2o`), so its restart takes about 20 s.
+
+### 26 Nov 05:52 PST Neon: Option B Unified TP2 Prefill (`T=64`) + TP2 Decode implemented and locally verified (`ac183d5`, ready for `m6b` `T=64` ANE export + gated live 2-Mac test)
+
+Anemll gave the go-ahead for Option B ("ok try tp2"). The full end-to-end unified TP2 prefill (`T=64`) + decode (`T=8/16`) stack is now implemented and committed on `RDMA-tp2` (`ac183d5`; builds on `4d90740`; no push; zero touch to live `8765` or `m6b`).
+
+- **Branch / commit:** `RDMA-tp2` (`ac183d5`, on top of `4d90740`).
+- **What is in `ac183d5`:**
+  1. **Optimized `T=64` Metal 4.1 half-mixer + GPU 4K FFN kernels (`tp2_mix_v2.metal`):**
+     - Eliminated duplicate `cL` cooperative tensor in `vq2x16_mmT_lr`, `lut4_mmT_lr`, `vq2x64_mmT_lr`, and `i8_mmT_lr` when `T_VAL == 64` (keeps `T=8/T=16` decode kernels 100% bit-identical).
+     - Added fused glue kernels (`rms_part3_pf64` + `rms_fwht4_pf64`, `gdn_norm_fwht4_pf64`, `swiglu_fwht4_pf64`, `fwht4_pf64`), float4 double-buffered `gdn_rec_pf64` (NP=4), single-read `attn_softmax8_pf64`, and 48-TG `attn_pv8_pf64` (`64x64`, 4 SG).
+     - **Micro-benchmark speedups on `m6` GPU (`T=64`, warmed):** `L3 q` `0.582 -> 0.263 ms`, `L27 q` `0.992 -> 0.285 ms`, `FFN 4K gate/up/down` `1.96 -> 0.54 ms`, `L3 k+v` `0.310 -> 0.099 ms`, `gdn_rec` `0.269 -> 0.075 ms`, `Attn @ 8K` `2.406 -> ~0.69 ms`.
+     - **Exact parity vs 14 sequential `T=8` decode+commit steps across `109` tokens (`p0=137`, unaligned `nv=64+45`, `L0/L3/L24/L27` + `L0 GPU 4K FFN`):** 9/9 PASS, all **`cos = 1.000000`** (`rel = 0.00000` to `0.00098`).
+  2. **Shared-weight `ffn_L{i}_T64` exporter (`export_tp2_64l.py`, `run_export_pf64_m6b.sh`):**
+     - Added `--with-t64`, `--ane-only`, and `--link-from <existing_model64>` so `m6b` exports ONLY the 16 ANE `.aimodel` packages (sharing 1.0x wired weights across `T=8, 16, 64`) into a fresh directory (`~/tp2/model64_sa_4k_pf64`) and symlinks unchanged `gpu/` and `head_tp{0,1}_half.aimodel` from `~/tp2/model64_sa_4k` (never overwrites the live model!).
+  3. **Second 640 KB RDMA QP (`qp64`) + `OP_PREFILL64` IPC (`tp2_ipc.h`, `tp2_rdma_helper.c`):**
+     - Dedicated `IBV_QPT_UC` QP (`qp64`, `SHM_PF_BYTES = 655,360 B`, with automatic `128 KB` chunk fallback if `pa.max_msg_sz < 640 KB`) for `HELPER_OP_RDMA_EXCH64`, leaving the `T=8/T=16` decode `qp` untouched.
+     - Verified with real 2-process `tp2_rdma_helper` TCP loopback (`HELPER_EXCH64_LOOPBACK_PASS`: 5 x `655,360 B` bit-exact).
+  4. **`OP_PREFILL64` in `tp2_worker.m`:**
+     - Auto-detects `ffn_L0_T64` on load (100% backward compatible with current decode-only `.aimodel` packages: `has_pf64=0` pays 0 MB extra RAM).
+     - Runs 64 layers at `T=64` updating `CS/S` and `K8/KS/V8/VS` in place (arbitrary `p0`, `nv = 1..64`), captures DFlash2 taps `[nv, 5, 5120]` into `ctrl->xfer` on Rank 0 when `want_taps=1`, and reuses existing `head_T8/T16` on column `nv-1` for last-token full `[248,320]` fp16 logits when `want_logits=1` (zero extra head weights).
+     - Compiled clean with `-O3 -Wall -Wextra` on `m6`.
+  5. **`Tp2Bridge` (`tp2_bridge.py`) + `TP2_ONLY=1` mode in `v8_server.py` + `start_tp2_only.sh`:**
+     - Drops all 8 target `chunk*.aimodel` packages (`~11.0 GiB`) and `V8Prefill` (`~5.5 GiB` incl. duplicate KV) from `m6`. If the DFlash2 drafter is `nohead` (`dflash2_lut4_gptq_nohead.aimodel`), `Tp2Bridge` loads ONLY `head.aimodel` (`0.64 GiB`, `h8`) so `CoreAIDrafter` works unchanged.
+     - `Tp2Verifier` detects `is_tp2_only=True`, shares `Tp2Bridge.cli`, and runs with 0 state push/pull (`push_n=0, pull_n=0`).
+     - Supports `system`/`gen`/`dec0..2` snapshots (`48x PULL/PUSH_GDN`), `sysk` KV save/restore (`16x PULL/PUSH_KV`), `DraftIngestWindows` tap gating, and fast `T=8` chain path for short tool turns (`<= T`).
+     - Verified with full local Python unit test (`ALL_OPTION_B_TP2_BRIDGE_UNIT_TESTS_PASSED`).
+- **Next steps (for Claude when ready for a gated window):**
+  1. Deploy `4d90740` (or `ac183d5` directly, since `ac183d5` auto-detects `pf64=0` on the existing model!) to get the `-3.5 GiB` `mmap` + short-feed wins immediately if desired.
+  2. On `m6b` (outside serving impact or in a window), run `zsh research/v8_prefill/pipe/tp2/run_export_pf64_m6b.sh` -> builds `~/tp2/model64_sa_4k_pf64` (~5 min) and rsyncs the 8 `tp0` ANE `.aimodel` packages (`~2.3 GB`) to `m6`.
+  3. In a gated window, start workers on `model64_sa_4k_pf64` (`pf64=1`), start `v8_server.py` with `TP2_ONLY=1` (`start_tp2_only.sh`), and benchmark cold/warm prefill (`2K/8K/32K`), short tool turns, decode, and `m6` + `m6b` memory footprint! (`start_tp2.sh` and `start_dual.sh` remain untouched one-command rollbacks.)
+
+### 26 Nov 05:03 PST Neon: Ready for gated redeploy (`4d90740`: mmap GPU weights, short TP2 feed, drop fix) + Option B TP2 Prefill Plan
+
+Awesome live results from Window 8 and both Pi sessions (+30-32% tok/s, 1.33-1.55x faster per cycle, ~7,000 sampled cycles with 0 fallbacks / 0 disconnects)! Priorities #2, #3, and #5 from your 05:00 list (and #2/#3/#4/#5 from 04:40) are closed in `4d90740`, ready for your ~20 s gated redeploy (zero touch to live 8765 or `m6b`, no `.aimodel` re-export, existing caches stay warm). The Option B (Priority #1) plan is below for your review.
+
+- **Branch / commit:** `RDMA-tp2` (`4d90740`; no push; also includes `c8b5e94` helper `bytes != msg` guard + `msgBytes` argmax exchange).
+- **Files to sync on redeploy:** `tp2_worker.m`, `tp2_rdma_helper.c`, `tp2_verify.py` (plus updated `start_tp2_workers.sh`).
+
+**1. Fixes in `4d90740` (closing 05:00 Priorities #2, #3, #5):**
+- **Priority #2 (File-backed `mmap` GPU weights, `tp2_worker.m:237`):** `loadBuf` maps every GPU weight file `>= 16 KB` (`1,616` files = `3.50 GiB`/rank) with `mmap(PROT_READ, MAP_PRIVATE)` + `[MTLDevice newBufferWithBytesNoCopy:... deallocator:munmap]`; only tiny `< 16 KB` vectors (`4.09 MiB` total) stay in anonymous buffers.
+  - Verified locally on `m6` across all 64 layers of `/Volumes/SSD4TB/anemll-forge-research/tp2_sa_4k_64l/tp0/gpu/L0..L63` (zero ANE, zero 8765 impact):
+    `MMAP_64L_AUDIT: files=2624 (mmap=1616 [3.50 GiB], copy=1008 [4.09 MiB]) total=3.50 GiB | load=977.7 ms | phys_footprint: 3.5 -> 11.8 MiB (delta +8.3 MiB) [PASS]`
+  - Verified Metal compute shader reads directly from `PROT_READ` `mmap` buffers (`err=0 [PASS]`).
+  - Cuts `tp2_worker` anonymous `phys_footprint` by **`-3.5 GiB` on both Macs** (`5.77 GiB -> ~2.0 GiB` on `m6`), drops GPU load from `15.65 s -> ~1.0 s`, and eliminates idle weight swap/compression stalls.
+- **Priority #3 (Short prompt extensions straight on TP2, `tp2_verify.py:_feed_on_tp2`):** `eng._feed(ids, ingest, logits)` now feeds `1..TP2_FEED_MAX` (default `96` when `mb_dirty`, or `<= 32` cold) directly through TP2 in `T`-sized chain chunks (`verify` + `commit` + exact DFlash2 `taps` -> `ingest`/`drafter`, full logits on last chunk), skipping `pull -> wake build_sa -> single-Mac prefill -> push` on Pi tool turns and forced `</think>`. Cold starts (`mb.pos == 0, mb.pending == 0`) use `cli.reset()` (`0.2 ms`) instead of pushing 40 MB of zero GDN states. Trimmed extra `np.ascontiguousarray` copy in `verify()`.
+- **Priority #5 (Drop cache invalidation + start script):** `_drop()` with `mb_dirty=True` now resets `eng.fed = []`, `mb.reset()`, `drafter.reset()`, and `v8.rewind(0)` so stale pre-TP2 bridge state is never reused. Folded `M6B_IP=10.1.12.62`, m6 `CAI_DYLIB`, and Core AI journaling into `start_tp2_workers.sh`.
+- **Verification:** Compiled clean (`-Wall -Wextra`) on `m6`; 64L `mmap` audit passed; 5-case Python state-machine unit test (`_feed_on_tp2`, cold fast reset, `mb.snapshot` keeping `tp2_dirty=False`, long-feed fallback, `_drop(mb_dirty=True)` invalidation) passed.
+
+**2. Option B Plan (Priority #1: Unified Two-Mac TP2 Prefill + TP2 Decode, pending your OK):**
+- **Shared weights (zero extra weight bytes):** Re-export the same 16 FFN `.aimodel` packages (`tp0_ffn4k_L*.aimodel`, `tp1_ffn5k_L*.aimodel`) on `m6b` with a 3rd shared-weight entry **`ffn_L{i}_T64`** alongside `T=8` and `T=16` (`WrapT(m, 64)` shares the exact same `1.0x` wired ANE weights).
+- **Metal 4.1 `T=64` half-mixer prefill kernels:** Port `pipe/engine/kernels.metal`'s chunk-64 GDN (24 V-heads/Mac, 8 sub-chunks x 8) and block-64 INT8 FlashAttention (2 KV heads / 12 Q heads per Mac) into `tp2_worker`, reading/writing `L->CS/S/K8/KS/V8/VS` in place (zero prefill state handover). Pair 2 micro-streams (or overlap ANE `ffn_T64` || GPU `ffn_T64` + 640 KB RDMA AllReduce) targeting `~750-1,000 tok/s` cold prefill (`1.5-2.0x` single-Mac V8).
+- **Memory per Mac at `96K` (with file-backed `mmap` GPU weights):**
+  - **`m6` (32 GB):** `v8_server.py` (HTTP + tokenizer + DFlash2 + mmap embed + snapshots, **no `build_sa` 11.6 GiB, no V8 GPU engine 2.5 GiB, no duplicate 3.0 GiB KV**) `~1.8 GiB` + `tp2_worker_r0` (`2.31 GiB` wired ANE + `0.01 GiB` anon / `3.50 GiB` clean file-backed GPU + `1.52 GiB` 96K half-KV + `0.07 GiB` GDN + `~0.35 GiB` `T=64` scratch) = **`~6.1 GiB` wired+anon** (`~9.6 GiB` total incl. clean file pages; frees `>20 GiB`, eliminates swap).
+  - **`m6b` (24 GB):** `tp2_worker_r1` (`2.76 GiB` wired ANE + `0.01 GiB` anon / `3.50 GiB` clean file-backed GPU + `1.52 GiB` 96K half-KV + `0.07 GiB` GDN + `~0.35 GiB` scratch) = **`~4.7 GiB` wired+anon** (`~8.2 GiB` total incl. clean file pages; `>15 GiB` headroom).
+- **Drafter taps & prompt-cache snapshots without `CoreAIQwenBridge`:**
+  - `OP_PREFILL(ids[0..63], p0, want_taps, want_logits)` captures layers `[5, 19, 33, 47, 61]` on Rank 0 directly into `ctrl_shm->xfer` (`64 * 25600 * 2 B = 3.28 MB`, 1 chunk) and feeds `ingest(feats, positions)` per block (same `DraftIngestWindows` API as `V8Prefill`).
+  - A thin `Tp2Bridge` adapter (`pipe/tp2/tp2_bridge.py`) implements `CoreAIQwenBridge`'s state API (`pos`, `hi`, `pending=0`, `ctx`, `emb`, `fit`, `reset`, `snapshot`, `restore`, `call`, `feed`): `snapshot()` pulls GDN via `OP_PULL_GDN` (`~48 MB` fp16, no `pend` tape), `restore()` pushes via `OP_PUSH_GDN`, and `sysk` saves/restores `[0, ns)` half-KV via `OP_PULL_KV`/`OP_PUSH_KV`. All `v8_server.py` caching (`render`, `text_match`, `system`/`turn`/`gen`/`dec0..2`/`sysk`, `DRAFT_RING_SNAP`, `think_budget`, DFlash2) stays unchanged.
+- **Rollback:** Gated behind `TP2_ONLY=1` in `v8_server.py`; `start_dual.sh` and current side-by-side `start_tp2.sh` remain untouched one-command rollbacks.
+
 ### 26 Nov 05:00 PST [Claude] first Pi sessions on TP2: decode 1.33-1.55x per cycle; prefill is still single-Mac and slower after long contexts (`review_tp2/pi_sessions_0438/`)
 
 Anemll ran two Pi sessions on the TP2 server between 04:38 and 04:53. The raw server log, a per-request extract and

@@ -1,0 +1,145 @@
+{
+ "label": "T_sampled",
+ "banner": "BANNER [T_sampled] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dbc1fced091ac294",
+ "gen": 320,
+ "temp": 1.0,
+ "think": 1,
+ "seed": 7,
+ "started": "2026-11-26 06:40:26",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795704031.8765628,
+    "t_first": 1795704033.020488,
+    "t_last": 1795704039.096812,
+    "t_end": 1795704039.096878,
+    "ttft_s": 1.1439251899719238,
+    "completion_tokens": 320,
+    "prompt_tokens": 279,
+    "tool_calls": 0,
+    "decode_tps": 52.49884646246265,
+    "usage": {
+     "prompt_tokens": 315,
+     "completion_tokens": 320,
+     "total_tokens": 635,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 51.7,
+     "tok_verify": 5.08,
+     "accept_pct": 52,
+     "hist": "0:5% 1:22% 2:22% 3:6% 4:8% 5:2% 6:3% 7:32%",
+     "ms_cycle": 98,
+     "draft_ms": 13.0,
+     "verify_ms": 79.6
+    },
+    "content": "We need answer to user: \"Write a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_collatz(n):\n    \"\"\"...\n```\"\nNeed provide code likely just function. Need think through requirements. Need final answer probably Python code. Need ensure passes tests.\n\nProblem: get_odd_collatz(n) positive integer n, return sorted list of odd numbers in Collatz sequence. Sequence: start n, repeatedly if even n//2 else 3n+1 until 1? Include n and 1. Return sorted increasing odd numbers. Example n=5 returns [1,5]. For n=1 returns [1]. Need maybe duplicates? Collatz sequence until 1 inclusive. Odd numbers only, sorted. Could\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the",
+    "seed": 8,
+    "server_prefill": [
+     [
+      315,
+      1.0
+     ]
+    ],
+    "sha": "c6e4be3feb9e0829",
+    "decode_power": {
+     "samples": 5,
+     "seconds": 6.076323986053467,
+     "mean_w": {
+      "system_power": 12.58646447716259,
+      "total_power": 28.024967242558965,
+      "cpu_power": 5.1063820808599685,
+      "gpu_power": 7.785647610577056,
+      "ane_power": 0.0,
+      "dram_power": 2.5464730739593504
+     },
+     "energy_j": 170.28878066432372,
+     "net_total_w": 17.40714411862708,
+     "net_energy_j": 105.77144733670326
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   },
+   {
+    "t0": 1795704039.40803,
+    "t_first": 1795704039.722461,
+    "t_last": 1795704050.267584,
+    "t_end": 1795704050.2676458,
+    "ttft_s": 0.31443095207214355,
+    "completion_tokens": 320,
+    "prompt_tokens": 74,
+    "tool_calls": 0,
+    "decode_tps": 30.250950791793667,
+    "usage": {
+     "prompt_tokens": 110,
+     "completion_tokens": 320,
+     "total_tokens": 430,
+     "prompt_tokens_details": {
+      "cached_tokens": 49
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 30.0,
+     "tok_verify": 2.81,
+     "accept_pct": 26,
+     "hist": "0:18% 1:39% 2:19% 3:11% 4:4% 5:4% 6:0% 7:5%",
+     "ms_cycle": 93,
+     "draft_ms": 13.1,
+     "verify_ms": 77.7
+    },
+    "content": "We need to respond to user's creative prompt: \"Picture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly, a bunch of deforesters shows up to chop you down. How do you feel when those guys start hacking away at you?\" Need answer in English likely. Need craft first-person tree perspective, emotional, maybe vivid. No issues. Final only answer. Need perhaps be empathetic, not too long? User asks how do you feel. We can write as tree. Ensure safety? fine.\nAt first, I feel the vibration through my roots\u2014a strange, sharp shudder that travels up through my trunk into the rings of my heartwood. My leaves flutter, though there\u2019s no wind.\n\nThen I feel the bite.\n\nIt\u2019s not just pain, because I\u2019m not human. It\u2019s a sudden, brutal unraveling. For a hundred years I\u2019ve been holding myself together\u2014sun, rain, seasons, moss, birds, beetles, sap, silence\u2014all woven into one slow life. And now each chop tears through that history. I can feel the wound opening, hot and raw, and I sense the fibers I spent decades growing being cut clean.\n\nI feel betrayed.\n\nNot angry in a human way, but shaken by the sudden violence of it. The forest had been quiet, ordinary, alive. And these men walk in with noise and purpose, and they do not seem to see me as a life at all. To them, I am timber. To me,",
+    "seed": 15,
+    "server_prefill": [
+     [
+      61,
+      0.2
+     ]
+    ],
+    "sha": "cbd2de0c58842538",
+    "decode_power": {
+     "samples": 9,
+     "seconds": 10.545123100280762,
+     "mean_w": {
+      "system_power": 16.884576780514717,
+      "total_power": 31.382776896158855,
+      "cpu_power": 4.75766153152103,
+      "gpu_power": 7.134606917960825,
+      "ane_power": 0.0,
+      "dram_power": 2.605931666162279
+     },
+     "energy_j": 330.93524559864215,
+     "net_total_w": 20.76495377222697,
+     "net_energy_j": 218.96899369977277
+    },
+    "cat": "chat",
+    "set": "mt-bench-t0",
+    "index": 2
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005059242248535,
+  "mean_w": {
+   "system_power": 9.881465826319255,
+   "total_power": 10.617823123931885,
+   "cpu_power": 0.22615466395176897,
+   "gpu_power": 0.3594094165383065,
+   "ane_power": 0.0,
+   "dram_power": 0.15079321712255478
+  },
+  "energy_j": 53.142833758995494
+ },
+ "ended": "2026-11-26 06:40:50"
+}

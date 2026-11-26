@@ -1,0 +1,204 @@
+{
+ "label": "B_cold",
+ "banner": "BANNER [B_cold] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 06:03:28",
+ "rungs": {
+  "8k": [
+   {
+    "t0": 1795701814.016115,
+    "t_first": 1795701829.2046468,
+    "t_last": 1795701832.994438,
+    "t_end": 1795701832.994519,
+    "ttft_s": 15.188531875610352,
+    "completion_tokens": 320,
+    "prompt_tokens": 7699,
+    "decode_tps": 84.17350481292358,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 7699,
+     "completion_tokens": 320,
+     "total_tokens": 8019,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 68.0,
+     "tok_verify": 7.8,
+     "accept_pct": 97,
+     "hist": "0:0% 1:0% 2:0% 3:0% 4:2% 5:7% 6:0% 7:90%",
+     "ms_cycle": 113,
+     "draft_ms": 15.2,
+     "verify_ms": 95.7
+    },
+    "content": "```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the sequence will always reach 1.\n\n    Note: \n        1. Collatz(1) is [1].\n        2. returned list sorted in increasing order.\n\n    For example:\n    get_odd_collatz(5) returns [1, 5] # The collatz sequence for 5 is [5, 16, 8, 4, 2, 1], so the odd numbers are only 1, and 5.\n    \"\"\"\n    odd_numbers = set()\n    current = n\n    while True:\n        if current % 2 == 1:\n            odd_numbers.add(current)\n        if current == 1:\n            break\n        if current % 2 == 0:\n            current = current // 2\n        else:\n            current = 3 * current + 1\n    return",
+    "server_prefill": [
+     [
+      7699,
+      14.2
+     ]
+    ],
+    "sha": "1681b92d273f64ad",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.7897911071777344,
+     "mean_w": {
+      "system_power": 14.302552508333031,
+      "total_power": 28.796838124593098,
+      "cpu_power": 5.2127772283206015,
+      "gpu_power": 7.01434034289552,
+      "ane_power": 0.0,
+      "dram_power": 2.2671680450439453
+     },
+     "energy_j": 109.13400103941967,
+     "net_total_w": 16.593178113301594,
+     "net_energy_j": 62.884678853606594
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ],
+  "32k": [
+   {
+    "t0": 1795701833.3077362,
+    "t_first": 1795701885.2301939,
+    "t_last": 1795701889.236924,
+    "t_end": 1795701889.237175,
+    "ttft_s": 51.922457695007324,
+    "completion_tokens": 320,
+    "prompt_tokens": 32275,
+    "decode_tps": 79.61604441989155,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 32275,
+     "completion_tokens": 320,
+     "total_tokens": 32595,
+     "prompt_tokens_details": {
+      "cached_tokens": 7424
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 62.0,
+     "tok_verify": 7.62,
+     "accept_pct": 97,
+     "hist": "0:0% 1:0% 2:0% 3:2% 4:5% 5:0% 6:0% 7:93%",
+     "ms_cycle": 120,
+     "draft_ms": 13.8,
+     "verify_ms": 104.5
+    },
+    "content": "```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the sequence will always reach 1.\n\n    Note: \n        1. Collatz(1) is [1].\n        2. returned list sorted in increasing order.\n\n    For example:\n    get_odd_collatz(5) returns [1, 5] # The collatz sequence for 5 is [5, 16, 8, 4, 2, 1], so the odd numbers are only 1, and 5.\n    \"\"\"\n    odd_numbers = set()\n    current = n\n    while True:\n        if current % 2 == 1:\n            odd_numbers.add(current)\n        if current == 1:\n            break\n        if current % 2 == 0:\n            current = current // 2\n        else:\n            current = 3 * current + 1\n    return",
+    "server_prefill": [
+     [
+      24851,
+      50.7
+     ]
+    ],
+    "sha": "1681b92d273f64ad",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 4.006730079650879,
+     "mean_w": {
+      "system_power": 18.527701071609044,
+      "total_power": 33.32277488708496,
+      "cpu_power": 5.410376529460704,
+      "gpu_power": 6.913371590500534,
+      "ane_power": 0.0,
+      "dram_power": 2.471325695514679
+     },
+     "energy_j": 133.51536447751823,
+     "net_total_w": 21.119114875793457,
+     "net_energy_j": 84.61859282844398
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ],
+  "64k": [
+   {
+    "t0": 1795701889.548827,
+    "t_first": 1795701985.3168619,
+    "t_last": 1795701989.834343,
+    "t_end": 1795701989.836681,
+    "ttft_s": 95.76803493499756,
+    "completion_tokens": 320,
+    "prompt_tokens": 65043,
+    "decode_tps": 70.61457341842586,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 65043,
+     "completion_tokens": 320,
+     "total_tokens": 65363,
+     "prompt_tokens_details": {
+      "cached_tokens": 32000
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 46.2,
+     "tok_verify": 7.62,
+     "accept_pct": 97,
+     "hist": "0:0% 1:0% 2:0% 3:2% 4:5% 5:0% 6:0% 7:93%",
+     "ms_cycle": 162,
+     "draft_ms": 15.1,
+     "verify_ms": 142.9
+    },
+    "content": "```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the sequence will always reach 1.\n\n    Note: \n        1. Collatz(1) is [1].\n        2. returned list sorted in increasing order.\n\n    For example:\n    get_odd_collatz(5) returns [1, 5] # The collatz sequence for 5 is [5, 16, 8, 4, 2, 1], so the odd numbers are only 1, and 5.\n    \"\"\"\n    odd_numbers = set()\n    current = n\n    while True:\n        if current % 2 == 1:\n            odd_numbers.add(current)\n        if current == 1:\n            break\n        if current % 2 == 0:\n            current = current // 2\n        else:\n            current = 3 * current + 1\n    return",
+    "server_prefill": [
+     [
+      33043,
+      93.2
+     ]
+    ],
+    "sha": "1681b92d273f64ad",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 4.517481088638306,
+     "mean_w": {
+      "system_power": 13.90036862693829,
+      "total_power": 29.75855255126953,
+      "cpu_power": 5.513446538962762,
+      "gpu_power": 7.946952243304384,
+      "ane_power": 0.0,
+      "dram_power": 2.3977851420640945
+     },
+     "energy_j": 134.4336983756093,
+     "net_total_w": 17.554892539978027,
+     "net_energy_j": 79.30389506242841
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.002710580825806,
+  "mean_w": {
+   "system_power": 11.341906257803185,
+   "total_power": 12.203660011291504,
+   "cpu_power": 0.24646182773331446,
+   "gpu_power": 0.4574518600969124,
+   "ane_power": 0.0,
+   "dram_power": 0.1578400656580925
+  },
+  "energy_j": 61.05137906328878
+ },
+ "ended": "2026-11-26 06:06:30"
+}

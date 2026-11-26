@@ -1,0 +1,7 @@
+BANNER [T_long] prompts long_agent_v1.json sha 3d75cb7684c06fa6 gen 512 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[T_long] warmup ttft 0.36s
+[T_long] idle 13.6 W
+[T_long] long agent pi-long:0 prompt 8622 ttft 20.1s | gen 229 69.0 tok/s | 6.19 tok/verify, cycle 92 ms (verify 77.0) | 36.8 W | sha 517917ef34d45844
+[T_long] long agent pi-long:1 prompt 10446 ttft 4.7s | gen 150 76.8 tok/s | 6.25 tok/verify, cycle 93 ms (verify 78.0) | 40.2 W | sha d0a94db3fc12ee65
+[T_long] long agent pi-long:2 prompt 14850 ttft 10.8s | gen 19 48.4 tok/s | 3.80 tok/verify, cycle 95 ms (verify 78.8) | 40.5 W | sha 899f057d667baf45
+[T_long] long SUMMARY tok/s 70.32 (token-weighted), tok/verify 6.031, output checksum 25044f2da37d8fd2

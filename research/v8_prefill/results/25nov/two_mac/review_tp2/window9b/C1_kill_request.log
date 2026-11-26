@@ -1,0 +1,23 @@
+elapsed 42.1s chars 2095 finish None error None
+--- tail ---
+mber of entries / array size) exceeds a threshold (typically 0.75), the hash map:
+1. Creates a new array with double the size
+2. Re-hashes all existing keys into the new array
+3. This keeps average lookup time O(1)
+
+## 4. Full Python Implementation
+
+```python
+class HashMap:
+    """
+    A hash map implementation using separate chaining for collision resolution.
+    
+    Time Complexity (average case):
+        - get:    O(1)
+        - put:    O(1)
+        - delete: O(1)
+    Time Complexity (worst case, all collisions):
+        - get:    O(n)
+        - put:    O(n)
+        - delete: O(n)
+    Spac

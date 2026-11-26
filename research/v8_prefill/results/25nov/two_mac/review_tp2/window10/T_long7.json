@@ -1,0 +1,362 @@
+{
+ "label": "T_long7",
+ "banner": "BANNER [T_long7] prompts long_agent_v1.json sha 3d75cb7684c06fa6 gen 512 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "3d75cb7684c06fa6",
+ "gen": 512,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 06:46:34",
+ "rungs": {
+  "long": [
+   {
+    "t0": 1795704401.081619,
+    "t_first": 1795704420.522013,
+    "t_last": 1795704423.9887831,
+    "t_end": 1795704423.988965,
+    "ttft_s": 19.440393924713135,
+    "completion_tokens": 229,
+    "prompt_tokens": 8622,
+    "tool_calls": 2,
+    "decode_tps": 65.76726713343963,
+    "usage": {
+     "prompt_tokens": 8622,
+     "completion_tokens": 229,
+     "total_tokens": 8851,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 229,
+     "tps": 64.1,
+     "tok_verify": 6.03,
+     "accept_pct": 72,
+     "hist": "0:3% 1:0% 2:8% 3:18% 4:16% 5:8% 6:3% 7:45%",
+     "ms_cycle": 94,
+     "draft_ms": 13.1,
+     "verify_ms": 79.0
+    },
+    "content": "Public functions: `user_home`, `os_build`, `du`, `stale_compile_dirs`, `failed_specializations`, `program_refs`, `main`. Most already have hints; `failed_specializations`'s `entries` param and `main` lack them.\n\n<tool:edit>{\"path\": \"scripts/ane_cache_cleanup.py\", \"oldText\": \"def failed_specializations(entries, mode: int | None, cutoff: float) -> list[tuple[Path, str]]:\", \"newText\": \"def failed_specializations(entries: dict[Path, set[str]], mode: int | None, cutoff: float) -> list[tuple[Path, str]]:\"}<tool:edit>{\"path\": \"scripts/ane_cache_cleanup.py\", \"oldText\": \"def main():\", \"newText\": \"def main() -> None:\"}",
+    "server_prefill": [
+     [
+      8622,
+      19.3
+     ]
+    ],
+    "sha": "517917ef34d45844",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.4667701721191406,
+     "mean_w": {
+      "system_power": 21.986164184451955,
+      "total_power": 39.545352935791016,
+      "cpu_power": 5.662630917733593,
+      "gpu_power": 9.325288003537514,
+      "ane_power": 0.0,
+      "dram_power": 2.5712698300679526
+     },
+     "energy_j": 137.09465000372438,
+     "net_total_w": 27.920070012410484,
+     "net_energy_j": 96.79246592250276
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 0
+   },
+   {
+    "t0": 1795704424.299017,
+    "t_first": 1795704429.163378,
+    "t_last": 1795704431.146821,
+    "t_end": 1795704431.2551,
+    "ttft_s": 4.864361047744751,
+    "completion_tokens": 150,
+    "prompt_tokens": 10446,
+    "tool_calls": 1,
+    "decode_tps": 75.12189579648818,
+    "usage": {
+     "prompt_tokens": 10446,
+     "completion_tokens": 150,
+     "total_tokens": 10596,
+     "prompt_tokens_details": {
+      "cached_tokens": 8622
+     }
+    },
+    "server": {
+     "gen": 150,
+     "tps": 65.4,
+     "tok_verify": 6.25,
+     "accept_pct": 75,
+     "hist": "0:0% 1:8% 2:12% 3:0% 4:12% 5:8% 6:8% 7:50%",
+     "ms_cycle": 95,
+     "draft_ms": 13.9,
+     "verify_ms": 79.8
+    },
+    "content": "<tool:edit>{\"path\": \"scripts/ane_compile_mode.py\", \"oldText\": \"if __name__ == \\\"__main__\\\":  # quick manual classification, e.g. `python scripts/ane_compile_mode.py`\\n    info = detect_soc()\", \"newText\": \"if __name__ == \\\"__main__\\\":  # quick manual classification, e.g. `python scripts/ane_compile_mode.py`\\n    if len(sys.argv) > 1:\\n        sys.exit(\\\"usage: python scripts/ane_compile_mode.py  (no arguments)\\\")\\n    info = detect_soc()\"}",
+    "server_prefill": [
+     [
+      1824,
+      4.6
+     ]
+    ],
+    "sha": "d0a94db3fc12ee65",
+    "decode_power": {
+     "samples": 1,
+     "seconds": 1.983443021774292,
+     "mean_w": {
+      "system_power": 28.10431309929359,
+      "total_power": 49.838558197021484,
+      "cpu_power": 10.98371746975008,
+      "gpu_power": 8.343386180910551,
+      "ane_power": 0.0,
+      "dram_power": 2.4071414470672607
+     },
+     "energy_j": 98.8519404711742,
+     "net_total_w": 38.21327527364095,
+     "net_energy_j": 75.79385418064325
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 1
+   },
+   {
+    "t0": 1795704431.5657752,
+    "t_first": 1795704442.4289238,
+    "t_last": 1795704442.805929,
+    "t_end": 1795704442.805959,
+    "ttft_s": 10.86314868927002,
+    "completion_tokens": 19,
+    "prompt_tokens": 14850,
+    "tool_calls": 0,
+    "decode_tps": 47.74471217511955,
+    "usage": {
+     "prompt_tokens": 14850,
+     "completion_tokens": 19,
+     "total_tokens": 14869,
+     "prompt_tokens_details": {
+      "cached_tokens": 10446
+     }
+    },
+    "server": {
+     "gen": 19,
+     "tps": 39.2,
+     "tok_verify": 3.8,
+     "accept_pct": 40,
+     "hist": "0:0% 1:20% 2:40% 3:20% 4:0% 5:0% 6:20% 7:0%",
+     "ms_cycle": 97,
+     "draft_ms": 15.1,
+     "verify_ms": 80.2
+    },
+    "content": "The only class is `ConvChain`, which already has a docstring. No changes needed.",
+    "server_prefill": [
+     [
+      4404,
+      10.7
+     ]
+    ],
+    "sha": "899f057d667baf45",
+    "decode_power": null,
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 2
+   },
+   {
+    "t0": 1795704443.1149828,
+    "t_first": 1795704446.6784399,
+    "t_last": 1795704447.329101,
+    "t_end": 1795704447.3291268,
+    "ttft_s": 3.5634570121765137,
+    "completion_tokens": 29,
+    "prompt_tokens": 16187,
+    "tool_calls": 0,
+    "decode_tps": 43.033146444339486,
+    "usage": {
+     "prompt_tokens": 16187,
+     "completion_tokens": 29,
+     "total_tokens": 16216,
+     "prompt_tokens_details": {
+      "cached_tokens": 14850
+     }
+    },
+    "server": {
+     "gen": 29,
+     "tps": 38.9,
+     "tok_verify": 3.62,
+     "accept_pct": 38,
+     "hist": "0:0% 1:38% 2:0% 3:38% 4:12% 5:12% 6:0% 7:0%",
+     "ms_cycle": 93,
+     "draft_ms": 12.9,
+     "verify_ms": 78.7
+    },
+    "content": "No bare `except:` clauses exist in this file \u2014 the only `except` is already `except Exception as exc:`. No changes needed.",
+    "server_prefill": [
+     [
+      1337,
+      3.4
+     ]
+    ],
+    "sha": "37aa7abd12afe990",
+    "decode_power": {
+     "samples": 1,
+     "seconds": 0.6506612300872803,
+     "mean_w": {
+      "system_power": 22.434440626226753,
+      "total_power": 42.587398529052734,
+      "cpu_power": 5.400323236366279,
+      "gpu_power": 12.73677434732213,
+      "ane_power": 0.0,
+      "dram_power": 2.0158603191375732
+     },
+     "energy_j": 27.709969113130683,
+     "net_total_w": 30.962115605672203,
+     "net_energy_j": 20.145848226091253
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 3
+   },
+   {
+    "t0": 1795704447.6433542,
+    "t_first": 1795704453.050433,
+    "t_last": 1795704453.1444511,
+    "t_end": 1795704453.144516,
+    "ttft_s": 5.407078742980957,
+    "completion_tokens": 13,
+    "prompt_tokens": 18207,
+    "tool_calls": 0,
+    "decode_tps": 127.63483381134601,
+    "usage": {
+     "prompt_tokens": 18207,
+     "completion_tokens": 13,
+     "total_tokens": 18220,
+     "prompt_tokens_details": {
+      "cached_tokens": 16187
+     }
+    },
+    "server": {
+     "gen": 13,
+     "tps": 69.2,
+     "tok_verify": 6.5,
+     "accept_pct": 79,
+     "hist": "0:0% 1:0% 2:0% 3:0% 4:0% 5:50% 6:50% 7:0%",
+     "ms_cycle": 94,
+     "draft_ms": 13.1,
+     "verify_ms": 79.0
+    },
+    "content": "I updated `scripts/coreai_chunk_ref.py` as requested.",
+    "server_prefill": [
+     [
+      2020,
+      5.3
+     ]
+    ],
+    "sha": "f0dcb835e01540d8",
+    "decode_power": null,
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 4
+   },
+   {
+    "t0": 1795704453.4549499,
+    "t_first": 1795704458.5370119,
+    "t_last": 1795704458.631716,
+    "t_end": 1795704458.631744,
+    "ttft_s": 5.082062005996704,
+    "completion_tokens": 12,
+    "prompt_tokens": 20134,
+    "tool_calls": 0,
+    "decode_tps": 116.15119153714082,
+    "usage": {
+     "prompt_tokens": 20134,
+     "completion_tokens": 12,
+     "total_tokens": 20146,
+     "prompt_tokens_details": {
+      "cached_tokens": 18220
+     }
+    },
+    "server": {
+     "gen": 12,
+     "tps": 61.6,
+     "tok_verify": 6.0,
+     "accept_pct": 71,
+     "hist": "0:0% 1:0% 2:0% 3:50% 4:0% 5:0% 6:0% 7:50%",
+     "ms_cycle": 97,
+     "draft_ms": 14.1,
+     "verify_ms": 81.4
+    },
+    "content": "I updated `scripts/coreai_compile.py` as requested.",
+    "server_prefill": [
+     [
+      1914,
+      5.0
+     ]
+    ],
+    "sha": "d078dc3b48737ada",
+    "decode_power": null,
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 5
+   },
+   {
+    "t0": 1795704458.9421382,
+    "t_first": 1795704469.771539,
+    "t_last": 1795704470.0640728,
+    "t_end": 1795704470.064151,
+    "ttft_s": 10.829400777816772,
+    "completion_tokens": 13,
+    "prompt_tokens": 24208,
+    "tool_calls": 0,
+    "decode_tps": 41.02089038416399,
+    "usage": {
+     "prompt_tokens": 24208,
+     "completion_tokens": 13,
+     "total_tokens": 24221,
+     "prompt_tokens_details": {
+      "cached_tokens": 20146
+     }
+    },
+    "server": {
+     "gen": 13,
+     "tps": 26.3,
+     "tok_verify": 2.6,
+     "accept_pct": 23,
+     "hist": "0:40% 1:20% 2:20% 3:0% 4:0% 5:20% 6:0% 7:0%",
+     "ms_cycle": 99,
+     "draft_ms": 15.2,
+     "verify_ms": 82.2
+    },
+    "content": "I updated `scripts/coreai_compile_guide.py` as requested.",
+    "server_prefill": [
+     [
+      4062,
+      10.6
+     ]
+    ],
+    "sha": "dbed09cfc553a7bb",
+    "decode_power": null,
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 6
+   }
+  ]
+ },
+ "idle": {
+  "samples": 3,
+  "seconds": 5.005083084106445,
+  "mean_w": {
+   "system_power": 10.780427692648919,
+   "total_power": 11.625282923380533,
+   "cpu_power": 0.3238411032729002,
+   "gpu_power": 0.3961428461726328,
+   "ane_power": 0.0,
+   "dram_power": 0.12487128128608067
+  },
+  "energy_j": 58.18550690776343
+ },
+ "ended": "2026-11-26 06:47:50"
+}

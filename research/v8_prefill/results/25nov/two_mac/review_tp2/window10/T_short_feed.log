@@ -1,0 +1,27 @@
+--- 2.0s {'prompt_tokens': 41, 'completion_tokens': 80, 'total_tokens': 121, 'prompt_tokens_details': {'cached_tokens': 0}}
+```python
+def reverse_string(s: str) -> str:
+    return s[::-1]
+```
+
+This function uses Python's slice notation with a step of -1 to create a new string that reads the original string from end to start. The `[::-1]` slice starts at the default end, stops at the default beginning, and steps backward by one character at a time.
+
+--- 1.6s {'prompt_tokens': 142, 'completion_tokens': 76, 'total_tokens': 218, 'prompt_tokens_details': {'cached_tokens': 121}}
+```python
+def reverse_string(s: str | None) -> str | None:
+    if s is None:
+        return None
+    return s[::-1]
+```
+
+This function first checks if the input is `None` and returns `None` immediately if so, avoiding any slicing errors. Otherwise, it proceeds with the same slice-based reversal as before.
+
+--- 0.9s {'prompt_tokens': 239, 'completion_tokens': 52, 'total_tokens': 291, 'prompt_tokens_details': {'cached_tokens': 218}}
+```python
+def reverse_string(s: str | None) -> str | None:
+    """Reverse a string, or return None if input is None."""
+    if s is None:
+        return None
+    return s[::-1]
+```
+

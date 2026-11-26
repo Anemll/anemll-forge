@@ -1,0 +1,81 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+06:10:26 MEM before: total = 3072.00M  used = 1383.38M  free = 1688.62M  (encrypted) | System-wide memory free percentage: 86%
+  pid 99504 python Footprint: 4170 MB (16384 bytes per page)
+  pid 99466 tp2_worker Footprint: 5369 MB (16384 bytes per page)
+  m6b worker 44522 Footprint: 5352 MB (16384 bytes per page) | System-wide memory free percentage: 88%
+06:10:27 === 0. redeploy ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+06:10:27 stopping forge pid 99504
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+Identifier=tp2_worker
+TeamIdentifier=not set
+WORKER LOAD Rank 0 (64L, T=8, Lmax=98304): ANE=0.14s  GPU=0.16s
+MEM [worker_after_load       ]: phys_footprint=1.68 GiB  rss=1.68 GiB | host wired=4.92 GiB  free=6.08 GiB
+WORKER R0: READY sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 (T=8 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, Lmax=98304): ANE=0.15s  GPU=0.10s
+MEM [worker_after_load       ]: phys_footprint=1.68 GiB  rss=1.68 GiB | host wired=4.76 GiB  free=3.96 GiB
+WORKER R1: ready, waiting for commands from R0 via helper...
+06:10:40 MEM workers: total = 3072.00M  used = 1351.38M  free = 1720.62M  (encrypted) | System-wide memory free percentage: 81%
+  pid 430 tp2_worker Footprint: 1733 MB (16384 bytes per page)
+  m6b worker 44649 Footprint: 1716 MB (16384 bytes per page) | System-wide memory free percentage: 77%
+06:10:59 forge pid 616 (new)
+06:11:28 A_smoke rc=0
+[A_smoke] 2k code humaneval-t0:1 prompt 279 ttft 2.6s | gen 320 58.0 tok/s | 5.25 tok/verify, cycle 100 ms (verify 85.1) | 27.0 W | sha e9a3214b46aaa209
+[A_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 29.9 tok/s | 2.74 tok/verify, cycle 92 ms (verify 76.4) | 30.3 W | sha 37268c879296d0f1
+[A_smoke] 2k SUMMARY tok/s 39.50 (token-weighted), tok/verify 3.601, output checksum 56bff81f2fcd1d89
+[06:11:15] tp2: 61 cycles (61 tp2 [tree 36, chain 25, lookup 0, sampled 0], 0 fallback) | 5.31 tok/verify | verify 82.8 ms, commit 1.57 ms | push 1x (72 ms), pull 1x (66 ms)
+[06:11:27] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 74.8 ms, commit 1.46 ms | push 1x (48 ms), pull 2x (99 ms)
+06:11:28 === C1. kill the m6b worker mid-request ===
+06:11:40 killing the m6b worker
+44649 /Users/anemll/tp2/deploy/tp2_worker --rank 1 --metal /Users/anemll/tp2/deploy/tp2_mix_v2.metal --model /Users/anemll/tp2/model64_sa_4k/tp1 --shm /tp2srv_rdma_r1 --T 8 --Lmax 98304
+elapsed 12.1s chars 2328 finish length error None
+--- tail ---
+ Implementation
+[C1_fallback_smoke] 2k code humaneval-t0:1 prompt 279 ttft 1.7s | gen 320 43.2 tok/s | 5.08 tok/verify, cycle 121 ms (verify 106.7) | 22.0 W | sha 2b003d3dd3b882c7
+[C1_fallback_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.4s | gen 320 22.4 tok/s | 2.71 tok/verify, cycle 122 ms (verify 107.1) | 22.1 W | sha 78297f1a52186e0e
+[C1_fallback_smoke] 2k SUMMARY tok/s 29.47 (token-weighted), tok/verify 3.534, output checksum 7fbfbcbf5f432d5b
+[06:12:29] tp2: 63 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 63 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[06:12:44] tp2: 118 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 118 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+ConnectionRefusedError: [Errno 61] Connection refused
+workers: m6b clear
+workers: m6 clear
+06:13:54 C1_tp2_smoke rc=0
+[C1_tp2_smoke] 2k code humaneval-t0:1 prompt 279 ttft 3.0s | gen 320 56.7 tok/s | 5.16 tok/verify, cycle 101 ms (verify 85.7) | 29.6 W | sha e9a3214b46aaa209
+[C1_tp2_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.5s | gen 320 30.2 tok/s | 2.74 tok/verify, cycle 91 ms (verify 75.1) | 30.4 W | sha 37268c879296d0f1
+[C1_tp2_smoke] 2k SUMMARY tok/s 39.42 (token-weighted), tok/verify 3.579, output checksum 56bff81f2fcd1d89
+[06:13:42] tp2: 62 cycles (62 tp2 [tree 35, chain 27, lookup 0, sampled 0], 0 fallback) | 5.23 tok/verify | verify 84.4 ms, commit 1.56 ms | push 1x (71 ms), pull 1x (66 ms)
+[06:13:54] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 74.6 ms, commit 1.47 ms | push 1x (50 ms), pull 1x (55 ms)
+06:13:54 === C2. forced slow-ANE guard (TP2_SLOW_MS=1) ===
+06:13:54 stopping forge pid 616
+06:14:22 forge pid 1825 (slow, TP2_SLOW_MS=1 TP2_RETRY_S=5)
+06:14:53 C2_slow_smoke rc=0
+[C2_slow_smoke] 2k code humaneval-t0:1 prompt 279 ttft 2.3s | gen 320 44.9 tok/s | 5.82 tok/verify, cycle 140 ms (verify 121.6) | 24.1 W | sha 1acabedf0e65f88b
+[C2_slow_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 23.5 tok/s | 2.91 tok/verify, cycle 123 ms (verify 108.5) | 23.6 W | sha 715d4f465afd579e
+[C2_slow_smoke] 2k SUMMARY tok/s 30.88 (token-weighted), tok/verify 3.880, output checksum 6a1ab9d78090c9ca
+06:14:53 slow-ANE warnings: 4
+[06:14:24] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 74.3 ms, commit 1.44 ms | push 0x (0 ms), pull 1x (65 ms)
+[06:14:38] tp2: 55 cycles (5 tp2 [tree 2, chain 3, lookup 0, sampled 0], 50 fallback) | 6.60 tok/verify | verify 199.5 ms, commit 1.65 ms | push 2x (156 ms), pull 2x (119 ms)
+[06:14:53] tp2: 110 cycles (6 tp2 [tree 6, chain 0, lookup 0, sampled 0], 104 fallback) | 3.33 tok/verify | verify 102.7 ms, commit 1.50 ms | push 2x (130 ms), pull 2x (103 ms)
+[06:14:42] tp2: connected to tp2_worker_r0 (T=8, Lmax=98304)
+[06:14:42] tp2: disconnected (slow-ANE state (74.5 ms)); falling back to served verifier for 5s
+[06:14:47] tp2: connected to tp2_worker_r0 (T=8, Lmax=98304)
+[06:14:48] tp2: disconnected (slow-ANE state (74.6 ms)); falling back to served verifier for 5s
+06:14:53 stopping forge pid 1825
+06:15:19 forge pid 2173 (normal)
+06:15:45 C2_final_smoke rc=0
+[C2_final_smoke] 2k code humaneval-t0:1 prompt 279 ttft 2.2s | gen 320 58.5 tok/s | 5.25 tok/verify, cycle 100 ms (verify 85.3) | 27.7 W | sha e9a3214b46aaa209
+[C2_final_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 30.6 tok/s | 2.74 tok/verify, cycle 90 ms (verify 75.5) | 30.7 W | sha 37268c879296d0f1
+[C2_final_smoke] 2k SUMMARY tok/s 40.20 (token-weighted), tok/verify 3.601, output checksum 56bff81f2fcd1d89
+[06:15:33] tp2: 61 cycles (61 tp2 [tree 36, chain 25, lookup 0, sampled 0], 0 fallback) | 5.31 tok/verify | verify 83.8 ms, commit 1.56 ms | push 1x (69 ms), pull 1x (69 ms)
+[06:15:45] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 74.8 ms, commit 1.46 ms | push 1x (47 ms), pull 2x (100 ms)
+06:15:45 MEM final: total = 2048.00M  used = 1345.31M  free = 702.69M  (encrypted) | System-wide memory free percentage: 57%
+  pid 2173 python Footprint: 4713 MB (16384 bytes per page)
+  pid 1458 tp2_worker Footprint: 1757 MB (16384 bytes per page)
+  m6b worker 44762 Footprint: 1739 MB (16384 bytes per page) | System-wide memory free percentage: 55%
+06:15:45 new TP2 build serving; all tests done
+m6b-ane: released by claude
+8765: released by claude

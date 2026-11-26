@@ -1,0 +1,104 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+05:59:09 MEM before: total = 2048.00M  used = 785.50M  free = 1262.50M  (encrypted) | System-wide memory free percentage: 78%
+  pid 95796 python Footprint: 4157 MB (16384 bytes per page)
+  pid 95753 tp2_worker Footprint: 5369 MB (16384 bytes per page)
+  m6b worker 43986 Footprint: 5352 MB (16384 bytes per page) | System-wide memory free percentage: 88%
+05:59:10 === 0. redeploy ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+05:59:10 stopping forge pid 95796
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+Identifier=tp2_worker
+TeamIdentifier=not set
+WORKER LOAD Rank 0 (64L, T=8, Lmax=98304): ANE=0.27s  GPU=0.18s
+MEM [worker_after_load       ]: phys_footprint=1.68 GiB  rss=1.68 GiB | host wired=4.96 GiB  free=5.21 GiB
+WORKER R0: READY sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 (T=8 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, Lmax=98304): ANE=0.16s  GPU=0.10s
+MEM [worker_after_load       ]: phys_footprint=1.68 GiB  rss=1.68 GiB | host wired=4.77 GiB  free=3.78 GiB
+WORKER R1: ready, waiting for commands from R0 via helper...
+05:59:23 MEM workers: total = 2048.00M  used = 785.50M  free = 1262.50M  (encrypted) | System-wide memory free percentage: 80%
+  pid 96704 tp2_worker Footprint: 1733 MB (16384 bytes per page)
+  m6b worker 44273 Footprint: 1716 MB (16384 bytes per page) | System-wide memory free percentage: 77%
+06:01:36 forge pid 96775 (new)
+06:01:36 === A. validation ===
+06:02:06 A_smoke rc=0
+[A_smoke] 2k code humaneval-t0:1 prompt 279 ttft 3.4s | gen 320 58.2 tok/s | 5.25 tok/verify, cycle 101 ms (verify 86.2) | 28.8 W | sha e9a3214b46aaa209
+[A_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 30.1 tok/s | 2.74 tok/verify, cycle 91 ms (verify 76.1) | 30.9 W | sha 37268c879296d0f1
+[A_smoke] 2k SUMMARY tok/s 39.67 (token-weighted), tok/verify 3.601, output checksum 56bff81f2fcd1d89
+[06:01:54] tp2: 61 cycles (61 tp2 [tree 36, chain 25, lookup 0, sampled 0], 0 fallback) | 5.31 tok/verify | verify 84.1 ms, commit 1.57 ms | push 1x (81 ms), pull 1x (67 ms)
+[06:02:06] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 74.7 ms, commit 1.46 ms | push 1x (50 ms), pull 2x (101 ms)
+06:02:34 A_sampled rc=0
+[A_sampled] 2k code humaneval-t0:1 prompt 279 ttft 2.3s | gen 320 46.4 tok/s | 4.57 tok/verify, cycle 107 ms (verify 85.1) | 30.0 W | sha be28072e2bcc723e
+[A_sampled] 2k chat mt-bench-t0:2 prompt 74 ttft 0.8s | gen 320 32.2 tok/s | 2.99 tok/verify, cycle 94 ms (verify 77.2) | 30.4 W | sha 0761d4a66ce892a6
+[A_sampled] 2k SUMMARY tok/s 38.01 (token-weighted), tok/verify 3.615, output checksum 37e3e5e087ef44bd
+06:03:21 A_long rc=0
+[A_long] long agent pi-long:0 prompt 8622 ttft 17.1s | gen 229 65.0 tok/s | 6.03 tok/verify, cycle 119 ms (verify 100.4) | 30.6 W | sha 517917ef34d45844
+[A_long] long agent pi-long:1 prompt 10446 ttft 5.6s | gen 150 76.1 tok/s | 6.25 tok/verify, cycle 118 ms (verify 101.0) | 27.8 W | sha d0a94db3fc12ee65
+[A_long] long agent pi-long:2 prompt 14850 ttft 10.1s | gen 19 47.7 tok/s | 3.80 tok/verify, cycle 97 ms (verify 77.6) | nan W | sha 899f057d667baf45
+[A_long] long SUMMARY tok/s 67.59 (token-weighted), tok/verify 5.942, output checksum 25044f2da37d8fd2
+06:03:26 short-feed chat rc=0
+--- 2.5s {'prompt_tokens': 41, 'completion_tokens': 80, 'total_tokens': 121, 'prompt_tokens_details': {'cached_tokens': 0}}
+--- 1.5s {'prompt_tokens': 142, 'completion_tokens': 67, 'total_tokens': 209, 'prompt_tokens_details': {'cached_tokens': 121}}
+--- 1.0s {'prompt_tokens': 230, 'completion_tokens': 47, 'total_tokens': 277, 'prompt_tokens_details': {'cached_tokens': 209}}
+[06:03:21] tp2: short feed 12 tok directly on TP2 in 170 ms (2 calls, pos -> 12)
+[06:03:22] tp2: short feed 29 tok directly on TP2 in 319 ms (4 calls, pos -> 41)
+[06:03:24] request: prompt 142 tok | cache: continue (model state is a prefix of the prompt), reused 121 | prefilling 21 tok ...
+[06:03:24] tp2: short feed 21 tok directly on TP2 in 280 ms (3 calls, pos -> 142)
+[06:03:25] request: prompt 230 tok | cache: continue (model state is a prefix of the prompt), reused 209 | prefilling 21 tok ...
+[06:03:25] tp2: short feed 21 tok directly on TP2 in 280 ms (3 calls, pos -> 230)
+06:03:26 MEM after_A: total = 3072.00M  used = 1974.12M  free = 1097.88M  (encrypted) | System-wide memory free percentage: 13%
+  pid 96775 python Footprint: 5499 MB (16384 bytes per page)
+  pid 96704 tp2_worker Footprint: 1758 MB (16384 bytes per page)
+  m6b worker 44273 Footprint: 1742 MB (16384 bytes per page) | System-wide memory free percentage: 55%
+06:03:26 === B. baseline for full TP2 ===
+06:06:30 B_cold rc=0
+[B_cold] 8k code humaneval-t0:1 prompt 7699 ttft 15.2s | gen 320 84.2 tok/s | 7.80 tok/verify, cycle 113 ms (verify 95.7) | 28.8 W | sha 1681b92d273f64ad
+[B_cold] 8k SUMMARY tok/s 84.17 (token-weighted), tok/verify 7.800, output checksum ca7b5ee3254b2679
+[B_cold] 32k code humaneval-t0:1 prompt 32275 ttft 51.9s | gen 320 79.6 tok/s | 7.62 tok/verify, cycle 120 ms (verify 104.5) | 33.3 W | sha 1681b92d273f64ad
+[B_cold] 32k SUMMARY tok/s 79.62 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679
+[B_cold] 64k code humaneval-t0:1 prompt 65043 ttft 95.8s | gen 320 70.6 tok/s | 7.62 tok/verify, cycle 162 ms (verify 142.9) | 29.8 W | sha 1681b92d273f64ad
+[B_cold] 64k SUMMARY tok/s 70.61 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679
+06:07:55 B_long7 rc=0
+[B_long7] long agent pi-long:0 prompt 8622 ttft 20.7s | gen 229 69.0 tok/s | 6.19 tok/verify, cycle 121 ms (verify 103.0) | 28.6 W | sha 517917ef34d45844
+[B_long7] long agent pi-long:1 prompt 10446 ttft 6.3s | gen 157 80.3 tok/s | 6.54 tok/verify, cycle 120 ms (verify 103.1) | 35.0 W | sha da003af88aae56d9
+[B_long7] long agent pi-long:2 prompt 14850 ttft 10.3s | gen 19 48.0 tok/s | 3.80 tok/verify, cycle 95 ms (verify 76.6) | nan W | sha 899f057d667baf45
+[B_long7] long agent pi-long:3 prompt 16187 ttft 4.3s | gen 29 41.1 tok/s | 3.62 tok/verify, cycle 166 ms (verify 148.5) | 44.3 W | sha 37aa7abd12afe990
+[B_long7] long agent pi-long:4 prompt 18207 ttft 6.5s | gen 13 124.1 tok/s | 6.50 tok/verify, cycle 479 ms (verify 460.9) | nan W | sha f0dcb835e01540d8
+[B_long7] long agent pi-long:5 prompt 20134 ttft 6.0s | gen 12 89.6 tok/s | 6.00 tok/verify, cycle 431 ms (verify 411.7) | nan W | sha d078dc3b48737ada
+[B_long7] long agent pi-long:6 prompt 24208 ttft 11.0s | gen 13 41.5 tok/s | 2.60 tok/verify, cycle 233 ms (verify 214.5) | nan W | sha dbed09cfc553a7bb
+[B_long7] long SUMMARY tok/s 68.25 (token-weighted), tok/verify 5.686, output checksum 42836f2d8cd92436
+prompt 32275 (cached 7424, prefill 24851 in 50.7s
+prompt 65043 (cached 32000, prefill 33043 in 93.3s
+prompt 15 (cached 0, prefill 15 in 2.7s
+prompt 8622 (cached 0, prefill 8622 in 19.5s
+prompt 10446 (cached 8622, prefill 1824 in 5.5s
+prompt 14850 (cached 10446, prefill 4404 in 10.1s
+prompt 16187 (cached 14850, prefill 1337 in 3.6s
+prompt 18207 (cached 16187, prefill 2020 in 5.6s
+prompt 20134 (cached 18220, prefill 1914 in 5.3s
+prompt 24208 (cached 20146, prefill 4062 in 10.1s
+06:07:55 MEM after_B: total = 6144.00M  used = 5050.69M  free = 1093.31M  (encrypted) | System-wide memory free percentage: 13%
+  pid 96775 python Footprint: 7906 MB (16384 bytes per page)
+  pid 96704 tp2_worker Footprint: 1759 MB (16384 bytes per page)
+  m6b worker 44273 Footprint: 1742 MB (16384 bytes per page) | System-wide memory free percentage: 77%
+06:07:55 === C1. kill the m6b worker mid-request ===
+06:08:07 killing the m6b worker
+m6b worker gone
+elapsed 42.1s chars 2095 finish None error None
+--- tail ---
+mber of entries / array size) exceeds a threshold (typically 0.75), the hash map:
+[06:08:38] tp2: disconnected (commit: TimeoutError: timed out) with mb_dirty=True -> invalidated forge prompt cache; fallback for 30s
+06:08:38 Pi active: stop
+06:08:38 FAILED: fallback smoke after the kill
+06:08:38 === restoring the previous TP2 build (0428) ===
+06:08:38 stopping forge pid 96775
+ConnectionRefusedError: [Errno 61] Connection refused
+workers: m6b clear
+workers: m6 clear
+06:09:14 forge pid 99504 (prev)
+06:09:14 previous TP2 build serving
+m6b-ane: released by claude
+8765: released by claude
