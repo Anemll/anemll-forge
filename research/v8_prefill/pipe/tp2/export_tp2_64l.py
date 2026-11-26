@@ -404,85 +404,105 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
     return meta
 
 
-def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_full: bool = False, ane_only: bool = False):
+def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_full: bool = False, ane_only: bool = False,
+                 rank_only: int | None = None, entries_csv: str | None = None,
+                 pf_ane0: int = 8192, pf_ane1: int = 9216, pf_split: bool = False):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
     lt = M.cfg()["layer_types"]
     l0, l1 = chunk_idx * 8, chunk_idx * 8 + 8
     d0, d1 = out / "tp0", out / "tp1"
-    (d0 / "ane").mkdir(parents=True, exist_ok=True)
-    (d1 / "ane").mkdir(parents=True, exist_ok=True)
+    ranks = [rank_only] if rank_only in (0, 1) else [0, 1]
 
-    p0_path = d0 / "ane" / f"tp0_ffn4k_L{l0:02d}-{l1-1:02d}.aimodel"
-    p1_path = d1 / "ane" / f"tp1_ffn5k_L{l0:02d}-{l1-1:02d}.aimodel"
-    meta0_path = d0 / f"chunk_{chunk_idx}.json"
-    meta1_path = d1 / f"chunk_{chunk_idx}.json"
-    if p0_path.exists() and p1_path.exists() and meta0_path.exists() and meta1_path.exists():
-        print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] already exists -> skipping", flush=True)
-        return
-
-    # Pass 1: GPU weights for both ranks (unless --ane-only) + Core AI Rank 0 (4K decode + optional 8K full-ANE prefill)
-    B.KNOWN_LUTS.clear()
-    e_tp0 = []
-    m0_layers, m1_layers = [], []
-    for i in range(l0, l1):
-        kind = "gdn" if lt[i] == "linear_attention" else "attn"
-        W = B.layer_arrays(ck, i)
-        if not ane_only:
-            m0_layers.append(export_gpu_layer(W, i, kind, d0, 0, (ANE0_CH, 8192)))
-            m1_layers.append(export_gpu_layer(W, i, kind, d1, 1, (8192 + ANE1_CH, 17408)))
-        else:
-            m0_layers.append({"layer": i, "kind": kind, "rank": 0, "ffn_gpu_bounds": [ANE0_CH, 8192]})
-            m1_layers.append({"layer": i, "kind": kind, "rank": 1, "ffn_gpu_bounds": [8192 + ANE1_CH, 17408]})
-        m0 = HalfFFN(W, i, 0, ANE0_CH, 8).eval().to(torch.float16)
-        m0_16 = WrapT(m0, 16).eval()
-        e_tp0.append((f"ffn_L{i}_T8", m0, ["x"], ["y"]))
-        e_tp0.append((f"ffn_L{i}_T16", m0_16, ["x"], ["y"]))
+    if entries_csv is not None:
+        ents = [e.strip().lower() for e in entries_csv.split(",") if e.strip()]
+    else:
+        ents = ["t8", "t16"]
         if with_t64 or with_pf128_full:
-            m0_64 = WrapT(m0, 64).eval()
-            e_tp0.append((f"ffn_L{i}_T64", m0_64, ["x"], ["y"]))
+            ents.append("t64")
         if with_pf128_full:
-            m0_hi = HalfFFN(W, i, ANE0_CH, 8192, 128).eval().to(torch.float16)
-            m0_pf128 = FullHalfFFN(m0, m0_hi, 128).eval()
-            m0_pf64 = WrapFullT(m0_pf128, 64).eval()
-            e_tp0.append((f"ffn_pf_L{i}_T128", m0_pf128, ["x"], ["y"]))
-            e_tp0.append((f"ffn_pf_L{i}_T64", m0_pf64, ["x"], ["y"]))
-        del W
-        gc.collect()
-    mb0 = B.save_program(e_tp0, p0_path)
-    del e_tp0
-    B.KNOWN_LUTS.clear()
-    gc.collect()
+            ents.extend(["pf64", "pf128"])
+    valid_ents = {"t8", "t16", "t64", "pf64", "pf128"}
+    bad = [e for e in ents if e not in valid_ents]
+    if bad:
+        raise ValueError(f"Unknown --entries items {bad}; valid: {sorted(valid_ents)}")
+    assert 4096 <= pf_ane0 <= 8192 and pf_ane0 % 1024 == 0, pf_ane0
+    assert 5120 <= pf_ane1 <= 9216 and pf_ane1 % 1024 == 0, pf_ane1
 
-    # Pass 2: Core AI Rank 1 (5K decode + optional 9K full-ANE prefill) -- separate pass keeps peak RAM < 5 GB!
-    e_tp1 = []
-    for i in range(l0, l1):
-        W = B.layer_arrays(ck, i)
-        m1 = HalfFFN(W, i, 8192, 8192 + ANE1_CH, 8).eval().to(torch.float16)
-        m1_16 = WrapT(m1, 16).eval()
-        e_tp1.append((f"ffn_L{i}_T8", m1, ["x"], ["y"]))
-        e_tp1.append((f"ffn_L{i}_T16", m1_16, ["x"], ["y"]))
-        if with_t64 or with_pf128_full:
-            m1_64 = WrapT(m1, 64).eval()
-            e_tp1.append((f"ffn_L{i}_T64", m1_64, ["x"], ["y"]))
-        if with_pf128_full:
-            m1_hi = HalfFFN(W, i, 8192 + ANE1_CH, INTER, 128).eval().to(torch.float16)
-            m1_pf128 = FullHalfFFN(m1, m1_hi, 128).eval()
-            m1_pf64 = WrapFullT(m1_pf128, 64).eval()
-            e_tp1.append((f"ffn_pf_L{i}_T128", m1_pf128, ["x"], ["y"]))
-            e_tp1.append((f"ffn_pf_L{i}_T64", m1_pf64, ["x"], ["y"]))
-        del W
-        gc.collect()
-    mb1 = B.save_program(e_tp1, p1_path)
-    del e_tp1
-    B.KNOWN_LUTS.clear()
-    gc.collect()
+    for rk in ranks:
+        dr = d0 if rk == 0 else d1
+        (dr / "ane").mkdir(parents=True, exist_ok=True)
+        pkg_name = f"tp0_ffn4k_L{l0:02d}-{l1-1:02d}.aimodel" if rk == 0 else f"tp1_ffn5k_L{l0:02d}-{l1-1:02d}.aimodel"
+        pkg_path = dr / "ane" / pkg_name
+        meta_path = dr / f"chunk_{chunk_idx}.json"
+        if pkg_path.exists() and meta_path.exists():
+            print(f"[chunk {chunk_idx} tp{rk} L{l0:02d}-{l1-1:02d}] already exists -> skipping", flush=True)
+            continue
 
-    t_list = [8, 16, 64, "pf64", "pf128"] if with_pf128_full else ([8, 16, 64] if with_t64 else [8, 16])
-    meta0_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p0_path.name, "ane_mb": round(mb0, 1), "t_entries": t_list, "layers": m0_layers}, indent=2))
-    meta1_path.write_text(json.dumps({"chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": p1_path.name, "ane_mb": round(mb1, 1), "t_entries": t_list, "layers": m1_layers}, indent=2))
-    print(f"[chunk {chunk_idx} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s (T={t_list}): tp0={mb0:.1f}MB tp1={mb1:.1f}MB", flush=True)
+        base_b0 = 0 if rk == 0 else 8192
+        dec_ch = ANE0_CH if rk == 0 else ANE1_CH
+        rank_half = 8192 if rk == 0 else 9216
+        pf_ch = pf_ane0 if rk == 0 else pf_ane1
+        need_dec = any(e in ents for e in ("t8", "t16", "t64"))
+        need_pf = any(e in ents for e in ("pf64", "pf128"))
+
+        B.KNOWN_LUTS.clear()
+        e_list = []
+        m_layers = []
+        for i in range(l0, l1):
+            kind = "gdn" if lt[i] == "linear_attention" else "attn"
+            W = B.layer_arrays(ck, i)
+            if not ane_only:
+                m_layers.append(export_gpu_layer(W, i, kind, dr, rk, (base_b0 + dec_ch, base_b0 + rank_half)))
+            else:
+                m_layers.append({"layer": i, "kind": kind, "rank": rk, "ffn_gpu_bounds": [base_b0 + dec_ch, base_b0 + rank_half]})
+
+            m_dec = None
+            if need_dec:
+                m_dec = HalfFFN(W, i, base_b0, base_b0 + dec_ch, 8).eval().to(torch.float16)
+                if "t8" in ents:
+                    e_list.append((f"ffn_L{i}_T8", m_dec, ["x"], ["y"]))
+                if "t16" in ents:
+                    e_list.append((f"ffn_L{i}_T16", WrapT(m_dec, 16).eval(), ["x"], ["y"]))
+                if "t64" in ents:
+                    e_list.append((f"ffn_L{i}_T64", WrapT(m_dec, 64).eval(), ["x"], ["y"]))
+
+            if need_pf:
+                if pf_split and m_dec is not None and pf_ch > dec_ch:
+                    # Optional shared-weight 2-block form (m_lo + m_hi)
+                    m_hi = HalfFFN(W, i, base_b0 + dec_ch, base_b0 + pf_ch, 64).eval().to(torch.float16)
+                    m_pf64 = FullHalfFFN(m_dec, m_hi, 64).eval()
+                    if "pf64" in ents:
+                        e_list.append((f"ffn_pf_L{i}_T64", m_pf64, ["x"], ["y"]))
+                    if "pf128" in ents:
+                        e_list.append((f"ffn_pf_L{i}_T128", WrapFullT(m_pf64, 128).eval(), ["x"], ["y"]))
+                else:
+                    # Default: SINGLE fused HalfFFN(base_b0, base_b0 + pf_ch, T=64) -- ONE g/u/d + ONE lgb/lub/lda (V8 ChunkMLP pattern!)
+                    m_pf = HalfFFN(W, i, base_b0, base_b0 + pf_ch, 64).eval().to(torch.float16)
+                    if "pf64" in ents:
+                        e_list.append((f"ffn_pf_L{i}_T64", m_pf, ["x"], ["y"]))
+                    if "pf128" in ents:
+                        e_list.append((f"ffn_pf_L{i}_T128", WrapT(m_pf, 128).eval(), ["x"], ["y"]))
+            del W
+            gc.collect()
+
+        mb = B.save_program(e_list, pkg_path)
+        del e_list
+        B.KNOWN_LUTS.clear()
+        gc.collect()
+
+        meta = {
+            "chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": pkg_path.name,
+            "ane_mb": round(mb, 1), "t_entries": ents,
+            "pf_ane_ch": pf_ch if need_pf else dec_ch,
+            "pf_gpu_ch": (rank_half - pf_ch) if need_pf else (rank_half - dec_ch),
+            "pf_fused": (not pf_split),
+            "layers": m_layers,
+        }
+        meta_path.write_text(json.dumps(meta, indent=2))
+        print(f"[chunk {chunk_idx} tp{rk} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s "
+              f"(entries={ents} pf={meta['pf_ane_ch']//1024}K_ANE+{meta['pf_gpu_ch']//1024}K_GPU fused={not pf_split}): {mb:.1f}MB", flush=True)
 
 
 def export_heads(out: Path):
@@ -514,26 +534,32 @@ def export_heads(out: Path):
     print(f"[heads] DONE in {time.time()-t0:.1f}s", flush=True)
 
 
-def finalize(out: Path):
-    for rk in (0, 1):
+def finalize(out: Path, rank_only: int | None = None):
+    ranks = [rank_only] if rank_only in (0, 1) else [0, 1]
+    for rk in ranks:
         rd = out / f"tp{rk}"
-        chunks = [json.loads((rd / f"chunk_{c}.json").read_text()) for c in range(8)]
+        chunks = [json.loads((rd / f"chunk_{c}.json").read_text()) for c in range(8) if (rd / f"chunk_{c}.json").exists()]
+        if not chunks:
+            continue
+        c0 = chunks[0]
         man = {
             "format": "arch3a_tp2_sa_4k_64l",
             "rank": rk,
-            "n_layers": 64,
+            "n_layers": len(chunks) * 8,
             "hid": HID,
             "inter": INTER,
             "vocab": VOCAB,
             "vocab_range": [0, V_HALF] if rk == 0 else [V_HALF, VOCAB],
             "ane_ch": ANE0_CH if rk == 0 else ANE1_CH,
             "gpu_ch": 4096,
+            "pf_ane_ch": c0.get("pf_ane_ch", ANE0_CH if rk == 0 else ANE1_CH),
+            "pf_gpu_ch": c0.get("pf_gpu_ch", 4096),
             "taps": TAPS,
             "head_pkg": f"ane/head_tp{rk}_half.aimodel",
             "chunks": chunks,
         }
         (rd / "manifest.json").write_text(json.dumps(man, indent=2))
-        print(f"[finalize tp{rk}] wrote {rd / 'manifest.json'} ({len(chunks)} chunks)", flush=True)
+        print(f"[finalize tp{rk}] wrote {rd / 'manifest.json'} ({len(chunks)} chunks, pf={man['pf_ane_ch']//1024}K+{man['pf_gpu_ch']//1024}K)", flush=True)
 
 
 def fix_gpu_l24_63(out: Path):
@@ -562,11 +588,13 @@ def fix_gpu_l24_63(out: Path):
     finalize(out)
 
 
-def link_existing_assets(out: Path, src: Path):
+def link_existing_assets(out: Path, src: Path, rank_only: int | None = None):
     """Reuse unchanged gpu/ weights and head_tp{0,1}_half.aimodel via symlinks (zero duplicate disk space)."""
-    for rk in (0, 1):
+    ranks = [rank_only] if rank_only in (0, 1) else [0, 1]
+    for rk in ranks:
         dst_rk = out / f"tp{rk}"
-        src_rk = src / f"tp{rk}"
+        # Support both src/tp{rk} (parent dir) AND src directly (e.g. /Users/anemll/tp2deploy/tp0 on m6!)
+        src_rk = (src / f"tp{rk}") if (src / f"tp{rk}").exists() else src
         (dst_rk / "ane").mkdir(parents=True, exist_ok=True)
         dst_gpu = dst_rk / "gpu"
         if not dst_gpu.exists() and not dst_gpu.is_symlink():
@@ -582,25 +610,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--chunk", type=int, default=None)
+    ap.add_argument("--rank", type=int, choices=[0, 1], default=None, help="Export only rank 0 or rank 1 (for parallel per-Mac export)")
+    ap.add_argument("--entries", default=None, help="Comma-separated ANE entries to export: subset of t8,t16,t64,pf64,pf128 (e.g. pf64 or t8,pf64)")
+    ap.add_argument("--pf-ane0", type=int, default=8192, help="Rank 0 prefill ANE FFN channels (4096..8192, step 1024; default 8192)")
+    ap.add_argument("--pf-ane1", type=int, default=9216, help="Rank 1 prefill ANE FFN channels (5120..9216, step 1024; default 9216)")
+    ap.add_argument("--pf-split", action="store_true", help="Use shared m_lo+m_hi 2-block graph for pf64 instead of single fused HalfFFN")
     ap.add_argument("--head", action="store_true")
     ap.add_argument("--finalize", action="store_true")
     ap.add_argument("--fix-gpu-l24", action="store_true")
     ap.add_argument("--with-t64", action="store_true", help="Also export shared-weight ffn_L{i}_T64 entries for Option B prefill")
-    ap.add_argument("--with-pf128-full", action="store_true", help="Also export full-half-FFN (8K/9K) ffn_pf_L{i}_T128 + T64 entries (0K GPU FFN in prefill!)")
+    ap.add_argument("--with-pf128-full", action="store_true", help="Also export full-half-FFN (8K/9K) ffn_pf_L{i}_T128 + T64 entries")
     ap.add_argument("--ane-only", action="store_true", help="Export only ANE FFN .aimodel packages (reuse existing gpu/ weights)")
-    ap.add_argument("--link-from", default=None, help="Symlink unchanged gpu/ and head_tp{0,1}_half.aimodel from an existing model64 dir")
+    ap.add_argument("--link-from", default=None, help="Symlink unchanged gpu/ and head_tp{0,1}_half.aimodel from an existing model64 or tp0/tp1 dir")
     a = ap.parse_args()
     out = Path(os.path.expanduser(a.out))
     if a.link_from:
-        link_existing_assets(out, Path(os.path.expanduser(a.link_from)))
+        link_existing_assets(out, Path(os.path.expanduser(a.link_from)), rank_only=a.rank)
     if a.fix_gpu_l24:
         fix_gpu_l24_63(out)
     if a.chunk is not None:
-        export_chunk(out, a.chunk, with_t64=a.with_t64, with_pf128_full=a.with_pf128_full, ane_only=a.ane_only)
+        export_chunk(out, a.chunk, with_t64=a.with_t64, with_pf128_full=a.with_pf128_full, ane_only=a.ane_only,
+                     rank_only=a.rank, entries_csv=a.entries, pf_ane0=a.pf_ane0, pf_ane1=a.pf_ane1, pf_split=a.pf_split)
     if a.head:
         export_heads(out)
     if a.finalize:
-        finalize(out)
+        finalize(out, rank_only=a.rank)
 
 
 if __name__ == "__main__":

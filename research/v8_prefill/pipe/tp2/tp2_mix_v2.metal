@@ -129,26 +129,33 @@ kernel void vq2x16_mmT_lr(device const uint2 *idx_tiled [[buffer(0)]],
     }
 
 #if T_VAL == 64
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *ytg = (threadgroup float *)ws;
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (!cT.is_valid_element(i)) continue;
         auto ix = cT.get_multidimensional_index(i);
         uint col = ix[0], o = tg * 64 + ix[1];
-        y32[o * 64 + col] = cT[i] * float(scale[o]);
+        ytg[ix[1] * 64u + col] = cT[i] * float(scale[o]);
     }
     if (R_LR > 0) {
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr auto dlr = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<dlr, execution_simdgroups<4>> opl;
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tLra((device half *)lra + (ulong)(tg * 64) * R_LR, dextents<int32_t, 2>(int(R_LR), 64));
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(64, int(R_LR)));
-        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(y32 + (ulong)(tg * 64) * 64, dextents<int32_t, 2>(64, 64));
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tY(ytg, dextents<int32_t, 2>(64, 64));
         opl.run(tLra, tTr, tY);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (write_f16) {
-        threadgroup_barrier(mem_flags::mem_device);
         for (uint idx = tid; idx < 4096u; idx += 128u) {
             uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
-            y16[e] = half(y32[e]);
+            y16[e] = half(ytg[idx]);
+        }
+    } else {
+        for (uint idx = tid; idx < 4096u; idx += 128u) {
+            uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
+            y32[e] = ytg[idx];
         }
     }
 #else
@@ -230,26 +237,33 @@ kernel void lut4_mmT_lr(device const uint4 *idx_tiled [[buffer(0)]],
     }
 
 #if T_VAL == 64
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *ytg = (threadgroup float *)ws;
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (!cT.is_valid_element(i)) continue;
         auto ix = cT.get_multidimensional_index(i);
         uint col = ix[0], o = tg * 64 + ix[1];
-        y32[o * 64 + col] = cT[i] * float(scale[o]);
+        ytg[ix[1] * 64u + col] = cT[i] * float(scale[o]);
     }
     if (R_LR > 0) {
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr auto dlr = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<dlr, execution_simdgroups<4>> opl;
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tLra((device half *)lra + (ulong)(tg * 64) * R_LR, dextents<int32_t, 2>(int(R_LR), 64));
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(64, int(R_LR)));
-        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(y32 + (ulong)(tg * 64) * 64, dextents<int32_t, 2>(64, 64));
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tY(ytg, dextents<int32_t, 2>(64, 64));
         opl.run(tLra, tTr, tY);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (write_f16) {
-        threadgroup_barrier(mem_flags::mem_device);
         for (uint idx = tid; idx < 4096u; idx += 128u) {
             uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
-            y16[e] = half(y32[e]);
+            y16[e] = half(ytg[idx]);
+        }
+    } else {
+        for (uint idx = tid; idx < 4096u; idx += 128u) {
+            uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
+            y32[e] = ytg[idx];
         }
     }
 #else
@@ -290,6 +304,8 @@ kernel void vq2x64_mmT_lr(device const Pack16x6 *idx_tiled [[buffer(0)]],
                           constant uint &K [[buffer(9)]],
                           constant uint &R_LR [[buffer(10)]],
                           constant uint &write_f16 [[buffer(11)]],
+                          constant uint &K_full [[buffer(12)]],
+                          constant uint &K_off [[buffer(13)]],
                           uint tg [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
     threadgroup half ws[2 * 64 * 64];
@@ -300,7 +316,9 @@ kernel void vq2x64_mmT_lr(device const Pack16x6 *idx_tiled [[buffer(0)]],
     const uint lq = tid >> 5;
     const uint k_off = lq * 16u;
     const uint nK = K >> 6;
-    const ulong base_tg = (ulong)tg * nK * 128ul + tid;
+    const uint nK_full = K_full >> 6;
+    const uint ks0 = K_off >> 6;
+    const ulong base_tg = (ulong)tg * nK_full * 128ul + (ulong)ks0 * 128ul + tid;
 
     constexpr auto dm = matmul2d_descriptor(64, T_VAL, 64, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<dm, execution_simdgroups<4>> op;
@@ -337,26 +355,33 @@ kernel void vq2x64_mmT_lr(device const Pack16x6 *idx_tiled [[buffer(0)]],
     }
 
 #if T_VAL == 64
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float *ytg = (threadgroup float *)ws;
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (!cT.is_valid_element(i)) continue;
         auto ix = cT.get_multidimensional_index(i);
         uint col = ix[0], o = tg * 64 + ix[1];
-        y32[o * 64 + col] = cT[i] * float(scale[o]);
+        ytg[ix[1] * 64u + col] = cT[i] * float(scale[o]);
     }
     if (R_LR > 0) {
-        threadgroup_barrier(mem_flags::mem_device);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         constexpr auto dlr = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<dlr, execution_simdgroups<4>> opl;
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tLra((device half *)lra + (ulong)(tg * 64) * R_LR, dextents<int32_t, 2>(int(R_LR), 64));
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(64, int(R_LR)));
-        tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(y32 + (ulong)(tg * 64) * 64, dextents<int32_t, 2>(64, 64));
+        tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tY(ytg, dextents<int32_t, 2>(64, 64));
         opl.run(tLra, tTr, tY);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (write_f16) {
-        threadgroup_barrier(mem_flags::mem_device);
         for (uint idx = tid; idx < 4096u; idx += 128u) {
             uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
-            y16[e] = half(y32[e]);
+            y16[e] = half(ytg[idx]);
+        }
+    } else {
+        for (uint idx = tid; idx < 4096u; idx += 128u) {
+            uint e = (tg * 64u + (idx >> 6)) * 64u + (idx & 63u);
+            y32[e] = ytg[idx];
         }
     }
 #else
@@ -464,9 +489,11 @@ kernel void dense_splitkT(device const half *W [[buffer(0)]],
                           constant uint &O [[buffer(3)]],
                           constant uint &K [[buffer(4)]],
                           constant uint &KS [[buffer(5)]],
+                          constant uint &K_stride [[buffer(6)]],
+                          constant uint &K_off [[buffer(7)]],
                           uint2 tg [[threadgroup_position_in_grid]]) {
     uint o0 = tg.x * 32, k0 = tg.y * KS;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA((device half *)W + (ulong)o0 * K + k0, dextents<int32_t, 2>(int(KS), 32), array<int32_t, 2>{1, int(K)});
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA((device half *)W + (ulong)o0 * K_stride + K_off + k0, dextents<int32_t, 2>(int(KS), 32), array<int32_t, 2>{1, int(K_stride)});
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tB((device half *)x + (ulong)k0 * T_VAL, dextents<int32_t, 2>(T_VAL, int(KS)));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(part + (ulong)(tg.y * O + o0) * T_VAL, dextents<int32_t, 2>(T_VAL, 32));
     constexpr auto dm = matmul2d_descriptor(32, T_VAL, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
@@ -1286,23 +1313,27 @@ kernel void attn_qk8_pf64(device int8_t *Q8 [[buffer(0)]],
     }
 }
 
-// Single-read register-cached softmax over already-KS-scaled scores (zero-pads up to next 64-key boundary for pv8d!).
+// Single-read register-cached softmax over already-KS-scaled scores, folding VS into P for native half x int8 PV!
+// Zero-pads up to next 64-key boundary so native matmul2d(half, int8_t) handles arbitrary unaligned n = 1..TK cleanly.
 // Grid: (768, 1, 1) x 256 threads.
 kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
                                device float *st [[buffer(1)]],
-                               constant uint &a [[buffer(2)]],
-                               constant uint &n [[buffer(3)]],
-                               constant uint &p0 [[buffer(4)]],
-                               constant uint &TK [[buffer(5)]],
+                               device const half *VS [[buffer(2)]],
+                               constant uint &Lmax [[buffer(3)]],
+                               constant uint &a [[buffer(4)]],
+                               constant uint &n [[buffer(5)]],
+                               constant uint &p0 [[buffer(6)]],
+                               constant uint &TK [[buffer(7)]],
                                uint r [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint sl [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[8];
+    uint gh = r / 384u;
     device half *row = S + r * TK;
+    device const half *vs = VS + (ulong)gh * Lmax + a;
     int lim = int(p0 + (r & 63u) + 1) - int(a);
     uint nv = uint(clamp(lim, 0, int(n)));
-    uint n_pad = (n + 63u) & ~63u;
     float sv[4];
     float m = -INFINITY;
     #pragma unroll
@@ -1322,9 +1353,9 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
     #pragma unroll
     for (uint k = 0; k < 4; k++) {
         uint j = tid + 256u * k;
-        if (j >= n_pad) break;
+        if (j >= n) break;
         float e = (j < nv && m > -INFINITY) ? exp(sv[k] - m) : 0.0f;
-        row[j] = half(e);
+        row[j] = half(e * float(vs[j]) * 4096.0f);
         s += e;
     }
     s = simd_sum(s);
@@ -1334,59 +1365,32 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
         float tot = 0.0f;
         for (uint i = 0; i < 8; i++) tot += part[i];
         st[2 * r] = m;
-        st[2 * r + 1] = tot;
+        st[2 * r + 1] = tot * 4096.0f;
     }
 }
 
-// FP16-rate PV via on-chip V8*VS -> threadgroup half Vt[64*128] dequant (V8 attn_pv8d, 0 extra KV RAM!).
-// Grid: (2, 6, 2) x 128 threads. Handles arbitrary n = 1..TK via bounds check on Vt + zero-padded P.
+// 48-TG native Metal 4.1 matmul2d(half P*VS*4096, int8_t V8): 64x64/TG fills all M6 GPU cores with 0 barriers!
+// Grid: (4, 6, 2) x 128 threads.
 kernel void attn_pv8_pf64(device half *P [[buffer(0)]],
-                          device const int8_t *V8 [[buffer(1)]],
+                          device int8_t *V8 [[buffer(1)]],
                           device float *O [[buffer(2)]],
-                          device const half *VS [[buffer(3)]],
-                          constant uint &Lmax [[buffer(4)]],
-                          constant uint &a [[buffer(5)]],
-                          constant uint &n [[buffer(6)]],
-                          constant uint &TK [[buffer(7)]],
-                          uint3 tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half Vt[64 * 128];
+                          constant uint &Lmax [[buffer(3)]],
+                          constant uint &a [[buffer(4)]],
+                          constant uint &n [[buffer(5)]],
+                          constant uint &TK [[buffer(6)]],
+                          uint3 tg [[threadgroup_position_in_grid]]) {
     uint dt = tg.x, rt = tg.y, gh = tg.z;
     uint r0 = gh * 384 + rt * 64;
-    device const int8_t *vb = V8 + ((ulong)gh * Lmax + a) * 256 + dt * 128;
-    device const half *vsb = VS + (ulong)gh * Lmax + a;
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tV(Vt, dextents<int32_t, 2>(128, 64));
-    constexpr auto d = matmul2d_descriptor(64, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tP(P + r0 * TK, dextents<int32_t, 2>(int(n), 64),
+                                                                array<int32_t, 2>{1, int(TK)});
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(V8 + ((ulong)gh * Lmax + a) * 256 + dt * 64,
+                                                                  dextents<int32_t, 2>(64, int(n)),
+                                                                  array<int32_t, 2>{1, 256});
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(O + r0 * 256 + dt * 64, dextents<int32_t, 2>(64, 64),
+                                                                 array<int32_t, 2>{1, 256});
+    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
     matmul2d<d, execution_simdgroups<4>> op;
-    using TPt = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
-    auto cO = op.template get_destination_cooperative_tensor<TPt, decltype(tV), float>();
-    for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
-    for (uint k0 = 0; k0 < n; k0 += 64) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < 64 * 128 / 4; i += 128) {
-            uint key = (i * 4) >> 7, c = (i * 4) & 127u;
-            uint kk = k0 + key;
-            if (kk < n) {
-                char4 v4 = *(device const char4 *)(vb + (ulong)kk * 256 + c);
-                float sc = float(vsb[kk]);
-                Vt[key * 128 + c]     = half(float(v4.x) * sc);
-                Vt[key * 128 + c + 1] = half(float(v4.y) * sc);
-                Vt[key * 128 + c + 2] = half(float(v4.z) * sc);
-                Vt[key * 128 + c + 3] = half(float(v4.w) * sc);
-            } else {
-                Vt[key * 128 + c] = half(0.0f); Vt[key * 128 + c + 1] = half(0.0f);
-                Vt[key * 128 + c + 2] = half(0.0f); Vt[key * 128 + c + 3] = half(0.0f);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        TPt tP(P + r0 * TK + k0, dextents<int32_t, 2>(64, 64), array<int32_t, 2>{1, int(TK)});
-        op.run(tP, tV, cO);
-    }
-    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
-        if (!cO.is_valid_element(i)) continue;
-        auto ix = cO.get_multidimensional_index(i);
-        O[(r0 + ix[1]) * 256 + dt * 128 + ix[0]] = cO[i];
-    }
+    op.run(tP, tV, tO);
 }
 
 // Online softmax tile merge + final gate into on[(h*256+d)*64 + t].
