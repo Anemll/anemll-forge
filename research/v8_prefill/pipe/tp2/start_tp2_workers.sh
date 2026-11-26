@@ -17,6 +17,9 @@ WT="/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2"
 TP2="$WT/research/v8_prefill/pipe/tp2"
 M6_MODEL="/Volumes/SSD4TB/anemll-forge-research/tp2_sa_4k_64l/tp0"
 M6B_MODEL="/Users/anemll/tp2/model64_sa_4k/tp1"
+M6_CAI="/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/coreai/swift_bridge/libcoreai_bridge.dylib"
+JR_M6="/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill/results/25nov/two_mac/review_tp2/jr_m6.py"
+PY="/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python"
 BUILD_M6="/tmp/tp2_worker_bin"
 LOG_M6="/tmp/tp2_worker_logs"
 SOCK="/tmp/tp2_worker_r0.sock"
@@ -24,8 +27,11 @@ CTRL_SHM="/tp2_ctrl_r0"
 RDMA_SHM_R0="/tp2_rdma_prod_r0"
 RDMA_SHM_R1="/tp2_rdma_prod_r1"
 PORT=19600
-M6B_IP="192.168.100.2"
+M6B_IP="10.1.12.62"
 M6B_SSH=(ssh -o HostKeyAlias=m6b.local -o BatchMode=yes 10.1.12.62)
+
+P6=($M6_MODEL/ane/tp0_ffn4k_L{00-07,08-15,16-23,24-31,32-39,40-47,48-55,56-63}.aimodel $M6_MODEL/ane/head_tp0_half.aimodel)
+PB=($M6B_MODEL/ane/tp1_ffn5k_L{00-07,08-15,16-23,24-31,32-39,40-47,48-55,56-63}.aimodel $M6B_MODEL/ane/head_tp1_half.aimodel)
 
 mkdir -p "$BUILD_M6" "$LOG_M6"
 
@@ -44,6 +50,9 @@ xcrun clang -O3 -Wall -lrdma -o tp2_rdma_helper tp2_rdma_helper.c
 xcrun clang -O3 -Wall -Wno-deprecated-declarations -fobjc-arc -framework Foundation -framework Metal \
     -o tp2_worker tp2_worker.m
 '
+
+A6=($($PY $JR_M6 attempt $BUILD_M6/tp2_worker tp2_workers "${P6[@]}"))
+AB=($("${M6B_SSH[@]}" "JRNL_PY=/Users/anemll/tp2/worker/tp2_worker $PY ~/pp2/tools/jrnl.py attempt tp2_workers ${PB[*]}"))
 
 echo "=== Starting Rank 1 helper + worker on m6b (rdma_en2, T=$T_VAL, Lmax=$LMAX) ==="
 "${M6B_SSH[@]}" "
@@ -78,7 +87,7 @@ import os, subprocess
 env = dict(os.environ)
 env['TP2_HELPER_TIMEOUT_S'] = '0'
 env['MPSGRAPH_ANE_BONDED_COMPILE_MODE'] = '2'
-env['CAI_DYLIB'] = '/Users/anemll/tp2_mlp/src/build/libcoreai_bridge.dylib'
+env['CAI_DYLIB'] = '$M6_CAI'
 hlog = open('$LOG_M6/helper_r0.log', 'w')
 wlog = open('$LOG_M6/worker_r0.log', 'w')
 hp = subprocess.Popen(
@@ -96,14 +105,23 @@ print(f'm6 started: helper={hp.pid} worker={wp.pid}')
 PY
 
 echo "=== Waiting for Rank 0 worker READY on $SOCK ==="
+jok=failed
 for i in {1..180}; do
     if grep -q "WORKER R0: READY" "$LOG_M6/worker_r0.log" 2>/dev/null; then
-        cat "$LOG_M6/worker_r0.log"
-        echo "=== TP2 WORKERS READY (T=$T_VAL Lmax=$LMAX) ==="
-        exit 0
+        jok=ok
+        break
     fi
     sleep 1
 done
+for idx in {1..${#P6[@]}}; do
+    $PY $JR_M6 result $BUILD_M6/tp2_worker tp2_workers $jok "${A6[$idx]}" "${P6[$idx]}" || true
+    "${M6B_SSH[@]}" "JRNL_PY=/Users/anemll/tp2/worker/tp2_worker $PY ~/pp2/tools/jrnl.py result tp2_workers $jok ${AB[$idx]} ${PB[$idx]}" || true
+done
+if [[ "$jok" == "ok" ]]; then
+    cat "$LOG_M6/worker_r0.log"
+    echo "=== TP2 WORKERS READY (T=$T_VAL Lmax=$LMAX) ==="
+    exit 0
+fi
 echo "ERROR: worker R0 did not become READY within 180s"
 cat "$LOG_M6/helper_r0.log" || true
 cat "$LOG_M6/worker_r0.log" || true

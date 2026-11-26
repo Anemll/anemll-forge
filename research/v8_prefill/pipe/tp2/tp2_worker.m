@@ -235,15 +235,36 @@ static inline void f32_S_to_f16x64(const float *src_f32, uint16_t *dst_f16, size
 }
 
 // ---- Metal Buffers & Layer Structures ------------------------------------------------------------------------------
+// File-backed zero-copy mmap(PROT_READ, MAP_PRIVATE) for weights >= 1 page (16 KB): keeps ~3.69 GiB of GPU weights
+// as clean file-backed pages (0 anonymous phys_footprint, 0 swap/compression while idle, instant load!).
 static id<MTLBuffer> loadBuf(id<MTLDevice> dev, NSString *path, size_t *outBytes) {
-    @autoreleasepool {
-        NSData *d = [NSData dataWithContentsOfFile:path];
-        if (!d) die("missing %s", path.UTF8String);
-        if (outBytes) *outBytes = d.length;
-        id<MTLBuffer> b = [dev newBufferWithBytes:d.bytes length:d.length options:MTLResourceStorageModeShared];
-        if (!b) die("alloc buf %s failed", path.UTF8String);
+    const char *cp = path.UTF8String;
+    int fd = open(cp, O_RDONLY);
+    if (fd < 0) die("missing %s: %s", cp, strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); die("stat %s failed", cp); }
+    size_t sz = (size_t)st.st_size;
+    if (outBytes) *outBytes = sz;
+    size_t ps = (size_t)getpagesize();
+    if (sz >= ps) {
+        size_t al = (sz + ps - 1) & ~(ps - 1);
+        void *ptr = mmap(NULL, al, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (ptr == MAP_FAILED) die("mmap %s (%zu B): %s", cp, al, strerror(errno));
+        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:ptr length:al options:MTLResourceStorageModeShared
+                                            deallocator:^(void *p, NSUInteger len) { munmap(p, len); }];
+        if (!b) { munmap(ptr, al); die("newBufferWithBytesNoCopy %s (%zu B) failed", cp, al); }
         return b;
     }
+    void *tmp = malloc(sz);
+    if (!tmp) { close(fd); die("malloc %zu failed", sz); }
+    ssize_t rd = read(fd, tmp, sz);
+    close(fd);
+    if (rd != (ssize_t)sz) { free(tmp); die("read %s failed", cp); }
+    id<MTLBuffer> b = [dev newBufferWithBytes:tmp length:sz options:MTLResourceStorageModeShared];
+    free(tmp);
+    if (!b) die("alloc buf %s failed", cp);
+    return b;
 }
 static id<MTLBuffer> allocBuf(id<MTLDevice> dev, size_t n) {
     id<MTLBuffer> b = [dev newBufferWithLength:n > 0 ? n : 64 options:MTLResourceStorageModeShared];
@@ -412,9 +433,10 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, ui
 
     for (int i = 0; i < TP2_NLAYERS; i++) {
         NSString *d = [rankDir stringByAppendingFormat:@"/gpu/L%d", i];
-        size_t scBytes = 0;
-        (void)loadBuf(dev, [d stringByAppendingPathComponent:@"ffn_gate.scale"], &scBytes);
-        uint32_t F_gpu = (uint32_t)(scBytes / 2);
+        struct stat scst;
+        NSString *scPath = [d stringByAppendingPathComponent:@"ffn_gate.scale"];
+        if (stat(scPath.UTF8String, &scst) != 0) die("missing %s", scPath.UTF8String);
+        uint32_t F_gpu = (uint32_t)((size_t)scst.st_size / 2);
         R->L[i].is_attn = (i % 4 == 3);
         R->L[i].F_gpu = F_gpu;
         R->L[i].ln1 = loadBuf(dev, [d stringByAppendingPathComponent:@"ln1.f32"], NULL);

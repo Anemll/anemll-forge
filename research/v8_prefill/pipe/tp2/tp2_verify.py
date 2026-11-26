@@ -269,7 +269,7 @@ class Tp2Client:
     def verify(self, p0: int, parent, depth, emb_ht: np.ndarray, want_logits: bool = False) -> dict:
         T = self.T
         assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
-        self.emb[: TP2_HID * T] = np.ascontiguousarray(emb_ht, dtype=np.float16).ravel()
+        self.emb[: TP2_HID * T].reshape(TP2_HID, T)[:] = emb_ht
         u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=1 if want_logits else 0, parent=parent, depth=depth)
         argmax = np.array(u[4 : 4 + T], dtype=np.int64)
         maxval = np.array(u[20 : 20 + T], dtype=np.float32)
@@ -413,6 +413,9 @@ class Tp2Verifier:
         self.tau = float(os.environ.get("TP2_TAU", "1.5"))
         self.allow_sampled = os.environ.get("TP2_SAMPLED", "1") == "1"
         self.retry_s = float(os.environ.get("TP2_RETRY_S", "30"))
+        # Short prompt additions (Pi tool turns, forced </think>): feed straight through TP2 instead of
+        # pulling state back to forge, waking build_sa, and pushing back to TP2 (0 = off).
+        self.feed_max = int(os.environ.get("TP2_FEED_MAX", "96"))
         # Runtime slow-ANE guard (Claude 03:40 finding #5): if 64L verify exceeds TP2_SLOW_MS for
         # TP2_SLOW_STREAK consecutive cycles, log a warning and optionally fall back to single-Mac verify.
         self.slow_ms = float(os.environ.get("TP2_SLOW_MS", "115.0"))
@@ -481,6 +484,24 @@ class Tp2Verifier:
         self.tp2_dirty = True
         self.tp2_kv_ok = 0
         self.down_until = time.time() + self.retry_s
+        if self.mb_dirty:
+            # Claude 04:40 finding #5: forge's state lived only on TP2; invalidate prompt cache & bridge
+            # so a subsequent request cannot treat the stale pre-TP2 bridge state as valid.
+            self.mb_dirty = False
+            self.mb_kv_ok = 0
+            self.e.fed = []
+            try:
+                self._mb_reset_orig()
+            except Exception:  # noqa: BLE001
+                pass
+            if getattr(self.e, "drafter", None) is not None:
+                try:
+                    self.e.drafter.reset()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._v8_rewind_orig(0)
+            self.log(f"tp2: disconnected ({why}) with mb_dirty=True -> invalidated forge prompt cache; fallback for {self.retry_s:.0f}s")
+            return
         self.log(f"tp2: disconnected ({why}); falling back to served verifier for {self.retry_s:.0f}s")
 
     def _mark_tp2_dirty(self, kv_valid_below: int) -> None:
@@ -513,6 +534,13 @@ class Tp2Verifier:
             return
         mb = self.mb
         r0, r1 = int(self.tp2_kv_ok), int(mb.pos)
+        if r1 == 0 and int(getattr(mb, "pending", 0)) == 0:
+            # Cold start: all GDN states are zero and 0 KV rows to push -> 0.2 ms RESET instead of 40 MB push!
+            self.cli.reset(scrub_kv=False)
+            self.tp2_dirty = False
+            self.tp2_kv_ok = 0
+            self.mb_kv_ok = 0
+            return
         g_ms, k_ms = push_state_from_bridge(self.cli, mb, r0, r1)
         self.tp2_dirty = False
         self.tp2_kv_ok = r1
@@ -523,6 +551,7 @@ class Tp2Verifier:
     def _install_state_hooks(self) -> None:
         mb, eng = self.mb, self.e
         r0, rs0, sn0 = mb.restore, mb.reset, mb.snapshot
+        self._mb_reset_orig = rs0
         call0 = mb.call
         pb0 = getattr(mb, "prefill_block", None)
 
@@ -561,12 +590,27 @@ class Tp2Verifier:
             mb.prefill_block = prefill_block
 
         f0 = eng._feed
-        def _feed(*a, **k):
+
+        def _feed(ids, ingest=None, logits=True):
+            n_ids = len(ids)
+            # Short prompt continuations (e.g. Pi tool turns 13..96 tok, forced </think>): run straight on TP2
+            # without pulling state to forge, waking build_sa, or pushing back to TP2!
+            if (
+                n_ids > 0
+                and self.feed_max > 0
+                and n_ids <= self.feed_max
+                and (self.mb_dirty or n_ids <= 32)
+                and self._try_connect()
+                and int(mb.pos) + n_ids + self.cli.T <= self.cli.Lmax
+                and mb.fit(int(mb.pos) + n_ids + self.cli.T)
+            ):
+                return self._feed_on_tp2(ids, ingest=ingest, logits=logits)
             self._ensure_mb_synced()
             p_before = int(mb.pos)
-            res = f0(*a, **k)
+            res = f0(ids, ingest, **({"logits": logits} if "logits" in getattr(f0, "__code__", type("", (), {"co_varnames": ()})).co_varnames else {}))
             self._mark_tp2_dirty(p_before)
             return res
+
         eng._feed = _feed
 
         fb0 = getattr(eng, "_feed_blocks", None)
@@ -602,6 +646,53 @@ class Tp2Verifier:
                     self._mark_tp2_dirty(int(p0))
                     return res
                 v8.run = v8_run
+
+    def _feed_on_tp2(self, ids, ingest=None, logits=True):
+        """Feed a short continuation (1..feed_max tokens) directly through TP2 in T-sized chain chunks.
+
+        Avoids pulling state to forge, waking build_sa ANE, and pushing state back to TP2.
+        Feeds exact DFlash2 tap features to `ingest` / `eng.drafter.add_context` and returns the
+        last token's full (248,320,) fp16 logits when logits=True.
+        """
+        mb, eng = self.mb, self.e
+        T = self.cli.T
+        parent = np.arange(-1, T - 1, dtype=np.int64)
+        depth = np.arange(T, dtype=np.int64)
+        on_f = ingest if ingest is not None else (eng.drafter.add_context if eng.drafter is not None else None)
+        want_fn = getattr(on_f, "wants", lambda a_, n_: True) if on_f is not None else (lambda a_, n_: False)
+        t0 = time.perf_counter()
+        self._ensure_tp2_synced()
+        out_logits = None
+        i = 0
+        ncalls = 0
+        n_tot = len(ids)
+        try:
+            while i < n_tot:
+                chunk = [int(x) for x in ids[i : i + T]]
+                n = len(chunk)
+                pad = chunk + [chunk[-1]] * (T - n)
+                p = int(mb.pos)
+                is_last = (i + n >= n_tot)
+                out = self.cli.verify(p, parent, depth, mb.emb[pad].T, want_logits=bool(logits and is_last))
+                self.cli.commit(p, list(range(n)))
+                if on_f is not None and want_fn(p, n):
+                    feats = np.array(out["taps"][:n], dtype=np.float16, copy=True)
+                    on_f(feats, np.arange(p, p + n))
+                if logits and is_last:
+                    out_logits = np.array(out["logits"][n - 1], dtype=np.float16, copy=True)
+                mb.pos = p + n
+                mb.hi = max(int(mb.hi), mb.pos)
+                mb.pending = 0
+                self.tp2_kv_ok = mb.pos
+                self.mb_dirty = True
+                i += n
+                ncalls += 1
+        except Exception as e:  # noqa: BLE001
+            self._drop(f"feed_on_tp2: {type(e).__name__}: {str(e)[:120]}")
+            raise
+        dt_ms = 1e3 * (time.perf_counter() - t0)
+        self.log(f"tp2: short feed {n_tot} tok directly on TP2 in {dt_ms:.0f} ms ({ncalls} calls, pos -> {mb.pos})")
+        return out_logits
 
     def cycle(self, eng, anchor, samp, rng, seen, hist, dry, orig):
         """Replacement for eng.draft_cycle / tree.cycle."""
@@ -676,8 +767,7 @@ class Tp2Verifier:
         t1 = time.perf_counter()
         try:
             self._ensure_tp2_synced()
-            emb_ht = np.ascontiguousarray(mb.emb[tok].T, dtype=np.float16)
-            out = self.cli.verify(p, parent, depth, emb_ht, want_logits=(temp > 0))
+            out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=(temp > 0))
         except Exception as e:  # noqa: BLE001
             self._drop(f"verify: {type(e).__name__}: {str(e)[:120]}")
             if not self.mb_dirty:
