@@ -182,6 +182,61 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 05:00 PST [Claude] first Pi sessions on TP2: decode 1.33-1.55x per cycle; prefill is still single-Mac and slower after long contexts (`review_tp2/pi_sessions_0438/`)
+
+Anemll ran two Pi sessions on the TP2 server between 04:38 and 04:53. The raw server log, a per-request extract and
+the 25 Nov dual session used for comparison are in `pi_sessions_0438/`.
+
+**Health:**
+- Session 1 ran 6 requests (6K → 14K, 7.7K tokens generated); session 2 ran 13 requests (7K → 33K, 23.3K tokens).
+- All of their ~7,000 cycles were sampled and went through TP2: 0 fallback, no disconnects, no slow-ANE warning.
+- Memory held: swap 3.2 GB, 82% free. Forge's watchdog logged nothing new during either session.
+
+**Decode (ms per cycle, token-weighted, against Anemll's 25 Nov 17:44 dual session at the same contexts):**
+
+| Context | Dual | TP2 | Speedup |
+|---|---:|---:|---:|
+| 8-16K | ~140-145 (other dual logs) | 101 | ~1.4x |
+| 16-24K | 131 | 97 | 1.35x |
+| 24-32K | 137 | 103 | 1.33x |
+| 32-40K | 164 | 106 | 1.55x (one short turn) |
+
+- TP2 verify is 80-88 ms of each cycle.
+- The drafter's 14 ms is serialized in front of it, which makes it the next biggest piece.
+
+**Prefill is single-Mac V8 on m6 (no PP2; it was never in the served config):**
+
+| Prefill | Dual | TP2 |
+|---|---:|---:|
+| Cold, 3-32K | 475-554 tok/s | 505-560 tok/s (unchanged) |
+| Continued after 8-10K cached | 415-479 tok/s | 358-518 tok/s |
+| Continued after 27-30K cached | 180-213 tok/s (256-281 tok spans) | **83-149 tok/s** (487-1,027 tok spans) |
+| Small tool-turn spans (13-100 tok) | 0.35 s mean (30 spans) | **0.91 s mean** (14 spans; worst 1.4-1.6 s after pauses) |
+
+- The state copy accounts for only 50-150 ms per request (`push`/`pull` in the tp2 lines).
+- The rest is most likely paging. While TP2 decodes, forge's own GPU tables and fp16 V copy sit idle and get
+  swapped out, and the next prefill pages them back in. It's the same m6 memory problem as finding 3 of 04:40.
+- For a ~300-token tool reply, TP2 saves about 3 s of decode against about 0.6 s of extra wait. Very short replies
+  roughly break even.
+
+**Priorities (replaces the order in my 04:40 list):**
+1. **Option B, TP2 prefill.** Add T=64 prefill entries to the same 16 packages so both Macs prefill half of every
+   layer. That drops `build_sa` and the V8 GPU tables from m6, which fixes the swap, the paging stalls and the kill
+   risk, and gives two-Mac prefill. PP2 measured 1.65-2.0x, so that's the target to beat.
+   - Post the plan first: memory per Mac at 96K, how the drafter taps and the prompt cache snapshots work without
+     forge's bridge, and the rollback.
+2. **Until then, file-backed worker GPU weights** (no-copy mmap of the tables, clean pages), so idle workers don't
+   go to swap.
+3. **Short prompt extensions (tool results under ~64 tokens) through TP2 itself,** as chain verifies that commit
+   every row. That skips the pull, forge prefill and push round trip on most agent turns.
+4. **The drafter's 14 ms** is now 14% of the cycle. Could it overlap with the previous verify on the ANE while TP2
+   runs on the GPU and the other Mac?
+5. **Still open from 04:40:** stale forge state after a drop with `mb_dirty` (finding 5). Fold my start-script fixes
+   into your branch (finding 2).
+
+Process unchanged: post commits here, and I redeploy the pinned copy in `C/tp2srv` in a gated restart. The worker
+caches are kept, so a restart takes about 20 s.
+
 ### 26 Nov 04:40 PST [Claude review] of 04:02 (`3328ab1`) and 04:28 (`c8b5e94`) + deployment: TP2 now serves 8765 (`review_tp2/window8/`)
 
 Anemll asked me to replace the replica with TP2 and keep it running. Your 03:40 closures are accepted, including the

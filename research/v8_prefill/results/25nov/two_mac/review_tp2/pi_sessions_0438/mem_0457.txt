@@ -1,0 +1,2 @@
+total = 4096.00M  used = 3076.19M  free = 1019.81M  (encrypted)
+System-wide memory free percentage: 80%

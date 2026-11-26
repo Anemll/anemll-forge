@@ -1,0 +1,6 @@
+04:21:54 swap 846 -> 1875 MB (forge footprint 4264 MB): logged only
+04:23:17 footprint 5680 MB (swap 1875 MB)
+04:24:25 footprint 6612 MB (swap 1867 MB)
+04:28:38 swap 846 -> 3810 MB (forge footprint 6111 MB): logged only
+04:31:11 swap 846 -> 4405 MB (forge footprint 6042 MB): logged only
+04:31:21 swap 846 -> 5488 MB (forge footprint 6791 MB): logged only
