@@ -808,13 +808,21 @@ static void localHeadArgmax(Rank64 *R, int T, BestTok out[16]) {
     const _Float16 *y = (const _Float16 *)CAI.buf_addr(R->head_y);
     uint32_t vbase = (R->rank == 0) ? 0u : (uint32_t)V_HALF;
     for (int t = 0; t < T; t++) {
-        const _Float16 *row = y + (size_t)t * R->head_yst;
-        float best = -1e30f; uint32_t bi = 0;
-        for (uint32_t v = 0; v < V_HALF; v++) {
-            float val = (float)row[v];
-            if (val > best) { best = val; bi = vbase + v; }
+        const float16_t *row = (const float16_t *)(y + (size_t)t * R->head_yst);
+        float16x8_t vmax = vdupq_n_f16((float16_t)-65504.0f);
+        for (uint32_t v = 0; v < V_HALF; v += 8) vmax = vmaxq_f16(vmax, vld1q_f16(row + v));
+        float16_t best16 = vmaxvq_f16(vmax);
+        float16x8_t vbest = vdupq_n_f16(best16);
+        uint32_t bi = 0;
+        for (uint32_t v = 0; v < V_HALF; v += 8) {
+            if (vmaxvq_u16(vceqq_f16(vld1q_f16(row + v), vbest))) {
+                for (uint32_t k = 0; k < 8; k++) {
+                    if (row[v + k] == best16) { bi = vbase + v + k; goto found_tok64; }
+                }
+            }
         }
-        out[t].val = best; out[t].tok = bi;
+    found_tok64:
+        out[t].val = (float)best16; out[t].tok = bi;
     }
 }
 
@@ -1634,13 +1642,90 @@ static int runVerifyC0(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *metal
     return 0;
 }
 
+static int runVerifyLayerMixer(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *metalSrc,
+                               NSString *model64Dir, NSString *refDir, int Lidx) {
+    const uint32_t Lmax = 2048;
+    PipeT P; initPipeT(dev, metalSrc, 8, &P);
+    LayerGPU L0, L1;
+    memset((void *)&L0, 0, sizeof L0); memset((void *)&L1, 0, sizeof L1);
+    LayerGPU *Ls[2] = {&L0, &L1};
+    for (int r = 0; r < 2; r++) {
+        NSString *d = [model64Dir stringByAppendingFormat:@"/tp%d/gpu/L%d", r, Lidx];
+        Ls[r]->is_attn = (Lidx % 4 == 3);
+        Ls[r]->ln1 = loadBuf(dev, [d stringByAppendingPathComponent:@"ln1.f32"], NULL);
+        Ls[r]->rot_in = loadBuf(dev, [d stringByAppendingPathComponent:@"rot_mix_in.f32"], NULL);
+        Ls[r]->rot_out = loadBuf(dev, [d stringByAppendingPathComponent:@"rot_mix_out.f32"], NULL);
+        if (!Ls[r]->is_attn) {
+            loadVQ2x16PreTiled(dev, d, @"qkv", 5120, HID, &Ls[r]->qkv);
+            loadVQ2x16PreTiled(dev, d, @"z", 3072, HID, &Ls[r]->z);
+            loadVQ2x16PreTiled(dev, d, @"out", HID, 3072, &Ls[r]->out);
+            Ls[r]->ab   = loadBuf(dev, [d stringByAppendingPathComponent:@"ab.f16"], NULL);
+            Ls[r]->cw   = loadBuf(dev, [d stringByAppendingPathComponent:@"convw.f32"], NULL);
+            Ls[r]->dt   = loadBuf(dev, [d stringByAppendingPathComponent:@"dt.f32"], NULL);
+            Ls[r]->nega = loadBuf(dev, [d stringByAppendingPathComponent:@"nega.f32"], NULL);
+            Ls[r]->nw   = loadBuf(dev, [d stringByAppendingPathComponent:@"normw.f32"], NULL);
+            Ls[r]->CS = allocBuf(dev, 3 * 5120 * 4);
+            Ls[r]->S  = allocBuf(dev, 24 * 128 * 128 * 4);
+            Ls[r]->pend_qkv = allocBuf(dev, 5120 * 8 * 4);
+            Ls[r]->pend_kh  = allocBuf(dev, 8 * 8 * 128 * 4);
+            Ls[r]->pend_dec = allocBuf(dev, 24 * 8 * 4);
+            Ls[r]->pend_U   = allocBuf(dev, 24 * 8 * 128 * 4);
+            NSData *cs = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_CS_L%d_tp%d.f32", Lidx, r]];
+            NSData *s  = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_S_L%d_tp%d.f32", Lidx, r]];
+            if (cs) memcpy(Ls[r]->CS.contents, cs.bytes, cs.length);
+            if (s)  memcpy(Ls[r]->S.contents, s.bytes, s.length);
+        } else {
+            loadVQ2x16PreTiled(dev, d, @"q", 6144, HID, &Ls[r]->q);
+            loadI8Proj(dev, d, @"k", 512, HID, &Ls[r]->k);
+            loadI8Proj(dev, d, @"v", 512, HID, &Ls[r]->v);
+            loadVQ2x16PreTiled(dev, d, @"o", HID, 3072, &Ls[r]->o);
+            Ls[r]->qn = loadBuf(dev, [d stringByAppendingPathComponent:@"qn.f32"], NULL);
+            Ls[r]->kn = loadBuf(dev, [d stringByAppendingPathComponent:@"kn.f32"], NULL);
+            Ls[r]->K8 = allocBuf(dev, (size_t)2 * 256 * Lmax);
+            Ls[r]->KS = allocBuf(dev, (size_t)2 * Lmax * 2);
+            Ls[r]->V8 = allocBuf(dev, (size_t)2 * Lmax * 256);
+            Ls[r]->VS = allocBuf(dev, (size_t)2 * Lmax * 2);
+            NSData *k8 = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_K8_L%d_tp%d.i8", Lidx, r]];
+            NSData *ks = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_KS_L%d_tp%d.f16", Lidx, r]];
+            NSData *v8 = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_V8_L%d_tp%d.i8", Lidx, r]];
+            NSData *vs = [NSData dataWithContentsOfFile:[refDir stringByAppendingFormat:@"/init_VS_L%d_tp%d.f16", Lidx, r]];
+            int8_t *dk = (int8_t *)Ls[r]->K8.contents, *dv = (int8_t *)Ls[r]->V8.contents;
+            uint16_t *dks = (uint16_t *)Ls[r]->KS.contents, *dvs = (uint16_t *)Ls[r]->VS.contents;
+            for (int kh = 0; kh < 2; kh++) {
+                for (int d_ = 0; d_ < 256; d_++) memcpy(dk + ((size_t)kh * 256 + d_) * Lmax, (const int8_t *)k8.bytes + ((size_t)kh * 256 + d_) * 256, 256);
+                memcpy(dks + (size_t)kh * Lmax, (const uint16_t *)ks.bytes + (size_t)kh * 256, 512);
+                memcpy(dv + (size_t)kh * Lmax * 256, (const int8_t *)v8.bytes + (size_t)kh * 256 * 256, 256 * 256);
+                memcpy(dvs + (size_t)kh * Lmax, (const uint16_t *)vs.bytes + (size_t)kh * 256, 512);
+            }
+        }
+    }
+    const int tp_par[8] = {-1, 0, 1, 2, 0, 4, 1, 6}, tp_dep[8] = {0, 1, 2, 3, 1, 2, 2, 3}, cp[4] = {0, 1, 6, 7};
+    TreeGDNPrm tp; AttnPrm ap; buildTreePrm(&tp, &ap, tp_par, cp, 4, 8);
+    fillRoPEForDepths((float *)P.cs.contents, 256, tp_dep, 8);
+    id<MTLBuffer> xbuf = loadBuf(dev, [refDir stringByAppendingPathComponent:@"x0_tree.f16"], NULL);
+    id<MTLBuffer> m0 = allocBuf(dev, HID * 8 * 2), m1 = allocBuf(dev, HID * 8 * 2);
+    id<MTLCommandBuffer> cb0 = [q commandBuffer]; id<MTLComputeCommandEncoder> e0 = [cb0 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    encodeHalfMixer(e0, &P, &L0, Lmax, xbuf, m0, 256, &tp, &ap); [e0 endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+    id<MTLCommandBuffer> cb1 = [q commandBuffer]; id<MTLComputeCommandEncoder> e1 = [cb1 computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    encodeHalfMixer(e1, &P, &L1, Lmax, xbuf, m1, 256, &tp, &ap); [e1 endEncoding]; [cb1 commit]; [cb1 waitUntilCompleted];
+    float *tmp = calloc(HID * 8, 4);
+    for (int k = 0; k < HID * 8; k++) tmp[k] = (float)((const _Float16 *)m0.contents)[k] + (float)((const _Float16 *)m1.contents)[k];
+    char lbl[64]; snprintf(lbl, sizeof lbl, "L%d mix_delta (scalar=%u)", Lidx, L0.is_attn ? L0.q.is_scalar : L0.qkv.is_scalar);
+    int ok = checkRefF32(lbl, tmp, [refDir stringByAppendingFormat:@"/mix_delta_L%d.f32", Lidx], HID * 8);
+    free(tmp);
+    return ok ? 0 : 1;
+}
+
 // ---- Mode 3: Real Two-Mac 64-Layer Live RDMA SHM Helper Benchmark --------------------------------------------------
 static inline uint32_t shmExchange(Tp2Shm *shm, uint64_t *seq, uint32_t bytes) {
     uint64_t s = ++(*seq);
     atomic_store_explicit(&shm->cmd_op, 1, memory_order_relaxed);
     atomic_store_explicit(&shm->cmd_bytes, bytes, memory_order_relaxed);
     atomic_store_explicit(&shm->cmd_seq, s, memory_order_release);
-    while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {}
+    double t0 = now_us();
+    while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {
+        if (now_us() - t0 > 15e6) die("shmExchange timeout (15s)");
+    }
     return atomic_load_explicit(&shm->recv_slot, memory_order_relaxed);
 }
 static inline void shmRelease(Tp2Shm *shm, uint64_t seq) {
@@ -1650,7 +1735,10 @@ static inline void shmBarrier(Tp2Shm *shm, uint64_t *seq) {
     uint64_t s = ++(*seq);
     atomic_store_explicit(&shm->cmd_op, 2, memory_order_relaxed);
     atomic_store_explicit(&shm->cmd_seq, s, memory_order_release);
-    while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {}
+    double t0 = now_us();
+    while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {
+        if (now_us() - t0 > 120e6) die("shmBarrier timeout (120s)");
+    }
 }
 
 static int runRdmaShm64(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *metalSrc,
@@ -1661,7 +1749,11 @@ static int runRdmaShm64(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *meta
     Tp2Shm *shm = (Tp2Shm *)mmap(NULL, sizeof(Tp2Shm), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     close(sfd);
     if (shm == MAP_FAILED) die("mmap shm failed");
-    while (!atomic_load_explicit(&shm->ready, memory_order_acquire)) usleep(10000);
+    double tw = now_us();
+    while (!atomic_load_explicit(&shm->ready, memory_order_acquire)) {
+        if (now_us() - tw > 60e6) die("timeout (60s) waiting for helper shm->ready");
+        usleep(10000);
+    }
     uint64_t seq = 0;
 
     printMem("rdma64_before_load");
@@ -1740,8 +1832,9 @@ static int runRdmaShm64(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *meta
             packToANE((const _Float16 *)xbuf.contents, (_Float16 *)CAI.buf_addr(R->head_x), R->head_xst, T);
             if (CAI.run(1, &R->head_bind, NULL, err, sizeof err) != 0) die("ANE head: %s", err);
             localHeadArgmax(R, T, best);
-            memcpy(shm->send_buf, best, (size_t)T * sizeof(BestTok));
-            uint32_t slh = shmExchange(shm, &seq, msgBytes); // uniform msg size for UC recv ring
+            uint32_t bestBytes = (uint32_t)((size_t)T * sizeof(BestTok));
+            memcpy(shm->send_buf, best, bestBytes);
+            uint32_t slh = shmExchange(shm, &seq, bestBytes);
             const BestTok *peer_b = (const BestTok *)shm->recv_buf[slh];
             for (int t = 0; t < T; t++) if (peer_b[t].val > best[t].val) best[t] = peer_b[t];
             shmRelease(shm, seq);
@@ -1821,6 +1914,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "--verify-c0")) {
         if (argc < 5) die("usage: --verify-c0 <metal> <model64_dir> <ref_dir>");
         return runVerifyC0(dev, q, metalSrc, @(argv[3]), @(argv[4]));
+    } else if (!strcmp(argv[1], "--verify-layer")) {
+        if (argc < 6) die("usage: --verify-layer <metal> <model64_dir> <ref_dir> <L>");
+        return runVerifyLayerMixer(dev, q, metalSrc, @(argv[3]), @(argv[4]), atoi(argv[5]));
     } else if (!strcmp(argv[1], "--rdma-shm-64l")) {
         if (argc < 9) die("usage: --rdma-shm-64l <metal> <rank_dir> <rank> <shm_name> <T> <iters> <Lmax>");
         return runRdmaShm64(dev, q, metalSrc, @(argv[3]), atoi(argv[4]), argv[5], atoi(argv[6]), atoi(argv[7]), (uint32_t)atoi(argv[8]));

@@ -1,6 +1,6 @@
 # Full 64-Layer Arch 3A TP2 (`sa_4k`): Export, Token-Level Parity Gate, 96K RAM Audit & Real 64L Timing (26 Nov 2026, branch `RDMA-tp2`)
 
-Ran 100% on `m6b` (zero `m6` export RAM, zero `8765` interruption, under `$S/lock.sh acquire m6b-ane neon` + `$S/replica.sh stop/start`, `swap_watchdog.sh`, `/usr/bin/time -l`, Core AI journaling, and same-executable `DELETE_CACHE -> rc=0 ok` for all 18 packages).
+Ran 100% on `m6b` (zero `m6` export RAM, under `$S/lock.sh acquire m6b-ane neon` + `$S/replica.sh stop/start`, `swap_watchdog.sh`, `/usr/bin/time -l`, Core AI journaling, and same-executable `DELETE_CACHE -> rc=0 ok` for all 18 packages). Note: the 4 reference completions in `prep_parity_prompts.py` were captured via 4 HTTP requests to live `127.0.0.1:8765` at 02:09 PST while Pi was idle (without taking the `8765` lock; corrected per Claude 03:40 finding #6).
 
 - **Code:** `research/v8_prefill/pipe/tp2/{export_tp2_64l.py,run_export_64l_m6b.sh,tp2_engine_64l.m,tp2_mix_v2.metal,prep_parity_prompts.py,run_gate_64l_m6b.sh,run_rdma_64l_2mac.sh}`
 - **Raw logs:** `results/26nov/tp2/export_64l/m6b_export_64l.log`, `results/26nov/tp2/gate_64l/{m6b_gate_64l.log,m6b_real64_clean.log,token_diff.log,delete_cache.log}`
@@ -30,6 +30,7 @@ Cached steady-state Rank 1 (`5K ANE + 4K GPU + head_tp1_half`, all 64 distinct l
 - **Load time (cached):** **`0.46 s`** (`ANE 8 chunks + head = 0.11 s`, `GPU 64L = 0.35 s`).
 - **Memory at full `96K` (`Lmax=98304`):** `phys_footprint = 5.25 GiB` (`rss = 5.24 GiB`), host wired `2.13 -> 9.96 GiB` (**`+7.83 GiB`** total including `aned`, `>14 GB` headroom on 24 GB `m6b`).
 - **64L scaling check (`ctx=8192`):** `DIAG_FINITE_L0-3x16 = 68.93 ms` vs `DIAG_FINITE_ALL_64L = 71.00 ms` (`+2.07 ms` for the 40 deeper scalar LUT4 layers; zero chunk-switching penalty).
+- **Slow first pass observation (`m6b_gate_64l.log`, Claude 03:40 finding #5):** In the initial `m6b_gate_64l.log` run (02:52 PST, immediately after the streaming parity gate, with no sockets open), `T=8` hit a slow-ANE state (`ane = 1030-1090 us/L`, `total = 118.6-134.8 ms` across `8K-96K`), even though `DIAG_FINITE_L0-3x16` ran fast (`68.93 ms`) before `ALL_64L` went slow in the same process. Clean subsequent runs (`m6b_real64_clean.log`, `76.17-90.87 ms`) and the live 2-Mac window (`77.10-91.84 ms`) did not trigger it. Added a runtime slow-ANE guard (`TP2_SLOW_MS=115`, `TP2_SLOW_STREAK=3`, `TP2_SLOW_FALLBACK=1`) in `tp2_verify.py` so production automatically detects and falls back if this macOS ANE state occurs.
 
 | Context | **Real 64L R1 `T=8` (`64L + head + commit`)** | Breakdown (`64L / head / cm`) | Single-Mac `build_sa` (`tree8` + commit) | **Real 64L Ratio (`T=8`)** | **Real 64L R1 `T=16` (`2x` tree width)** |
 |---:|---:|---|---:|---:|---:|

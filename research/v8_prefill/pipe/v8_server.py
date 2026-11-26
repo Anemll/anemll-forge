@@ -712,6 +712,10 @@ def main():
             sys.path[:0] = [str(PIPE / "dual"), str(PIPE / "pp2")]
             import dual_tree
             dual_tree.install(engine, S.log)
+    if os.environ.get("TP2_VERIFY") == "1":   # two-Mac Arch 3A 64L TP2 verifier (branch RDMA-tp2, pipe/tp2); off unless set
+        sys.path.insert(0, str(PIPE / "tp2"))
+        import tp2_verify
+        tp2_verify.install(engine, S.log)
     if os.environ.get("STREAM_PACE") == "1":   # 22 Nov 2026 (stream_pace.py): a cycle's tokens spread over the next cycle
         import stream_pace
         stream_pace.install(engine, S.log)

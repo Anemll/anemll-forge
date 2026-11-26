@@ -1,0 +1,817 @@
+"""Arch 3A TP2 decode verifier client & v8_server.py integration shim (branch RDMA-tp2).
+
+Connects v8_server.py (m6) to the local tp2_worker Rank 0 daemon over a localhost Unix domain socket
++ zero-copy POSIX shared memory (/tp2_ctrl_r0). Keeps zero Thunderbolt sockets inside Python or the
+compute worker (all TB4 IB Verbs RDMA + reliable TCP bulk transfers stay inside tp2_rdma_helper).
+
+Features:
+  - Supports both T=8 (tree8 / chain) and T=16 (tree16, 2x tree width) natively.
+  - Supports greedy (64 B RDMA argmax fast path) AND sampled (temp > 0, full 248,320-vocab fp16
+    logits gather, 100% unmodified eng.dist / walk_sampled / top_p / top_k / min_p / presence / dry).
+  - Supports DFlash2 drafter tap capture at layers [5, 19, 33, 47, 61] directly inside Rank 0 verify.
+  - Supports prompt-lookup cycles (eng.ngram), multi-turn continuation prefill, decode snapshots,
+    sysk restores, and forced </think> via lazy bidirectional state handover (PUSH_STATE / PULL_STATE).
+  - Handles mb.pending > 0 cleanly by folding the bridge's lazy DeltaNet pending tape into (CS, S).
+
+Env:
+  TP2_VERIFY=1              Enable TP2 decode verify in v8_server.py
+  TP2_SOCK                  Unix socket path (default /tmp/tp2_worker_r0.sock)
+  TP2_CTRL_SHM              Control POSIX SHM name (default /tp2_ctrl_r0)
+  TP2_TREE=1                Enable dynamic DFlash2 tree verify (default 1; 0 = chain only)
+  TP2_TOPC=4                Top children per node in build_tree (default 4)
+  TP2_TAU=1.5               Tree path probability temperature (default 1.5)
+  TP2_SAMPLED=1             Use TP2 for sampled requests too (default 1)
+"""
+from __future__ import annotations
+
+import ctypes
+import mmap
+import os
+import socket
+import struct
+import time
+
+import numpy as np
+
+# Exact match with tp2_ipc.h (_Static_assert checked in tp2_worker.m)
+TP2_NLAYERS = 64
+TP2_HID = 5120
+TP2_VOCAB = 248320
+TP2_NTAPS = 5
+TP2_MAX_T = 16
+TP2_KV_MAX_CHUNK = 3840
+
+TP2_OP_PING = 1
+TP2_OP_RESET = 2
+TP2_OP_PUSH_GDN = 3
+TP2_OP_PULL_GDN = 4
+TP2_OP_PUSH_KV = 5
+TP2_OP_PULL_KV = 6
+TP2_OP_VERIFY = 7
+TP2_OP_COMMIT = 8
+TP2_OP_QUIT = 9
+
+TP2_GDN_CS_BYTES = 3 * 5120 * 4
+TP2_GDN_S_ELEMS = 24 * 128 * 128
+TP2_GDN_S_BYTES = TP2_GDN_S_ELEMS * 2
+TP2_GDN_RANK_BYTES = TP2_GDN_CS_BYTES + TP2_GDN_S_BYTES  # 847,872 B
+
+CTRL_EMB_OFF = 0
+CTRL_TAPS_OFF = 163840
+CTRL_LOGITS_OFF = 983040
+CTRL_XFER_OFF = 8929280
+CTRL_XFER_BYTES = 8 * 1024 * 1024
+CTRL_SHM_SIZE = 17317888
+
+_REQ_STRUCT = struct.Struct("<5I16i16i16I")
+_RESP_STRUCT = struct.Struct("<i3I16I16f4f")
+assert _REQ_STRUCT.size == 212 and _RESP_STRUCT.size == 160
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_LIBC.shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_uint]
+_LIBC.shm_open.restype = ctypes.c_int
+
+
+def _open_posix_shm_rw(name: str, size: int) -> mmap.mmap:
+    """Open existing POSIX SHM without Python resource_tracker auto-unlink."""
+    bname = name.encode("utf-8") if name.startswith("/") else ("/" + name).encode("utf-8")
+    fd = _LIBC.shm_open(bname, os.O_RDWR, 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"shm_open({name!r}) failed: {os.strerror(err)}")
+    try:
+        return mmap.mmap(fd, size, access=mmap.ACCESS_WRITE)
+    finally:
+        os.close(fd)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray(n)
+    mv = memoryview(buf)
+    got = 0
+    while got < n:
+        k = sock.recv_into(mv[got:], n - got)
+        if k <= 0:
+            raise ConnectionError(f"tp2_worker socket closed ({got}/{n} B)")
+        got += k
+    return bytes(buf)
+
+
+def commit_pending_gdn_np(rec: np.ndarray, pend: np.ndarray, conv: np.ndarray, pending: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fold CoreAIQwenBridge lazy DeltaNet pending tape into committed (cs3 [3, 10240] f32, S_x64 [48, 128_v, 128_k] f16).
+
+    Matches qwen38_coreai_build.py commit_pending (GDN_SV = 64.0) and kernels.metal gdn_state_in.
+    """
+    if pending <= 0:
+        cs3 = np.ascontiguousarray(conv[:3], dtype=np.float32)
+        s_x64 = np.ascontiguousarray(np.transpose(rec, (0, 2, 1)), dtype=np.float16)
+        return cs3, s_x64
+    k = int(pending)
+    P = 8
+    cs3 = np.ascontiguousarray(conv[k : k + 3], dtype=np.float32)
+    r32 = np.asarray(rec, dtype=np.float32)                       # (48, 128_k, 128_v) scaled x64
+    kp = np.asarray(pend[:, 0:k, :], dtype=np.float32)            # (48, k, 128_k)
+    up = np.asarray(pend[:, P : P + k, :], dtype=np.float32)      # (48, k, 128_v) scaled x64
+    wkp = np.asarray(pend[:, 2 * P : 2 * P + k, :], dtype=np.float32)  # (48, k, 128_k)
+    cum_p = np.asarray(pend[:, 3 * P, :k], dtype=np.float32)      # (48, k)
+    total = cum_p[:, -1:]                                         # (48, 1)
+    kd = kp * np.exp(np.minimum(total[:, :, None] - cum_p[:, :, None], 0.0))
+    vn = up - np.matmul(wkp, r32)
+    r32_new = r32 * np.exp(total[:, :, None]) + np.matmul(np.transpose(kd, (0, 2, 1)), vn)
+    s_x64 = np.ascontiguousarray(np.transpose(r32_new, (0, 2, 1)), dtype=np.float16)
+    return cs3, s_x64
+
+
+class Tp2Client:
+    """Zero-copy SHM + localhost Unix socket RPC client for tp2_worker (Rank 0)."""
+
+    def __init__(self, sock_path: str = "/tmp/tp2_worker_r0.sock", ctrl_shm_name: str = "/tp2_ctrl_r0", timeout: float = 30.0):
+        self.sock_path = sock_path
+        self.ctrl_shm_name = ctrl_shm_name
+        self.timeout = timeout
+        self.sock: socket.socket | None = None
+        self.mm: mmap.mmap | None = None
+        self.emb: np.ndarray | None = None
+        self.taps: np.ndarray | None = None
+        self.logits: np.ndarray | None = None
+        self.xfer: np.ndarray | None = None
+        self.T = 8
+        self.Lmax = 98304
+
+    def connect(self) -> dict:
+        self.close()
+        mm = _open_posix_shm_rw(self.ctrl_shm_name, CTRL_SHM_SIZE)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self.sock_path)
+        self.mm = mm
+        self.sock = s
+        self.emb = np.frombuffer(mm, dtype=np.float16, count=TP2_HID * TP2_MAX_T, offset=CTRL_EMB_OFF)
+        self.taps = np.frombuffer(mm, dtype=np.float16, count=TP2_MAX_T * TP2_NTAPS * TP2_HID, offset=CTRL_TAPS_OFF).reshape(
+            TP2_MAX_T, TP2_NTAPS * TP2_HID
+        )
+        self.logits = np.frombuffer(mm, dtype=np.float16, count=TP2_MAX_T * TP2_VOCAB, offset=CTRL_LOGITS_OFF).reshape(
+            TP2_MAX_T, TP2_VOCAB
+        )
+        self.xfer = np.frombuffer(mm, dtype=np.uint8, count=CTRL_XFER_BYTES, offset=CTRL_XFER_OFF)
+        info = self.ping()
+        self.T = info["T"]
+        self.Lmax = info["Lmax"]
+        return info
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.emb = self.taps = self.logits = self.xfer = None
+        if self.mm is not None:
+            try:
+                self.mm.close()
+            except Exception:
+                pass
+            self.mm = None
+
+    def _rpc(self, op: int, layer: int = 0, p0: int = 0, count: int = 0, flags: int = 0,
+             parent=None, depth=None, commit_path=None) -> tuple:
+        assert self.sock is not None, "Tp2Client not connected"
+        par = [0] * TP2_MAX_T
+        dep = [0] * TP2_MAX_T
+        cpa = [0] * TP2_MAX_T
+        if parent is not None:
+            for i, v in enumerate(parent):
+                par[i] = int(v)
+        if depth is not None:
+            for i, v in enumerate(depth):
+                dep[i] = int(v)
+        if commit_path is not None:
+            for i, v in enumerate(commit_path):
+                cpa[i] = int(v)
+        pkt = _REQ_STRUCT.pack(op, layer, p0, count, flags, *par, *dep, *cpa)
+        self.sock.sendall(pkt)
+        raw = _recv_exact(self.sock, _RESP_STRUCT.size)
+        unp = _RESP_STRUCT.unpack(raw)
+        status = unp[0]
+        if status != 0:
+            raise RuntimeError(f"tp2_worker op={op} failed with status={status}")
+        return unp
+
+    def ping(self) -> dict:
+        u = self._rpc(TP2_OP_PING)
+        return {"status": u[0], "T": u[1], "Lmax": u[2]}
+
+    def reset(self, scrub_kv: bool = False) -> None:
+        self._rpc(TP2_OP_RESET, flags=1 if scrub_kv else 0)
+
+    def quit(self) -> None:
+        try:
+            self._rpc(TP2_OP_QUIT)
+        finally:
+            self.close()
+
+    def push_gdn_layer(self, layer: int, cs0: np.ndarray, s0_x64: np.ndarray, cs1: np.ndarray, s1_x64: np.ndarray) -> None:
+        xf = self.xfer
+        off = 0
+        for arr in (cs0, s0_x64, cs1, s1_x64):
+            b = np.ascontiguousarray(arr).view(np.uint8).ravel()
+            xf[off : off + b.size] = b
+            off += b.size
+        assert off == 2 * TP2_GDN_RANK_BYTES
+        self._rpc(TP2_OP_PUSH_GDN, layer=layer)
+
+    def pull_gdn_layer(self, layer: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        self._rpc(TP2_OP_PULL_GDN, layer=layer)
+        xf = self.xfer
+        o0 = 0
+        o1 = TP2_GDN_CS_BYTES
+        o2 = TP2_GDN_RANK_BYTES
+        o3 = o2 + TP2_GDN_CS_BYTES
+        cs0 = xf[o0:o1].view(np.float32).reshape(3, 5120).copy()
+        s0 = xf[o1:o2].view(np.float16).reshape(24, 128, 128).copy()
+        cs1 = xf[o2:o3].view(np.float32).reshape(3, 5120).copy()
+        s1 = xf[o3 : o2 + TP2_GDN_RANK_BYTES].view(np.float16).reshape(24, 128, 128).copy()
+        return cs0, s0, cs1, s1
+
+    def push_kv_chunk(self, layer: int, p0: int,
+                      k0: np.ndarray, ks0: np.ndarray, v0: np.ndarray, vs0: np.ndarray,
+                      k1: np.ndarray, ks1: np.ndarray, v1: np.ndarray, vs1: np.ndarray) -> None:
+        nrows = int(k0.shape[2])
+        assert 0 < nrows <= TP2_KV_MAX_CHUNK
+        xf = self.xfer
+        off = 0
+        for arr in (k0, ks0, v0, vs0, k1, ks1, v1, vs1):
+            b = np.ascontiguousarray(arr).view(np.uint8).ravel()
+            xf[off : off + b.size] = b
+            off += b.size
+        self._rpc(TP2_OP_PUSH_KV, layer=layer, p0=p0, count=nrows)
+
+    def pull_kv_chunk(self, layer: int, p0: int, nrows: int):
+        assert 0 < nrows <= TP2_KV_MAX_CHUNK
+        self._rpc(TP2_OP_PULL_KV, layer=layer, p0=p0, count=nrows)
+        xf = self.xfer
+        k8_b = 2 * 256 * nrows
+        ks_b = 2 * nrows * 2
+        v8_b = 2 * nrows * 256
+        vs_b = 2 * nrows * 2
+        rb = k8_b + ks_b + v8_b + vs_b
+
+        def unpack(base: int):
+            k = xf[base : base + k8_b].view(np.int8).reshape(2, 256, nrows)
+            ks = xf[base + k8_b : base + k8_b + ks_b].view(np.float16).reshape(2, nrows)
+            v = xf[base + k8_b + ks_b : base + k8_b + ks_b + v8_b].view(np.int8).reshape(2, nrows, 256)
+            vs = xf[base + k8_b + ks_b + v8_b : base + rb].view(np.float16).reshape(2, nrows)
+            return k, ks, v, vs
+
+        return unpack(0), unpack(rb)
+
+    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray, want_logits: bool = False) -> dict:
+        T = self.T
+        assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
+        self.emb[: TP2_HID * T] = np.ascontiguousarray(emb_ht, dtype=np.float16).ravel()
+        u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=1 if want_logits else 0, parent=parent, depth=depth)
+        argmax = np.array(u[4 : 4 + T], dtype=np.int64)
+        maxval = np.array(u[20 : 20 + T], dtype=np.float32)
+        ms_layers, ms_head, ms_total = u[36], u[37], u[38]
+        return {
+            "argmax": argmax,
+            "maxval": maxval,
+            "logits": self.logits[:T] if want_logits else None,
+            "taps": self.taps[:T],
+            "ms_layers": ms_layers,
+            "ms_head": ms_head,
+            "ms_total": ms_total,
+        }
+
+    def commit(self, p0: int, commit_path) -> float:
+        u = self._rpc(TP2_OP_COMMIT, p0=p0, count=len(commit_path), commit_path=commit_path)
+        return float(u[39])
+
+
+# ---- Bridge <-> TP2 State Handover ---------------------------------------------------------------------------------
+def _kv_segments(mb):
+    import qwen38_kv_cache as KC
+    if getattr(mb, "kv_seg", 0):
+        return KC.seg_starts(mb.kv_seg, mb.cap(mb.ctx))
+    return [0, mb.cap(mb.ctx)]
+
+
+def push_state_from_bridge(cli: Tp2Client, mb, r0: int, r1: int) -> tuple[float, float]:
+    """Push all 48 GDN states (folding mb.pending if >0) and KV rows [r0, r1) from CoreAIQwenBridge -> TP2."""
+    t0 = time.perf_counter()
+    pending = int(getattr(mb, "pending", 0))
+    for ci, ch in enumerate(mb.chunks):
+        w = ch["curw"]
+        l0 = ch["layers"][0]
+        for j in ch["gdn_j"]:
+            L = l0 + j
+            cs3, s_x64 = commit_pending_gdn_np(w[f"rec{j}"], w[f"pend{j}"], w[f"conv{j}"], pending)
+            cs0 = np.concatenate([cs3[:, 0:1024], cs3[:, 2048:3072], cs3[:, 4096:7168]], axis=1)
+            cs1 = np.concatenate([cs3[:, 1024:2048], cs3[:, 3072:4096], cs3[:, 7168:10240]], axis=1)
+            cli.push_gdn_layer(L, cs0, s_x64[0:24], cs1, s_x64[24:48])
+    t1 = time.perf_counter()
+    if r1 > r0:
+        starts = _kv_segments(mb)
+        for ci, ch in enumerate(mb.chunks):
+            kv = mb.kv[ci]
+            l0 = ch["layers"][0]
+            for j in ch["att_j"]:
+                L = l0 + j
+                for gi in range(len(starts) - 1):
+                    s0, s1 = starts[gi], starts[gi + 1]
+                    a, b = max(r0, s0), min(r1, s1)
+                    if a >= b:
+                        continue
+                    kn = kv[f"k{j}_{gi}"][1]
+                    ksn = kv[f"ks{j}_{gi}"][1]
+                    vn = kv[f"v{j}_{gi}"][1]
+                    vsn = kv[f"vs{j}_{gi}"][1]
+                    p = a
+                    while p < b:
+                        cn = min(TP2_KV_MAX_CHUNK, b - p)
+                        sl = slice(p - s0, p - s0 + cn)
+                        cli.push_kv_chunk(
+                            L, p,
+                            kn[0:2, :, sl], ksn[0:2, sl], vn[0:2, sl, :], vsn[0:2, sl],
+                            kn[2:4, :, sl], ksn[2:4, sl], vn[2:4, sl, :], vsn[2:4, sl],
+                        )
+                        p += cn
+    t2 = time.perf_counter()
+    return 1e3 * (t1 - t0), 1e3 * (t2 - t1)
+
+
+def pull_state_to_bridge(cli: Tp2Client, mb, r0: int, r1: int) -> tuple[float, float]:
+    """Pull all 48 GDN states and newly decoded KV rows [r0, r1) from TP2 -> CoreAIQwenBridge (pending=0)."""
+    t0 = time.perf_counter()
+    for ci, ch in enumerate(mb.chunks):
+        w = ch["curw"]
+        l0 = ch["layers"][0]
+        for j in ch["gdn_j"]:
+            L = l0 + j
+            cs0, s0, cs1, s1 = cli.pull_gdn_layer(L)
+            conv = w[f"conv{j}"]
+            conv[:] = 0
+            conv[:3, 0:1024] = cs0[:, 0:1024]
+            conv[:3, 1024:2048] = cs1[:, 0:1024]
+            conv[:3, 2048:3072] = cs0[:, 1024:2048]
+            conv[:3, 3072:4096] = cs1[:, 1024:2048]
+            conv[:3, 4096:7168] = cs0[:, 2048:5120]
+            conv[:3, 7168:10240] = cs1[:, 2048:5120]
+            rec = w[f"rec{j}"]
+            rec[0:24] = np.transpose(s0, (0, 2, 1))
+            rec[24:48] = np.transpose(s1, (0, 2, 1))
+            w[f"pend{j}"][:] = 0
+    mb.pending = 0
+    t1 = time.perf_counter()
+    if r1 > r0:
+        starts = _kv_segments(mb)
+        for ci, ch in enumerate(mb.chunks):
+            kv = mb.kv[ci]
+            l0 = ch["layers"][0]
+            for j in ch["att_j"]:
+                L = l0 + j
+                for gi in range(len(starts) - 1):
+                    s0, s1 = starts[gi], starts[gi + 1]
+                    a, b = max(r0, s0), min(r1, s1)
+                    if a >= b:
+                        continue
+                    kn = kv[f"k{j}_{gi}"][1]
+                    ksn = kv[f"ks{j}_{gi}"][1]
+                    vn = kv[f"v{j}_{gi}"][1]
+                    vsn = kv[f"vs{j}_{gi}"][1]
+                    p = a
+                    while p < b:
+                        cn = min(TP2_KV_MAX_CHUNK, b - p)
+                        sl = slice(p - s0, p - s0 + cn)
+                        (k0, ks0, v0, vs0), (k1, ks1, v1, vs1) = cli.pull_kv_chunk(L, p, cn)
+                        kn[0:2, :, sl] = k0
+                        ksn[0:2, sl] = ks0
+                        vn[0:2, sl, :] = v0
+                        vsn[0:2, sl] = vs0
+                        kn[2:4, :, sl] = k1
+                        ksn[2:4, sl] = ks1
+                        vn[2:4, sl, :] = v1
+                        vsn[2:4, sl] = vs1
+                        p += cn
+    t2 = time.perf_counter()
+    return 1e3 * (t1 - t0), 1e3 * (t2 - t1)
+
+
+# ---- v8_server.py Verifier Hook ------------------------------------------------------------------------------------
+class Tp2Verifier:
+    def __init__(self, eng, log=print):
+        import torch
+        import tree_verify as TV
+
+        self.TV = TV
+        self.e, self.mb, self.log = eng, eng.model, log
+        self.sock_path = os.environ.get("TP2_SOCK", "/tmp/tp2_worker_r0.sock")
+        self.ctrl_shm = os.environ.get("TP2_CTRL_SHM", "/tp2_ctrl_r0")
+        self.use_tree = os.environ.get("TP2_TREE", "1") == "1"
+        self.topc = int(os.environ.get("TP2_TOPC", "4"))
+        self.tau = float(os.environ.get("TP2_TAU", "1.5"))
+        self.allow_sampled = os.environ.get("TP2_SAMPLED", "1") == "1"
+        self.retry_s = float(os.environ.get("TP2_RETRY_S", "30"))
+        # Runtime slow-ANE guard (Claude 03:40 finding #5): if 64L verify exceeds TP2_SLOW_MS for
+        # TP2_SLOW_STREAK consecutive cycles, log a warning and optionally fall back to single-Mac verify.
+        self.slow_ms = float(os.environ.get("TP2_SLOW_MS", "115.0"))
+        self.slow_streak_lim = int(os.environ.get("TP2_SLOW_STREAK", "3"))
+        self.slow_fallback = os.environ.get("TP2_SLOW_FALLBACK", "1") == "1"
+        self._slow_streak = 0
+
+        d = eng.drafter
+        if d is not None and hasattr(d, "pc") and hasattr(d, "sc"):
+            self.pc = lambda t: d.pc[int(t)].float().numpy()
+            self.sc = lambda c: d.sc[torch.as_tensor(np.asarray(c, np.int64))].float().numpy()
+        else:
+            self.pc = self.sc = None
+
+        self.cli = Tp2Client(self.sock_path, self.ctrl_shm)
+        self.connected = False
+        self.down_until = 0.0
+
+        # Bidirectional sync bookkeeping between CoreAIQwenBridge (mb) and TP2 workers:
+        #   tp2_dirty:   mb has newer GDN / KV state that TP2 has not received yet
+        #   tp2_kv_ok:   TP2 KV rows [0, tp2_kv_ok) match mb
+        #   mb_dirty:    TP2 has newer decoded GDN / KV state that mb has not received yet
+        #   mb_kv_ok:    mb KV rows [0, mb_kv_ok) match TP2
+        self.tp2_dirty = True
+        self.tp2_kv_ok = 0
+        self.mb_dirty = False
+        self.mb_kv_ok = 0
+        self.req = self._req()
+
+        self._install_state_hooks()
+        self._try_connect()
+        self.log(
+            f"tp2: BANNER Arch 3A 64L TP2 verifier | sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
+            f"| connected={self.connected} T={self.cli.T} Lmax={self.cli.Lmax} "
+            f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'}"
+        )
+
+    @staticmethod
+    def _req():
+        return {
+            "cycles": 0, "tp2": 0, "fallback": 0, "tree": 0, "chain": 0, "lookup": 0, "sampled": 0,
+            "tok": 0, "verify_ms": 0.0, "commit_ms": 0.0, "push_n": 0, "push_ms": 0.0,
+            "pull_n": 0, "pull_ms": 0.0,
+        }
+
+    def _try_connect(self) -> bool:
+        if self.connected:
+            return True
+        if time.time() < self.down_until:
+            return False
+        try:
+            info = self.cli.connect()
+            self.connected = True
+            self.tp2_dirty = True
+            self.tp2_kv_ok = 0
+            self.log(f"tp2: connected to tp2_worker_r0 (T={info['T']}, Lmax={info['Lmax']})")
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.down_until = time.time() + self.retry_s
+            self.log(f"tp2: connect failed ({type(e).__name__}: {e}); retry in {self.retry_s:.0f}s")
+            return False
+
+    def _drop(self, why: str) -> None:
+        self.cli.close()
+        self.connected = False
+        self.tp2_dirty = True
+        self.tp2_kv_ok = 0
+        self.down_until = time.time() + self.retry_s
+        self.log(f"tp2: disconnected ({why}); falling back to served verifier for {self.retry_s:.0f}s")
+
+    def _mark_tp2_dirty(self, kv_valid_below: int) -> None:
+        self.tp2_dirty = True
+        self.tp2_kv_ok = min(self.tp2_kv_ok, int(kv_valid_below))
+
+    def _ensure_mb_synced(self) -> None:
+        """Pull TP2's decoded GDN + KV rows back into mb before anything reads mb."""
+        if not self.mb_dirty:
+            return
+        if not self.connected:
+            raise RuntimeError("tp2: worker disconnected while mb_dirty=True (decoded state lost)")
+        mb = self.mb
+        r0, r1 = int(self.mb_kv_ok), int(mb.pos)
+        if r1 > r0:
+            mb.fit(r1)
+        g_ms, k_ms = pull_state_to_bridge(self.cli, mb, r0, r1)
+        self.mb_dirty = False
+        self.mb_kv_ok = r1
+        self.req["pull_n"] += 1
+        self.req["pull_ms"] += g_ms + k_ms
+        # Inform V8's K8V16 fp16 V shadow copy that rows >= r0 changed in mb.kv
+        v8 = getattr(self.e, "v8", None)
+        if v8 is not None and hasattr(v8, "rewind"):
+            self._v8_rewind_orig(r0)
+
+    def _ensure_tp2_synced(self) -> None:
+        """Push mb's GDN + new KV rows [tp2_kv_ok, mb.pos) into TP2 before decode verify."""
+        if not self.tp2_dirty:
+            return
+        mb = self.mb
+        r0, r1 = int(self.tp2_kv_ok), int(mb.pos)
+        g_ms, k_ms = push_state_from_bridge(self.cli, mb, r0, r1)
+        self.tp2_dirty = False
+        self.tp2_kv_ok = r1
+        self.mb_kv_ok = r1
+        self.req["push_n"] += 1
+        self.req["push_ms"] += g_ms + k_ms
+
+    def _install_state_hooks(self) -> None:
+        mb, eng = self.mb, self.e
+        r0, rs0, sn0 = mb.restore, mb.reset, mb.snapshot
+        call0 = mb.call
+        pb0 = getattr(mb, "prefill_block", None)
+
+        def restore(snap, *a, **k):
+            self.mb_dirty = False
+            self._mark_tp2_dirty(0 if "kv" in snap else int(snap["pos"]))
+            res = r0(snap, *a, **k)
+            self.mb_kv_ok = int(mb.pos)
+            return res
+
+        def reset(*a, **k):
+            self.mb_dirty = False
+            self._mark_tp2_dirty(0)
+            self.mb_kv_ok = 0
+            return rs0(*a, **k)
+
+        def snapshot(*a, **k):
+            self._ensure_mb_synced()
+            return sn0(*a, **k)
+
+        def call(*a, **k):
+            self._ensure_mb_synced()
+            p_before = int(mb.pos)
+            res = call0(*a, **k)
+            self._mark_tp2_dirty(p_before)
+            return res
+
+        mb.restore, mb.reset, mb.snapshot, mb.call = restore, reset, snapshot, call
+        if pb0 is not None:
+            def prefill_block(*a, **k):
+                self._ensure_mb_synced()
+                p_before = int(mb.pos)
+                res = pb0(*a, **k)
+                self._mark_tp2_dirty(p_before)
+                return res
+            mb.prefill_block = prefill_block
+
+        f0 = eng._feed
+        def _feed(*a, **k):
+            self._ensure_mb_synced()
+            p_before = int(mb.pos)
+            res = f0(*a, **k)
+            self._mark_tp2_dirty(p_before)
+            return res
+        eng._feed = _feed
+
+        fb0 = getattr(eng, "_feed_blocks", None)
+        if fb0 is not None:
+            def _feed_blocks(*a, **k):
+                self._ensure_mb_synced()
+                p_before = int(mb.pos)
+                res = fb0(*a, **k)
+                self._mark_tp2_dirty(p_before)
+                return res
+            eng._feed_blocks = _feed_blocks
+
+        v8 = getattr(eng, "v8", None)
+        self._v8_rewind_orig = v8.rewind if (v8 is not None and hasattr(v8, "rewind")) else (lambda pos: None)
+        if v8 is not None:
+            if hasattr(v8, "rewind"):
+                rw0 = v8.rewind
+                def rewind(pos, *a, **k):
+                    self._mark_tp2_dirty(int(pos))
+                    return rw0(pos, *a, **k)
+                v8.rewind = rewind
+            if hasattr(v8, "sync_from_bridge"):
+                sb0 = v8.sync_from_bridge
+                def sync_from_bridge(*a, **k):
+                    self._ensure_mb_synced()
+                    return sb0(*a, **k)
+                v8.sync_from_bridge = sync_from_bridge
+            if hasattr(v8, "run"):
+                run0 = v8.run
+                def v8_run(ids, p0, *a, **k):
+                    self._ensure_mb_synced()
+                    res = run0(ids, p0, *a, **k)
+                    self._mark_tp2_dirty(int(p0))
+                    return res
+                v8.run = v8_run
+
+    def cycle(self, eng, anchor, samp, rng, seen, hist, dry, orig):
+        """Replacement for eng.draft_cycle / tree.cycle."""
+        import qwen38_server as S
+
+        mb, d = self.mb, eng.drafter
+        temp, top_p, top_k, presence = samp
+        self.req["cycles"] += 1
+
+        if (temp > 0 and not self.allow_sampled) or not self._try_connect():
+            self._ensure_mb_synced()
+            self.req["fallback"] += 1
+            return orig(anchor, samp, rng, seen, hist, dry)
+
+        T = self.cli.T
+        p = int(mb.pos)
+        if p + T > self.cli.Lmax or not mb.fit(p + T):
+            self._ensure_mb_synced()
+            self.req["fallback"] += 1
+            return orig(anchor, samp, rng, seen, hist, dry)
+
+        t0 = time.perf_counter()
+        lazy = hasattr(d, "flush")
+
+        # 1. Propose drafts (prompt lookup or DFlash2 tree/chain)
+        lookup_drafts = None
+        if eng.ngram is not None and eng.tokens is not None and lazy:
+            lookup_drafts = eng.ngram.propose(eng.tokens, anchor)
+
+        source = "dflash"
+        if lookup_drafts is not None:
+            source = "lookup"
+            if len(d.pending) >= d.R + d.RP:
+                d.flush()
+            tok = [int(anchor)] + [int(t) for t in lookup_drafts[: T - 1]]
+            while len(tok) < T:
+                tok.append(tok[-1])
+            parent = np.arange(-1, T - 1, dtype=np.int64)
+            depth = np.arange(T, dtype=np.int64)
+            tok = np.array(tok, dtype=np.int64)
+            is_tree_cyc = False
+            self.req["lookup"] += 1
+        else:
+            now = time.perf_counter()
+            if now < eng.verify_end + S.DRAFT_GAP:
+                time.sleep(eng.verify_end + S.DRAFT_GAP - now)
+            path0, info = d.propose(anchor, p)
+            drafts = [int(t) for t in path0]
+            if self.use_tree and self.pc is not None and info is not None and hasattr(info, "_make_logits"):
+                f = info._make_logits
+                cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
+                raw, rr = cl["raw"], cl.get("r")
+                cand = info["cand"].numpy()
+                unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
+                    1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
+                )
+                hp = info["hp"].numpy().astype(np.float32)
+                parent, tok, depth, _, ctok, _ = self.TV.build_tree(
+                    anchor, cand, unary, hp, self.pc, self.sc, n=T - 1, topc=self.topc, tau=self.tau
+                )
+                is_tree_cyc = not self.TV.is_chain(parent, tok, ctok)
+            else:
+                tok = [int(anchor)] + drafts[: T - 1]
+                while len(tok) < T:
+                    tok.append(tok[-1])
+                parent = np.arange(-1, T - 1, dtype=np.int64)
+                depth = np.arange(T, dtype=np.int64)
+                tok = np.array(tok, dtype=np.int64)
+                is_tree_cyc = False
+
+        # 2. Handover state if needed + run 64L TP2 verify
+        t1 = time.perf_counter()
+        try:
+            self._ensure_tp2_synced()
+            emb_ht = np.ascontiguousarray(mb.emb[tok].T, dtype=np.float16)
+            out = self.cli.verify(p, parent, depth, emb_ht, want_logits=(temp > 0))
+        except Exception as e:  # noqa: BLE001
+            self._drop(f"verify: {type(e).__name__}: {str(e)[:120]}")
+            if not self.mb_dirty:
+                self.req["fallback"] += 1
+                return orig(anchor, samp, rng, seen, hist, dry)
+            raise
+
+        t2 = eng.verify_end = time.perf_counter()
+
+        # 3. Accept walk (greedy fast-path uses global argmax directly; sampled uses full logits + walk_sampled)
+        kids: dict[int, dict[int, int]] = {}
+        for r_ in range(1, len(tok)):
+            kids.setdefault(int(parent[r_]), {})[int(tok[r_])] = r_
+
+        if temp > 0:
+            lg = out["logits"]
+
+            def row_dist(v_, toks_):
+                return eng.dist(lg[v_], temp, top_p, top_k, seen, presence, None if hist is None else hist + toks_, dry)
+
+            def on_accept(t_):
+                seen[t_] = 1.0
+
+            path, nxt, _ = self.TV.walk_sampled(row_dist, kids, rng, eng.stops, on_accept)
+            self.req["sampled"] += 1
+        else:
+            am = out["argmax"]
+            v, path, nxt = 0, [0], None
+            while True:
+                a = int(am[v])
+                c = kids.get(v, {}).get(a)
+                if c is None or a in eng.stops:
+                    nxt = a
+                    break
+                seen[a] = 1.0
+                path.append(c)
+                v = c
+
+        k1 = len(path)
+        k = k1 - 1
+        t3 = time.perf_counter()
+
+        # 4. Commit accepted path on both Macs + feed DFlash2 taps
+        try:
+            cm_ms = self.cli.commit(p, path)
+        except Exception as e:  # noqa: BLE001
+            self._drop(f"commit: {type(e).__name__}: {str(e)[:120]}")
+            raise
+
+        feats = np.array(out["taps"][path], dtype=np.float16, copy=True)
+        if lazy:
+            d.add_context(feats, np.arange(p, p + k1), flush=False)
+        else:
+            d.add_context(feats, np.arange(p, p + k1))
+
+        # Advance bridge position bookkeeping; mark mb dirty (lazy pull before snapshot/_feed/prefill)
+        mb.pos = p + k1
+        mb.hi = max(int(mb.hi), mb.pos)
+        mb.pending = 0
+        self.tp2_kv_ok = mb.pos
+        self.mb_dirty = True
+
+        t4 = time.perf_counter()
+        for key, dt in (("draft", t1 - t0), ("verify", t2 - t1), ("sample", t3 - t2), ("ctx", t4 - t3)):
+            eng.tm[key] += dt
+        eng.cycles += 1
+        eng.acc_hist[min(k, 7)] += 1
+        if source == "lookup":
+            eng.ngram.update(min(k, 7))
+
+        q = self.req
+        q["tp2"] += 1
+        q["tree" if is_tree_cyc else "chain"] += 1
+        q["tok"] += k1
+        q["verify_ms"] += out["ms_total"]
+        q["commit_ms"] += cm_ms
+
+        # Slow-ANE guard (Claude 03:40 finding #5)
+        if self.slow_ms > 0 and out["ms_layers"] > self.slow_ms:
+            self._slow_streak += 1
+            if self._slow_streak >= self.slow_streak_lim:
+                self.log(
+                    f"tp2: WARNING slow-ANE state detected ({out['ms_layers']:.1f} ms > {self.slow_ms:.1f} ms "
+                    f"for {self._slow_streak} cycles)"
+                )
+                if self.slow_fallback:
+                    self._ensure_mb_synced()
+                    self._drop(f"slow-ANE state ({out['ms_layers']:.1f} ms)")
+                    self._slow_streak = 0
+        else:
+            self._slow_streak = 0
+
+        committed = [int(anchor)] + [int(tok[r_]) for r_ in path[1:]]
+        return [int(tok[r_]) for r_ in path[1:]] + [int(nxt)], committed
+
+    def request_end(self) -> None:
+        q = self.req
+        if q["cycles"]:
+            n = max(1, q["tp2"])
+            self.log(
+                f"tp2: {q['cycles']} cycles ({q['tp2']} tp2 [tree {q['tree']}, chain {q['chain']}, lookup {q['lookup']}, "
+                f"sampled {q['sampled']}], {q['fallback']} fallback) | {q['tok'] / n:.2f} tok/verify "
+                f"| verify {q['verify_ms'] / n:.1f} ms, commit {q['commit_ms'] / n:.2f} ms "
+                f"| push {q['push_n']}x ({q['push_ms']:.0f} ms), pull {q['pull_n']}x ({q['pull_ms']:.0f} ms)"
+            )
+        self.req = self._req()
+
+
+def install(eng, log=print) -> Tp2Verifier:
+    V = Tp2Verifier(eng, log)
+    if getattr(eng, "tree", None) is not None:
+        t = eng.tree
+        orig_tree_cycle = t.cycle
+        t.cycle = lambda eng_, anchor, samp, rng, seen, hist, dry, orig_: V.cycle(
+            eng_, anchor, samp, rng, seen, hist, dry,
+            lambda a, s, r, se, h, dr: orig_tree_cycle(eng_, a, s, r, se, h, dr, orig_),
+        )
+    else:
+        orig_dc = eng.draft_cycle
+
+        def draft_cycle(anchor, samp, rng, seen, hist=None, dry=None):
+            new, committed = V.cycle(eng, anchor, samp, rng, seen, hist, dry, orig_dc)
+            return eng._dc_tail(new, committed) if hasattr(eng, "_dc_tail") else (new, committed)
+
+        eng.draft_cycle = draft_cycle
+
+    gen0 = eng.generate
+
+    def generate(*a, **k):
+        try:
+            return gen0(*a, **k)
+        finally:
+            V.request_end()
+
+    eng.generate = generate
+    eng.tp2 = V
+    return V

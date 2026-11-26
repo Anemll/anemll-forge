@@ -1,0 +1,115 @@
+=== Free disk check ===
+Filesystem   1G-blocks Used Available Capacity iused      ifree %iused  Mounted on
+/dev/disk3s5       460  152       279    36%  561441 2926004120    0%   /System/Volumes/Data
+=== Building tp2_rdma_helper, tp2_worker, tp2_engine_64l on m6b ===
+=== PART 1: FP32 PyTorch reference check of L24, L27, L40, L63 scalar LUT4 mixers ===
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+  L24 mix_delta (scalar=1)     rel=0.00042 cos=1.000000 max=0.0024 [PASS]
+  L27 mix_delta (scalar=1)     rel=0.00683 cos=0.999977 max=0.0385 [PASS]
+  L40 mix_delta (scalar=1)     rel=0.00043 cos=1.000000 max=0.0018 [PASS]
+  L63 mix_delta (scalar=1)     rel=0.00862 cos=0.999963 max=0.1220 [PASS]
+ALL_LUT4_FP32_LAYER_CHECKS_PASSED
+=== PART 2: Persistent tp2_worker (R0 + R1) Loopback + Handover + Tree + 253-pos Dump ===
+Waiting for Rank 1 worker ready (PID=39237)...
+Rank 1 READY after 88s
+Waiting for Rank 0 worker READY (PID=39628)...
+Rank 0 READY after 92s
+[PASS] 1. commit_pending_gdn_np (pending=0,1,4,8) exact match
+[PASS] 2. Connected & PING OK: T=8 Lmax=4096
+  case c0_humaneval0 : 63/64 (98.4%)
+  case c1_humaneval1 : 63/64 (98.4%)
+  case c2_mbpp0      : 62/62 (100.0%)
+  case c3_gsm8k0     : 60/63 (95.2%)
+[PASS] 3. Teacher-forced 64L parity (all 4 cases): 248/253 (98.02%) in 178.07s (248K full logits + taps checked on all 253 positions)
+  saved 253-pos TP2 logits+taps -> /Users/anemll/tp2/worker_test/tp2_253.npz
+[PASS] 4. PULL->RESET->PUSH handover parity: 16/16 exact tokens | pull=50.2ms GDN + 2.8ms KV, push=26.1ms GDN + 1.4ms KV
+[PASS] 5. Branched tree [0,1,6,7] vs chain: 4/4 path argmax + post-commit argmax exact match, taps rel=0.001292 cos=0.999999 max=0.0625
+ALL_TP2_WORKER_TESTS_PASSED
+=== Worker R0 & R1 summary ===
+logs/w0.log:MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.74 GiB  free=0.13 GiB
+logs/w0.log:WORKER LOAD Rank 0 (64L, T=8, Lmax=4096): ANE=90.02s  GPU=1.13s
+logs/w0.log:MEM [worker_after_load       ]: phys_footprint=3.79 GiB  rss=0.44 GiB | host wired=2.71 GiB  free=0.12 GiB
+logs/w0.log:WORKER R0: READY sock=/tmp/tp2_worker_test.sock ctrl_shm=/tp2_ctrl_test (T=8 Lmax=4096)
+logs/w0.log:WORKER R0: client connected
+logs/w0.log:WORKER R0: client disconnected
+logs/w0.log:WORKER R0: exiting cleanly.
+logs/w1.log:MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.11 GiB  free=2.89 GiB
+logs/w1.log:WORKER LOAD Rank 1 (64L, T=8, Lmax=4096): ANE=85.84s  GPU=1.16s
+logs/w1.log:MEM [worker_after_load       ]: phys_footprint=3.79 GiB  rss=0.56 GiB | host wired=2.73 GiB  free=0.13 GiB
+logs/w1.log:WORKER R1: ready, waiting for commands from R0 via helper...
+logs/w1.log:WORKER R1: exiting cleanly.
+03:38:58 watchdog armed: pid 36466 (./tp2_worker), swap 749 MB, limit +1024 MB
+03:47:16 watchdog armed: pid 37832 (./tp2_worker), swap 749 MB, limit +1024 MB
+03:54:12 watchdog armed: pid 39628 (./tp2_worker), swap 741 MB, limit +1024 MB
+03:37:30 watchdog armed: pid 36081 (./tp2_worker), swap 757 MB, limit +1024 MB
+03:41:37 watchdog done: pid 36081 exited, swap 757 -> 749 MB (peak 757)
+03:47:14 watchdog armed: pid 37814 (./tp2_worker), swap 749 MB, limit +1024 MB
+03:52:43 watchdog armed: pid 39237 (./tp2_worker), swap 741 MB, limit +1024 MB
+=== Deleting probe caches for tp2_worker ===
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L00-07.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L08-15.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L16-23.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L24-31.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L32-39.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L40-47.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L48-55.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L56-63.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/head_tp0_half.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L00-07.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L08-15.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L16-23.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L24-31.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L32-39.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L40-47.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L48-55.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L56-63.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/head_tp1_half.aimodel -> rc=0 ok
+=== PART 3: Full 253-Position KL / Top-1 / Top-5 / Logit & Tap Cosine vs Served build_sa ===
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+model: ANEMLL Qwen3.8-27B release 0.2 (weights release_vq3pA_mixh_s600_k1_mat)
+target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Users/anemll/pp2/build_sa
+KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+KV history in segments of [8192, 8192, 16384, 32768, 32768] rows: a longer context binds more segments, nothing is copied
+[ANE compile] all 17 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+
+=== FULL 253-POSITION PARITY & KL AUDIT (TP2 64L vs Served v8_dec8ts_sa build_sa) ===
+  Served build_sa vs live 8765 refgen top-1: 247/253 (97.63%)
+  TP2 vs Served build_sa top-1 agreement:    246/253 (97.23%)
+  TP2 vs Served build_sa top-5 agreement:    253/253 (100.00%)
+  TP2 vs live 8765 refgen top-1 agreement:   248/253 (98.02%)
+  KL(served || TP2): median=0.00003  mean=0.00875  p90=0.01515  p99=0.19498  max=0.32833
+  KL(TP2 || served): median=0.00003  mean=0.00839  p90=0.01413  p99=0.20026  max=0.31602
+  Logit cosine:      median=0.998689  mean=0.996176  min=0.918290
+  DFlash2 tap cos:   median=0.996553  mean=0.990023  min=0.685710
+
+  Per-case breakdown:
+    c0_humaneval0  : top1=63/64 ( 98.4%) | KL med=0.00001 mean=0.00462 max=0.25855 | lcos med=0.997040 | tap_cos med=0.991408
+    c1_humaneval1  : top1=62/64 ( 96.9%) | KL med=0.00033 mean=0.00693 max=0.11072 | lcos med=0.999109 | tap_cos med=0.996890
+    c2_mbpp0       : top1=62/62 (100.0%) | KL med=0.00001 mean=0.00518 max=0.10085 | lcos med=0.999117 | tap_cos med=0.997171
+    c3_gsm8k0      : top1=59/63 ( 93.7%) | KL med=0.00004 mean=0.01831 max=0.32833 | lcos med=0.998755 | tap_cos med=0.997083
+
+  All 7 top-1 diffs (TP2 vs Served build_sa):
+    c0_humaneval0@0  : srv=71093 tp2=1206 (live8765=71093) | srv_gap=0.766 tp2_gap=0.453 | KL=0.25855 lcos=0.957970
+    c1_humaneval1@0  : srv=71093 tp2=1206 (live8765=1206) | srv_gap=0.203 tp2_gap=0.406 | KL=0.11072 lcos=0.930696
+    c1_humaneval1@54 : srv=2261 tp2=303 (live8765=303) | srv_gap=0.125 tp2_gap=0.547 | KL=0.05652 lcos=0.999561
+    c3_gsm8k0@0  : srv=8160 tp2=1206 (live8765=1206) | srv_gap=0.344 tp2_gap=1.219 | KL=0.32833 lcos=0.975028
+    c3_gsm8k0@11 : srv=11 tp2=10539 (live8765=11) | srv_gap=0.188 tp2_gap=1.469 | KL=0.32152 lcos=0.997739
+    c3_gsm8k0@16 : srv=279 tp2=1204 (live8765=1204) | srv_gap=0.000 tp2_gap=0.219 | KL=0.00766 lcos=0.999187
+    c3_gsm8k0@26 : srv=1070 tp2=1782 (live8765=1070) | srv_gap=0.094 tp2_gap=1.047 | KL=0.13629 lcos=0.999085

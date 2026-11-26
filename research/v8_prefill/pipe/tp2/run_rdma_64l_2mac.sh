@@ -37,7 +37,7 @@ cp $HERE/tp2_mix_v2.metal $M6_BIN/
 rsync -az -e "ssh -o HostKeyAlias=m6b.local" 10.1.12.62:~/tp2/arch3a_4l/libcoreai_del.dylib $M6_BIN/
 
 rsync -az -e "ssh -o HostKeyAlias=m6b.local" \
-  $HERE/tp2_engine_64l.m $HERE/tp2_mix_v2.metal $HERE/tp2_rdma_helper.c \
+  $HERE/tp2_ipc.h $HERE/tp2_engine_64l.m $HERE/tp2_mix_v2.metal $HERE/tp2_rdma_helper.c \
   10.1.12.62:~/tp2/engine64/
 "${M6B_SSH[@]}" "cd ~/tp2/engine64 && \
   xcrun clang -O3 -Wall -Wno-deprecated-declarations -fobjc-arc -framework Foundation -framework Metal -o tp2_engine_64l tp2_engine_64l.m && \
@@ -68,7 +68,7 @@ cleanup() {
   say "=== [4/4] Cleaning helpers, caches on both Macs, restoring forge + replica + locks ==="
   pkill -f "$M6_BIN/tp2_rdma_helper" 2>/dev/null || true
   pkill -f "$M6_BIN/tp2_engine_64l" 2>/dev/null || true
-  "${M6B_SSH[@]}" 'pkill -f "tp2/engine64/tp2_rdma_helper" 2>/dev/null || true; pkill -f "tp2/engine64/tp2_engine_64l" 2>/dev/null || true' || true
+  "${M6B_SSH[@]}" 'pkill -f "tp2_rdma_helper /tp2_64l_shm" 2>/dev/null || true; pkill -f "tp2_engine_64l --rdma-shm-64l" 2>/dev/null || true' || true
   {
     echo "--- m6 DELETE_CACHE ---"
     $M6_BIN/tp2_engine_64l --delete-cache $M6_BIN/libcoreai_del.dylib "${P6[@]}" 2>&1 || true
@@ -85,14 +85,17 @@ cleanup() {
     say "forge 30s check: pid $np2"
   fi
   $S/replica.sh start neon || true
+  if (( FORGE_STOPPED )) && $S/gate_8765.sh 0; then
+    say "running 2K smoke check against restored 8765 (under locks)..."
+    (cd /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill && \
+      $PY bench_tree/tree_bench.py --prompts bench_tree/smoke_2k_v1.json --rungs 2k --tasks 1,8 \
+        --label tp2_restore_smoke --out "$RES/forge_smoke.json" --log "$RES/forge_smoke_srv.log" --idle-s 5) \
+      > "$RES/forge_smoke.log" 2>&1 || say "WARNING: forge 2K smoke returned non-zero"
+    tail -n 10 "$RES/forge_smoke.log"
+    grep -q "291cfc5007e94fe6" "$RES/forge_smoke.log" && say "forge smoke checksum OK (291cfc5007e94fe6)" || say "WARNING: smoke checksum mismatch"
+  fi
   $S/lock.sh release m6b-ane neon || true
   $S/lock.sh release 8765 neon || true
-  if (( FORGE_STOPPED )); then
-    say "running 2K smoke check against restored 8765..."
-    (cd /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill && \
-      $PY bench_tree/tree_bench.py --prompts bench_tree/smoke_2k_v1.json --rungs 2k --tasks 1,8) > "$RES/forge_smoke.log" 2>&1 || true
-    tail -n 10 "$RES/forge_smoke.log"
-  fi
 }
 trap cleanup EXIT
 
@@ -115,14 +118,14 @@ for T in 8 16; do
   SHM="/tp2_64l_shm_${T}_$$"
   say "=== [3/4] Running LIVE 2-Mac 64-Layer RDMA SHM (T=$T, Lmax=$LMAX, iters=$ITERS) ==="
 
-  "${M6B_SSH[@]}" "cd ~/tp2/engine64 && ./tp2_rdma_helper $SHM rdma_en2 listen $PORT $MSG" > $RES/helper_T${T}_m6b.log 2>&1 &
+  "${M6B_SSH[@]}" "cd ~/tp2/engine64 && TP2_HELPER_TIMEOUT_S=600 ./tp2_rdma_helper $SHM rdma_en2 listen $PORT $MSG" > $RES/helper_T${T}_m6b.log 2>&1 &
   H1=$!
   sleep 1
   "${M6B_SSH[@]}" "cd ~/tp2/engine64 && MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 CAI_DYLIB=~/tp2_mlp/src/build/libcoreai_bridge.dylib \
     ./tp2_engine_64l --rdma-shm-64l tp2_mix_v2.metal $M6B_MODEL 1 $SHM $T $ITERS $LMAX" > $RES/rank1_T${T}_m6b.log 2>&1 &
   R1=$!
 
-  $M6_BIN/tp2_rdma_helper $SHM rdma_en3 10.1.12.62 $PORT $MSG > $RES/helper_T${T}_m6.log 2>&1 &
+  TP2_HELPER_TIMEOUT_S=600 $M6_BIN/tp2_rdma_helper $SHM rdma_en3 10.1.12.62 $PORT $MSG > $RES/helper_T${T}_m6.log 2>&1 &
   H0=$!
   sleep 1
   MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 CAI_DYLIB=$M6_CAI \
@@ -135,7 +138,7 @@ for T in 8 16; do
   wait $R0; rc0=$?
   for i in {1..20}; do kill -0 $R1 2>/dev/null || break; sleep 1; done
   if kill -0 $R1 2>/dev/null; then
-    "${M6B_SSH[@]}" 'pkill -f "tp2/engine64/tp2_engine_64l"'
+    "${M6B_SSH[@]}" 'pkill -f "tp2_engine_64l --rdma-shm-64l"'
     kill $R1 2>/dev/null || true
     rc1=124
   else
