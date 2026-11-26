@@ -59,13 +59,15 @@ typedef struct {
 #define TP2_OP_VERIFY     7u
 #define TP2_OP_COMMIT     8u
 #define TP2_OP_QUIT       9u
-#define TP2_OP_PREFILL64 10u        // Option B: T=64 TP2 prefill block (p0, count=nv 1..64, flags: bit0=logits, bit1=taps)
-#define TP2_OP_PREFILL128 11u       // 2-stream pipelined 2xT=64 TP2 prefill (p0, count=nv 65..128, overlaps RDMA+ANE+GPU)
+#define TP2_OP_PREFILL64  10u       // Option B: T=64 TP2 prefill block (p0, count=nv 1..64, flags: bit0=logits, bit1=taps)
+#define TP2_OP_PREFILL128 11u       // 2-stream pipelined 2xT=64 TP2 prefill (p0, count=nv 65..128, supports taps)
+#define TP2_OP_PREFILL256 12u       // 4-stream pipelined 4xT=64 TP2 prefill (p0, count=nv 193..256, max GPU||ANE||RDMA overlap)
 
 // Feature capability bits returned in TP2_OP_PING resp.reserved:
 #define TP2_CAP_PF64       (1u << 0)
 #define TP2_CAP_PF128      (1u << 1)
 #define TP2_CAP_TOPK_RDMA  (1u << 2)
+#define TP2_CAP_PF256      (1u << 3)
 
 // TP2_OP_VERIFY flags:
 //   bit 0: want full [T, VOCAB] fp16 logits in ctrl->logits (fallback when top_k==0 or top_k>1024)

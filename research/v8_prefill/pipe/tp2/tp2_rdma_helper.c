@@ -323,29 +323,37 @@ int main(int argc, char **argv) {
                 }
                 post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, SHM_PF_BYTES);
             } else {
-                // Chunked fallback if port max_msg_sz < 640 KB (lands directly into pf_recv_buf[0])
-                for (uint32_t off = 0; off < SHM_PF_BYTES; off += pf_chunk) {
-                    struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
-                    struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
-                                             .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
-                    if (ibv_post_send(qp64, &wr, &bad)) die("ibv_post_send(qp64 chunk): %s", strerror(errno));
-                    int sent = 0;
-                    double t0 = now_us();
-                    while (!sent || !pn64) {
-                        struct ibv_wc wc[8];
-                        int n = ibv_poll_cq(cq64, 8, wc);
-                        if (n < 0) die("ibv_poll_cq(cq64 chunk)");
-                        for (int i = 0; i < n; i++) {
-                            if (wc[i].status != IBV_WC_SUCCESS) die("RDMA64 chunk wc err: %s", ibv_wc_status_str(wc[i].status));
-                            if (wc[i].wr_id == RDMA_SEND_ID) { sent = 1; continue; }
-                            pend64[(ph64 + pn64++) % RDMA_RING] = (int)wc[i].wr_id;
-                        }
-                        if (!n && now_us() - t0 > 5e6) die("RDMA64 chunk timeout");
+                // Pipelined chunked fallback if port max_msg_sz < 640 KB (lands directly into pf_recv_buf[0])
+                uint32_t n_chunks = SHM_PF_BYTES / pf_chunk;
+                uint32_t next_send = 0, sent_done = 0, recv_done = 0;
+                static uint8_t tmp_chunk[SHM_PF_BYTES];
+                double t0 = now_us();
+                while (sent_done < n_chunks || recv_done < n_chunks) {
+                    while (next_send < n_chunks && (next_send - recv_done) < (uint32_t)RDMA_RING) {
+                        uint32_t off = next_send * pf_chunk;
+                        struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
+                        struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                                 .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+                        if (ibv_post_send(qp64, &wr, &bad)) die("ibv_post_send(qp64 chunk): %s", strerror(errno));
+                        next_send++;
                     }
-                    int slot = pend64[ph64]; ph64 = (ph64 + 1) % RDMA_RING; pn64--;
-                    if (off > 0 || slot != 0) memcpy(shm->pf_recv_buf[0] + off, shm->pf_recv_buf[slot], pf_chunk);
-                    post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, pf_chunk);
+                    struct ibv_wc wc[8];
+                    int n = ibv_poll_cq(cq64, 8, wc);
+                    if (n < 0) die("ibv_poll_cq(cq64 chunk)");
+                    for (int i = 0; i < n; i++) {
+                        if (wc[i].status != IBV_WC_SUCCESS) die("RDMA64 chunk wc err: %s", ibv_wc_status_str(wc[i].status));
+                        if (wc[i].wr_id == RDMA_SEND_ID) { sent_done++; continue; }
+                        pend64[(ph64 + pn64++) % RDMA_RING] = (int)wc[i].wr_id;
+                    }
+                    while (pn64 > 0 && recv_done < n_chunks) {
+                        int slot = pend64[ph64]; ph64 = (ph64 + 1) % RDMA_RING; pn64--;
+                        memcpy(tmp_chunk + recv_done * pf_chunk, shm->pf_recv_buf[slot], pf_chunk);
+                        post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, pf_chunk);
+                        recv_done++;
+                    }
+                    if (!n && now_us() - t0 > 5e6) die("RDMA64 chunk timeout");
                 }
+                memcpy(shm->pf_recv_buf[0], tmp_chunk, SHM_PF_BYTES);
                 atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
                 atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
                 double tw = now_us();

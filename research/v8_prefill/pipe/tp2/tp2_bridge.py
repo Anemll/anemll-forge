@@ -100,8 +100,8 @@ class Tp2Bridge:
 
         self.log(
             f"tp2_only: bridge ready (T={self.T}, pf64=1, pf128={int(getattr(self.cli, 'has_pf128', False))}, "
-            f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, Lmax={self.Lmax}, ctx={self.ctx}, "
-            f"short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
+            f"pf256={int(getattr(self.cli, 'has_pf256', False))}, topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, "
+            f"Lmax={self.Lmax}, ctx={self.ctx}, short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
         )
 
     # ---- Capacity & reset ----
@@ -240,9 +240,11 @@ class Tp2Bridge:
         out_logits = None
         off = 0
         t_start = time.perf_counter()
+        n_pf256 = 0
         n_pf128 = 0
         n_pf64 = 0
         n_chain = 0
+        use_pf256 = bool(getattr(self.cli, "has_pf256", False)) and os.environ.get("TP2_PF256", "1") == "1"
         use_pf128 = bool(getattr(self.cli, "has_pf128", False)) and os.environ.get("TP2_PF128", "1") == "1"
 
         while off < total:
@@ -261,7 +263,29 @@ class Tp2Bridge:
                 continue
 
             p0 = self.pos
-            # 2-stream pipelined T=128 (2 x T=64) prefill: overlaps ALL RDMA + ANE + GPU!
+            # 4-stream pipelined T=256 (4 x T=64) prefill when no drafter taps are needed (~98.5% of 32K prompt!)
+            if use_pf256 and rem > 3 * TP2_PF_T and (p0 + 4 * TP2_PF_T <= self.Lmax):
+                nv_tot = min(4 * TP2_PF_T, rem)
+                wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                if not wants:
+                    is_last = (off + nv_tot == total)
+                    hts = [
+                        self._gather_ht(
+                            np.asarray(ids_list[off + s * TP2_PF_T : min(off + (s + 1) * TP2_PF_T, off + nv_tot)], dtype=np.int64),
+                            TP2_PF_T,
+                        )
+                        for s in range(4)
+                    ]
+                    res = self.cli.prefill256(p0, hts, nv_tot=nv_tot, want_logits=bool(logits and is_last))
+                    self.pos = p0 + nv_tot
+                    self.hi = max(self.hi, self.pos)
+                    if logits and is_last:
+                        out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+                    off += nv_tot
+                    n_pf256 += 1
+                    continue
+
+            # 2-stream pipelined T=128 (2 x T=64) prefill (used when taps needed or 65..192 remaining)
             if use_pf128 and rem > TP2_PF_T and (p0 + 2 * TP2_PF_T <= self.Lmax):
                 nv_tot = min(2 * TP2_PF_T, rem)
                 is_last = (off + nv_tot == total)
@@ -302,9 +326,9 @@ class Tp2Bridge:
             n_pf64 += 1
 
         dt = time.perf_counter() - t_start
-        if total >= 64 or n_pf64 > 0 or n_pf128 > 0:
+        if total >= 64 or n_pf64 > 0 or n_pf128 > 0 or n_pf256 > 0:
             self.log(
-                f"tp2_pf: {total} tok ({n_pf128}xT128, {n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
+                f"tp2_pf: {total} tok ({n_pf256}xT256, {n_pf128}xT128, {n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
                 f"({total / max(dt, 1e-9):.0f} tok/s)"
             )
         return out_logits

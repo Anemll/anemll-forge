@@ -192,6 +192,23 @@ static inline void sumAneAndGpuFFN(const _Float16 *y_ane, int64_t sc, const _Flo
     }
 }
 
+static inline void unpackFromANE(const _Float16 *src_ane, int64_t sc, _Float16 *dst, int T) {
+    for (int c = 0; c < TP2_HID; c++) {
+        const float16_t *s = (const float16_t *)(src_ane + (size_t)c * sc);
+        float16_t *d = (float16_t *)(dst + (size_t)c * T);
+        for (int t = 0; t < T; t += 8) vst1q_f16(d + t, vld1q_f16(s + t));
+    }
+}
+
+static inline void sumCompactAndGpuFFN(const _Float16 *y_ane, const _Float16 *y_gpu, _Float16 *dst, int T) {
+    size_t n = (size_t)TP2_HID * T;
+    for (size_t i = 0; i < n; i += 8) {
+        vst1q_f16((float16_t *)(dst + i),
+                  vaddq_f16(vld1q_f16((const float16_t *)(y_ane + i)),
+                            vld1q_f16((const float16_t *)(y_gpu + i))));
+    }
+}
+
 // Capture post-FFN residual x[HID, T_stride] rows [0..nv-1] into taps_base[t, tap_idx, c] (row-major [nv, 5, HID] fp16)
 static inline void captureTapNV(const uint16_t *x_ht, uint16_t *taps_base, int tap_idx, int nv, int T_stride) {
     for (int t = 0; t < nv; t++) {
@@ -1251,7 +1268,7 @@ static void *kaThread(void *arg) {
     return NULL;
 }
 
-// ---- Persistent Low-Latency ANE Background Worker (overlaps ANE FFN with GPU + RDMA in OP_PREFILL128) --------------
+// ---- Persistent Low-Latency ANE Background Worker (overlaps ANE FFN with GPU + RDMA in OP_PREFILL128/256) ----------
 typedef struct {
     pthread_t thr;
     pthread_mutex_t mu;
@@ -1260,17 +1277,19 @@ typedef struct {
     _Atomic int state; // 0=idle, 1=run, 2=done, 3=stop
     char err[2048];
     int rc;
+    double last_us;
 } AneWorker;
 
 static AneWorker g_ane;
 static int g_ane_started = 0;
+static int g_prof = 0;          // TP2_PROFILE=1 (every 8 calls) or 2 (every call), 0 = off (zero overhead)
+static uint64_t g_prof_cnt = 0;
 
 static void *aneWorkerLoop(void *arg) {
     AneWorker *w = (AneWorker *)arg;
     for (;;) {
         int st = atomic_load_explicit(&w->state, memory_order_acquire);
         if (st == 0) {
-            // Brief spin (~1 ms) for ~0.5 us handoff during active prefill, then sleep cleanly on condvar
             int spun = 0;
             while (spun < 4000) {
                 st = atomic_load_explicit(&w->state, memory_order_acquire);
@@ -1289,7 +1308,9 @@ static void *aneWorkerLoop(void *arg) {
         if (st == 1) {
             void *b = w->bind_ptr;
             w->err[0] = 0;
+            double ta0 = g_prof ? now_us() : 0.0;
             w->rc = CAI.run(1, &b, NULL, w->err, sizeof w->err);
+            w->last_us = g_prof ? (now_us() - ta0) : 0.0;
             atomic_store_explicit(&w->state, 2, memory_order_release);
         }
     }
@@ -1318,17 +1339,26 @@ static void aneWorkerStop(void) {
 static inline void aneLaunch(void *bind_ptr) {
     g_ane.bind_ptr = bind_ptr;
     atomic_store_explicit(&g_ane.state, 1, memory_order_release);
-    // Wake thread if it went to condvar sleep (cheap uncontended lock only when needed? Always safe to lock-free check or signal)
     pthread_mutex_lock(&g_ane.mu);
     pthread_cond_signal(&g_ane.cv);
     pthread_mutex_unlock(&g_ane.mu);
 }
 
-static inline void aneWait(int layer_i) {
+static inline void aneWaitProf(int layer_i, double *busy_us, double *wait_us) {
+    double tw0 = g_prof ? now_us() : 0.0;
     while (atomic_load_explicit(&g_ane.state, memory_order_acquire) != 2) {}
+    if (g_prof) {
+        if (wait_us) *wait_us += (now_us() - tw0);
+        if (busy_us) *busy_us += g_ane.last_us;
+    }
     int rc = g_ane.rc;
     atomic_store_explicit(&g_ane.state, 0, memory_order_release);
-    if (rc != 0) die("ANE pf128 L%d: %s", layer_i, g_ane.err);
+    if (rc != 0) die("ANE pf L%d: %s", layer_i, g_ane.err);
+}
+
+static inline double cbGpuUs(id<MTLCommandBuffer> cb) {
+    double s = cb.GPUStartTime, e = cb.GPUEndTime;
+    return (e > s) ? (e - s) * 1e6 : 0.0;
 }
 
 // ---- Helper SHM Primitives -----------------------------------------------------------------------------------------
@@ -1481,6 +1511,7 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, Rank64 *R, Tp2Shm *shm,
 
     char err[2048] = {0};
     double t0 = now_us();
+    double pf_gmix = 0, pf_gffn = 0, pf_ane = 0, pf_rdma = 0, pf_cpu = 0;
     int next_tap = 0;
     for (int i = 0; i < TP2_NLAYERS; i++) {
         @autoreleasepool {
@@ -1488,27 +1519,41 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, Rank64 *R, Tp2Shm *shm,
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encodeHalfMixer(e, P, &R->L[i], R->Lmax, xbuf, mix_send, req->p0, &tp, &ap);
             [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            if (g_prof) pf_gmix += cbGpuUs(cb);
         }
+        double tr0 = g_prof ? now_us() : 0.0;
         uint32_t sl1 = shmExchange(shm, seq, msgBytes);
+        double tc0 = g_prof ? now_us() : 0.0;
+        if (g_prof) pf_rdma += (tc0 - tr0);
         add3AndPackANE((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf,
                        (const _Float16 *)shm->recv_buf[sl1],
                        (_Float16 *)CAI.buf_addr(R->ane_x[i]), R->ane_xst[i], T);
         shmRelease(shm, *seq);
+        if (g_prof) pf_cpu += (now_us() - tc0);
 
         @autoreleasepool {
             id<MTLCommandBuffer> cbf = [q commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> ef = [cbf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encodeGpuFFNSlice(ef, P, &R->L[i], xbuf, P->ffn_y16);
             [ef endEncoding]; [cbf commit];
+            double ta0 = g_prof ? now_us() : 0.0;
             if (CAI.run(1, &R->ane_bind[i], NULL, err, sizeof err) != 0) die("ANE L%d: %s", i, err);
+            if (g_prof) pf_ane += (now_us() - ta0);
             [cbf waitUntilCompleted];
+            if (g_prof) pf_gffn += cbGpuUs(cbf);
         }
+        double tc1 = g_prof ? now_us() : 0.0;
         sumAneAndGpuFFN((const _Float16 *)CAI.buf_addr(R->ane_y[i]), R->ane_yst[i],
                         (const _Float16 *)P->ffn_y16.contents, (_Float16 *)shm->send_buf, T);
+        double tr1 = g_prof ? now_us() : 0.0;
+        if (g_prof) pf_cpu += (tr1 - tc1);
         uint32_t sl2 = shmExchange(shm, seq, msgBytes);
+        double tc2 = g_prof ? now_us() : 0.0;
+        if (g_prof) pf_rdma += (tc2 - tr1);
         add3InPlace((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf,
                     (const _Float16 *)shm->recv_buf[sl2], T);
         shmRelease(shm, *seq);
+        if (g_prof) pf_cpu += (now_us() - tc2);
 
         if (ctrl && next_tap < TP2_NTAPS && i == TAP_LAYERS[next_tap]) {
             captureTap((const uint16_t *)xbuf.contents, ctrl->taps, next_tap, T);
@@ -1516,6 +1561,16 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, Rank64 *R, Tp2Shm *shm,
         }
     }
     double t_lay = now_us();
+    if (g_prof) {
+        uint64_t cnt = ++g_prof_cnt;
+        if (g_prof >= 2 || (cnt & 7u) == 1u) {
+            double wl = (t_lay - t0) / 1e3;
+            printf("PROF R%d VERIFY p0=%u T=%d | wall=%.1f ms | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane=%.1f | rdma=%.1f | cpu=%.1f\n",
+                   R->rank, req->p0, T, wl, pf_gmix / 1e3, pf_gffn / 1e3,
+                   100.0 * (pf_gmix + pf_gffn) / fmax(t_lay - t0, 1.0), pf_ane / 1e3, pf_rdma / 1e3, pf_cpu / 1e3);
+            fflush(stdout);
+        }
+    }
 
     packToANE((const _Float16 *)xbuf.contents, (_Float16 *)CAI.buf_addr(R->head_x), R->head_xst, T);
     if (CAI.run(1, &R->head_bind, NULL, err, sizeof err) != 0) die("ANE head: %s", err);
@@ -1711,23 +1766,18 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
 
     char err[2048] = {0};
     double t0 = now_us();
+    double pf_gmix = 0, pf_gffn = 0, pf_ane_busy = 0, pf_ane_wait = 0, pf_rdma_wait = 0, pf_cpu = 0;
     int next_tap_a = 0, next_tap_b = 0;
     int want_taps = (ctrl != NULL) && ((req->flags & 2u) != 0);
     int want_logits = ((req->flags & 1u) != 0);
     uint16_t *taps_a_dst = want_taps ? (uint16_t *)ctrl->xfer : NULL;
     uint16_t *taps_b_dst = want_taps ? ((uint16_t *)ctrl->xfer + (size_t)TP2_PF_T * TP2_NTAPS * TP2_HID) : NULL;
 
-    // Back-to-back GPU command-buffer pipeline with overlapped RDMA (helper process) and ANE (background pthread):
-    //   GPU queue:  Mixer(i,A) -> Mixer(i,B) -> GPU_FFN(i,A) -> GPU_FFN(i,B) -> Mixer(i+1,A) -> ...
-    //   RDMA:       ffnB(i-1) || Mixer(i,A); mixA(i) || Mixer(i,B); mixB(i) || GPU_FFN(i,A); ffnA(i) || GPU_FFN(i,B)
-    //   ANE:        ANE_FFN(i,A) || (Mixer(i,B) tail + GPU_FFN(i,A)); ANE_FFN(i,B) || (GPU_FFN(i,B) + Mixer(i+1,A))
-    // 100% bit-identical to 2 sequential OP_PREFILL64 calls (same causal order, same fp16 NEON sums)!
     id<MTLCommandBuffer> cb_mA = nil;
     uint64_t seq_ffnB = 0;
 
     for (int i = 0; i < TP2_NLAYERS; i++) {
         @autoreleasepool {
-            // Step 1: Launch Mixer(0, A) on layer 0 (for i > 0, cb_mA was already queued at end of layer i-1!)
             if (i == 0) {
                 cb_mA = [q commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> e = [cb_mA computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1735,18 +1785,20 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 [e endEncoding];
                 [cb_mA commit];
             } else {
-                // Step 2: Complete previous layer's RDMA(ffnB) while cb_mA(i) executes on GPU!
+                double tr0 = g_prof ? now_us() : 0.0;
                 uint32_t sl_fb = shmWaitExchange64(shm, seq_ffnB);
+                double tc0 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_rdma_wait += (tc0 - tr0);
                 add3InPlace((_Float16 *)B->xB.contents, (const _Float16 *)shm->pf_send_buf,
                             (const _Float16 *)shm->pf_recv_buf[sl_fb], TP2_PF_T);
                 shmRelease(shm, seq_ffnB);
+                if (g_prof) pf_cpu += (now_us() - tc0);
                 if (want_taps && next_tap_b < TP2_NTAPS && (i - 1) == TAP_LAYERS[next_tap_b]) {
                     captureTapNV((const uint16_t *)B->xB.contents, taps_b_dst, next_tap_b, (int)nvB, TP2_PF_T);
                     next_tap_b++;
                 }
             }
 
-            // Step 3: Immediately queue Mixer(i, B) right behind Mixer(i, A) -> 0 us GPU bubble!
             id<MTLCommandBuffer> cb_mB = [q commandBufferWithUnretainedReferences];
             {
                 id<MTLComputeCommandEncoder> e = [cb_mB computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1755,16 +1807,22 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 [cb_mB commit];
             }
 
-            // Step 4: Wait Mixer(i, A) -> RDMA(mixA) overlapped with Mixer(i, B) -> launch ANE_FFN(i,A) + GPU_FFN(i,A)
             [cb_mA waitUntilCompleted];
+            if (g_prof) pf_gmix += cbGpuUs(cb_mA);
             cb_mA = nil;
+            double tc0 = g_prof ? now_us() : 0.0;
             memcpy(shm->pf_send_buf, B->mA.contents, SHM_PF_BYTES);
+            double tr0 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_cpu += (tr0 - tc0);
             uint64_t seq_mA = shmStartExchange64(shm, seq);
             uint32_t sl_mA = shmWaitExchange64(shm, seq_mA);
+            double tc1 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_rdma_wait += (tc1 - tr0);
             add3AndPackANE((_Float16 *)B->xA.contents, (const _Float16 *)shm->pf_send_buf,
                            (const _Float16 *)shm->pf_recv_buf[sl_mA],
                            (_Float16 *)CAI.buf_addr(R->ane_x64[i]), R->ane_xst64[i], TP2_PF_T);
             shmRelease(shm, seq_mA);
+            if (g_prof) pf_cpu += (now_us() - tc1);
 
             aneLaunch(R->ane_bind64[i]);
             id<MTLCommandBuffer> cb_fA = [q commandBufferWithUnretainedReferences];
@@ -1775,14 +1833,20 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 [cb_fA commit];
             }
 
-            // Step 5: Wait Mixer(i, B) -> RDMA(mixB) overlapped with ANE_FFN(i,A) + GPU_FFN(i,A) -> queue GPU_FFN(i,B)
             [cb_mB waitUntilCompleted];
+            if (g_prof) pf_gmix += cbGpuUs(cb_mB);
+            double tc2 = g_prof ? now_us() : 0.0;
             memcpy(shm->pf_send_buf, B->mB.contents, SHM_PF_BYTES);
+            double tr1 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_cpu += (tr1 - tc2);
             uint64_t seq_mB = shmStartExchange64(shm, seq);
             uint32_t sl_mB = shmWaitExchange64(shm, seq_mB);
+            double tc3 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_rdma_wait += (tc3 - tr1);
             add3InPlace((_Float16 *)B->xB.contents, (const _Float16 *)shm->pf_send_buf,
                         (const _Float16 *)shm->pf_recv_buf[sl_mB], TP2_PF_T);
             shmRelease(shm, seq_mB);
+            if (g_prof) pf_cpu += (now_us() - tc3);
 
             id<MTLCommandBuffer> cb_fB = [q commandBufferWithUnretainedReferences];
             {
@@ -1792,25 +1856,30 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 [cb_fB commit];
             }
 
-            // Step 6: Finish Stream A FFN (ANE+GPU) -> launch ANE_FFN(i,B) + RDMA(ffnA) overlapped with GPU_FFN(i,B)!
-            aneWait(i);
+            aneWaitProf(i, &pf_ane_busy, &pf_ane_wait);
             [cb_fA waitUntilCompleted];
+            if (g_prof) pf_gffn += cbGpuUs(cb_fA);
+            double tc4 = g_prof ? now_us() : 0.0;
             sumAneAndGpuFFN((const _Float16 *)CAI.buf_addr(R->ane_y64[i]), R->ane_yst64[i],
                             (const _Float16 *)B->fA.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+            double tr2 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_cpu += (tr2 - tc4);
             uint64_t seq_fA = shmStartExchange64(shm, seq);
             packToANE((const _Float16 *)B->xB.contents, (_Float16 *)CAI.buf_addr(R->ane_x64[i]), R->ane_xst64[i], TP2_PF_T);
             aneLaunch(R->ane_bind64[i]);
 
             uint32_t sl_fA = shmWaitExchange64(shm, seq_fA);
+            double tc5 = g_prof ? now_us() : 0.0;
+            if (g_prof) pf_rdma_wait += (tc5 - tr2);
             add3InPlace((_Float16 *)B->xA.contents, (const _Float16 *)shm->pf_send_buf,
                         (const _Float16 *)shm->pf_recv_buf[sl_fA], TP2_PF_T);
             shmRelease(shm, seq_fA);
+            if (g_prof) pf_cpu += (now_us() - tc5);
             if (want_taps && next_tap_a < TP2_NTAPS && i == TAP_LAYERS[next_tap_a]) {
                 captureTapNV((const uint16_t *)B->xA.contents, taps_a_dst, next_tap_a, (int)nvA, TP2_PF_T);
                 next_tap_a++;
             }
 
-            // Step 7: Immediately queue NEXT layer's Mixer(i+1, A) right behind GPU_FFN(i, B) -> 0 us GPU bubble!
             if (i + 1 < TP2_NLAYERS) {
                 cb_mA = [q commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> en = [cb_mA computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -1819,27 +1888,43 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 [cb_mA commit];
             }
 
-            // Finish Stream B FFN (ANE+GPU) and launch RDMA(ffnB) overlapped with Mixer(i+1, A)!
-            aneWait(i);
+            aneWaitProf(i, &pf_ane_busy, &pf_ane_wait);
             [cb_fB waitUntilCompleted];
+            if (g_prof) pf_gffn += cbGpuUs(cb_fB);
+            double tc6 = g_prof ? now_us() : 0.0;
             sumAneAndGpuFFN((const _Float16 *)CAI.buf_addr(R->ane_y64[i]), R->ane_yst64[i],
                             (const _Float16 *)B->fB.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+            if (g_prof) pf_cpu += (now_us() - tc6);
             seq_ffnB = shmStartExchange64(shm, seq);
         }
     }
 
-    // Complete final layer 63's RDMA(ffnB)
     {
+        double tr0 = g_prof ? now_us() : 0.0;
         uint32_t sl_fb = shmWaitExchange64(shm, seq_ffnB);
+        double tc0 = g_prof ? now_us() : 0.0;
+        if (g_prof) pf_rdma_wait += (tc0 - tr0);
         add3InPlace((_Float16 *)B->xB.contents, (const _Float16 *)shm->pf_send_buf,
                     (const _Float16 *)shm->pf_recv_buf[sl_fb], TP2_PF_T);
         shmRelease(shm, seq_ffnB);
+        if (g_prof) pf_cpu += (now_us() - tc0);
         if (want_taps && next_tap_b < TP2_NTAPS && (TP2_NLAYERS - 1) == TAP_LAYERS[next_tap_b]) {
             captureTapNV((const uint16_t *)B->xB.contents, taps_b_dst, next_tap_b, (int)nvB, TP2_PF_T);
             next_tap_b++;
         }
     }
     double t_lay = now_us();
+    if (g_prof) {
+        uint64_t cnt = ++g_prof_cnt;
+        if (g_prof >= 2 || (cnt & 7u) == 1u) {
+            double wl = (t_lay - t0) / 1e3;
+            printf("PROF R%d PF128 p0=%u nv=%u | wall=%.1f ms (%.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
+                   R->rank, req->p0, nv_tot, wl, (double)nv_tot * 1e3 / fmax(wl, 0.001),
+                   pf_gmix / 1e3, pf_gffn / 1e3, 100.0 * (pf_gmix + pf_gffn) / fmax(t_lay - t0, 1.0),
+                   pf_ane_busy / 1e3, pf_ane_wait / 1e3, pf_rdma_wait / 1e3, pf_cpu / 1e3);
+            fflush(stdout);
+        }
+    }
 
     BestTok best0 = {-1e30f, 0};
     if (want_logits) {
@@ -1871,7 +1956,225 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
         resp->status = 0;
         resp->T = nv_tot;
         resp->Lmax = R->Lmax;
-        resp->reserved = R->has_pf64 ? (TP2_CAP_PF64 | TP2_CAP_PF128 | TP2_CAP_TOPK_RDMA) : TP2_CAP_TOPK_RDMA;
+        resp->reserved = R->has_pf64 ? (TP2_CAP_PF64 | TP2_CAP_PF128 | TP2_CAP_PF256 | TP2_CAP_TOPK_RDMA) : TP2_CAP_TOPK_RDMA;
+        resp->argmax[0] = best0.tok;
+        resp->maxval[0] = best0.val;
+        resp->ms_layers = (float)((t_lay - t0) / 1e3);
+        resp->ms_head   = (float)((t_end - t_lay) / 1e3);
+        resp->ms_total  = (float)((t_end - t0) / 1e3);
+    }
+}
+
+// ---- 4-Stream Pipelined T=256 (4 x T=64) TP2 Prefill (fully saturates GPU while ANE + RDMA overlap!) ---------------
+typedef struct {
+    id<MTLBuffer> x[4];       // 640 KB each: residual stream for streams s=0..3
+    id<MTLBuffer> m[4];       // 640 KB each: half-mixer output for streams s=0..3
+    id<MTLBuffer> f[4];       // 640 KB each: GPU 4K FFN output for streams s=0..3
+    id<MTLBuffer> cs[4];      // 32 KB each:  RoPE cos/sin for streams s=0..3
+    _Float16 *ane_y_tmp[3];   // 640 KB each (host aligned): saved ANE FFN outputs for s=0..2 so ANE runs back-to-back
+} Pf256Bufs;
+
+static void runPrefill256(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
+                          Pf256Bufs *B, Tp2CtrlShm *ctrl, const Tp2Req *req, Tp2Resp *resp) {
+    kaTouch();
+    uint32_t nv_tot = req->count;
+    uint32_t pS[4], nvS[4];
+    for (int s = 0; s < 4; s++) {
+        pS[s] = req->p0 + (uint32_t)(s * TP2_PF_T);
+        nvS[s] = (s < 3) ? TP2_PF_T : (nv_tot - 3u * TP2_PF_T);
+    }
+    int32_t depths64[TP2_PF_T];
+    for (int t = 0; t < TP2_PF_T; t++) depths64[t] = t;
+    for (int s = 0; s < 4; s++) fillRoPEForDepths((float *)B->cs[s].contents, pS[s], depths64, TP2_PF_T);
+
+    char err[2048] = {0};
+    double t0 = now_us();
+    double pf_gmix = 0, pf_gffn = 0, pf_ane_busy = 0, pf_ane_wait = 0, pf_rdma_wait = 0, pf_cpu = 0;
+    int want_logits = ((req->flags & 1u) != 0);
+
+    // Continuous GPU queue across all 64 layers:
+    //   Mixer(i,0..3) -> GPU_FFN(i,0..3) -> Mixer(i+1,0..3) -> ...
+    // ANE launches stream 0 right after Mixer(i,0) and runs streams 0,1,2,3 back-to-back during Mixer(1..3) + GPU_FFN(0..3).
+    // All 8 RDMA exchanges/layer overlap with 2-3 queued GPU CBs ahead of the wait point -> 0 GPU bubble!
+    id<MTLCommandBuffer> cb_m[4] = {nil, nil, nil, nil};
+    uint64_t seq_ffn3 = 0;
+
+    for (int i = 0; i < TP2_NLAYERS; i++) {
+        @autoreleasepool {
+            if (i == 0) {
+                for (int s = 0; s < 4; s++) {
+                    cb_m[s] = [q commandBufferWithUnretainedReferences];
+                    id<MTLComputeCommandEncoder> e = [cb_m[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    encodeHalfMixerPF64(e, P64, &R->L[0], R->Lmax, B->x[s], B->m[s], B->cs[s], pS[s], nvS[s]);
+                    [e endEncoding];
+                    [cb_m[s] commit];
+                }
+            } else {
+                // Finish previous layer's RDMA(ffn, 3) while Mixer(i, 0..2) execute on GPU, then queue Mixer(i, 3)!
+                double tr0 = g_prof ? now_us() : 0.0;
+                uint32_t sl3 = shmWaitExchange64(shm, seq_ffn3);
+                double tc0 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_rdma_wait += (tc0 - tr0);
+                add3InPlace((_Float16 *)B->x[3].contents, (const _Float16 *)shm->pf_send_buf,
+                            (const _Float16 *)shm->pf_recv_buf[sl3], TP2_PF_T);
+                shmRelease(shm, seq_ffn3);
+                if (g_prof) pf_cpu += (now_us() - tc0);
+
+                cb_m[3] = [q commandBufferWithUnretainedReferences];
+                id<MTLComputeCommandEncoder> e = [cb_m[3] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                encodeHalfMixerPF64(e, P64, &R->L[i], R->Lmax, B->x[3], B->m[3], B->cs[3], pS[3], nvS[3]);
+                [e endEncoding];
+                [cb_m[3] commit];
+            }
+
+            // Step 3: Drain Mixers s=0..3, run RDMA(mix, s), launch ANE_FFN(i, s) back-to-back, queue GPU_FFN(i, s)
+            id<MTLCommandBuffer> cb_f[4] = {nil, nil, nil, nil};
+            for (int s = 0; s < 4; s++) {
+                [cb_m[s] waitUntilCompleted];
+                if (g_prof) pf_gmix += cbGpuUs(cb_m[s]);
+                cb_m[s] = nil;
+
+                double tc0 = g_prof ? now_us() : 0.0;
+                memcpy(shm->pf_send_buf, B->m[s].contents, SHM_PF_BYTES);
+                double tr0 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_cpu += (tr0 - tc0);
+                uint64_t seq_m = shmStartExchange64(shm, seq);
+                uint32_t sl_m = shmWaitExchange64(shm, seq_m);
+                double tc1 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_rdma_wait += (tc1 - tr0);
+
+                if (s == 0) {
+                    add3AndPackANE((_Float16 *)B->x[0].contents, (const _Float16 *)shm->pf_send_buf,
+                                   (const _Float16 *)shm->pf_recv_buf[sl_m],
+                                   (_Float16 *)CAI.buf_addr(R->ane_x64[i]), R->ane_xst64[i], TP2_PF_T);
+                    shmRelease(shm, seq_m);
+                    if (g_prof) pf_cpu += (now_us() - tc1);
+                    aneLaunch(R->ane_bind64[i]);
+                } else {
+                    add3InPlace((_Float16 *)B->x[s].contents, (const _Float16 *)shm->pf_send_buf,
+                                (const _Float16 *)shm->pf_recv_buf[sl_m], TP2_PF_T);
+                    shmRelease(shm, seq_m);
+                    if (g_prof) pf_cpu += (now_us() - tc1);
+                }
+
+                // Queue GPU_FFN(i, s) right behind Mixer(i, 3) / GPU_FFN(i, s-1)
+                cb_f[s] = [q commandBufferWithUnretainedReferences];
+                {
+                    id<MTLComputeCommandEncoder> ef = [cb_f[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    encodeGpuFFNSlicePF64(ef, P64, &R->L[i], B->x[s], B->f[s]);
+                    [ef endEncoding];
+                    [cb_f[s] commit];
+                }
+
+                if (s > 0) {
+                    // Finish ANE_FFN(i, s-1), save compactly, immediately launch ANE_FFN(i, s)!
+                    aneWaitProf(i, &pf_ane_busy, &pf_ane_wait);
+                    double tc2 = g_prof ? now_us() : 0.0;
+                    unpackFromANE((const _Float16 *)CAI.buf_addr(R->ane_y64[i]), R->ane_yst64[i], B->ane_y_tmp[s - 1], TP2_PF_T);
+                    packToANE((const _Float16 *)B->x[s].contents, (_Float16 *)CAI.buf_addr(R->ane_x64[i]), R->ane_xst64[i], TP2_PF_T);
+                    if (g_prof) pf_cpu += (now_us() - tc2);
+                    aneLaunch(R->ane_bind64[i]);
+                }
+            }
+
+            // Step 4: Drain GPU_FFN(i, 0..2) (ANE_FFN 0..2 are ALREADY done!), RDMA(ffn, s), queue Mixer(i+1, 0..2)!
+            for (int s = 0; s < 3; s++) {
+                [cb_f[s] waitUntilCompleted];
+                if (g_prof) pf_gffn += cbGpuUs(cb_f[s]);
+                cb_f[s] = nil;
+
+                double tc0 = g_prof ? now_us() : 0.0;
+                sumCompactAndGpuFFN(B->ane_y_tmp[s], (const _Float16 *)B->f[s].contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+                double tr0 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_cpu += (tr0 - tc0);
+                uint64_t seq_f = shmStartExchange64(shm, seq);
+                uint32_t sl_f = shmWaitExchange64(shm, seq_f);
+                double tc1 = g_prof ? now_us() : 0.0;
+                if (g_prof) pf_rdma_wait += (tc1 - tr0);
+                add3InPlace((_Float16 *)B->x[s].contents, (const _Float16 *)shm->pf_send_buf,
+                            (const _Float16 *)shm->pf_recv_buf[sl_f], TP2_PF_T);
+                shmRelease(shm, seq_f);
+                if (g_prof) pf_cpu += (now_us() - tc1);
+
+                if (i + 1 < TP2_NLAYERS) {
+                    cb_m[s] = [q commandBufferWithUnretainedReferences];
+                    id<MTLComputeCommandEncoder> en = [cb_m[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    encodeHalfMixerPF64(en, P64, &R->L[i + 1], R->Lmax, B->x[s], B->m[s], B->cs[s], pS[s], nvS[s]);
+                    [en endEncoding];
+                    [cb_m[s] commit];
+                }
+            }
+
+            // Finish stream 3 (ANE_FFN(i, 3) + GPU_FFN(i, 3)) and kick RDMA(ffn, 3) overlapped with Mixer(i+1, 0..2)!
+            aneWaitProf(i, &pf_ane_busy, &pf_ane_wait);
+            [cb_f[3] waitUntilCompleted];
+            if (g_prof) pf_gffn += cbGpuUs(cb_f[3]);
+            cb_f[3] = nil;
+
+            double tc3 = g_prof ? now_us() : 0.0;
+            sumAneAndGpuFFN((const _Float16 *)CAI.buf_addr(R->ane_y64[i]), R->ane_yst64[i],
+                            (const _Float16 *)B->f[3].contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+            if (g_prof) pf_cpu += (now_us() - tc3);
+            seq_ffn3 = shmStartExchange64(shm, seq);
+        }
+    }
+
+    // Complete layer 63's RDMA(ffn, 3)
+    {
+        double tr0 = g_prof ? now_us() : 0.0;
+        uint32_t sl3 = shmWaitExchange64(shm, seq_ffn3);
+        double tc0 = g_prof ? now_us() : 0.0;
+        if (g_prof) pf_rdma_wait += (tc0 - tr0);
+        add3InPlace((_Float16 *)B->x[3].contents, (const _Float16 *)shm->pf_send_buf,
+                    (const _Float16 *)shm->pf_recv_buf[sl3], TP2_PF_T);
+        shmRelease(shm, seq_ffn3);
+        if (g_prof) pf_cpu += (now_us() - tc0);
+    }
+    double t_lay = now_us();
+
+    if (g_prof) {
+        uint64_t cnt = ++g_prof_cnt;
+        if (g_prof >= 2 || (cnt & 7u) == 1u) {
+            double wl = (t_lay - t0) / 1e3;
+            printf("PROF R%d PF256 p0=%u nv=%u | wall=%.1f ms (%.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
+                   R->rank, req->p0, nv_tot, wl, (double)nv_tot * 1e3 / fmax(wl, 0.001),
+                   pf_gmix / 1e3, pf_gffn / 1e3, 100.0 * (pf_gmix + pf_gffn) / fmax(t_lay - t0, 1.0),
+                   pf_ane_busy / 1e3, pf_ane_wait / 1e3, pf_rdma_wait / 1e3, pf_cpu / 1e3);
+            fflush(stdout);
+        }
+    }
+
+    BestTok best0 = {-1e30f, 0};
+    if (want_logits) {
+        packSingleColToANE((const _Float16 *)B->x[3].contents, (int)(nvS[3] - 1), TP2_PF_T,
+                           (_Float16 *)CAI.buf_addr(R->head_x), R->head_xst, R->T);
+        if (CAI.run(1, &R->head_bind, NULL, err, sizeof err) != 0) die("ANE head (pf256): %s", err);
+
+        BestTok best[TP2_MAX_T];
+        localHeadArgmax(R, 1, best);
+        uint32_t msgBytes = (uint32_t)(TP2_HID * R->T * 2);
+        memcpy(shm->send_buf, best, sizeof(BestTok));
+        uint32_t slh = shmExchange(shm, seq, msgBytes);
+        const BestTok *peer_b = (const BestTok *)shm->recv_buf[slh];
+        best0 = (peer_b[0].val > best[0].val) ? peer_b[0] : best[0];
+        shmRelease(shm, *seq);
+
+        const uint16_t *hy = (const uint16_t *)CAI.buf_addr(R->head_y);
+        uint32_t half_bytes = (uint32_t)((size_t)TP2_V_HALF * 2);
+        if (R->rank == 0) {
+            memcpy(ctrl->logits, hy, half_bytes);
+            shmRecvBulk(shm, seq, ctrl->logits + TP2_V_HALF, half_bytes, 0);
+        } else {
+            shmSendBulk(shm, seq, hy, half_bytes);
+        }
+    }
+
+    double t_end = now_us();
+    if (resp) {
+        resp->status = 0;
+        resp->T = nv_tot;
+        resp->Lmax = R->Lmax;
+        resp->reserved = R->has_pf64 ? (TP2_CAP_PF64 | TP2_CAP_PF128 | TP2_CAP_PF256 | TP2_CAP_TOPK_RDMA) : TP2_CAP_TOPK_RDMA;
         resp->argmax[0] = best0.tok;
         resp->maxval[0] = best0.val;
         resp->ms_layers = (float)((t_lay - t0) / 1e3);
@@ -1905,9 +2208,9 @@ static int sock_send_exact(int fd, const void *buf, size_t n) {
 // ---- Rank 1 Daemon Loop --------------------------------------------------------------------------------------------
 static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
                          id<MTLBuffer> xbuf, id<MTLBuffer> mix_send, id<MTLBuffer> xbuf64, id<MTLBuffer> mix_send64,
-                         Pf128Bufs *pf128) {
-    printf("WORKER R1: ready (pf64=%d pf128=%d topk_rdma=1), waiting for commands from R0 via helper...\n",
-           R->has_pf64, R->has_pf64); fflush(stdout);
+                         Pf128Bufs *pf128, Pf256Bufs *pf256) {
+    printf("WORKER R1: ready (pf64=%d pf128=%d pf256=%d topk_rdma=1 prof=%d), waiting for commands from R0 via helper...\n",
+           R->has_pf64, R->has_pf64, R->has_pf64, g_prof); fflush(stdout);
     uint32_t ack = 0xA5A50001u;
     while (!g_sig_stop) {
         Tp2Req req;
@@ -1919,7 +2222,7 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
             shmSendBulk(shm, seq, &ack, sizeof ack);
             break;
         } else if (req.op == TP2_OP_PING) {
-            uint32_t pack = ack | (R->has_pf64 ? 0x100u : 0u) | 0x200u | 0x400u;
+            uint32_t pack = ack | (R->has_pf64 ? 0x100u : 0u) | 0x200u | 0x400u | 0x800u;
             shmSendBulk(shm, seq, &pack, sizeof pack);
         } else if (req.op == TP2_OP_RESET) {
             resetState64(R, (int)(req.flags & 1u));
@@ -1967,6 +2270,10 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
             memcpy(pf128->xA.contents, shm->bulk_buf, SHM_PF_BYTES);
             memcpy(pf128->xB.contents, shm->bulk_buf + SHM_PF_BYTES, SHM_PF_BYTES);
             runPrefill128(q, P64, R, shm, seq, pf128, NULL, &req, NULL);
+        } else if (req.op == TP2_OP_PREFILL256) {
+            shmRecvBulk(shm, seq, shm->bulk_buf, (uint32_t)(4 * SHM_PF_BYTES), 0);
+            for (int s = 0; s < 4; s++) memcpy(pf256->x[s].contents, shm->bulk_buf + (size_t)s * SHM_PF_BYTES, SHM_PF_BYTES);
+            runPrefill256(q, P64, R, shm, seq, pf256, NULL, &req, NULL);
         } else {
             fprintf(stderr, "WORKER R1: unknown op %u\n", req.op);
             break;
@@ -1978,7 +2285,7 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
 // ---- Rank 0 Daemon Loop (Unix Socket + Control SHM) ----------------------------------------------------------------
 static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
                          id<MTLBuffer> xbuf, id<MTLBuffer> mix_send, id<MTLBuffer> xbuf64, id<MTLBuffer> mix_send64,
-                         Pf128Bufs *pf128, const char *sockPath, const char *ctrlShmName) {
+                         Pf128Bufs *pf128, Pf256Bufs *pf256, const char *sockPath, const char *ctrlShmName) {
     shm_unlink(ctrlShmName);
     int cfd = shm_open(ctrlShmName, O_CREAT | O_RDWR, 0600);
     if (cfd < 0) die("shm_open ctrl %s: %s", ctrlShmName, strerror(errno));
@@ -1998,8 +2305,8 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
     if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0) die("bind %s: %s", sockPath, strerror(errno));
     if (listen(lfd, 4) != 0) die("listen %s: %s", sockPath, strerror(errno));
 
-    printf("WORKER R0: READY sock=%s ctrl_shm=%s (T=%d pf64=%d pf128=%d topk_rdma=1 Lmax=%u)\n",
-           sockPath, ctrlShmName, R->T, R->has_pf64, R->has_pf64, R->Lmax);
+    printf("WORKER R0: READY sock=%s ctrl_shm=%s (T=%d pf64=%d pf128=%d pf256=%d topk_rdma=1 prof=%d Lmax=%u)\n",
+           sockPath, ctrlShmName, R->T, R->has_pf64, R->has_pf64, R->has_pf64, g_prof, R->Lmax);
     fflush(stdout);
 
     int quit_all = 0;
@@ -2017,7 +2324,7 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
             memset(&resp, 0, sizeof resp);
             resp.T = (uint32_t)R->T;
             resp.Lmax = R->Lmax;
-            resp.reserved = R->has_pf64 ? (TP2_CAP_PF64 | TP2_CAP_PF128 | TP2_CAP_TOPK_RDMA) : TP2_CAP_TOPK_RDMA;
+            resp.reserved = R->has_pf64 ? (TP2_CAP_PF64 | TP2_CAP_PF128 | TP2_CAP_PF256 | TP2_CAP_TOPK_RDMA) : TP2_CAP_TOPK_RDMA;
             uint32_t ack = 0;
 
             if (req.op == TP2_OP_PING) {
@@ -2026,10 +2333,12 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
                 int r1_pf64 = (ack & 0x100u) != 0;
                 int r1_pf128 = (ack & 0x200u) != 0;
                 int r1_topk = (ack & 0x400u) != 0;
-                resp.status = ((ack & ~0x700u) == 0xA5A50001u) ? 0 : -1;
+                int r1_pf256 = (ack & 0x800u) != 0;
+                resp.status = ((ack & ~0xF00u) == 0xA5A50001u) ? 0 : -1;
                 uint32_t caps = 0;
                 if (R->has_pf64 && r1_pf64) caps |= TP2_CAP_PF64;
                 if (R->has_pf64 && r1_pf64 && r1_pf128) caps |= TP2_CAP_PF128;
+                if (R->has_pf64 && r1_pf64 && r1_pf256) caps |= TP2_CAP_PF256;
                 if (r1_topk) caps |= TP2_CAP_TOPK_RDMA;
                 resp.reserved = caps;
             } else if (req.op == TP2_OP_RESET) {
@@ -2123,6 +2432,16 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P64, Rank64 *R,
                     memcpy(pf128->xA.contents, ctrl->xfer, SHM_PF_BYTES);
                     memcpy(pf128->xB.contents, ctrl->xfer + SHM_PF_BYTES, SHM_PF_BYTES);
                     runPrefill128(q, P64, R, shm, seq, pf128, ctrl, &req, &resp);
+                }
+            } else if (req.op == TP2_OP_PREFILL256) {
+                if (!R->has_pf64 || !P64 || !pf256 || req.count <= 3 * TP2_PF_T || req.count > 4 * TP2_PF_T ||
+                    req.p0 + 4 * TP2_PF_T > R->Lmax || (req.flags & 2u) != 0) {
+                    resp.status = -8;
+                } else {
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    shmSendBulk(shm, seq, ctrl->xfer, (uint32_t)(4 * SHM_PF_BYTES));
+                    for (int s = 0; s < 4; s++) memcpy(pf256->x[s].contents, ctrl->xfer + (size_t)s * SHM_PF_BYTES, SHM_PF_BYTES);
+                    runPrefill256(q, P64, R, shm, seq, pf256, ctrl, &req, &resp);
                 }
             } else if (req.op == TP2_OP_QUIT) {
                 shmSendBulk(shm, seq, &req, sizeof req);
@@ -2222,10 +2541,15 @@ int main(int argc, char **argv) {
     Rank64 *R = calloc(1, sizeof(Rank64));
     loadRank64(dev, @(modelDir), rank, T, Lmax, allow_pf64, P.dummy, R);
 
+    const char *prof_env = getenv("TP2_PROFILE");
+    if (prof_env) g_prof = atoi(prof_env);
+
     PipeT P64;
     PipeT *P64p = NULL;
     Pf128Bufs pf128;
     Pf128Bufs *pf128p = NULL;
+    Pf256Bufs pf256 = {0};
+    Pf256Bufs *pf256p = NULL;
     id<MTLBuffer> xbuf64 = nil, mix_send64 = nil;
     if (R->has_pf64) {
         initPipeT(dev, metalSrc, TP2_PF_T, &P64);
@@ -2243,6 +2567,24 @@ int main(int argc, char **argv) {
         pf128.csA = P64.cs;
         pf128.csB = allocBuf(dev, (size_t)TP2_PF_T * 64 * 2 * 4);
         pf128p = &pf128;
+
+        // Share streams 0..1 with pf128, allocate streams 2..3 (+4.2 MB Metal + 1.9 MB host ane_y_tmp)
+        pf256.x[0] = pf128.xA; pf256.x[1] = pf128.xB;
+        pf256.x[2] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.x[3] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.m[0] = pf128.mA; pf256.m[1] = pf128.mB;
+        pf256.m[2] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.m[3] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.f[0] = pf128.fA; pf256.f[1] = pf128.fB;
+        pf256.f[2] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.f[3] = allocBuf(dev, (size_t)SHM_PF_BYTES);
+        pf256.cs[0] = pf128.csA; pf256.cs[1] = pf128.csB;
+        pf256.cs[2] = allocBuf(dev, (size_t)TP2_PF_T * 64 * 2 * 4);
+        pf256.cs[3] = allocBuf(dev, (size_t)TP2_PF_T * 64 * 2 * 4);
+        for (int s = 0; s < 3; s++) {
+            if (posix_memalign((void **)&pf256.ane_y_tmp[s], 64, SHM_PF_BYTES) != 0) die("posix_memalign ane_y_tmp");
+        }
+        pf256p = &pf256;
         aneWorkerStart();
     }
     printMem("worker_after_load");
@@ -2258,11 +2600,12 @@ int main(int argc, char **argv) {
     atomic_store(&g_ka_until_us, 0);
     pthread_t kat; pthread_create(&kat, NULL, kaThread, &ka);
 
-    if (rank == 0) runRank0Loop(q, &P, P64p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, sockPath, ctrlShmName);
-    else runRank1Loop(q, &P, P64p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p);
+    if (rank == 0) runRank0Loop(q, &P, P64p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p, sockPath, ctrlShmName);
+    else runRank1Loop(q, &P, P64p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p);
 
     shmQuit(shm, &seq);
     aneWorkerStop();
+    for (int s = 0; s < 3; s++) free(pf256.ane_y_tmp[s]);
     atomic_store_explicit(&g_ka_stop, 1, memory_order_release);
     pthread_mutex_lock(&g_ka_mu);
     pthread_cond_broadcast(&g_ka_cv);

@@ -53,10 +53,12 @@ TP2_OP_COMMIT = 8
 TP2_OP_QUIT = 9
 TP2_OP_PREFILL64 = 10
 TP2_OP_PREFILL128 = 11
+TP2_OP_PREFILL256 = 12
 
 TP2_CAP_PF64 = 1 << 0
 TP2_CAP_PF128 = 1 << 1
 TP2_CAP_TOPK_RDMA = 1 << 2
+TP2_CAP_PF256 = 1 << 3
 
 TP2_VFLAG_LOGITS = 1 << 0
 TP2_VFLAG_TOPK_RDMA = 1 << 1
@@ -150,6 +152,7 @@ class Tp2Client:
         self.Lmax = 98304
         self.has_pf64 = False
         self.has_pf128 = False
+        self.has_pf256 = False
         self.has_topk_rdma = False
         self._pending_commit = False
         self._last_commit_ms = 0.0
@@ -175,6 +178,7 @@ class Tp2Client:
         self.Lmax = info["Lmax"]
         self.has_pf64 = info["has_pf64"]
         self.has_pf128 = info["has_pf128"]
+        self.has_pf256 = info["has_pf256"]
         self.has_topk_rdma = info["has_topk_rdma"]
         return info
 
@@ -243,6 +247,7 @@ class Tp2Client:
             "Lmax": u[2],
             "has_pf64": bool(caps & TP2_CAP_PF64),
             "has_pf128": bool(caps & TP2_CAP_PF128),
+            "has_pf256": bool(caps & TP2_CAP_PF256),
             "has_topk_rdma": bool(caps & TP2_CAP_TOPK_RDMA),
         }
 
@@ -422,6 +427,34 @@ class Tp2Client:
             "maxval": float(u[20]),
             "logits": self.logits[0] if want_logits else None,
             "taps": taps,
+            "ms_layers": float(u[36]),
+            "ms_head": float(u[37]),
+            "ms_total": float(u[38]),
+        }
+
+    def prefill256(self, p0: int, emb_hts: list[np.ndarray], nv_tot: int, want_logits: bool = False) -> dict:
+        """Run 4-stream pipelined 4xT=64 TP2 prefill (193..256 tokens, no taps; max GPU||ANE||RDMA overlap!)."""
+        assert 3 * TP2_PF_T < nv_tot <= 4 * TP2_PF_T, nv_tot
+        assert len(emb_hts) == 4
+        if self._pending_commit:
+            self.wait_commit()
+        pf_b = TP2_HID * TP2_PF_T * 2
+        for s in range(4):
+            arr = emb_hts[s]
+            buf = self.xfer[s * pf_b : (s + 1) * pf_b].view(np.float16).reshape(TP2_HID, TP2_PF_T)
+            nc = int(arr.shape[1])
+            if nc == TP2_PF_T:
+                buf[:] = arr
+            else:
+                buf[:, :nc] = arr
+                buf[:, nc:] = 0
+        flags = 1 if want_logits else 0
+        u = self._rpc(TP2_OP_PREFILL256, p0=p0, count=nv_tot, flags=flags)
+        return {
+            "argmax": int(u[4]),
+            "maxval": float(u[20]),
+            "logits": self.logits[0] if want_logits else None,
+            "taps": None,
             "ms_layers": float(u[36]),
             "ms_head": float(u[37]),
             "ms_total": float(u[38]),
@@ -612,7 +645,8 @@ class Tp2Verifier:
         self.log(
             f"tp2: BANNER Arch 3A 64L TP2 {'ONLY (prefill+decode)' if self.tp2_only else 'verifier'} "
             f"| sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
-            f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} pf128={int(getattr(self.cli, 'has_pf128', False))} "
+            f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} "
+            f"pf128={int(getattr(self.cli, 'has_pf128', False))} pf256={int(getattr(self.cli, 'has_pf256', False))} "
             f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))} async_cm={int(self.async_commit)} Lmax={self.cli.Lmax} "
             f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'} "
             f"| fast_c={'on(drafter+samp)' if (self.fast and self.fast.can_drafter) else ('on(samp+emb)' if self.fast else 'off')}"
