@@ -117,6 +117,69 @@ class HalfFFN(nn.Module):
         return self.forward_from_h(h)
 
 
+class ChunkedHalfFFN(nn.Module):
+    """Multi-chunk half-FFN sharing ONE rms_hidden + rin + lgb + lub + lda (exact V8 chunkmlp.py pattern!).
+    Breaks M6 ANE's >8192 single-conv cliff (e.g. [8192, 1024] for Rank 1's 9216 rows).
+    """
+
+    def __init__(self, W: dict, layer_idx: int, base_b0: int, sizes: list[int], T_val: int):
+        super().__init__()
+        self.T = T_val
+        self.register_buffer(
+            "ln2",
+            torch.from_numpy((1.0 + W[f"{layer_idx}/post_attention_layernorm.weight"]).astype(np.float16)).view(1, HID, 1, 1),
+        )
+        r_in, r_mid = B.mlp_rotation(W, layer_idx)
+        self.rin = B.Hadamard(HID, r_in) if r_in is not None else nn.Identity()
+        full_mid = B.Hadamard(INTER, r_mid) if r_mid is not None else None
+        bounds, c = [], base_b0
+        for s in sizes:
+            assert s % 1024 == 0 and s > 0, sizes
+            bounds.append((c, c + s))
+            c += s
+        k = lambda m: f"{layer_idx}/mlp.{m}_proj.weight"
+        self.g = nn.ModuleList(sub_qconv(W, k("gate"), rows=b) for b in bounds)
+        self.u = nn.ModuleList(sub_qconv(W, k("up"), rows=b) for b in bounds)
+        self.d = nn.ModuleList(sub_qconv(W, k("down"), cols=b) for b in bounds)
+        self.h = nn.ModuleList()
+        for b0, b1 in bounds:
+            if full_mid is None:
+                self.h.append(nn.Identity())
+            else:
+                conv = nn.Conv2d(b1 - b0, b1 - b0, 1, groups=(b1 - b0) // 1024, bias=False)
+                conv.weight = nn.Parameter(full_mid.conv.weight[b0:b1].clone(), requires_grad=False)
+                self.h.append(conv)
+        self.lr = all(f"{k(m)}/lr_a" in W for m in ("gate", "up", "down"))
+        if self.lr:
+            self.lgb = _conv_f16(W[f"{k('gate')}/lr_b"])
+            self.lub = _conv_f16(W[f"{k('up')}/lr_b"])
+            self.lga = nn.ModuleList(_conv_f16(W[f"{k('gate')}/lr_a"][b0:b1]) for b0, b1 in bounds)
+            self.lua = nn.ModuleList(_conv_f16(W[f"{k('up')}/lr_a"][b0:b1]) for b0, b1 in bounds)
+            self.ldb = nn.ModuleList(_conv_f16(W[f"{k('down')}/lr_b"][:, b0:b1]) for b0, b1 in bounds)
+            self.lda = _conv_f16(W[f"{k('down')}/lr_a"])
+
+    def example(self):
+        return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,)
+
+    def forward(self, x):
+        h = B.rms_hidden(x, self.ln2)
+        h = self.rin(h)
+        y = None
+        if not self.lr:
+            for g, u, hd, d in zip(self.g, self.u, self.h, self.d):
+                a = hd(B.silu(g(h), B.MLP_SILU) * u(h))
+                p = d(a)
+                y = p if y is None else y + p
+            return y
+        tg, tu, td = self.lgb(h), self.lub(h), None
+        for g, u, hd, d, ga, ua, db in zip(self.g, self.u, self.h, self.d, self.lga, self.lua, self.ldb):
+            a = hd(B.silu(g(h) + ga(tg), B.MLP_SILU) * (u(h) + ua(tu)))
+            p, t = d(a), db(a)
+            y = p if y is None else y + p
+            td = t if td is None else td + t
+        return y + self.lda(td)
+
+
 class FullHalfFFN(nn.Module):
     """Full rank half-FFN (8K on R0, 9K on R1) for prefill T=128/T=64 with 0K GPU FFN.
 
@@ -406,7 +469,9 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
 
 def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_full: bool = False, ane_only: bool = False,
                  rank_only: int | None = None, entries_csv: str | None = None,
-                 pf_ane0: int = 8192, pf_ane1: int = 9216, pf_split: bool = False):
+                 pf_ane0: int = 8192, pf_ane1: int = 9216, pf_split: bool = False,
+                 pf_chunks0: list[int] | None = None, pf_chunks1: list[int] | None = None,
+                 pf_ane0_attn: int | None = None, pf_ane1_attn: int | None = None):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
@@ -427,8 +492,12 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
     bad = [e for e in ents if e not in valid_ents]
     if bad:
         raise ValueError(f"Unknown --entries items {bad}; valid: {sorted(valid_ents)}")
+    pf0_attn = pf_ane0 if pf_ane0_attn is None else pf_ane0_attn
+    pf1_attn = pf_ane1 if pf_ane1_attn is None else pf_ane1_attn
     assert 4096 <= pf_ane0 <= 8192 and pf_ane0 % 1024 == 0, pf_ane0
     assert 5120 <= pf_ane1 <= 9216 and pf_ane1 % 1024 == 0, pf_ane1
+    assert 4096 <= pf0_attn <= 8192 and pf0_attn % 1024 == 0, pf0_attn
+    assert 5120 <= pf1_attn <= 9216 and pf1_attn % 1024 == 0, pf1_attn
 
     for rk in ranks:
         dr = d0 if rk == 0 else d1
@@ -443,7 +512,8 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
         base_b0 = 0 if rk == 0 else 8192
         dec_ch = ANE0_CH if rk == 0 else ANE1_CH
         rank_half = 8192 if rk == 0 else 9216
-        pf_ch = pf_ane0 if rk == 0 else pf_ane1
+        pf_ch_gdn = pf_ane0 if rk == 0 else pf_ane1
+        pf_ch_attn = pf0_attn if rk == 0 else pf1_attn
         need_dec = any(e in ents for e in ("t8", "t16", "t64"))
         need_pf = any(e in ents for e in ("pf64", "pf128"))
 
@@ -452,11 +522,13 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
         m_layers = []
         for i in range(l0, l1):
             kind = "gdn" if lt[i] == "linear_attention" else "attn"
+            pf_ch = pf_ch_attn if kind == "attn" else pf_ch_gdn
             W = B.layer_arrays(ck, i)
             if not ane_only:
                 m_layers.append(export_gpu_layer(W, i, kind, dr, rk, (base_b0 + dec_ch, base_b0 + rank_half)))
             else:
-                m_layers.append({"layer": i, "kind": kind, "rank": rk, "ffn_gpu_bounds": [base_b0 + dec_ch, base_b0 + rank_half]})
+                m_layers.append({"layer": i, "kind": kind, "rank": rk, "ffn_gpu_bounds": [base_b0 + dec_ch, base_b0 + rank_half],
+                                 "pf_ane_ch": pf_ch if need_pf else dec_ch, "pf_gpu_ch": (rank_half - pf_ch) if need_pf else (rank_half - dec_ch)})
 
             m_dec = None
             if need_dec:
@@ -478,8 +550,12 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
                     if "pf128" in ents:
                         e_list.append((f"ffn_pf_L{i}_T128", WrapFullT(m_pf64, 128).eval(), ["x"], ["y"]))
                 else:
-                    # Default: SINGLE fused HalfFFN(base_b0, base_b0 + pf_ch, T=64) -- ONE g/u/d + ONE lgb/lub/lda (V8 ChunkMLP pattern!)
-                    m_pf = HalfFFN(W, i, base_b0, base_b0 + pf_ch, 64).eval().to(torch.float16)
+                    pf_chunks = pf_chunks0 if rk == 0 else pf_chunks1
+                    if pf_chunks and len(pf_chunks) > 1 and sum(pf_chunks) == pf_ch:
+                        m_pf = ChunkedHalfFFN(W, i, base_b0, pf_chunks, 64).eval().to(torch.float16)
+                    else:
+                        # Default: SINGLE fused HalfFFN(base_b0, base_b0 + pf_ch, T=64) -- ONE g/u/d + ONE lgb/lub/lda!
+                        m_pf = HalfFFN(W, i, base_b0, base_b0 + pf_ch, 64).eval().to(torch.float16)
                     if "pf64" in ents:
                         e_list.append((f"ffn_pf_L{i}_T64", m_pf, ["x"], ["y"]))
                     if "pf128" in ents:
@@ -495,14 +571,16 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
         meta = {
             "chunk": chunk_idx, "l0": l0, "l1": l1, "ane_pkg": pkg_path.name,
             "ane_mb": round(mb, 1), "t_entries": ents,
-            "pf_ane_ch": pf_ch if need_pf else dec_ch,
-            "pf_gpu_ch": (rank_half - pf_ch) if need_pf else (rank_half - dec_ch),
+            "pf_ane_ch": pf_ch_gdn if need_pf else dec_ch,
+            "pf_gpu_ch": (rank_half - pf_ch_gdn) if need_pf else (rank_half - dec_ch),
+            "pf_ane_ch_attn": pf_ch_attn if need_pf else dec_ch,
+            "pf_gpu_ch_attn": (rank_half - pf_ch_attn) if need_pf else (rank_half - dec_ch),
             "pf_fused": (not pf_split),
             "layers": m_layers,
         }
         meta_path.write_text(json.dumps(meta, indent=2))
         print(f"[chunk {chunk_idx} tp{rk} L{l0:02d}-{l1-1:02d}] DONE in {time.time()-t0:.1f}s "
-              f"(entries={ents} pf={meta['pf_ane_ch']//1024}K_ANE+{meta['pf_gpu_ch']//1024}K_GPU fused={not pf_split}): {mb:.1f}MB", flush=True)
+              f"(entries={ents} gdn={meta['pf_ane_ch']//1024}K+{meta['pf_gpu_ch']//1024}K attn={meta['pf_ane_ch_attn']//1024}K+{meta['pf_gpu_ch_attn']//1024}K): {mb:.1f}MB", flush=True)
 
 
 def export_heads(out: Path):
@@ -554,6 +632,8 @@ def finalize(out: Path, rank_only: int | None = None):
             "gpu_ch": 4096,
             "pf_ane_ch": c0.get("pf_ane_ch", ANE0_CH if rk == 0 else ANE1_CH),
             "pf_gpu_ch": c0.get("pf_gpu_ch", 4096),
+            "pf_ane_ch_attn": c0.get("pf_ane_ch_attn", c0.get("pf_ane_ch", ANE0_CH if rk == 0 else ANE1_CH)),
+            "pf_gpu_ch_attn": c0.get("pf_gpu_ch_attn", c0.get("pf_gpu_ch", 4096)),
             "taps": TAPS,
             "head_pkg": f"ane/head_tp{rk}_half.aimodel",
             "chunks": chunks,
@@ -612,8 +692,12 @@ def main():
     ap.add_argument("--chunk", type=int, default=None)
     ap.add_argument("--rank", type=int, choices=[0, 1], default=None, help="Export only rank 0 or rank 1 (for parallel per-Mac export)")
     ap.add_argument("--entries", default=None, help="Comma-separated ANE entries to export: subset of t8,t16,t64,pf64,pf128 (e.g. pf64 or t8,pf64)")
-    ap.add_argument("--pf-ane0", type=int, default=8192, help="Rank 0 prefill ANE FFN channels (4096..8192, step 1024; default 8192)")
-    ap.add_argument("--pf-ane1", type=int, default=9216, help="Rank 1 prefill ANE FFN channels (5120..9216, step 1024; default 9216)")
+    ap.add_argument("--pf-ane0", type=int, default=8192, help="Rank 0 prefill ANE FFN channels for GDN layers (4096..8192, step 1024)")
+    ap.add_argument("--pf-ane1", type=int, default=9216, help="Rank 1 prefill ANE FFN channels for GDN layers (5120..9216, step 1024)")
+    ap.add_argument("--pf-ane0-attn", type=int, default=None, help="Rank 0 prefill ANE FFN channels for Attention layers (defaults to --pf-ane0)")
+    ap.add_argument("--pf-ane1-attn", type=int, default=None, help="Rank 1 prefill ANE FFN channels for Attention layers (defaults to --pf-ane1)")
+    ap.add_argument("--pf-chunks0", default=None, help="Optional comma-separated chunk sizes for Rank 0 pf64 (e.g. 4096,4096)")
+    ap.add_argument("--pf-chunks1", default=None, help="Optional comma-separated chunk sizes for Rank 1 pf64 (e.g. 8192,1024 or 5120,4096)")
     ap.add_argument("--pf-split", action="store_true", help="Use shared m_lo+m_hi 2-block graph for pf64 instead of single fused HalfFFN")
     ap.add_argument("--head", action="store_true")
     ap.add_argument("--finalize", action="store_true")
@@ -629,8 +713,11 @@ def main():
     if a.fix_gpu_l24:
         fix_gpu_l24_63(out)
     if a.chunk is not None:
+        pc0 = [int(x) for x in a.pf_chunks0.split(",") if x.strip()] if a.pf_chunks0 else None
+        pc1 = [int(x) for x in a.pf_chunks1.split(",") if x.strip()] if a.pf_chunks1 else None
         export_chunk(out, a.chunk, with_t64=a.with_t64, with_pf128_full=a.with_pf128_full, ane_only=a.ane_only,
-                     rank_only=a.rank, entries_csv=a.entries, pf_ane0=a.pf_ane0, pf_ane1=a.pf_ane1, pf_split=a.pf_split)
+                     rank_only=a.rank, entries_csv=a.entries, pf_ane0=a.pf_ane0, pf_ane1=a.pf_ane1, pf_split=a.pf_split,
+                     pf_chunks0=pc0, pf_chunks1=pc1, pf_ane0_attn=a.pf_ane0_attn, pf_ane1_attn=a.pf_ane1_attn)
     if a.head:
         export_heads(out)
     if a.finalize:

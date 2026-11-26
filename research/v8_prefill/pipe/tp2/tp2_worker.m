@@ -384,8 +384,10 @@ typedef struct {
     int has_decode;     // 1 if ffn_L0_T{T} exists (0 on prefill-only --entries pf64 test packages)
     int has_pf64;
     int has_pf64_custom;// 1 if custom prefill-only ffn_pf_L*_T64 exists (e.g. 6K/7K/8K/9K single-block!)
-    uint32_t pf_ane_ch; // ANE FFN rows during prefill (e.g. 4096/6144/7168/8192 on R0; 5120/7168/8192/9216 on R1)
-    uint32_t pf_gpu_ch; // GPU FFN rows during prefill = rank_half - pf_ane_ch (0..4096, sliced from existing 4K GPU weights!)
+    uint32_t pf_ane_gdn, pf_gpu_gdn;   // GDN-layer prefill ANE/GPU FFN split
+    uint32_t pf_ane_attn, pf_gpu_attn; // Attn-layer prefill ANE/GPU FFN split (e.g. 0K GPU FFN on Attn!)
+    uint32_t pf_ane_ch[TP2_NLAYERS];
+    uint32_t pf_gpu_ch[TP2_NLAYERS];
     uint32_t Lmax;
     LayerGPU L[TP2_NLAYERS];
     void *ane_models[TP2_NCHUNKS];
@@ -514,18 +516,26 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, in
         }
     }
 
-    // Resolve prefill ANE/GPU FFN split (auto from chunk_0.json / manifest.json, or TP2_PF_ANE_CH env override)
+    // Resolve per-layer prefill ANE/GPU FFN split (GDN vs Attn; auto from chunk_0.json / manifest.json)
     if (R->has_pf64_custom) {
-        int ch = readJsonIntKey([rankDir stringByAppendingPathComponent:@"chunk_0.json"], @"pf_ane_ch", -1);
-        if (ch < 0) ch = readJsonIntKey([rankDir stringByAppendingPathComponent:@"manifest.json"], @"pf_ane_ch", (int)rank_half);
+        int ch_gdn = readJsonIntKey([rankDir stringByAppendingPathComponent:@"chunk_0.json"], @"pf_ane_ch", -1);
+        if (ch_gdn < 0) ch_gdn = readJsonIntKey([rankDir stringByAppendingPathComponent:@"manifest.json"], @"pf_ane_ch", (int)rank_half);
+        int ch_att = readJsonIntKey([rankDir stringByAppendingPathComponent:@"chunk_0.json"], @"pf_ane_ch_attn", -1);
+        if (ch_att < 0) ch_att = readJsonIntKey([rankDir stringByAppendingPathComponent:@"manifest.json"], @"pf_ane_ch_attn", ch_gdn);
         const char *env_ch = getenv("TP2_PF_ANE_CH");
-        if (env_ch && atoi(env_ch) > 0) ch = atoi(env_ch);
-        R->pf_ane_ch = (uint32_t)ch;
-        if (R->pf_ane_ch > rank_half || (R->pf_ane_ch % 1024u) != 0) die("invalid pf_ane_ch=%u for rank %d", R->pf_ane_ch, rank);
-        R->pf_gpu_ch = rank_half - R->pf_ane_ch;
+        if (env_ch && atoi(env_ch) > 0) ch_gdn = ch_att = atoi(env_ch);
+        if (ch_gdn < 0 || (uint32_t)ch_gdn > rank_half || (ch_gdn % 1024) != 0) die("invalid pf_ane_ch=%d", ch_gdn);
+        if (ch_att < 0 || (uint32_t)ch_att > rank_half || (ch_att % 1024) != 0) die("invalid pf_ane_ch_attn=%d", ch_att);
+        R->pf_ane_gdn = (uint32_t)ch_gdn; R->pf_gpu_gdn = rank_half - R->pf_ane_gdn;
+        R->pf_ane_attn = (uint32_t)ch_att; R->pf_gpu_attn = rank_half - R->pf_ane_attn;
     } else {
-        R->pf_ane_ch = (rank == 0) ? 4096u : 5120u;
-        R->pf_gpu_ch = 4096u;
+        R->pf_ane_gdn = R->pf_ane_attn = (rank == 0) ? 4096u : 5120u;
+        R->pf_gpu_gdn = R->pf_gpu_attn = 4096u;
+    }
+    for (int i = 0; i < TP2_NLAYERS; i++) {
+        int is_a = (i % 4 == 3);
+        R->pf_ane_ch[i] = is_a ? R->pf_ane_attn : R->pf_ane_gdn;
+        R->pf_gpu_ch[i] = is_a ? R->pf_gpu_attn : R->pf_gpu_gdn;
     }
 
     NSString *hpkg = [rankDir stringByAppendingFormat:@"/ane/head_tp%d_half.aimodel", rank];
@@ -556,7 +566,7 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, in
         NSString *scPath = [d stringByAppendingPathComponent:@"ffn_gate.scale"];
         if (stat(scPath.UTF8String, &scst) != 0) die("missing %s", scPath.UTF8String);
         uint32_t F_gpu = (uint32_t)((size_t)scst.st_size / 2);
-        if (R->pf_gpu_ch > F_gpu) die("L%d pf_gpu_ch=%u > F_gpu=%u", i, R->pf_gpu_ch, F_gpu);
+        if (R->pf_gpu_ch[i] > F_gpu) die("L%d pf_gpu_ch=%u > F_gpu=%u", i, R->pf_gpu_ch[i], F_gpu);
         R->L[i].is_attn = (i % 4 == 3);
         R->L[i].F_gpu = F_gpu;
         R->L[i].ln1 = loadBuf(dev, [d stringByAppendingPathComponent:@"ln1.f32"], NULL);
@@ -597,8 +607,9 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, in
         loadVQ2x64PreTiled(dev, d, @"ffn_down", TP2_HID, F_gpu, dummy, &R->L[i].ffn_d);
     }
     double t2 = now_us();
-    printf("WORKER LOAD Rank %d (%dL, T=%d, dec=%d, pf64=%d, pf_split=%uK_ANE+%uK_GPU, Lmax=%u): ANE=%.2fs  GPU=%.2fs\n",
-           rank, R->n_layers, T, R->has_decode, R->has_pf64, R->pf_ane_ch / 1024u, R->pf_gpu_ch / 1024u, Lmax,
+    printf("WORKER LOAD Rank %d (%dL, T=%d, dec=%d, pf64=%d, pf_split=%uK+%uK/attn=%uK+%uK, Lmax=%u): ANE=%.2fs  GPU=%.2fs\n",
+           rank, R->n_layers, T, R->has_decode, R->has_pf64,
+           R->pf_ane_gdn / 1024u, R->pf_gpu_gdn / 1024u, R->pf_ane_attn / 1024u, R->pf_gpu_attn / 1024u, Lmax,
            (t1 - t0) / 1e6, (t2 - t1) / 1e6);
     fflush(stdout);
 }
@@ -721,7 +732,7 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
         P->pf_out32 = allocBuf(dev, (size_t)TP2_HID * T * 4);
         P->pf_kh    = allocBuf(dev, (size_t)8 * T * 128 * 4);
         P->pf_dec   = allocBuf(dev, (size_t)24 * T * 4);
-        P->pf_Sc    = allocBuf(dev, (size_t)768 * 1024 * 2);
+        P->pf_Sc    = allocBuf(dev, (size_t)768 * 2048 * 2);
         P->pf_stt   = allocBuf(dev, (size_t)768 * 2 * 4);
         P->pf_sta   = allocBuf(dev, (size_t)768 * 2 * 4);
         P->pf_Ot    = allocBuf(dev, (size_t)768 * 256 * 4);
@@ -990,10 +1001,11 @@ static void encodeHalfMixerPF64(id<MTLComputeCommandEncoder> e, PipeT *P, LayerG
     [e dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+    uint32_t wh16 = L->is_attn ? 0u : 1u;
     [e setComputePipelineState:P->pf_rfw4];
     [e setBuffer:xbuf offset:0 atIndex:0]; [e setBuffer:L->ln1 offset:0 atIndex:1]; [e setBuffer:L->rot_in offset:0 atIndex:2];
     [e setBuffer:P->hrot offset:0 atIndex:3]; [e setBuffer:P->h16 offset:0 atIndex:4]; [e setBuffer:P->pf_rms_p offset:0 atIndex:5];
-    [e setBytes:&eps length:4 atIndex:6];
+    [e setBytes:&eps length:4 atIndex:6]; [e setBytes:&wh16 length:4 atIndex:7];
     [e dispatchThreadgroups:MTLSizeMake(5, 16, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1067,7 +1079,7 @@ static void encodeHalfMixerPF64(id<MTLComputeCommandEncoder> e, PipeT *P, LayerG
         [e dispatchThreadgroups:MTLSizeMake(16, 64, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        uint32_t TK = 1024, ntot = p0 + nv, ntiles = (ntot + TK - 1) / TK;
+        uint32_t TK = 2048, ntot = p0 + nv, ntiles = (ntot + TK - 1) / TK;
         for (uint32_t ti = 0; ti < ntiles; ti++) {
             uint32_t a = ti * TK;
             uint32_t n = (ntot - a < TK) ? (ntot - a) : TK;
@@ -1127,10 +1139,11 @@ static void encodeGpuFFNSlicePF64(id<MTLComputeCommandEncoder> e, PipeT *P, Laye
     [e dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+    uint32_t wh16 = 0u;
     [e setComputePipelineState:P->pf_rfw4];
     [e setBuffer:xbuf offset:0 atIndex:0]; [e setBuffer:L->ln2 offset:0 atIndex:1]; [e setBuffer:L->rot_mlp_in offset:0 atIndex:2];
     [e setBuffer:P->hrot offset:0 atIndex:3]; [e setBuffer:P->h16 offset:0 atIndex:4]; [e setBuffer:P->pf_rms_p offset:0 atIndex:5];
-    [e setBytes:&eps length:4 atIndex:6];
+    [e setBytes:&eps length:4 atIndex:6]; [e setBytes:&wh16 length:4 atIndex:7];
     [e dispatchThreadgroups:MTLSizeMake(5, 16, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1831,14 +1844,14 @@ static void runPrefill64(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *s
                        (_Float16 *)CAI.buf_addr(ax), axst, TP2_PF_T);
         shmRelease(shm, *seq);
 
-        if (R->pf_gpu_ch == 0) {
+        if (R->pf_gpu_ch[i] == 0) {
             if (CAI.run(1, &abind, NULL, err, sizeof err) != 0) die("ANE pf64 L%d: %s", i, err);
             unpackFromANE((const _Float16 *)CAI.buf_addr(ay), ayst, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
         } else {
             @autoreleasepool {
                 id<MTLCommandBuffer> cbf = [q commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> ef = [cbf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch, xbuf64, P64->ffn_y16);
+                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch[i], xbuf64, P64->ffn_y16);
                 [ef endEncoding]; [cbf commit];
                 if (CAI.run(1, &abind, NULL, err, sizeof err) != 0) die("ANE pf64 L%d: %s", i, err);
                 [cbf waitUntilCompleted];
@@ -1980,10 +1993,10 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
             uint64_t aseqA = aneEnqueue(pf64Bind(R, i), (const _Float16 *)B->xA.contents, B->ane_yA,
                                         pf64XBuf(R, i), pf64YBuf(R, i), pf64Xst(R, i), pf64Yst(R, i), i);
             id<MTLCommandBuffer> cb_fA = nil;
-            if (R->pf_gpu_ch > 0) {
+            if (R->pf_gpu_ch[i] > 0) {
                 cb_fA = [q commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> ef = [cb_fA computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch, B->xA, B->fA);
+                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch[i], B->xA, B->fA);
                 [ef endEncoding];
                 [cb_fA commit];
             }
@@ -2006,10 +2019,10 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
             uint64_t aseqB = aneEnqueue(pf64Bind(R, i), (const _Float16 *)B->xB.contents, B->ane_yB,
                                         pf64XBuf(R, i), pf64YBuf(R, i), pf64Xst(R, i), pf64Yst(R, i), i);
             id<MTLCommandBuffer> cb_fB = nil;
-            if (R->pf_gpu_ch > 0) {
+            if (R->pf_gpu_ch[i] > 0) {
                 cb_fB = [q commandBufferWithUnretainedReferences];
                 id<MTLComputeCommandEncoder> ef = [cb_fB computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch, B->xB, B->fB);
+                encodeGpuFFNSlicePF64(ef, P64, &R->L[i], R->pf_gpu_ch[i], B->xB, B->fB);
                 [ef endEncoding];
                 [cb_fB commit];
             }
@@ -2017,7 +2030,7 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
             aneWaitSeq(aseqA, &pf_ane_busy, &pf_ane_wait);
             if (cb_fA) { [cb_fA waitUntilCompleted]; if (g_prof) pf_gffn += cbGpuUs(cb_fA); cb_fA = nil; }
             double tc4 = g_prof ? now_us() : 0.0;
-            if (R->pf_gpu_ch > 0) sumCompactAndGpuFFN(B->ane_yA, (const _Float16 *)B->fA.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+            if (R->pf_gpu_ch[i] > 0) sumCompactAndGpuFFN(B->ane_yA, (const _Float16 *)B->fA.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
             else memcpy(shm->pf_send_buf, B->ane_yA, SHM_PF_BYTES);
             double tr2 = g_prof ? now_us() : 0.0;
             if (g_prof) pf_cpu += (tr2 - tc4);
@@ -2045,7 +2058,7 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
             aneWaitSeq(aseqB, &pf_ane_busy, &pf_ane_wait);
             if (cb_fB) { [cb_fB waitUntilCompleted]; if (g_prof) pf_gffn += cbGpuUs(cb_fB); cb_fB = nil; }
             double tc6 = g_prof ? now_us() : 0.0;
-            if (R->pf_gpu_ch > 0) sumCompactAndGpuFFN(B->ane_yB, (const _Float16 *)B->fB.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
+            if (R->pf_gpu_ch[i] > 0) sumCompactAndGpuFFN(B->ane_yB, (const _Float16 *)B->fB.contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T);
             else memcpy(shm->pf_send_buf, B->ane_yB, SHM_PF_BYTES);
             if (g_prof) pf_cpu += (now_us() - tc6);
             seq_ffnB = shmStartExchange64(shm, seq);
@@ -2072,8 +2085,8 @@ static void runPrefill128(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
         if (g_prof >= 2 || (cnt & 7u) == 1u) {
             double wl = (t_lay - t0) / 1e3;
             double scale64 = (double)TP2_NLAYERS / (double)R->n_layers;
-            printf("PROF R%d PF128(%dL,%uK+%uK) p0=%u nv=%u | wall=%.1f ms (64L_eq=%.1f ms, %.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
-                   R->rank, R->n_layers, R->pf_ane_ch / 1024u, R->pf_gpu_ch / 1024u, req->p0, nv_tot,
+            printf("PROF R%d PF128(%dL,%uK+%uK/%uK+%uK) p0=%u nv=%u | wall=%.1f ms (64L_eq=%.1f ms, %.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
+                   R->rank, R->n_layers, R->pf_ane_gdn / 1024u, R->pf_gpu_gdn / 1024u, R->pf_ane_attn / 1024u, R->pf_gpu_attn / 1024u, req->p0, nv_tot,
                    wl, wl * scale64, (double)nv_tot * 1e3 / fmax(wl * scale64, 0.001),
                    pf_gmix / 1e3, pf_gffn / 1e3, 100.0 * (pf_gmix + pf_gffn) / fmax(t_lay - t0, 1.0),
                    pf_ane_busy / 1e3, pf_ane_wait / 1e3, pf_rdma_wait / 1e3, pf_cpu / 1e3);
@@ -2181,16 +2194,16 @@ static void runPrefill256(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
         if (g_prof) pf_cpu += (now_us() - _tc1); \
         ane_seq[(ss)] = aneEnqueue(pf64Bind(R, (li)), (const _Float16 *)B->x[(ss)].contents, B->ane_y_tmp[(ss)], \
                                    pf64XBuf(R, (li)), pf64YBuf(R, (li)), pf64Xst(R, (li)), pf64Yst(R, (li)), (li)); \
-        if (R->pf_gpu_ch > 0) { \
+        if (R->pf_gpu_ch[(li)] > 0) { \
             cb_f[(ss)] = [q commandBufferWithUnretainedReferences]; \
             id<MTLComputeCommandEncoder> _ef = [cb_f[(ss)] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; \
-            encodeGpuFFNSlicePF64(_ef, P64, &R->L[(li)], R->pf_gpu_ch, B->x[(ss)], B->f[(ss)]); \
+            encodeGpuFFNSlicePF64(_ef, P64, &R->L[(li)], R->pf_gpu_ch[(li)], B->x[(ss)], B->f[(ss)]); \
             [_ef endEncoding]; \
             [cb_f[(ss)] commit]; \
         } \
     } while (0)
 
-    #define COLLECT_FFN(ss, next_li) do { \
+    #define COLLECT_FFN(prev_li, ss, next_li) do { \
         aneWaitSeq(ane_seq[(ss)], &pf_ane_busy, &pf_ane_wait); \
         if (cb_f[(ss)]) { \
             [cb_f[(ss)] waitUntilCompleted]; \
@@ -2198,7 +2211,7 @@ static void runPrefill256(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
             cb_f[(ss)] = nil; \
         } \
         double _tc0 = g_prof ? now_us() : 0.0; \
-        if (R->pf_gpu_ch > 0) sumCompactAndGpuFFN(B->ane_y_tmp[(ss)], (const _Float16 *)B->f[(ss)].contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T); \
+        if (R->pf_gpu_ch[(prev_li)] > 0) sumCompactAndGpuFFN(B->ane_y_tmp[(ss)], (const _Float16 *)B->f[(ss)].contents, (_Float16 *)shm->pf_send_buf, TP2_PF_T); \
         else memcpy(shm->pf_send_buf, B->ane_y_tmp[(ss)], SHM_PF_BYTES); \
         double _tr0 = g_prof ? now_us() : 0.0; \
         if (g_prof) pf_cpu += (_tr0 - _tc0); \
@@ -2222,17 +2235,17 @@ static void runPrefill256(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
                 QUEUE_MIX(0, 3);
             }
             DRAIN_MIX(i, 0);
-            if (i > 0) COLLECT_FFN(2, i);
+            if (i > 0) COLLECT_FFN(i - 1, 2, i);
             DRAIN_MIX(i, 1);
-            if (i > 0) COLLECT_FFN(3, i);
+            if (i > 0) COLLECT_FFN(i - 1, 3, i);
             DRAIN_MIX(i, 2);
-            COLLECT_FFN(0, i + 1);
+            COLLECT_FFN(i, 0, i + 1);
             DRAIN_MIX(i, 3);
-            COLLECT_FFN(1, i + 1);
+            COLLECT_FFN(i, 1, i + 1);
         }
     }
-    COLLECT_FFN(2, R->n_layers);
-    COLLECT_FFN(3, R->n_layers);
+    COLLECT_FFN(R->n_layers - 1, 2, R->n_layers);
+    COLLECT_FFN(R->n_layers - 1, 3, R->n_layers);
 
     #undef QUEUE_MIX
     #undef DRAIN_MIX
@@ -2245,8 +2258,8 @@ static void runPrefill256(id<MTLCommandQueue> q, PipeT *P64, Rank64 *R, Tp2Shm *
         if (g_prof >= 2 || (cnt & 7u) == 1u) {
             double wl = (t_lay - t0) / 1e3;
             double scale64 = (double)TP2_NLAYERS / (double)R->n_layers;
-            printf("PROF R%d PF256(%dL,%uK+%uK) p0=%u nv=%u | wall=%.1f ms (64L_eq=%.1f ms, %.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
-                   R->rank, R->n_layers, R->pf_ane_ch / 1024u, R->pf_gpu_ch / 1024u, req->p0, nv_tot,
+            printf("PROF R%d PF256(%dL,%uK+%uK/%uK+%uK) p0=%u nv=%u | wall=%.1f ms (64L_eq=%.1f ms, %.0f tok/s) | gpu_mix=%.1f gpu_ffn=%.1f (gpu=%.0f%%) | ane_busy=%.1f ane_wait=%.1f | rdma_wait=%.1f | cpu=%.1f\n",
+                   R->rank, R->n_layers, R->pf_ane_gdn / 1024u, R->pf_gpu_gdn / 1024u, R->pf_ane_attn / 1024u, R->pf_gpu_attn / 1024u, req->p0, nv_tot,
                    wl, wl * scale64, (double)nv_tot * 1e3 / fmax(wl * scale64, 0.001),
                    pf_gmix / 1e3, pf_gffn / 1e3, 100.0 * (pf_gmix + pf_gffn) / fmax(t_lay - t0, 1.0),
                    pf_ane_busy / 1e3, pf_ane_wait / 1e3, pf_rdma_wait / 1e3, pf_cpu / 1e3);

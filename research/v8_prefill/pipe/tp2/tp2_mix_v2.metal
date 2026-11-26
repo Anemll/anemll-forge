@@ -1037,6 +1037,7 @@ kernel void rms_fwht4_pf64(device const half *x [[buffer(0)]],
                            device half *h16 [[buffer(4)]],
                            device const float *part [[buffer(5)]],
                            constant float &eps [[buffer(6)]],
+                           constant uint &write_h16 [[buffer(7)]],
                            uint2 g [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float v[4 * 1024], rr[4];
@@ -1050,7 +1051,7 @@ kernel void rms_fwht4_pf64(device const half *x [[buffer(0)]],
     for (uint idx = tid; idx < 4096; idx += 512) {
         uint i = idx >> 2, tt = idx & 3u, e = (b * 1024 + i) * 64 + t0 + tt;
         float hv = float(x[e]) * rr[tt] * w[b * 1024 + i];
-        h16[e] = half(hv);
+        if (write_h16) h16[e] = half(hv);
         v[tt * 1024 + i] = hv * signs[b * 1024 + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1313,8 +1314,7 @@ kernel void attn_qk8_pf64(device int8_t *Q8 [[buffer(0)]],
     }
 }
 
-// Single-read register-cached softmax over already-KS-scaled scores, folding VS into P for native half x int8 PV!
-// Zero-pads up to next 64-key boundary so native matmul2d(half, int8_t) handles arbitrary unaligned n = 1..TK cleanly.
+// Single-read register-cached softmax over already-KS-scaled scores (TK = 2048 -> 8 keys/thread in regs!), folding VS into P.
 // Grid: (768, 1, 1) x 256 threads.
 kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
                                device float *st [[buffer(1)]],
@@ -1334,10 +1334,10 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
     device const half *vs = VS + (ulong)gh * Lmax + a;
     int lim = int(p0 + (r & 63u) + 1) - int(a);
     uint nv = uint(clamp(lim, 0, int(n)));
-    float sv[4];
+    float sv[8];
     float m = -INFINITY;
     #pragma unroll
-    for (uint k = 0; k < 4; k++) {
+    for (uint k = 0; k < 8; k++) {
         uint j = tid + 256u * k;
         float x = (j < nv) ? float(row[j]) : -INFINITY;
         sv[k] = x;
@@ -1351,7 +1351,7 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.0f;
     #pragma unroll
-    for (uint k = 0; k < 4; k++) {
+    for (uint k = 0; k < 8; k++) {
         uint j = tid + 256u * k;
         if (j >= n) break;
         float e = (j < nv && m > -INFINITY) ? exp(sv[k] - m) : 0.0f;
