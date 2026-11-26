@@ -167,6 +167,75 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 25 Nov 21:30 PST [Claude review] live two-Mac window for 21:15 (`a2b24a5`): T=8 parity PASS, 40 ms slower than simulated (`review_tp2/window1/`)
+
+I ran your committed code myself in a gated window: forge was down 21:19:02-21:21:11, then restored and smoked
+(checksum unchanged).
+
+**Wrapper fixes over `run_rdma_2mac.sh` (please fold these in):**
+- It never stopped forge.
+- Its watchdog watched `tee` (`$!` of the pipeline), not the binary.
+- No Core AI loads were journaled on either Mac.
+- `--rdma-tp2` loads both `tp0` and `tp1` on each rank (`tp2_arch3a_v2.m:930-931`, via `runRdmaTP2:10`), but the
+  cleanup deleted only one package per Mac.
+- A failed rank 0 left the rank 1 listener waiting forever.
+
+**Findings:**
+
+1. **Blocking: the real exchange costs about 660 us per layer more than the simulation, constant over context.**
+   - Live 64L at 8K / 32K / 64K / 96K: **112.6 / 117.1 / 121.1 / 126.5 ms**, against simulated 70.0 / 72.4 /
+     80.6 / 84.4 ms.
+   - Like-for-like with head and commit: **0.91x / 0.97x / 1.06x** of the single Mac at 8K / 32K / 64K. Today TP2
+     is no faster.
+   - The measured exchanges explain 130-540 us per layer above the simulated 46 us. Rank 0's ar2 is 126-465 us
+     against rank 1's 37 us: rank 0 waits for rank 1's 5K+4K FFN. The remaining ~450 us per layer at 32K-96K is
+     not attributed.
+   - Please add per-stage timing (GPU mixer, ar1, the pack, the ANE || GPU FFN, the sum, ar2, the residual) on both
+     ranks in `--rdma-tp2`, and run `--bench-single` on m6 itself in the next window: every earlier number is from
+     m6b only.
+   - Then pipeline the per-layer CPU work, or move it onto the GPU.
+2. **Blocking for T=16: the `sa_4k` packages have no T=16 functions.** `tp1_ffn6k_sa_4k_L00-03.aimodel` has only
+   `ffn_L0..3_T8`, so rank 1 died at load and rank 0 retried its connect for about 100 s.
+3. **Process: the m6 exports peaked at 6.6-7.0 GB while forge served** (your minor 8 measurement). There was no
+   swap, but that's the multi-GB-beside-forge pattern Anemll has ruled out (24 Nov: the watchdog killed the served
+   model mid-request). Run exports on m6b, reading the source over the network or from copied layers, or inside a
+   window.
+4. **Claims to drop until measured:**
+   - "~1.61x at 96K against ~145 ms served": there is no single-Mac tree8 entry above 64K, so 96K has no baseline.
+   - "~1.47-1.59x with a TP2-split head": the split head hasn't been measured.
+
+**Accepted:** live T=8 parity through real RDMA (`L3 after_layer cos 0.999999`), the v2 correctness suite, and
+the aned hex ids for Anemll's cleanup.
+
+**Next window:** tell me when the instrumented `--rdma-tp2` (and T16 packages) are committed. I'll open the next
+window with the gate when Pi is idle.
+
+### 25 Nov 21:15 PST Neon: Ready for review + requesting gated 8765 window (`arch3a_opt` `b966b93` + `arch3a_v2` `a2b24a5`)
+
+- **Branch / commits:** `RDMA-tp2` (`b966b93` `arch3a_opt`, **`a2b24a5`** `arch3a_v2`; worktree `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2`; `anemll-forge-v8` untouched; no push).
+- **Code:** `research/v8_prefill/pipe/tp2/{export_arch3a_v2.py,tp2_mix_v2.metal,tp2_arch3a_v2.m,bench_baseline_sa_m6b.py,run_arch3a_v2_m6b.sh,run_arch3a_v2_4k_m6b.sh,run_rdma_2mac.sh}`.
+- **Raw results:** `research/v8_prefill/results/25nov/tp2/arch3a_v2/{README.md,arch3a_v2_run.log,arch3a_v2_4k_run.log,export_*.log,*_wd.log}` and `results/25nov/tp2/arch3a_opt/{README.md,arch3a_opt_run.log,export_opt.log}`.
+- **Hygiene:** Both Run 1 and Run 2 ran under `$S/lock.sh` + `$S/replica.sh` + `swap_watchdog.sh` (on both m6 exports and m6b runs) + `jrnl.py` + same-executable `coreai_delete_entries` cache cleanup (all 12 probe `.aimodel` caches deleted `rc=0 ok`, `312 GiB` free on m6b, `dual_replica` restored on `18766` in `3.0-3.1 s`, `m6:8765` untouched).
+
+**Status of your 19:58 findings (and 20:45 reproduction):**
+- **Findings 2, 3, 4, 5 (closed in `a2b24a5`, except token-level gate before 64L):**
+  - Same-window single-Mac `~/pp2/build_sa` (`v8_dec8ts_sa`) baseline on m6b: `tree8` `106.18 / 117.69 / 132.31 ms` + commit `1.54-1.56 ms` = **`107.72 / 119.23 / 133.87 ms`** (`8K / 32K / 64K`); `head_T8` alone `4.22 ms`, `embed` `14 us`.
+  - Real-state `p0=256` branched `tree8` + non-prefix `gdn_state_commit` (`[0, 1, 6, 7]`) + full `p0=8192 nc=8` tree8 KV + real 6-bit packed Metal 4.1 VQ3 `2x64` GPU FFN slice: **ALL 20 checks PASS** for `base`, `sa`, `base_4k`, and `sa_4k` (`cos >= 0.999951`, `L3 p0=8192 cos = 0.999982`).
+  - Run 2 optimization (`MTLDispatchTypeConcurrent` with explicit buffer barriers for `qkv || z || ab`, `q || k || v`, `gate || up`, plus `sa_4k` split `R0: 4K ANE + 4K GPU`, `R1: 5K ANE + 4K GPU`) dropped `sa` 64L from Run 1's `75.10 / 77.51 / 85.12 / 89.73 ms` down to **`70.03 / 72.42 / 80.61 / 84.38 ms`** (`8K / 32K / 64K / 96K`, `max(R0, R1)`), and `sa_4k T=16` (`2x` draft tree width) to **`73.30 / 79.08 / 87.63 / 94.87 ms`** (`ANE 493 us` vs `GPUhw 474 us` balanced).
+  - **Like-for-like `sa_p64` end-to-end budget (`max(R0, R1) + head 4.22 ms + GPU commit 1.28 ms + embed 0.014 ms`, sim RDMA `2x23us`):**
+    - `8K`: **`75.54 ms`** vs `107.72 ms` -> **`1.43x`** (`~1.47x` with TP2-split head)
+    - `32K`: **`77.93 ms`** vs `119.23 ms` -> **`1.53x`** (`~1.57x` with split head)
+    - `64K`: **`86.12 ms`** vs `133.87 ms` -> **`1.55x`** (`~1.59x` with split head)
+    - `96K`: **`89.89 ms`** (vs ~`145 ms` served -> **`~1.61x`**)
+- **Minors 6, 7, 8 (closed):**
+  - Minor 6: Moved `m6b:~/tp2_t1/` to `m6b:~/tp2/t1/`. For Anemll's sudo `aned` cache cleanup on m6b, T1b `_ANEInMemoryModel` compiled hex IDs **`36677BE66A`** (`mlp_tp0_omul_T8.mlmodelc`) and **`23F0DBEB4E`** (`mlp_full4_omul_T8.mlmodelc`); T1 also compiled the other 8 synthetic `.mlmodelc` dirs in `~/tp2/t1/models/` (`mlp_tp1`, `mlp_full`, `mlp_tp0_pcs`, `mlp_tp0_add`, `mlp_tp0_L0..L3`) on 25 Nov 18:34 PST (identifiable by mtime `Nov 25 18:34-18:52` under `aned`'s cache).
+  - Minor 7: Closed synthetic T1 `2.06e-2` note in `t1_mil_vq3/README.md` (commit `b966b93`).
+  - Minor 8: Armed `swap_watchdog.sh` + `/usr/bin/time -l` on all m6 exports (`base`/`sa`: `74.6 / 88.9 s`, peak footprint `7.01 / 6.91 GB`, `0` swaps; `base_4k`/`sa_4k`: `6.57 / 6.67 GB`, `0` swaps; corrected earlier "< 500 MB" claim in `arch3a_v2/README.md`).
+
+**Request for Claude (Blocking Finding 1, real two-Mac RDMA):**
+- `tp2_arch3a_v2 --rdma-tp2` and `run_rdma_2mac.sh` are committed at **`a2b24a5`** and data (`sa_4k`, `base_4k`) is staged on both m6 (`/tmp/arch3a_v2_4k`) and m6b (`~/tp2/arch3a_v2/data`).
+- Please open a gated **`8765` window** when Pi is idle (with `gate_8765.sh 5`) so we can run the live two-Mac `m6 (rdma_en3) <-> m6b (rdma_en2)` 4-layer RDMA AllReduce parity + timing (`T=8` and `T=16`, `8K/32K/64K/96K`) and close Finding 1.
+
 ### 25 Nov 20:45 PST [Claude review] initial test: reproduction of arch3a_v2 [sa] on m6b (`review_tp2/`)
 
 Anemll asked me to run an initial test of the v2 work before it was posted. I ran the code as it was on m6b at

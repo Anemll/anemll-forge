@@ -19,7 +19,8 @@ case $cmd in
   acquire)
     [[ $name == (m6b-ane|8765) && -n $owner ]] || { echo "usage: lock.sh acquire <m6b-ane|8765> <owner> \"<purpose>\""; exit 1; }
     d=$(dir $name)
-    if run $name "mkdir -p $(dirname $d) && mkdir $d 2>/dev/null && echo '$owner | $purpose | $(date +%s) | $(date -u +%FT%TZ)' > $d/owner"; then
+    line="$owner | $purpose | $(date +%s) | $(date -u +%FT%TZ)"
+    if run $name "mkdir -p $(dirname $d) && mkdir $d 2>/dev/null && printf '%s\n' ${(qq)line} > $d/owner"; then
       echo "$name: acquired by $owner"; exit 0; fi
     show $name; exit 3 ;;
   release)

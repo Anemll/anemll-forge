@@ -1,0 +1,3 @@
+tp2_arch3a_v2: tcp connect 10.1.12.62:18626 failed
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=16 iters=80 ===

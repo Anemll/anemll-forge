@@ -1,0 +1,10 @@
+2026-11-25 21:19:09.982 tp2_arch3a_v2[66377:798590] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== RDMA_TP2 [sa_4k] rank=0 dev=rdma_en3 peer=10.1.12.62 T=8 iters=80 ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+RDMA zero-copy Metal MRs registered OK (msg=81920 B, slot=81920 B)
+  LIVE_2MAC_RDMA L3 after_layer        rel=0.00169  cos=0.999999  max_abs=0.0530  [PASS]
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx= 8192: 4L=7036.8us (p10 6893.3 p90 7173.2) | ar1=125.7 ar2=464.6 us | 64L=112.59 ms
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=32768: 4L=7316.3us (p10 7078.1 p90 7541.1) | ar1=57.6 ar2=159.0 us | 64L=117.06 ms
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=65536: 4L=7569.5us (p10 7238.5 p90 7674.9) | ar1=62.6 ar2=205.0 us | 64L=121.11 ms
+LIVE_2MAC_RDMA [sa_4k] rank=0 T= 8 ctx=98304: 4L=7907.1us (p10 7837.8 p90 8126.0) | ar1=53.6 ar2=126.1 us | 64L=126.51 ms

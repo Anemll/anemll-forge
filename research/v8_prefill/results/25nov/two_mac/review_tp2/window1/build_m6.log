@@ -1,0 +1,4 @@
+/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2/research/v8_prefill/pipe/tp2/tp2_arch3a_v2.m:185:20: warning: unused function 'unpackANE' [-Wunused-function]
+  185 | static inline void unpackANE(const _Float16 *y_ane, int64_t sc, _Float16 *dst, int T) {
+      |                    ^~~~~~~~~
+1 warning generated.

@@ -1,0 +1,3 @@
+
+=== RDMA_TP2 [sa_4k] rank=1 dev=rdma_en2 peer=LISTEN T=16 iters=80 ===
+tp2_arch3a_v2: func ffn_L0_T16: no function 'ffn_L0_T16' in /Users/anemll/tp2/arch3a_v2/data/sa_4k/tp1_ffn6k_sa_4k_L00-03.aimodel (have ["ffn_L0_T8", "ffn_L1_T8", "ffn_L2_T8", "ffn_L3_T8"])

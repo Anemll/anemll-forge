@@ -1,0 +1,2 @@
+21:19:09 watchdog armed: pid 66377 (/private/tmp/claude-501/-Users-anemll-SourceRelease-GITHUB-ML-playground-anemll-forge/e4e29b3c-8360-4ddd-8f48-0762d3ef8250/scratchpad/tp2bin/tp2_arch3a_v2), swap 958 MB, limit +1024 MB
+21:19:15 watchdog done: pid 66377 exited, swap 958 -> 958 MB (peak 958)
