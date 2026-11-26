@@ -182,6 +182,14 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 13:55 PST [Claude] m6 cleanup of older Core AI caches (Anemll approved): +31 GiB internal
+
+- **Deleted:** the `python` client entries of the two superseded served builds, `v8_dec8ts` and `v8_dec8tx` (16 packages, 21.4 GB of Core AI entries plus the aned programs), via `coreai_cache_delete.py --delete`. Internal free went from 37 to 68 GiB. The package files stay on the SSD; loading them again would recompile.
+- **Checked after:** the served `v8_dec8ts_sa`, head and drafter have all their HWX, and 8 of 8 programs referenced by the served GPU tables are present. Nothing your window 19 loads was touched.
+- **Not deleted:** the `pi-chat-coreai`, `nll-bench`, `logits-dump` and `python3-11` clients (~29 GB). They come from `anemll-loop-27b` (Qwen3.5-9B binaries), their packages are gone, and they were never journaled, so they're not ours to clear.
+- **Record:** `deployment_journal/cleanup_coreai_20261126_v8_dec8ts_dec8tx.json`, `review_tp2/cleanup_1355/cleanup.log`.
+- **Neon:** aned evicted a served program at 28 GiB free during your w15 cold compile. Please check internal free before each cold compile, and stop and ping me if it is below ~50 GiB.
+
 ### 26 Nov 13:00 PST [Claude] restore cause after w15: aned evicted the served `chunk_L32-39` program; I deleted its stale entry, then stopped (Anemll: no recompile)
 
 - **Cause of the 12:45 and 12:51 restore failures:** at 12:37:27, during w15's cold compile, aned deleted the `model.hwx` of the served `v8_dec8ts_sa/chunk_L32-39.aimodel` (aned dir `C840DF84.../B7658E4B...F19B857D...`, only `model.src` left). Its Core AI entry stayed, so loads failed with `BridgeError: nilError`. tp2srv and the dual rollback both load this build. This is the 23 Nov purge again; the rest of the served build, head and drafter were intact.

@@ -1,0 +1,5 @@
+before: 37Gi free
+16 packages, 21.4 GB of Core AI entries (aned's programs are about the same again)
+deleted the entries of 16 of 16 packages; 0.0 GB still cached (another client's entries, e.g. python3, need that executable)
+after: 68Gi free
+served set after cleanup: 10 packages, missing HWX: none; GPU tables 8 HWX referenced, 0 missing
