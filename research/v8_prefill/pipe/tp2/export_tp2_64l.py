@@ -117,6 +117,123 @@ class HalfFFN(nn.Module):
         return self.forward_from_h(h)
 
 
+class HalfFFN2(nn.Module):
+    """Two T=64 blocks in ONE Core AI prediction (exact V8 Ffn2 pattern: xa, xb -> ya, yb).
+    Feeds both M6 ANE clusters evenly, removes 9K single-cluster cliff, halves ANE dispatch overhead, shares 100% weights!
+    """
+
+    def __init__(self, mod: nn.Module):
+        super().__init__()
+        self.mod = mod
+        self.T = mod.T
+
+    def example(self):
+        return (
+            torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,
+            torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,
+        )
+
+    def forward(self, xa, xb):
+        return self.mod(xa), self.mod(xb)
+
+
+class _LutW8(nn.Module):
+    """WL3A8 INT8-palette weight wrapper (V8 w8a8/lut3.py pattern): 3-bit indices expanded online to INT8 codes."""
+
+    def __init__(self, W: dict, key: str, rows=None, cols=None):
+        super().__init__()
+        lut = W[f"{key}/lut"].astype(np.float16)
+        idx = W[f"{key}/idx"].astype(np.uint8)
+        sc = W[f"{key}/scale"].astype(np.float16).reshape(-1)
+        cd = lut.shape[1]
+        if rows is not None:
+            idx = idx[rows[0] // cd : rows[1] // cd]
+            sc = sc[rows[0] : rows[1]]
+        if cols is not None:
+            idx = idx[:, cols[0] : cols[1]]
+        s = float(np.abs(lut.astype(np.float32)).max()) / 127.0
+        l8 = np.clip(np.rint(lut.astype(np.float32) / s), -127, 127).astype(np.int8)
+        self.register_buffer("indices", torch.from_numpy(np.ascontiguousarray(idx)).view(idx.shape[0], idx.shape[1], 1, 1))
+        self.register_buffer("lut8", torch.from_numpy(l8).view(1, 1, 1, 1, l8.shape[0], cd))
+        self.register_buffer("s", torch.tensor(s, dtype=torch.float16).view(1, 1, 1, 1))
+        self.register_buffer("rowscale", torch.from_numpy(sc).view(1, -1, 1, 1))
+
+    def w8(self):
+        return torch.ops.coreai.constexpr_blockwise_shift_scale(
+            torch.ops.coreai.lut_to_dense(self.indices, self.lut8, 0),
+            self.s, None, None, torch.int8,
+        )
+
+
+class _AQd(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("unit", torch.tensor(1.0 / 128.0, dtype=torch.float16))
+        self.register_buffer("one", torch.tensor(1.0, dtype=torch.float16))
+        self.register_buffer("z", torch.tensor(0, dtype=torch.int8))
+
+    def forward(self, x):
+        peak = torch.clamp(x.abs().amax(1, keepdim=True), min=2 ** -9)
+        q = torch.ops.coreai.quantize(x * (127.0 / peak), self.one, torch.int8, zero_point=self.z)
+        return torch.ops.coreai.dequantize(q, self.unit, zero_point=self.z, output_dtype=torch.float16), peak * (128.0 / 127.0)
+
+
+class HalfFFNWL3A8(nn.Module):
+    """WL3A8 INT8 x INT8 HalfFFN with super-adapter LR (V8 w8a8/lut3.py i8gud: ~15% faster ANE FFN!)."""
+
+    def __init__(self, W: dict, layer_idx: int, b0: int, b1: int, T_val: int):
+        super().__init__()
+        import coreai_torch._compression.custom_layers  # noqa: F401
+        self.T = T_val
+        self.register_buffer(
+            "ln2",
+            torch.from_numpy((1.0 + W[f"{layer_idx}/post_attention_layernorm.weight"]).astype(np.float16)).view(1, HID, 1, 1),
+        )
+        r_in, r_mid = B.mlp_rotation(W, layer_idx)
+        self.rin = B.Hadamard(HID, r_in) if r_in is not None else nn.Identity()
+        if r_mid is not None:
+            full_mid = B.Hadamard(INTER, r_mid)
+            w_sub = full_mid.conv.weight[b0:b1].clone()
+            conv = nn.Conv2d(b1 - b0, b1 - b0, 1, groups=(b1 - b0) // 1024, bias=False)
+            conv.weight = nn.Parameter(w_sub, requires_grad=False)
+            self.rmid = conv
+        else:
+            self.rmid = nn.Identity()
+        k = lambda m: f"{layer_idx}/mlp.{m}_proj.weight"
+        self.g = _LutW8(W, k("gate"), rows=(b0, b1))
+        self.u = _LutW8(W, k("up"), rows=(b0, b1))
+        self.d = _LutW8(W, k("down"), cols=(b0, b1))
+        self.ah = _AQd()
+        self.ad = _AQd()
+        self.lr = all(f"{k(m)}/lr_a" in W for m in ("gate", "up", "down"))
+        if self.lr:
+            self.lgb = _conv_f16(W[f"{k('gate')}/lr_b"])
+            self.lub = _conv_f16(W[f"{k('up')}/lr_b"])
+            self.lga = _conv_f16(W[f"{k('gate')}/lr_a"][b0:b1])
+            self.lua = _conv_f16(W[f"{k('up')}/lr_a"][b0:b1])
+            self.ldb = _conv_f16(W[f"{k('down')}/lr_b"][:, b0:b1])
+            self.lda = _conv_f16(W[f"{k('down')}/lr_a"])
+
+    def example(self):
+        return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.3,)
+
+    def forward(self, x):
+        h = B.rms_hidden(x, self.ln2)
+        h = self.rin(h)
+        hq, fh = self.ah(h)
+        g_out = F.conv2d(hq, self.g.w8()) * fh * self.g.rowscale
+        u_out = F.conv2d(hq, self.u.w8()) * fh * self.u.rowscale
+        if self.lr:
+            g_out = g_out + self.lga(self.lgb(h))
+            u_out = u_out + self.lua(self.lub(h))
+        a = self.rmid(B.silu(g_out, B.MLP_SILU) * u_out)
+        aq, fa = self.ad(a)
+        y = F.conv2d(aq, self.d.w8()) * fa * self.d.rowscale
+        if self.lr:
+            y = y + self.lda(self.ldb(a))
+        return y
+
+
 class ChunkedHalfFFN(nn.Module):
     """Multi-chunk half-FFN sharing ONE rms_hidden + rin + lgb + lub + lda (exact V8 chunkmlp.py pattern!).
     Breaks M6 ANE's >8192 single-conv cliff (e.g. [8192, 1024] for Rank 1's 9216 rows).
@@ -471,7 +588,8 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
                  rank_only: int | None = None, entries_csv: str | None = None,
                  pf_ane0: int = 8192, pf_ane1: int = 9216, pf_split: bool = False,
                  pf_chunks0: list[int] | None = None, pf_chunks1: list[int] | None = None,
-                 pf_ane0_attn: int | None = None, pf_ane1_attn: int | None = None):
+                 pf_ane0_attn: int | None = None, pf_ane1_attn: int | None = None,
+                 wl3a8: bool = False):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
@@ -488,7 +606,7 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
             ents.append("t64")
         if with_pf128_full:
             ents.extend(["pf64", "pf128"])
-    valid_ents = {"t8", "t16", "t64", "pf64", "pf128"}
+    valid_ents = {"t8", "t16", "t64", "pf64", "pf64_2", "pf128"}
     bad = [e for e in ents if e not in valid_ents]
     if bad:
         raise ValueError(f"Unknown --entries items {bad}; valid: {sorted(valid_ents)}")
@@ -515,7 +633,7 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
         pf_ch_gdn = pf_ane0 if rk == 0 else pf_ane1
         pf_ch_attn = pf0_attn if rk == 0 else pf1_attn
         need_dec = any(e in ents for e in ("t8", "t16", "t64"))
-        need_pf = any(e in ents for e in ("pf64", "pf128"))
+        need_pf = any(e in ents for e in ("pf64", "pf64_2", "pf128"))
 
         B.KNOWN_LUTS.clear()
         e_list = []
@@ -551,13 +669,17 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
                         e_list.append((f"ffn_pf_L{i}_T128", WrapFullT(m_pf64, 128).eval(), ["x"], ["y"]))
                 else:
                     pf_chunks = pf_chunks0 if rk == 0 else pf_chunks1
-                    if pf_chunks and len(pf_chunks) > 1 and sum(pf_chunks) == pf_ch:
+                    if wl3a8:
+                        m_pf = HalfFFNWL3A8(W, i, base_b0, base_b0 + pf_ch, 64).eval().to(torch.float16)
+                    elif pf_chunks and len(pf_chunks) > 1 and sum(pf_chunks) == pf_ch:
                         m_pf = ChunkedHalfFFN(W, i, base_b0, pf_chunks, 64).eval().to(torch.float16)
                     else:
                         # Default: SINGLE fused HalfFFN(base_b0, base_b0 + pf_ch, T=64) -- ONE g/u/d + ONE lgb/lub/lda!
                         m_pf = HalfFFN(W, i, base_b0, base_b0 + pf_ch, 64).eval().to(torch.float16)
                     if "pf64" in ents:
                         e_list.append((f"ffn_pf_L{i}_T64", m_pf, ["x"], ["y"]))
+                    if "pf64_2" in ents:
+                        e_list.append((f"ffn2_pf_L{i}_T64", HalfFFN2(m_pf).eval(), ["xa", "xb"], ["ya", "yb"]))
                     if "pf128" in ents:
                         e_list.append((f"ffn_pf_L{i}_T128", WrapT(m_pf, 128).eval(), ["x"], ["y"]))
             del W
@@ -699,6 +821,7 @@ def main():
     ap.add_argument("--pf-chunks0", default=None, help="Optional comma-separated chunk sizes for Rank 0 pf64 (e.g. 4096,4096)")
     ap.add_argument("--pf-chunks1", default=None, help="Optional comma-separated chunk sizes for Rank 1 pf64 (e.g. 8192,1024 or 5120,4096)")
     ap.add_argument("--pf-split", action="store_true", help="Use shared m_lo+m_hi 2-block graph for pf64 instead of single fused HalfFFN")
+    ap.add_argument("--wl3a8", action="store_true", help="Use WL3A8 INT8xINT8 ANE FFN for prefill entries (~15%% faster ANE)")
     ap.add_argument("--head", action="store_true")
     ap.add_argument("--finalize", action="store_true")
     ap.add_argument("--fix-gpu-l24", action="store_true")
@@ -717,7 +840,8 @@ def main():
         pc1 = [int(x) for x in a.pf_chunks1.split(",") if x.strip()] if a.pf_chunks1 else None
         export_chunk(out, a.chunk, with_t64=a.with_t64, with_pf128_full=a.with_pf128_full, ane_only=a.ane_only,
                      rank_only=a.rank, entries_csv=a.entries, pf_ane0=a.pf_ane0, pf_ane1=a.pf_ane1, pf_split=a.pf_split,
-                     pf_chunks0=pc0, pf_chunks1=pc1, pf_ane0_attn=a.pf_ane0_attn, pf_ane1_attn=a.pf_ane1_attn)
+                     pf_chunks0=pc0, pf_chunks1=pc1, pf_ane0_attn=a.pf_ane0_attn, pf_ane1_attn=a.pf_ane1_attn,
+                     wl3a8=a.wl3a8)
     if a.head:
         export_heads(out)
     if a.finalize:

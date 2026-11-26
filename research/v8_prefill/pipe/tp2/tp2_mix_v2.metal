@@ -760,6 +760,25 @@ kernel void gdn_normT(device const float *o [[buffer(0)]],
 }
 
 // ---- 7. Tree-Aware Full Attention Half-Mixer Core (Metal 4.1 INT8 dec_attn_r4, T=8 or T=16, 2 KV heads) ------------
+inline uchar f2e4m3(float x) {
+    uint s = (as_type<uint>(x) >> 24) & 0x80u;
+    float a = min(fabs(x), 448.0f);
+    if (a < 0.015625f) return uchar(s | uint(rint(a * 512.0f)));
+    uint b = as_type<uint>(a);
+    b += 0x7FFFFu + ((b >> 20) & 1u);
+    uint r = ((((b >> 23) - 120u) << 3) | ((b >> 20) & 7u));
+    return uchar(s | min(r, 0x7Eu));
+}
+inline uint e4m3_h(half hx) {   // hx in [0, 448]
+    ushort h = as_type<ushort>(hx);
+    if (h < 0x2400) return uint(rint(float(hx) * 512.0f));
+    uint r = (uint(h) + 0x3Fu + ((uint(h) >> 7) & 1u)) >> 7;
+    return min(r - 64u, 0x7Eu);
+}
+inline uint f8idx(uint h, uint d, uint Lmax, uint row) {
+    return ((h * 4u + (d >> 6)) * Lmax + row) * 64u + (d & 63u);
+}
+
 kernel void attn_prepT_i8(device const float *qg [[buffer(0)]],
                           device const float *kp [[buffer(1)]],
                           device const float *vp [[buffer(2)]],
@@ -775,6 +794,7 @@ kernel void attn_prepT_i8(device const float *qg [[buffer(0)]],
                           constant uint &p0 [[buffer(12)]],
                           constant uint &Lmax [[buffer(13)]],
                           constant float &eps [[buffer(14)]],
+                          device uchar *Vf [[buffer(15)]],
                           uint2 g [[threadgroup_position_in_grid]],
                           uint d [[thread_index_in_threadgroup]],
                           uint sl [[thread_index_in_simdgroup]],
@@ -792,6 +812,7 @@ kernel void attn_prepT_i8(device const float *qg [[buffer(0)]],
         half sc = half(max(m / 127.0f, 1e-6f));
         int8_t code = int8_t(clamp(rint(v / float(sc)), -127.0f, 127.0f));
         V8[(vh * Lmax + p0 + t) * 256 + d] = code;
+        Vf[f8idx(vh, d, Lmax, p0 + t)] = f2e4m3(float(half(v)));
         if (d == 0) VS[vh * Lmax + p0 + t] = sc;
         return;
     }
@@ -981,6 +1002,7 @@ kernel void attn_compact_kv(device int8_t *K8 [[buffer(0)]],
                             constant TreeGDNPrm &tp [[buffer(4)]],
                             constant uint &p0 [[buffer(5)]],
                             constant uint &Lmax [[buffer(6)]],
+                            device uchar *Vf [[buffer(7)]],
                             uint2 gid [[thread_position_in_grid]]) {
     uint d = gid.x, kh = gid.y;
     if (d >= 256 || kh >= 2) return;
@@ -990,11 +1012,24 @@ kernel void attn_compact_kv(device int8_t *K8 [[buffer(0)]],
         if (src == m) continue;
         K8[(kh * 256 + d) * Lmax + (p0 + m)] = K8[(kh * 256 + d) * Lmax + (p0 + src)];
         V8[(kh * Lmax + (p0 + m)) * 256 + d] = V8[(kh * Lmax + (p0 + src)) * 256 + d];
+        Vf[f8idx(kh, d, Lmax, p0 + m)] = Vf[f8idx(kh, d, Lmax, p0 + src)];
         if (d == 0) {
             KS[kh * Lmax + (p0 + m)] = KS[kh * Lmax + (p0 + src)];
             VS[kh * Lmax + (p0 + m)] = VS[kh * Lmax + (p0 + src)];
         }
     }
+}
+
+// Convert INT8 V8/VS rows [r0..r0+nr-1] -> FP8 Vf layout (used on PUSH_KV so Vf stays in sync!).
+kernel void kv8_v_to_f8v(device const int8_t *V8 [[buffer(0)]],
+                         device const half *VS [[buffer(1)]],
+                         device uchar *Vf [[buffer(2)]],
+                         constant uint &r0 [[buffer(3)]],
+                         constant uint &Lmax [[buffer(4)]],
+                         uint3 p [[thread_position_in_grid]]) {
+    uint d = p.x, r = p.y, h = p.z;
+    uint row = r0 + r;
+    Vf[f8idx(h, d, Lmax, row)] = f2e4m3(float(V8[(h * Lmax + row) * 256 + d]) * float(VS[h * Lmax + row]));
 }
 
 // ---- 8. 1-SIMD GPU clock keep-alive --------------------------------------------------------------------------------
@@ -1427,6 +1462,82 @@ kernel void attn_merge_pf64(device const float *O_tile [[buffer(0)]],
         float gv = qg[(h * 512 + 256 + d) * 64 + t];
         on[(h * 256 + d) * 64 + t] = (la > 0.0f ? (oa / la) : 0.0f) / (1.0f + exp(-gv));
     }
+}
+
+// ---- 9b. Fast 48-TG FP8 (e4m3) x FP8 (e4m3) Prefill Attention (1-byte P8 + 2x-rate FP8 matmul2d, 0 barriers!) ------
+// Register-cached softmax writing 1-byte e4m3 P8[r][n] (row stride n), stats (m, 256 * sum).
+// Grid: (768, 1, 1) x 256 threads.
+kernel void attn_softmax8_f8_pf64(device const half *S [[buffer(0)]],
+                                  device uchar *P8 [[buffer(1)]],
+                                  device float *st [[buffer(2)]],
+                                  constant uint &a [[buffer(3)]],
+                                  constant uint &n [[buffer(4)]],
+                                  constant uint &p0 [[buffer(5)]],
+                                  constant uint &TK [[buffer(6)]],
+                                  uint r [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint sl [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    device const half *row = S + r * TK;
+    device uchar *prow = P8 + r * n;
+    int lim = int(p0 + (r & 63u) + 1) - int(a);
+    uint nv = uint(clamp(lim, 0, int(n)));
+    half sv[8];
+    half mh = -INFINITY;
+    #pragma unroll
+    for (uint k = 0; k < 8; k++) {
+        uint j = tid + 256u * k;
+        half x = (j < nv) ? row[j] : half(-INFINITY);
+        sv[k] = x;
+        mh = max(mh, x);
+    }
+    float m = simd_max(float(mh));
+    if (sl == 0) part[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (uint i = 1; i < 8; i++) m = max(m, part[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    half m16 = half(m);
+    float s = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < 8; k++) {
+        uint j = tid + 256u * k;
+        if (j >= n) break;
+        half e = (j < nv && m > -INFINITY) ? exp(sv[k] - m16) : 0.0h;
+        prow[j] = uchar(e4m3_h(e * 256.0h));
+        s += float(e);
+    }
+    s = simd_sum(s);
+    if (sl == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; i++) tot += part[i];
+        st[2 * r] = m;
+        st[2 * r + 1] = tot * 256.0f;
+    }
+}
+
+// 48-TG native Metal 4.1 FP8 x FP8 matmul2d(64, 64, dynamic_extent): fills all M6 GPU cores with 0 barriers!
+// Grid: (4, 6, 2) x 128 threads.
+kernel void attn_pv_f8_pf64(device uchar *P8 [[buffer(0)]],
+                            device uchar *Vf [[buffer(1)]],
+                            device float *O [[buffer(2)]],
+                            constant uint &Lmax [[buffer(3)]],
+                            constant uint &a [[buffer(4)]],
+                            constant uint &n [[buffer(5)]],
+                            uint3 tg [[threadgroup_position_in_grid]]) {
+    uint dt = tg.x, rt = tg.y, gh = tg.z;
+    uint r0 = gh * 384 + rt * 64;
+    using TF = tensor<device metal_fp8_e4m3_format, dextents<int32_t, 2>, tensor_inline>;
+    TF tP((typename TF::data_handle_type)(P8 + r0 * n), dextents<int32_t, 2>(int(n), 64));
+    TF tV((typename TF::data_handle_type)(Vf + ((ulong)(gh * 4u + dt) * Lmax + a) * 64u), dextents<int32_t, 2>(64, int(n)));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(O + r0 * 256 + dt * 64, dextents<int32_t, 2>(64, 64),
+                                                                 array<int32_t, 2>{1, 256});
+    constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d, execution_simdgroups<4>> op;
+    op.run(tP, tV, tO);
 }
 
 #endif // T_VAL == 64
