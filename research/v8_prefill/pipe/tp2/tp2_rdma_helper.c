@@ -239,6 +239,7 @@ int main(int argc, char **argv) {
         }
         // HELPER_OP_RDMA_EXCH: symmetric exchange (hot path!)
         uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
+        if (bytes != msg) die("RDMA_EXCH bytes %u != posted recv msg %u (Apple TB4 UC requires exact length match)", bytes, msg);
         if (tcp_only) {
             if (!peer) {
                 send_exact(tcp_fd, shm->send_buf, bytes);
@@ -266,7 +267,11 @@ int main(int argc, char **argv) {
             int n = ibv_poll_cq(cq, 8, wc);
             if (n < 0) die("ibv_poll_cq");
             for (int i = 0; i < n; i++) {
-                if (wc[i].status != IBV_WC_SUCCESS) die("RDMA wc err: %s", ibv_wc_status_str(wc[i].status));
+                if (wc[i].status != IBV_WC_SUCCESS) {
+                    die("RDMA wc err: %s (wr_id=0x%llx opcode=%d byte_len=%u send_bytes=%u posted_msg=%u)",
+                        ibv_wc_status_str(wc[i].status), (unsigned long long)wc[i].wr_id,
+                        (int)wc[i].opcode, wc[i].byte_len, bytes, msg);
+                }
                 if (wc[i].wr_id == RDMA_SEND_ID) { sent = 1; continue; }
                 pend[(ph + pn++) % RDMA_RING] = (int)wc[i].wr_id;
             }

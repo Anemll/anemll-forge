@@ -1067,9 +1067,8 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, Rank64 *R, Tp2Shm *shm,
 
     BestTok best[TP2_MAX_T];
     localHeadArgmax(R, T, best);
-    uint32_t bestBytes = (uint32_t)((size_t)T * sizeof(BestTok));
-    memcpy(shm->send_buf, best, bestBytes);
-    uint32_t slh = shmExchange(shm, seq, bestBytes);
+    memcpy(shm->send_buf, best, (size_t)T * sizeof(BestTok));
+    uint32_t slh = shmExchange(shm, seq, msgBytes); // Apple TB4 UC RDMA requires send_len == posted recv_len
     const BestTok *peer_b = (const BestTok *)shm->recv_buf[slh];
     for (int t = 0; t < T; t++) if (peer_b[t].val > best[t].val) best[t] = peer_b[t];
     shmRelease(shm, *seq);

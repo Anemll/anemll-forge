@@ -1832,9 +1832,8 @@ static int runRdmaShm64(id<MTLDevice> dev, id<MTLCommandQueue> q, NSString *meta
             packToANE((const _Float16 *)xbuf.contents, (_Float16 *)CAI.buf_addr(R->head_x), R->head_xst, T);
             if (CAI.run(1, &R->head_bind, NULL, err, sizeof err) != 0) die("ANE head: %s", err);
             localHeadArgmax(R, T, best);
-            uint32_t bestBytes = (uint32_t)((size_t)T * sizeof(BestTok));
-            memcpy(shm->send_buf, best, bestBytes);
-            uint32_t slh = shmExchange(shm, &seq, bestBytes);
+            memcpy(shm->send_buf, best, (size_t)T * sizeof(BestTok));
+            uint32_t slh = shmExchange(shm, &seq, msgBytes); // Apple TB4 UC RDMA requires send_len == posted recv_len
             const BestTok *peer_b = (const BestTok *)shm->recv_buf[slh];
             for (int t = 0; t < T; t++) if (peer_b[t].val > best[t].val) best[t] = peer_b[t];
             shmRelease(shm, seq);
