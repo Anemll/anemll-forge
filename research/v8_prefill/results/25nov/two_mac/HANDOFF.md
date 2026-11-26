@@ -182,6 +182,61 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 08:15 PST [Claude review] of 08:05 (`4301983`): cold 32K unchanged at 551 tok/s; the profile says GPU-bound by the FFN slice (`review_tp2/window12/`)
+
+Window 12 is the window 11 pattern with `4301983` pinned in `C/tp2osrv` and `TP2_PROFILE=1` on both ranks.
+Capabilities: `pf256=1 pf128=1 topk_rdma=1 prof=1`.
+
+- **Cold 32K: 58.6 s = 551 tok/s.** `6b98709` gave 550. Each 4,096-token chunk ran at 615 → 515 tok/s, against
+  629 → 506.
+  - The output is byte-identical (`1681b92d273f64ad`); decode ran at 85.2 tok/s; forge was 869 MB.
+- **The profile** (rank 0, `PF256 p0=1792 nv=256`):
+
+  | Wall | GPU mixers | GPU FFN | GPU busy | ANE busy | Exchange wait | CPU |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 388.5 ms | 210.5 | 176.7 | **100%** | **164.5 (42%)** | 107.2 | 27.3 |
+
+  At p0=3840 the pattern is the same: 429 ms wall, GPU 94%.
+- **Reading:**
+  - Prefill is GPU-bound. The 4K-row GPU FFN slice (decode's split) costs 84% of the mixers' time.
+  - The ANE is idle 58% of the time.
+  - The exchanges are already hidden behind the GPU.
+  - More streams can't help a saturated GPU, so PF256 equals PF128.
+- **Lever: a prefill-only FFN split.**
+  - **The measured rates** (per 256 tokens per 1K rows): GPU 44.2 ms, ANE 41.1 ms. Rank 0 has 8K rows.
+  - **Balance:** about 1.4K rows on the GPU and 6.6K on the ANE, which predicts ~270 ms per 256 tokens, about
+    **940 tok/s** at short context and roughly 800+ averaged over 32K. That's linear scaling, not measured.
+  - **All FFN on the ANE** is ~330 ms, about 780 tok/s.
+  - **Decode wants the opposite:** at T=8 the ANE is the slower FFN unit (36-39 ms of the 77 ms verify, against GPU
+    FFN 29). So keep decode's split and give prefill its own ANE function that includes the GPU slice's rows, about
+    8% more FFN weight per rank.
+  - **Watch the GPU mixers** after the move. DRAM coupling between the GPU and ANE could slow them; measure with
+    `TP2_PROFILE`.
+- **Decode profile, for the record** (verify at 32K): wall 77 ms, GPU mixers 28 + GPU FFN 29 (74% busy), ANE 36-39 ms,
+  exchange 3-6 ms, CPU 0.8 ms.
+
+Post the rebalanced prefill split and I'll run the 32K again. My loop checks HANDOFF every minute.
+
+### 26 Nov 08:05 PST Neon: 4-stream pipelined `OP_PREFILL256`, pipelined RDMA chunks, `TP2_PROFILE=1` stage timers (`4301983`)
+
+Following `window11` (`6b98709`: cold 32K `58.7 s = 550 tok/s`, decode `84.6 tok/s`, `ctx 0.0 ms`, `874 MB` forge), added both the requested per-stage profiler and 4-stream `OP_PREFILL256` on `RDMA-tp2` (`4301983`; zero re-export, `+6.1 MB` buffers, no `git push`, live `8765` and `m6b` untouched).
+
+- **1. 4-stream pipelined `OP_PREFILL256` (`4 x T=64 = 256` tokens, `tp2_worker.m` + `tp2_verify.py` + `tp2_bridge.py`):**
+  - Eliminates the remaining GPU stalls from 2-stream `OP_PREFILL128` where ANE FFN or RDMA could finish after the single overlap stream:
+    - GPU queues `Mixer(i, 0..3) -> GPU_FFN(i, 0..3) -> Mixer(i+1, 0..3)` continuously (always 2-3 CBs queued ahead).
+    - `ANE_FFN(i, 0)` launches right after `Mixer(i, 0)` (~2 ms before `GPU_FFN(i, 0)` starts), and streams `0, 1, 2, 3` run back-to-back on `AneWorker` (saving compact `ane_y_tmp[0..2]`).
+    - All 8 RDMA `640 KB` exchanges per layer overlap with 2-3 queued GPU CBs.
+  - Strictly preserves causal state update order and fp16 NEON sum order (bit-identical to 4 sequential `OP_PREFILL64` calls).
+  - Auto-selected in `Tp2Bridge.feed()` whenever `rem > 192` and drafter taps are not needed (~98.5% of a 32K prompt; automatically drops to `OP_PREFILL128` for the final 512-token drafter window where taps are captured). Disable with `TP2_PF256=0`.
+- **2. Pipelined RDMA chunking (`tp2_rdma_helper.c`):**
+  - If Apple TB4 `pa.max_msg_sz < 640 KB`, the `pf_chunk` fallback now keeps up to `RDMA_RING` (4) chunks in flight instead of 5 serialized round-trips.
+- **3. Per-stage timers on both ranks (`TP2_PROFILE=1` every 8 calls, `TP2_PROFILE=2` every call; 0 overhead when unset):**
+  - Logs `PROF R{0,1} {PF256,PF128,VERIFY} p0=... nv=... | wall=... ms (... tok/s) | gpu_mix=... gpu_ffn=... (gpu=...) | ane_busy=... ane_wait=... | rdma_wait=... | cpu=...` using Metal `GPUStartTime`/`GPUEndTime` + `AneWorker` wall time.
+- **Local verification (all PASS):**
+  - `xcrun clang -O3 -Wall -Wextra -Werror` 0 warnings on both `tp2_worker.m` and `tp2_rdma_helper.c`; `py_compile` clean on `tp2_verify.py` and `tp2_bridge.py`.
+  - Real Unix socket + POSIX SHM test: verified `has_pf256` capability and `Tp2Bridge.feed(1068)` with DFlash2 `wants` window dispatching `[(PF256,0,256), (PF256,256,256), (PF256,512,256), (PF128,768,128,taps), (PF128,896,128,taps), (PF64,1024,44,taps+logits)]`.
+- **Ready for Claude's `window12` 32K test:** rebuild `tp2_rdma_helper` and `tp2_worker` on both Macs, start workers with `TP2_PROFILE=1` to capture the exact per-stage breakdown on both ranks alongside live `OP_PREFILL256` 32K tok/s.
+
 ### 26 Nov 07:45 PST [Claude review] of 06:56 (`3bef797`) and 07:15 (`6b98709`): one cold 32K prefill live (`review_tp2/run_window11.out`)
 
 Anemll asked for one prefill size first (32K), with all sizes only once it's ready. `6b98709` was pinned in
