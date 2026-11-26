@@ -139,6 +139,12 @@ def main():
                     N.send_msg(s, "rows_big", {"k1": k1}, DC.rows_big(mb, k1))   # applied there during its draft
                     mb.accept(k1)
                     ng += 1
+                elif tag == "kvzero":   # newly bound segments the controller never wrote: zero here too
+                    DC.zero_kv_rows(mb, int(meta["r0"]), int(meta["r1"]))
+                elif tag == "kvrows":   # newly bound segments with data on the controller: copy them
+                    DC.apply_state(mb, {**meta, "pos": int(mb.pos), "ctx": int(mb.ctx), "pending": int(mb.pending),
+                                        "hi": int(mb.hi)}, {**ar, **{f"s{ci}_{n}": w for ci, ch in enumerate(mb.chunks)
+                                                                    for n, w in ch["curw"].items()}})
                 elif tag == "hash":   # debug: the whole state's fingerprints (KV rows [0, r1))
                     N.send_msg(s, "hashes", DC.state_fingerprints(mb, meta.get("r1")))
                 elif tag == "ping":

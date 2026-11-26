@@ -46,7 +46,7 @@ class Dual:
         self.debug = os.environ.get("DUAL_DEBUG", "0") == "1"
         self.test = os.environ.get("DUAL_TEST", "")   # same_b: tree B = tree A row for row, B wins ties (invariant test)
         self.sock, self.down_until = None, 0.0
-        self.dirty, self.rep_ok, self.rep_hi, self.rep_ctx = True, 0, 0, None
+        self.dirty, self.rep_ok, self.rep_hi, self.rep_ctx, self.rep_cap = True, 0, 0, None, 0
         self.th = None
         self.req = self._req()
         self._start_sender()
@@ -100,7 +100,7 @@ class Dual:
         return {"cycles": 0, "dual": 0, "served": 0, "b_won": 0, "b_lookup": 0, "b_tree": 0, "b_same": 0, "extra": 0,
                 "tok": 0, "wait_ms": 0.0, "commit_ms": 0.0, "sync": 0, "sync_ms": 0.0, "sync_mb": 0.0, "degraded": 0,
                 "mismatch": 0, "shared_n": 0, "shared_eq": 0, "b_test": 0, "test_same_path": 0, "sync_diff": 0,
-                "sync_full": 0, "lazy": 0}
+                "sync_full": 0, "lazy": 0, "grow_zero": 0, "grow_rows": 0, "ms_total": 0.0}
 
     # ---- one ordered sender thread: the commit's rows go out while the next draft runs ----
     def _start_sender(self):
@@ -208,6 +208,7 @@ class Dual:
         except OSError:
             pass
         self.sock, self.dirty, self.rep_ok = None, True, 0
+        self.lazy = None         # its reply can no longer be read (Neon 17:53)
         self.sq.join()           # queued sends to the old socket fail fast (send_err set): drained
         self.send_err = None
         self.down_until = time.time() + self.retry_s
@@ -222,13 +223,26 @@ class Dual:
         # position, V8 prefill pad rows above hi): the whole bound range [0, cap) on the first sync of a connection and
         # whenever the context entry changed, else [rep_ok, hi + 128)
         cap = int(mb.cap(mb.ctx))
-        full = self.rep_ctx != int(mb.ctx)
+        full = self.rep_ctx is None                      # a new connection: the whole bound range
+        grow = None
+        if not full and int(mb.ctx) != self.rep_ctx and cap > self.rep_cap:
+            grow = (self.rep_cap, cap)                   # a bigger entry: only its newly bound segments
         r0, r1 = (0, cap) if full else (self.rep_ok, min(cap, int(mb.hi) + 128))
-        meta, arrays = DC.state_payload(mb, r0, r1)
+        if grow is not None:
+            r1 = min(r1, grow[0])
+        meta, arrays = DC.state_payload(mb, r0, max(r0, r1))
         self._send(s, "sync", meta, arrays)
         tag, rm, _ = N.recv_msg(s)
         assert tag == "ok" and rm["pos"] == mb.pos and rm["ctx"] == mb.ctx, (tag, rm, mb.pos, mb.ctx)
-        self.dirty, self.rep_ok, self.rep_ctx = False, int(mb.hi), int(mb.ctx)
+        if grow is not None:
+            if DC.kv_rows_zero(mb, *grow):
+                self._send(s, "kvzero", {"r0": grow[0], "r1": grow[1]})
+                self.req["grow_zero"] += 1
+            else:
+                gm, ga = DC.state_payload(mb, *grow)
+                self._send(s, "kvrows", {"r0": grow[0], "r1": grow[1]}, {k: v for k, v in ga.items() if not k.startswith("s")})
+                self.req["grow_rows"] += 1
+        self.dirty, self.rep_ok, self.rep_ctx, self.rep_cap = False, int(mb.hi), int(mb.ctx), cap
         self.rep_hi = int(mb.hi)
         self.req["sync_full"] += int(full)
         if self.debug:   # DUAL_DEBUG=1: right after the sync, both states must fingerprint the same
@@ -340,6 +354,8 @@ class Dual:
             self._drop(f"verify send: {e}")
             sent = False
         self._settle()   # B's tape rows from the last cycle in place (they arrived during this cycle's draft)
+        if self.sock is not s:   # the settle dropped the replica (lazy reply / tape transfer): no reply to wait for
+            sent = False
         # tree A here, as served (the chain entry for a chain-shaped A)
         splitA = False
         if chain:
@@ -434,6 +450,8 @@ class Dual:
                 path = [rowA[k] for k in pk]
             else:
                 win, path = "B", [rowB[k] for k in pk]
+                j_ = next(i for i, k in enumerate(pk) if k not in rowA)
+                extra_s = len(pk) - j_   # tree A alone stops at node j_ - 1 (all of its children rejected there)
             t.req["sampled"] += 1
         k1 = len(path)
         tokW = tokB if win == "B" else tokA
@@ -463,7 +481,7 @@ class Dual:
             q = self.req
             q["b_won"] += 1
             q["b_" + kindB] += 1
-            q["extra"] += k1 - len(DC.greedy_walk(lgA, parentA, tokA, eng.stops, S.argmax)[0]) if temp == 0 else 0
+            q["extra"] += k1 - len(DC.greedy_walk(lgA, parentA, tokA, eng.stops, S.argmax)[0]) if temp == 0 else extra_s
         else:
             t.compact(path, splitA)
             feats = mb.features(8)[path]
@@ -495,6 +513,7 @@ class Dual:
         q["tok"] += k1
         q["wait_ms"] += 1e3 * (t2b - t2)
         q["commit_ms"] += 1e3 * (t4 - t3)
+        q["ms_total"] += 1e3 * (t4 - t0)
         t._account("tree" if not chain else "chain", mb.ctx, 1e3 * (t2 - t1), k1, False)
         t._note(t0, t1, t4, k1)
         committed = [anchor] + [int(tokW[r_]) for r_ in path[1:]]
@@ -519,9 +538,12 @@ class Dual:
         if q["cycles"]:
             dn = max(q["dual"], 1)
             self.log(f"dual: {q['cycles']} cycles ({q['dual']} dual, {q['served']} served): tree B won {q['b_won']} "
-                     f"(lookup {q['b_lookup']}, tree {q['b_tree']}), +{q['extra']} tokens over tree A (greedy), "
+                     f"(lookup {q['b_lookup']}, tree {q['b_tree']}), +{q['extra']} tokens over tree A alone "
+                     f"({100 * q['extra'] / max(1, q['tok'] - q['extra']):+.1f}% tok/cycle; net of the overhead "
+                     f"{100 * ((q['tok'] / max(1, q['tok'] - q['extra'])) / (1 + (q['wait_ms'] + q['commit_ms'] + q['sync_ms']) / max(1.0, q['ms_total'])) - 1):+.1f}%), "
                      f"{q['tok'] / dn:.2f} tok/cycle | B wait {q['wait_ms'] / dn:.2f} ms, commit {q['commit_ms'] / dn:.2f} "
-                     f"ms per dual cycle | sync {q['sync']}x ({q['sync_full']} full) {q['sync_mb']:.0f} MB {q['sync_ms']:.0f} ms | degraded "
+                     f"ms per dual cycle | sync {q['sync']}x ({q['sync_full']} full, entry growth {q['grow_zero']} zeroed / {q['grow_rows']} copied) "
+                     f"{q['sync_mb']:.0f} MB {q['sync_ms']:.0f} ms | degraded "
                      f"{q['degraded']}, row-0 mismatch {q['mismatch']} | lazy (same) cycles {q['lazy']} | shared nodes bit-identical "
                      f"{q['shared_eq']}/{q['shared_n']}"
                      + (f" | test same_b: same path {q['test_same_path']}/{q['dual']}" if self.test else "")

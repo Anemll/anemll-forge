@@ -273,3 +273,36 @@ def input_fingerprints(mb):
         if not k.startswith("s"):
             out[f"kv_{k}"] = fp_bytes(a)
     return out
+
+
+def kv_rows_zero(mb, r0, r1):
+    """True when every attention layer's KV rows [r0, r1) are zero here (newly bound segments never written)."""
+    starts = _kv_segments(mb)
+    for ci, ch in enumerate(mb.chunks):
+        kv = mb.kv[ci]
+        for j in ch["att_j"]:
+            for gi in range(len(starts) - 1):
+                s0, s1 = starts[gi], starts[gi + 1]
+                a, b = max(r0, s0), min(r1, s1)
+                if a >= b:
+                    continue
+                for p in ("k", "v", "ks", "vs"):
+                    v = kv[f"{p}{j}_{gi}"][1]
+                    if (v[:, :, a - s0:b - s0] if p == "k" else v[:, a - s0:b - s0]).any():
+                        return False
+    return True
+
+
+def zero_kv_rows(mb, r0, r1):
+    starts = _kv_segments(mb)
+    for ci, ch in enumerate(mb.chunks):
+        kv = mb.kv[ci]
+        for j in ch["att_j"]:
+            for gi in range(len(starts) - 1):
+                s0, s1 = starts[gi], starts[gi + 1]
+                a, b = max(r0, s0), min(r1, s1)
+                if a >= b:
+                    continue
+                kv[f"k{j}_{gi}"][1][:, :, a - s0:b - s0] = 0
+                for p in ("v", "ks", "vs"):
+                    kv[f"{p}{j}_{gi}"][1][:, a - s0:b - s0] = 0

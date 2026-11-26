@@ -1,0 +1,98 @@
+{
+ "label": "v7_scode",
+ "banner": "BANNER [v7_scode] prompts u1_code_agent.json sha dd1cee6ce18b40f3 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dd1cee6ce18b40f3",
+ "gen": 320,
+ "temp": 1.0,
+ "think": 1,
+ "seed": 1000,
+ "started": "2026-11-25 18:15:03",
+ "rungs": {
+  "code": [
+   {
+    "t0": 1795659308.87393,
+    "t_first": 1795659315.056278,
+    "t_last": 1795659323.010466,
+    "t_end": 1795659323.0105531,
+    "ttft_s": 6.182348012924194,
+    "completion_tokens": 320,
+    "prompt_tokens": 3132,
+    "tool_calls": 0,
+    "decode_tps": 40.10465878489191,
+    "usage": {
+     "prompt_tokens": 3172,
+     "completion_tokens": 320,
+     "total_tokens": 3492,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 39.2,
+     "tok_verify": 5.33,
+     "accept_pct": 56,
+     "hist": "0:8% 1:13% 2:20% 3:12% 4:5% 5:2% 6:3% 7:37%",
+     "ms_cycle": 133,
+     "draft_ms": 14.1,
+     "verify_ms": 111.2,
+     "tree_cycles": 46,
+     "tree_tv": 4.61,
+     "tree_ms": 107.8,
+     "chain_cycles": 14,
+     "chain_tv": 6.0,
+     "chain_ms": 122.3,
+     "other_cycles": 0
+    },
+    "content": "We need answer user's request: Add Python type hints to every function signature in file, output complete updated file only, no explanations. Need inspect code and add type hints. Need ensure all function signatures: user_home() -> Path already. os_build() -> str already. du(p: Path) -> int already. stale_compile_dirs() -> list[Path] already. failed_specializations(entries, mode: int | None, cutoff: float) -> list[tuple[Path, str]] has entries untyped? It says every function signature. Need add type hints to all parameters and return. Entries parameter likely dict[Path, set[str]]? Let's infer. entries dict mapping entry Path to refs set[str]. In main: entries = {e: program_refs(e) for ...}. program_refs\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n```python\n\"\"\"Clean up the two ANE compile caches on macOS without breaking what is still in use.\n\nCore AI keeps an entry per package and Python in ~/Library/Caches/coreai-cache/<macOS build>/<client>/<hash>/; its\nmanifest.plist names the compiled ANE program in aned's cache (ANERegionsHash {soc: \"<a>_<b>\"} ->\n/Library/Caches/com.apple.aned/<build>/ModelAssetsCache/<client>/<a>/<b>/). The two drift apart:\n  - orphaned programs: aned programs no Core AI entry names any more (research builds whose Core AI entries",
+    "seed": 1000,
+    "server_prefill": [
+     [
+      3172,
+      5.9
+     ]
+    ],
+    "sha": "7e808bd5a6e5349f",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 7.954188108444214,
+     "mean_w": {
+      "system_power": 24.04455894610467,
+      "total_power": 29.463738305228098,
+      "cpu_power": 2.059940803053843,
+      "gpu_power": 0.32394123039035055,
+      "ane_power": 0.0,
+      "dram_power": 3.035297325679234
+     },
+     "energy_j": 234.36011685775762,
+     "net_total_w": 20.793320996420725,
+     "net_energy_j": 165.39398660479313
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 0
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005053281784058,
+  "mean_w": {
+   "system_power": 7.762989211036892,
+   "total_power": 8.670417308807373,
+   "cpu_power": 0.6934600886001181,
+   "gpu_power": 0.04186636250860377,
+   "ane_power": 0.0,
+   "dram_power": 0.17210164666175842
+  },
+  "energy_j": 43.39590060588364
+ },
+ "ended": "2026-11-25 18:15:23"
+}

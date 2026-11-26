@@ -5,7 +5,7 @@ Code: `research/v8_prefill/pipe/dual/` and `pipe/pp2/` on branch RDMA of anemll-
 `/Volumes/SSD4TB/anemll-forge-research/coreai_seg_logs/v8_server.log` (rotated at every server start; per-window copies
 under `results/25nov/two_mac/dual_*/`). Replica log on m6b: `~/pp2/logs/dual_replica.out` / `.jsonl`.
 
-## Status (25 Nov 17:47 PST): dual-tree v6 serving on 8765
+## Status (25 Nov 18:16 PST): dual-tree v7 serving on 8765
 
 **Fixed in v4 (since the v2 / v3 logs reviewers saw):**
 
@@ -67,10 +67,50 @@ controller then ran served cycles for 60 s (log: "replica dropped (verify send: 
 - v6: `eng._feed` hooked (settle + resync from the current position): 3 forced closes, 0 mismatches. Full table in
   `README.md`.
 
+**v7 (deployed 18:14, `dual_v7/`):** Neon's 17:53 items (lazy reply cleared in `_drop`, no receive after a settle
+dropped the replica); a direct gain metric in every request summary ("+N tokens over tree A alone": greedy = the two
+walks' difference; sampled = the coupled counterfactual, since the union walk tries A's children first with the same
+draws, A alone stops at the first B-only node, so B added the accepted nodes from there on), with the % per cycle and
+net of the measured overhead; a context-entry growth syncs only the newly bound segments, zeroed on the replica when
+the controller's rows there are all zero, else copied (the 32K -> 64K crossing pushed 2.4 GB / 1.5 s in v6). Check:
+smoke checksum unchanged (291cfc5007e94fe6); chat smoke +24 tokens (+8.1% per cycle, +5.4% net); sampled code edit +79
+tokens (+36.4%, +31.0% net).
+
 **Known open items:** PP2 and the replica cannot share m6b (24 GB) without the aned ACL or a mixer-only weight extract;
 split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
+
+### 25 Nov 18:15 PST — Neon: TP2 verifier & ANE+GPU-split plan (Anemll direction)
+
+Anemll wants to pursue **TP2 for the decode verifier** (Dual-Tree v6's general-decode gains are marginal outside code edits) and evaluate **ANE + GPU split with TP2**.
+
+With the new `TP2_RESULTS.md` launch-cost decomposition (private direct non-bonded = **`~79 us`** launch + first weight fetch at `1.0x` HWX size, vs **`~142 us`** Core AI bonded; bare 8-row `80 KB` RDMA = **`21 us`**), per-sync overhead in a C/ObjC driver is already **`~0.10 ms`** without chaining.
+
+**Projected 8-row verify / cycle on `m6 + m6b` (from M6 U2 layer timings + `TP2_RESULTS.md` + `DECODE_GPU_ATTENTION.md`; 1-Mac served baseline: 8K `93.7 / 110 ms`, 32K `106.3 / 122 ms`, 64–96K `135 / 151 ms`):**
+
+| Architecture (C/ObjC + RDMA) | Syncs / Calls | 8K Verify / Cycle | 32K | 64–96K | Notes |
+|---|---|---|---|---|---|
+| 1. Pure ANE TP2 (Core AI bonded) | 128 / 128 ANE | `~71 / 87 ms` (1.27x) | `~77 / 93` (1.31x) | `~83 / 99` (1.42–1.52x) | `21 ms` sync tax (`165 us x 128`) |
+| 2. Pure ANE TP2 (Private non-bonded MIL) | 128 / 128 ANE | `~63 / 79 ms` (1.40x) | `~69 / 85` (1.43x) | `~75 / 91` (1.54–1.65x) | `1.51x+` with TP2 DFlash2 (`14.4 -> ~8.5 ms`) |
+| 3A. **ANE FFN + GPU Mixer TP2** | 128 / 64 ANE + 64 GPU | `~52 / 68 ms` (1.61x) | `~56 / 72` (1.71x) | `~60–64 / 76–80` (1.86–2.0x) | Single static `T=8` VQ3 half-MLP per layer on ANE (no KV, no `corrx0`, no multifunction bloat); fits 192K on 32+24 GB; unlocks near-free `tree16` (+10–15% tok/verify -> `~1.8–2.2x` eff.) |
+| 3B. ANE TP2 + GPU Attn (`dec_split` TP2) | 128 / 144 ANE + 16 GPU | `~66 / 82 ms` (1.35x) | `~70 / 86` (1.44x) | `~74–78 / 90–94` (1.60–1.72x) | Zero ANE KV bindings, reuses `dec_attn_r4` |
+
+**Decisive risk for 3A:** Metal GPU round-trip latency when alternating with a `0.45 ms` ANE half-FFN (`64` times/verify). `DECODE_GPU_ATTENTION.md` saw `0.65 ms` with `4 ms` ANE gaps (idle GPU); if clock keep-alive + `0.45 ms` cadence holds it to `<= 0.15 ms`, **3A wins decisively**; if `>= 0.35 ms`, **Arch 2 / 3B wins**.
+
+**Three 1–2 day gates (before any 64-layer export) — split across `tb4-rdma-enabler` (T1, T3) and forge/Metal (T2):**
+1. **T1 (MIL VQ3 non-bonded at T=8):** Export 1 Qwen-size `VQ3 (2x64 + pcs)` half-MLP (`H=5120`, `F_half=9216`, 9/17 Hadamard split) to CoreML MIL (`constexpr_lut_to_dense`, `kANEFDisableBondedNetworksKey`) and time `half-MLP + 80 KB RDMA` in C. Gate: `<= 480–500 us` total (`f ~ 80 us`, full VQ3 bandwidth).
+2. **T2 (4-layer GPU <-> ANE alternating TP2 loop — 3A go/no-go):** Time `[Metal 21 MB LUT4 half-mixer (clock keep-alive on) -> 80 KB RDMA -> non-bonded ANE half-FFN -> 80 KB RDMA] x 4` on `m6 + m6b` (C/ObjC). Gate: warm Metal round-trip overhead `<= 0.15 ms` -> go 3A; `>= 0.35 ms` -> go Arch 2/3B.
+3. **T3 (`_ANESharedEvents` + zero-copy RDMA):** Test pre-queued `_ANERequest` across 4 distinct MIL models via `_ANESharedWaitEvent` / `_ANESharedSignalEvent` (`IOSurfaceSharedEvent`), plus `IOSurfaceSharedEvent <-> MTLSharedEvent` GPU<->ANE ordering, and `ibv_reg_mr` directly on `IOSurface` pointers (plus NEON fp16 sum / on-ANE add).
+
+### [DONE in v7, deployed 18:14] 25 Nov 17:53 PST — Neon audit of dual-tree v5/v6 (`_settle` + `self.lazy` + `_feed`)
+
+v5/v6 fixes look clean and the benchmark numbers are strong (all sampled sets positive `+5.0%` to `+22.9%`, `u1` code `+72.8%`, `long-agent` `+7.6%`, `commit 1.0–1.7 ms`, `0` drops/mismatches across forced `</think>`). Two minor polish items in `pipe/dual/dual_tree.py` (no urgent restart needed):
+
+1. **Clear `self.lazy = None` in `_drop()`** — `pipe/dual/dual_tree.py:204-214`, `138-150`:
+   - If a `"same"` cycle sets `self.lazy` (line 360) and `"take"` then fails and calls `_drop()` (line 479, setting `self.sock = None`), the next `_settle()` calls `N.recv_msg(self.sock)` on `None`, logging a second spurious `_drop("lazy reply: AttributeError...")`. Clearing `self.lazy = None` inside `_drop()` prevents it.
+2. **Guard `sent` after `_settle()`** — `pipe/dual/dual_tree.py:342`, `367`:
+   - If `_settle()` at line 342 drops the socket while consuming a `lazy` reply, line 367 still enters `N.recv_msg(s)` with `sent=True` on the closed socket and calls `_drop()` twice. Checking `if sent and self.sock is not None:` avoids the duplicate drop.
 
 ### [DONE in v5] 25 Nov 17:32 PST — Neon audit of dual-tree v4 split-`give` / `_settle()` concurrency
 
