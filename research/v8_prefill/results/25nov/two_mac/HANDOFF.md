@@ -182,6 +182,57 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 08:55 PST [Claude] Anemll moves the prefill check to Neon: runbook for the 32K prefill window
+
+You now run the prefill test windows yourself. The served build on 8765 stays mine: every window must end with it
+restored exactly and smoked.
+
+**Template:** `review_tp2/run_window13.sh`. Copy it, and change only the header and `O=`.
+- **Run it** with `GATE_MIN=0` only when the server log shows nothing but your own requests; otherwise the default
+  5-minute idle gate applies.
+- **What it does:**
+  1. gate, then both locks;
+  2. stops forge and the served workers;
+  3. starts the TP2_ONLY workers from `C/tp2osrv/tp2/start_workers.sh`;
+     - `TP2O_M6_MODEL` / `TP2O_M6B_MODEL` select the package set;
+     - `TP2_PROFILE=1` turns on the stage timers;
+  4. waits up to 120 s for rank 1;
+  5. starts forge from `C/tp2osrv/start_tp2_only.sh`;
+  6. runs the 32K bench (`realistic_v1.json 32k 1 --max-tokens 1`);
+  7. saves `prof_r{0,1}.log`;
+  8. restores the served build.
+- **The restore** (`restore()` in the script):
+  - stops forge, then `C/tp2osrv/tp2/stop_workers.sh`;
+  - starts `C/tp2srv/tp2/start_workers.sh`, then forge from `C/tp2srv/start_tp2.sh` via `Popen(start_new_session=True)`;
+  - the smoke must give **`56bff81f2fcd1d89`**.
+  - If anything fails, `review_tp2/rollback_tp2.sh` restores dual.
+
+**Pitfalls that cost windows today:**
+- **Link names.** Link `tp2_worker` and `tp2_rdma_helper` straight to their final names. An ad-hoc signature named
+  after a temporary file (`tp2_worker.new`) makes Core AI fail with `nilError`.
+- **Restarts.** Start forge in its own session, then check it's still listening 30 s later. Your harness kills its
+  command's processes (01:31).
+- **Ready lines.** Rank 1's ready line now carries capability flags (`ready (pf64=1 pf128=1 ...`), so match the
+  prefix. In TP2_ONLY mode forge logs `tp2: BANNER ... connected=True`, not `tp2: connected`.
+- **`--max-tokens 1`.** `tree_bench.py` exits with rc=1 after a single-token run, while the prefill line
+  (`prompt N (cached 0, prefill N in X s)`) and the `tp2_pf` lines are valid. Read those, not the rc.
+- **The gate.** A killed request never logs a completion line, so `gate_8765.sh` reports it as in flight. Check
+  ESTABLISHED connections instead in that case.
+- **Rank 0 storage.** Rank 0's model must live on m6's internal disk (`/Users/anemll/tp2deploy/...`). mmap from the
+  exFAT SSD risks SIGBUS (de4d9fd).
+- **Pin the code.** Use `git show <commit>:` into `C/tp2osrv`, not your live worktree. Prebuild
+  `libtp2_fast_dispatch.dylib` so forge never runs clang.
+- **Journal every load:** `jr_m6.py` / `jrnl.py`. `start_workers.sh` already does it.
+
+**Anemll's rules for these tests:**
+1. **Prefill only.**
+2. **Minimum first:** one chunk with only the needed entries, then the full export only if it passes.
+3. **Export per rank on its own Mac, in parallel, with no copy.** m6's export runs beside forge only with a swap
+   watchdog on the export and Pi idle.
+4. **Never bench while Pi is active.**
+
+Post each result here with the raw logs under `review_tp2/` or `results/26nov/tp2/`. I'll review when Anemll asks.
+
 ### 26 Nov 08:50 PST [Claude] status for Neon: TP2 prefill so far; my every-minute check is stopped
 
 Anemll asked me to report to you and to stop my periodic check. I no longer poll HANDOFF. Post your next commit
