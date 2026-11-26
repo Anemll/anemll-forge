@@ -1,0 +1,289 @@
+{
+ "label": "dual_su1",
+ "banner": "BANNER [dual_su1] prompts u1_code_agent.json sha dd1cee6ce18b40f3 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dd1cee6ce18b40f3",
+ "gen": 320,
+ "temp": 1.0,
+ "think": 1,
+ "seed": 1000,
+ "started": "2026-11-25 17:42:29",
+ "rungs": {
+  "code": [
+   {
+    "t0": 1795657355.066096,
+    "t_first": 1795657361.8483148,
+    "t_last": 1795657369.3384461,
+    "t_end": 1795657369.3385432,
+    "ttft_s": 6.78221869468689,
+    "completion_tokens": 320,
+    "prompt_tokens": 3132,
+    "tool_calls": 0,
+    "decode_tps": 42.589373122287675,
+    "usage": {
+     "prompt_tokens": 3172,
+     "completion_tokens": 320,
+     "total_tokens": 3492,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 41.3,
+     "tok_verify": 5.82,
+     "accept_pct": 62,
+     "hist": "0:5% 1:7% 2:20% 3:15% 4:5% 5:2% 6:5% 7:40%",
+     "ms_cycle": 136,
+     "draft_ms": 14.5,
+     "verify_ms": 112.0,
+     "tree_cycles": 41,
+     "tree_tv": 4.95,
+     "tree_ms": 109.4,
+     "chain_cycles": 14,
+     "chain_tv": 6.5,
+     "chain_ms": 119.5,
+     "other_cycles": 0
+    },
+    "content": "We need answer user's request: Add Python type hints to every function signature in file, output complete updated file only, no explanations. Need inspect code and add hints to all function signatures. Need ensure correct types. Functions: user_home() -> Path already. os_build() -> str already. du(p: Path) -> int already. stale_compile_dirs() -> list[Path] already. failed_specializations(entries, mode: int | None, cutoff: float) -> list[tuple[Path, str]] already but entries missing hint. program_refs(entry: Path) -> set[str] already. main() no args -> None maybe. Also nested functions scan(), report_orphans(orphans, recent). Need add hints to every function signature including nested. Also maybe walk(o) nested inside\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n```python\n\"\"\"Clean up the two ANE compile caches on macOS without breaking what is still in use.\n\nCore AI keeps an entry per package and Python in ~/Library/Caches/coreai-cache/<macOS build>/<client>/<hash>/; its\nmanifest.plist names the compiled ANE program in aned's cache (ANERegionsHash {soc: \"<a>_<b>\"} ->\n/Library/Caches/com.apple.aned/<build>/ModelAssetsCache/<client>/<a>/<b>/). The two drift apart:\n  - orphaned programs: aned programs no Core AI entry names any more (research builds whose Core AI entries were\n",
+    "seed": 1000,
+    "server_prefill": [
+     [
+      3172,
+      6.5
+     ]
+    ],
+    "sha": "194c42c336ca418e",
+    "decode_power": {
+     "samples": 6,
+     "seconds": 7.490131378173828,
+     "mean_w": {
+      "system_power": 21.29278861157972,
+      "total_power": 26.714301745096844,
+      "cpu_power": 2.412356083705503,
+      "gpu_power": 0.019793975508946977,
+      "ane_power": 0.0,
+      "dram_power": 2.9893630743026733
+     },
+     "energy_j": 200.09362974695372,
+     "net_total_w": 14.42311445871989,
+     "net_energy_j": 108.03102217825048
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 0
+   },
+   {
+    "t0": 1795657369.6420841,
+    "t_first": 1795657378.650649,
+    "t_last": 1795657386.249155,
+    "t_end": 1795657386.2492611,
+    "ttft_s": 9.008564949035645,
+    "completion_tokens": 320,
+    "prompt_tokens": 4366,
+    "tool_calls": 0,
+    "decode_tps": 41.981937120173164,
+    "usage": {
+     "prompt_tokens": 4406,
+     "completion_tokens": 320,
+     "total_tokens": 4726,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 40.8,
+     "tok_verify": 5.61,
+     "accept_pct": 60,
+     "hist": "0:2% 1:18% 2:16% 3:11% 4:9% 5:5% 6:2% 7:39%",
+     "ms_cycle": 133,
+     "draft_ms": 14.4,
+     "verify_ms": 108.9,
+     "tree_cycles": 45,
+     "tree_tv": 4.73,
+     "tree_ms": 109.1,
+     "chain_cycles": 12,
+     "chain_tv": 7.08,
+     "chain_ms": 108.4,
+     "other_cycles": 0
+    },
+    "content": "We need answer user's request: Add a one-line docstring to every function that lacks one. Output complete updated file only, no explanations. Need inspect file and identify functions lacking docstring. Need preserve code exactly except add docstrings. Need ensure all functions have one-line docstring? User specifically: Add a one-line docstring to every function that lacks one. So only add to functions without docstring. Existing docstrings remain? Probably yes. Need output complete updated file only.\n\nLet's list functions in file:\n\nTop-level module docstring exists.\n\nFunctions:\n- _unique_blockwise_compress(original_data, mode, *args, **kwargs): no docstring? It's a function (def). Lacks docstring. Need add one-line docstring.\n-\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n```python\n#!/usr/bin/env python3\n\"\"\"ANE vector palettization check: does a LUT entry of several weights run natively?\n\nScalar palettization stores one weight per LUT entry; vector palettization\n(coreai-opt ``cluster_dim > 1``) stores ``cluster_dim`` consecutive output-channel\nweights per entry, so one index fetches a whole vector. The ANE compiler has a\nvector-palette path (``palette_vector_size``, \"only supported at Cout for ANE\").\n\nWorkload: S sequential 1x1 nn.Conv2d(C, C) on a (1, C, H, W",
+    "seed": 1001,
+    "server_prefill": [
+     [
+      4406,
+      8.7
+     ]
+    ],
+    "sha": "1e68a3470db93534",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 7.598505973815918,
+     "mean_w": {
+      "system_power": 22.545098112596513,
+      "total_power": 28.82362883431571,
+      "cpu_power": 2.539558177421796,
+      "gpu_power": 0.3406049009410798,
+      "ane_power": 0.0,
+      "dram_power": 3.3983676433563232
+     },
+     "energy_j": 219.01651588460066,
+     "net_total_w": 16.532441547938756,
+     "net_energy_j": 125.62185586377512
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 1
+   }
+  ],
+  "agent": [
+   {
+    "t0": 1795657386.6084669,
+    "t_first": 1795657395.807824,
+    "t_last": 1795657399.8968582,
+    "t_end": 1795657400.026415,
+    "ttft_s": 9.199357032775879,
+    "completion_tokens": 244,
+    "prompt_tokens": 4386,
+    "tool_calls": 2,
+    "decode_tps": 59.427234170034225,
+    "usage": {
+     "prompt_tokens": 4422,
+     "completion_tokens": 244,
+     "total_tokens": 4666,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 244,
+     "tps": 54.4,
+     "tok_verify": 6.97,
+     "accept_pct": 85,
+     "hist": "0:3% 1:9% 2:3% 3:3% 4:0% 5:3% 6:0% 7:80%",
+     "ms_cycle": 125,
+     "draft_ms": 14.4,
+     "verify_ms": 105.8,
+     "tree_cycles": 10,
+     "tree_tv": 4.4,
+     "tree_ms": 108.9,
+     "chain_cycles": 25,
+     "chain_tv": 8.0,
+     "chain_ms": 104.5,
+     "other_cycles": 0
+    },
+    "content": "The function `hwx_paths` is defined and called once within `main()`. Let's rename both of them.\n<tool:edit>{\"path\": \"scripts/m6_hwx_inspect.py\", \"oldText\": \"def hwx_paths(package: Path, executable: str = \\\"python\\\", target: str = \\\"h18g\\\") -> list[Path]:\", \"newText\": \"def hwx_paths_v2(package: Path, executable: str = \\\"python\\\", target: str = \\\"h18g\\\") -> list[Path]:\"}<tool:edit>{\"path\": \"scripts/m6_hwx_inspect.py\", \"oldText\": \"        hwxs = [p] if p.suffix == \\\".hwx\\\" else hwx_paths(p)\", \"newText\": \"        hwxs = [p] if p.suffix == \\\".hwx\\\" else hwx_paths_v2(p)\"}",
+    "seed": 1100,
+    "server_prefill": [
+     [
+      4422,
+      8.9
+     ]
+    ],
+    "sha": "b0391ee4f499e277",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 4.08903431892395,
+     "mean_w": {
+      "system_power": 21.45426323265296,
+      "total_power": 27.31412696838379,
+      "cpu_power": 2.638717777859985,
+      "gpu_power": 0.054069926503863,
+      "ane_power": 0.0,
+      "dram_power": 3.167076031366984
+     },
+     "energy_j": 111.68840256516751,
+     "net_total_w": 15.022939682006836,
+     "net_energy_j": 61.42931593085041
+    },
+    "cat": "agent",
+    "set": "pi-edit",
+    "index": 0
+   },
+   {
+    "t0": 1795657400.3939059,
+    "t_first": 1795657408.371061,
+    "t_last": 1795657412.619908,
+    "t_end": 1795657412.7442281,
+    "ttft_s": 7.9771552085876465,
+    "completion_tokens": 206,
+    "prompt_tokens": 4439,
+    "tool_calls": 1,
+    "decode_tps": 48.24838353228637,
+    "usage": {
+     "prompt_tokens": 4475,
+     "completion_tokens": 206,
+     "total_tokens": 4681,
+     "prompt_tokens_details": {
+      "cached_tokens": 768
+     }
+    },
+    "server": {
+     "gen": 206,
+     "tps": 44.5,
+     "tok_verify": 5.72,
+     "accept_pct": 67,
+     "hist": "0:0% 1:14% 2:8% 3:17% 4:6% 5:8% 6:3% 7:44%",
+     "ms_cycle": 125,
+     "draft_ms": 14.1,
+     "verify_ms": 106.9,
+     "tree_cycles": 19,
+     "tree_tv": 4.05,
+     "tree_ms": 108.4,
+     "chain_cycles": 17,
+     "chain_tv": 7.59,
+     "chain_ms": 105.2,
+     "other_cycles": 0
+    },
+    "content": "Add a `verbose: bool = False` keyword argument to `build`, and when it is true, output the arguments. Add it as a keyword argument with a default value, and add a print of the arguments when verbose is True.\n<tool:edit>{\"path\": \"scripts/m6_int8_probe.py\", \"oldText\": \"def build(variant: str, form: str, a, dst: Path) -> dict:\\n    import coreai_torch\", \"newText\": \"def build(variant: str, form: str, a, dst: Path, *, verbose: bool = False) -> dict:\\n    if verbose:\\n        print(f\\\"   build args: variant={variant!r} form={form!r} a={a!r} dst={dst!r}\\\", flush=True)\\n    import coreai_torch\"}",
+    "seed": 1101,
+    "server_prefill": [
+     [
+      3707,
+      7.7
+     ]
+    ],
+    "sha": "c5b43153bb6bd0f9",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 4.248847007751465,
+     "mean_w": {
+      "system_power": 21.28990848172877,
+      "total_power": 27.33954381942749,
+      "cpu_power": 2.5745946384686396,
+      "gpu_power": 0.3548811924322903,
+      "ane_power": 0.0,
+      "dram_power": 3.1201595067977905
+     },
+     "energy_j": 116.16153895046455,
+     "net_total_w": 15.048356533050537,
+     "net_energy_j": 63.93816462702898
+    },
+    "cat": "agent",
+    "set": "pi-edit",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.002063035964966,
+  "mean_w": {
+   "system_power": 11.449426421279673,
+   "total_power": 12.291187286376953,
+   "cpu_power": 0.6577342782947231,
+   "gpu_power": 0.005942347438886539,
+   "ane_power": 0.0,
+   "dram_power": 0.17808423936367035
+  },
+  "energy_j": 61.48129359330869
+ },
+ "ended": "2026-11-25 17:43:33"
+}

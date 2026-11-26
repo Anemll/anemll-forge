@@ -133,3 +133,56 @@ away with the fix.
 - The 0.4-0.6 s pipeline-fill wait caps short warm spans at 1.2-1.6x. Overlapping the warm push and the first
   blocks, or finer blocks for the first unit, would help.
 - Pi session A/B with PP2 on (needs Anemll's OK to serve it), and a 64K/96K rung.
+
+## Dual-branch tree verify (decode; `pipe/dual/`, 16:40-17:46 PST)
+
+m6b holds a verify replica of the served target (`dual_replica.py`: the same build, `dec_split.patch_runtime`, tree
+entries, rung slicing; no drafter, no prefill engine). Each decode cycle, m6 (`dual_tree.py`, `DUAL_PEER`):
+
+1. Drafts as served and builds tree A.
+2. Builds tree B: a prompt-lookup chain when one adds a node outside A, else the next drafter pool nodes with their
+   ancestors. For a chain A without lookup, B = A's chain, so both run the fast chain entry.
+3. Sends B to the replica and verifies A itself at the same time.
+4. Walks: greedy takes the longer of each tree's own walk; sampled walks the union with `walk_sampled`.
+5. Commits only the winner's rows on the other Mac: K/V rows at once; pending tape and conv rows (about 2.7 MB per
+   row) in the background during the next draft.
+
+The replica follows every out-of-cycle state change by a sync: prefill, restore (sysk from row 0), reset, rewind and
+forced feeds such as the thinking-budget close. The sync covers the whole bound KV range on a new connection or a
+context-entry change, else `[rep_ok, hi + 128)`. A row-0 fingerprint (crc32) guard runs every cycle; a mismatch means
+B is ignored and the replica fully resyncs.
+
+**Correctness:** `DUAL_TEST=same_b` (B = A row for row, B wins ties, so every commit goes through the replica's
+rows) gives the single-Mac checksums (smoke 9756d8d8e446b83f, realistic 2K da8df9ef7b685eb4, u1 code
+28245f9d6e00f7ea, agent dfe817d76663d130), with every shared row bit-identical, also on a replica process that served
+a 16K session before (`dual_v3/`, `dual_v4/p1*`, `dual_v5/p1*`).
+
+Bugs found on the way, each fixed and logged in `HANDOFF.md`:
+- stale KV rows above hi (inexact mask);
+- sysk restores rewriting rows [0, n);
+- the latched replica hi;
+- chain-entry against tree-entry row 0;
+- zero-size arrays on the wire;
+- background-transfer races with snapshots, restores, prefills and request end (Neon);
+- the forced `</think>` feed.
+
+**Speed, v5 (`dual_v5/`) against single-Mac (`dual_div/single_*`), same requests, tok/s:**
+
+| Set | Single | Dual v5 | Change | tok/verify |
+|---|---|---|---|---|
+| chat smoke 2K | 29.24 | 32.90 | +12.5% | 3.64 -> 4.02 |
+| realistic 2K greedy | 58.94 | 57.75 | -2.0% | 6.62 -> 6.70 |
+| realistic 8K greedy | 57.90 | 56.06 | -3.2% | 6.61 -> 6.70 |
+| u1 code edits greedy | 36.90 | 63.78 | **+72.8%** | 4.42 -> 7.80 |
+| u1 agent greedy | 46.32 | 51.28 | +10.7% | 5.29 -> 5.89 |
+| long-agent turns 0-2 | 52.51 | 56.52 | +7.6% | 6.05 -> 6.65 |
+| sampled 2K (think) | 44.68 | 46.93 | +5.0% | 5.44 -> 5.90 |
+| sampled code (think) | 34.39 | 42.28 | +22.9% | 4.29 -> 5.71 |
+| sampled agent (think) | 47.36 | 53.73 | +13.5% | 5.63 -> 6.34 |
+
+- Per dual cycle: B wait 1.4-2.7 ms, commit 1.0-1.7 ms.
+- v5 still had 6 row-0 mismatches, all at the server's forced `</think>` (fed outside a cycle). The `_feed` hook
+  (`dual_v6/`) brought that to 0 over 3 forced closes (sampled code 41.78, agent 49.49 tok/s in that rerun).
+- The small losses on high-acceptance greedy 2K / 8K are the remaining per-cycle overhead where B rarely wins.
+- Prefill runs on m6 alone in this mode: PP2's stage B and the replica do not both fit in m6b's 24 GB without the
+  aned ACL (or a mixer-only GPU weight extract).

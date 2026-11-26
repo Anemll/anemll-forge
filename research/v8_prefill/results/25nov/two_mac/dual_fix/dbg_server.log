@@ -1,0 +1,118 @@
+[17:08:02] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-25 17:08:02  pid 91563  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_u15_data600_mat, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[17:08:03] ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[17:08:03] model: ANEMLL Qwen3.8-27B release 0.2 (weights release_vq3pA_mixh_s600_k1_mat)
+[17:08:03] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[17:08:03] KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+[17:08:03] KV history in segments of [8192, 8192, 16384, 32768, 32768] rows: a longer context binds more segments, nothing is copied
+[17:08:04] [ANE compile] all 18 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+[17:08:04] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[17:08:04] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[17:08:05] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[17:08:05] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[17:08:05] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, drafting with the target's head)
+[qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from v8_dec8ts_sa (ctx 98304) in 2s
+[17:08:05] v8: GPU engine libgpu_v8_f8q_uwlr.dylib, 64 layers, 8 streams, KV INT8 (ANE cache, KV8)
+[17:08:05] v8: variant F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057
+[17:08:05] v8: DeltaNet state handover on the GPU (48 layers x 2 sets wrapped)
+[17:08:05] v8: prefill engine ready in 0s (V8 for new spans >= 256 tokens)
+dec_init: attention kernel dec_attn_r4
+[17:08:05] dec8: BANNER decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto
+[17:08:05] dec8: decode GPU engine /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744ca, kernels dec_kernels_tree.metal 674918fb1e682a2c; keep-alive hold 60 ms (DEC_KA_HOLD_MS), switch /Volumes/SSD4TB/anemll-forge-research/contention/ctl/ka
+[17:08:05] dec8: split verify ready (8 packages: dva -> GPU -> dvba -> GPU -> dvb), mode auto, 64K entry up to 0 keys
+[17:08:05] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[17:08:05] tree: BANNER mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off
+[17:08:05] slice: BANNER sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[17:08:05] dual: BANNER dual-branch tree verify with the replica at 10.1.12.62:18766 | tree B = lookup chain (match >= 6) else drafter pool (32 nodes) | non-split contexts only
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (V8 prefill, speculative ON, ctx 98304)
+[17:08:07] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[17:08:07] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[17:08:07] prefill: 15 tok in 0.3s (56 tok/s) | decoding ...
+[17:08:07] dual: connected to the replica 10.1.12.62:18766
+[17:08:08] slice: verify calls t8_8k 1
+[17:08:08] tree: 1 cycles: tree 1 (1.00 tok/verify, 112.6 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:08] dual: 1 cycles (1 dual, 0 served): tree B won 0 (lookup 0, tree 0), +0 tokens over tree A (greedy), 1.00 tok/cycle | B wait 93.37 ms, commit 3.03 ms per dual cycle | sync 1x 102 MB 226 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 2/4 | debug: syncs with a state difference 0
+[17:08:08] prompt 15 (cached 0, prefill 15 in 0.3s) | gen 1 in 0.5s (2.2 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 231 (draft 17.9 verify 112.6 sample 96.9 ctx 3.0 host 0.2)) | stop | ctx 16/98304 (8K entry)
+[17:08:13] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 142 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[17:08:13] request: prompt 142 tok | cache: cold (no reusable state), reused 0 | prefilling 142 tok ...
+[17:08:14] prefill: 142 tok in 0.8s (174 tok/s) | decoding ...
+[17:08:18] slice: verify calls t8_8k 6, v8_8k 26
+[17:08:18] tree: 31 cycles: tree 6 (3.67 tok/verify, 108.3 ms), chain 25 (7.92 tok/verify, 104.5 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:18] dual: 31 cycles (31 dual, 0 served): tree B won 1 (lookup 0, tree 1), +1 tokens over tree A (greedy), 7.10 tok/cycle | B wait 6.77 ms, commit 2.54 ms per dual cycle | sync 1x 106 MB 226 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 7/10 | debug: syncs with a state difference 0
+[17:08:18] prompt 142 (cached 0, prefill 142 in 0.8s) | gen 220 in 4.3s (51.4 tok/s, 7.10 tok/verify, accept 87% (accepted/7 per cycle: 0:0% 1:3% 2:6% 3:3% 4:6% 5:3% 6:0% 7:77%), ms/cycle 131 (draft 14.8 verify 105.2 sample 7.8 ctx 2.5 host 0.3)) | stop | ctx 362/98304 (8K entry)
+[17:08:18] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 362 tok, prompt 76 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef special_factorial'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+[17:08:18] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[17:08:18] request: prompt 76 tok | cache: restore 'system' snapshot, reused 11 | prefilling 65 tok ...
+[17:08:19] prefill: 65 tok in 0.4s (181 tok/s) | decoding ...
+[17:08:25] decode snapshots: 1 taken (2 ms); kept: dec0, gen, system
+[17:08:25] slice: verify calls t8_8k 10, v8_8k 37
+[17:08:25] tree: 46 cycles: tree 10 (5.20 tok/verify, 113.2 ms), chain 36 (7.50 tok/verify, 103.9 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:25] dual: 46 cycles (46 dual, 0 served): tree B won 7 (lookup 0, tree 7), +14 tokens over tree A (greedy), 7.00 tok/cycle | B wait 4.76 ms, commit 4.27 ms per dual cycle | sync 1x 113 MB 258 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 17/24 | debug: syncs with a state difference 0
+[17:08:25] prompt 76 (cached 11, prefill 65 in 0.4s) | gen 320 in 6.3s (50.8 tok/s, 6.96 tok/verify, accept 86% (accepted/7 per cycle: 0:0% 1:7% 2:4% 3:2% 4:4% 5:7% 6:4% 7:72%), ms/cycle 131 (draft 15.1 verify 105.9 sample 5.8 ctx 4.3 host 0.3)) | length | ctx 398/98304 (8K entry)
+[17:08:25] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 398 tok, prompt 199 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1 to 5, with 1 being very negative, 3'
+[17:08:25] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[17:08:25] request: prompt 199 tok | cache: restore 'system' snapshot, reused 11 | prefilling 188 tok ...
+[17:08:26] snapshots dropped (their KV rows were rewritten): dec0
+[17:08:26] prefill: 188 tok in 0.7s (274 tok/s) | decoding ...
+[17:08:27] slice: verify calls t8_8k 3
+[17:08:27] tree: 3 cycles: tree 3 (3.00 tok/verify, 119.4 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:27] dual: 3 cycles (3 dual, 0 served): tree B won 0 (lookup 0, tree 0), +0 tokens over tree A (greedy), 3.00 tok/cycle | B wait 38.20 ms, commit 3.70 ms per dual cycle | sync 1x 114 MB 247 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 1/3 | debug: syncs with a state difference 0
+[17:08:27] prompt 199 (cached 11, prefill 188 in 0.7s) | gen 9 in 0.8s (11.2 tok/s, 3.00 tok/verify, accept 29% (accepted/7 per cycle: 0:33% 1:0% 2:33% 3:0% 4:33% 5:0% 6:0% 7:0%), ms/cycle 185 (draft 21.9 verify 119.4 sample 40.2 ctx 3.7 host 0.1)) | stop | ctx 208/98304 (8K entry)
+[17:08:28] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 208 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[17:08:28] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 1 ms): this prompt rewrites them
+[17:08:28] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[17:08:29] snapshots dropped (their KV rows were rewritten): system
+[17:08:29] prefill: 15 tok in 0.2s (66 tok/s) | decoding ...
+[17:08:29] slice: verify calls t8_8k 1
+[17:08:29] tree: 1 cycles: tree 1 (1.00 tok/verify, 111.0 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:29] dual: 1 cycles (1 dual, 0 served): tree B won 0 (lookup 0, tree 0), +0 tokens over tree A (greedy), 1.00 tok/cycle | B wait 38.32 ms, commit 1.40 ms per dual cycle | sync 1x 114 MB 211 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 2/4 | debug: syncs with a state difference 0
+[17:08:29] prompt 15 (cached 0, prefill 15 in 0.2s) | gen 1 in 0.4s (2.6 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 170 (draft 17.9 verify 111.0 sample 39.7 ctx 1.4 host 0.1)) | stop | ctx 16/98304 (8K entry)
+[17:08:34] thinking off (max_tokens 512) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 8622 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{"type": "function",'
+[17:08:34] request: prompt 8622 tok | cache: cold (no reusable state), reused 0 | prefilling 8622 tok ...
+[17:08:34] [ctx] 8192 -> 16384 at pos 0: segments bound, no KV rows copied (91 ms)
+[17:08:34] v8: 32 ANE KV segments registered (ctx 16384)
+[17:08:50] v8: snapshot 'system' at 5376 (cut 5461), taken during the run
+[17:08:50] v8: snapshot 'turn' at 8576 (cut 8615), taken during the run
+[17:08:50] v8: 8622 tok (82 pad) in 15.2s (567 tok/s) + 421 ms handover / drafter context | setup 158 ms (V fill 0 ms, 0 rows)
+[17:08:50] prefill: 8622 tok in 15.8s (546 tok/s) | decoding ...
+[17:08:56] slice: verify calls t8_16k 14, v8_16k 21
+[17:08:56] tree: 35 cycles: tree 14 (4.86 tok/verify, 113.6 ms), chain 21 (7.67 tok/verify, 110.4 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[17:08:56] dual: 35 cycles (35 dual, 0 served): tree B won 3 (lookup 2, tree 1), +12 tokens over tree A (greedy), 6.54 tok/cycle | B wait 9.80 ms, commit 3.34 ms per dual cycle | sync 1x 386 MB 878 ms | degraded 0, row-0 mismatch 0 | shared nodes bit-identical 15/19 | debug: syncs with a state difference 0
+[17:08:56] prompt 8622 (cached 0, prefill 8622 in 15.8s) | gen 229 in 5.8s (39.5 tok/s, 6.54 tok/verify, accept 79% (accepted/7 per cycle: 0:0% 1:0% 2:17% 3:3% 4:9% 5:9% 6:6% 7:57%), ms/cycle 140 (draft 14.3 verify 111.7 sample 10.8 ctx 3.3 host 0.3)) | tool_calls | ctx 8851/98304 (16K entry)

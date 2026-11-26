@@ -42,7 +42,8 @@ def send_msg(s, tag, meta=None, arrays=None):
     s.sendall(struct.pack("<Q", len(hdr)) + hdr)
     for k in names:
         a = np.ascontiguousarray(arrays[k])
-        s.sendall(memoryview(a).cast("B"))
+        if a.nbytes:   # a zero-size array has no bytes on the wire (recv_msg skips it too); memoryview cannot cast it
+            s.sendall(memoryview(a).cast("B"))
 
 
 def _recv_exact(s, n, buf=None):

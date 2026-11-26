@@ -1,0 +1,224 @@
+{
+ "label": "dual_s2k",
+ "banner": "BANNER [dual_s2k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 320,
+ "temp": 1.0,
+ "think": 1,
+ "seed": 1000,
+ "started": "2026-11-25 16:59:42",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795654787.7524748,
+    "t_first": 1795654788.898251,
+    "t_last": 1795654797.0059268,
+    "t_end": 1795654797.005994,
+    "ttft_s": 1.1457762718200684,
+    "completion_tokens": 320,
+    "prompt_tokens": 142,
+    "tool_calls": 0,
+    "decode_tps": 39.345431197742215,
+    "usage": {
+     "prompt_tokens": 178,
+     "completion_tokens": 320,
+     "total_tokens": 498,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 38.0,
+     "tok_verify": 5.82,
+     "accept_pct": 62,
+     "hist": "0:5% 1:16% 2:7% 3:15% 4:7% 5:5% 6:4% 7:40%",
+     "ms_cycle": 138,
+     "draft_ms": 14.2,
+     "verify_ms": 106.8,
+     "tree_cycles": 30,
+     "tree_tv": 3.83,
+     "tree_ms": 108.2,
+     "chain_cycles": 25,
+     "chain_tv": 7.12,
+     "chain_ms": 105.2,
+     "other_cycles": 0
+    },
+    "content": "We need answer user: \"Write a solution to following problem ... passes tests\" Provide code likely just function. Need solve special_factorial(n) = n! * (n-1)! * ... * 1!. Input integer n>0. Need output probably code only? We need craft final answer with solution. Let's reason.\n\nWe need produce Python function special_factorial(n). Could compute efficiently. For n, product_{k=1..n} k!. We can compute iteratively:\nresult=1\nfactorial=1\nfor i in range(1,n+1):\n    factorial *= i\n    result *= factorial\nreturn result\nThis yields for 4: 1*2*6*24=288? Wait product of factor\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n```python\ndef special_factorial(n):\n    \"\"\"The Brazilian factorial is defined as:\n    brazilian_factorial(n) = n! * (n-1)! * (n-2)! * ... * 1!\n    where n > 0\n\n    For example:\n    >>> special_factorial(4)\n    288\n\n    The function will receive an integer as input and should return the special\n    factorial of this integer.\n    \"\"\"\n    result = 1\n    current_factorial = 1\n\n    for i in range(1, n + 1):\n        current_factorial *= i",
+    "seed": 1000,
+    "server_prefill": [
+     [
+      178,
+      0.8
+     ]
+    ],
+    "sha": "19ee20e555bd5128",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 8.107675790786743,
+     "mean_w": {
+      "system_power": 15.023599452777844,
+      "total_power": 20.209716660635813,
+      "cpu_power": 2.386014261146529,
+      "gpu_power": 0.014910448572465703,
+      "ane_power": 0.0,
+      "dram_power": 2.7851924981389726
+     },
+     "energy_j": 163.85383050809648,
+     "net_total_w": 7.752934081213816,
+     "net_energy_j": 62.85827595782272
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 0
+   },
+   {
+    "t0": 1795654797.311111,
+    "t_first": 1795654797.828448,
+    "t_last": 1795654801.263159,
+    "t_end": 1795654801.2632692,
+    "ttft_s": 0.5173370838165283,
+    "completion_tokens": 165,
+    "prompt_tokens": 76,
+    "tool_calls": 0,
+    "decode_tps": 47.74783118016646,
+    "usage": {
+     "prompt_tokens": 112,
+     "completion_tokens": 165,
+     "total_tokens": 277,
+     "prompt_tokens_details": {
+      "cached_tokens": 49
+     }
+    },
+    "server": {
+     "gen": 165,
+     "tps": 44.6,
+     "tok_verify": 6.11,
+     "accept_pct": 73,
+     "hist": "0:0% 1:7% 2:4% 3:11% 4:15% 5:19% 6:0% 7:44%",
+     "ms_cycle": 133,
+     "draft_ms": 14.3,
+     "verify_ms": 106.4,
+     "tree_cycles": 11,
+     "tree_tv": 4.27,
+     "tree_ms": 108.7,
+     "chain_cycles": 16,
+     "chain_tv": 7.38,
+     "chain_ms": 104.8,
+     "other_cycles": 0
+    },
+    "content": "We need answer simple arithmetic. Need produce final with reasoning step by step and boxed. Compute: Carmen 100. Samantha 125. Daisy 175. Total 400. Need final only perhaps. Ensure boxed.\nCarmen has $100.\n\nSamantha has $25 more than Carmen:\n\\[\n100 + 25 = 125\n\\]\n\nDaisy has $50 more than Samantha:\n\\[\n125 + 50 = 175\n\\]\n\nCombined, they have:\n\\[\n100 + 125 + 175 = 400\n\\]\n\n\\[\n\\boxed{400}\n\\]",
+    "seed": 1003,
+    "server_prefill": [
+     [
+      63,
+      0.2
+     ]
+    ],
+    "sha": "694879d21e2408b3",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.43471097946167,
+     "mean_w": {
+      "system_power": 15.843144609680225,
+      "total_power": 21.04388173421224,
+      "cpu_power": 2.387090785555557,
+      "gpu_power": 0.009403648572200182,
+      "ane_power": 0.0,
+      "dram_power": 2.8042426904042563
+     },
+     "energy_j": 72.27965164299167,
+     "net_total_w": 8.587099154790241,
+     "net_energy_j": 29.49420374868407
+    },
+    "cat": "math",
+    "set": "gsm8k-t0",
+    "index": 0
+   },
+   {
+    "t0": 1795654801.5703611,
+    "t_first": 1795654802.583035,
+    "t_last": 1795654805.3472939,
+    "t_end": 1795654805.3473449,
+    "ttft_s": 1.0126738548278809,
+    "completion_tokens": 105,
+    "prompt_tokens": 199,
+    "tool_calls": 0,
+    "decode_tps": 37.623104495356365,
+    "usage": {
+     "prompt_tokens": 235,
+     "completion_tokens": 105,
+     "total_tokens": 340,
+     "prompt_tokens_details": {
+      "cached_tokens": 49
+     }
+    },
+    "server": {
+     "gen": 105,
+     "tps": 34.7,
+     "tok_verify": 4.77,
+     "accept_pct": 54,
+     "hist": "0:5% 1:18% 2:14% 3:14% 4:0% 5:27% 6:5% 7:18%",
+     "ms_cycle": 132,
+     "draft_ms": 14.2,
+     "verify_ms": 108.0,
+     "tree_cycles": 18,
+     "tree_tv": 4.33,
+     "tree_ms": 108.4,
+     "chain_cycles": 4,
+     "chain_tv": 6.75,
+     "chain_ms": 106.0,
+     "other_cycles": 0
+    },
+    "content": "We need answer user's request. Need evaluate reviews scale 1-5 and return JSON array of integers. Need likely output [5,1,3]. Need ensure final only JSON array. Let's think if any nuance: 1 phenomenal, everything top-notch -> 5. 2 very disappointed, worst -> 1. 3 okay, some enjoyed, lackluster, ordinary -> 3. Return as JSON array integers. No extra.\n[5, 1, 3]",
+    "seed": 1006,
+    "server_prefill": [
+     [
+      186,
+      0.7
+     ]
+    ],
+    "sha": "5a1eacae4193a9de",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 2.764258861541748,
+     "mean_w": {
+      "system_power": 16.863866803853025,
+      "total_power": 21.98254648844401,
+      "cpu_power": 2.2566676704557924,
+      "gpu_power": 0.05773387883551054,
+      "ane_power": 0.0,
+      "dram_power": 2.8042781352996826
+     },
+     "energy_j": 60.76544892993479,
+     "net_total_w": 9.525763909022015,
+     "net_energy_j": 26.331677298468666
+    },
+    "cat": "chat",
+    "set": "mt-bench-t0",
+    "index": 0
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.002108812332153,
+  "mean_w": {
+   "system_power": 12.048084715635982,
+   "total_power": 12.456782579421997,
+   "cpu_power": 0.2724692129867856,
+   "gpu_power": 0.009457763275339946,
+   "ane_power": 0.0,
+   "dram_power": 0.12677088752388954
+  },
+  "energy_j": 62.31018191383242
+ },
+ "ended": "2026-11-25 17:00:05"
+}

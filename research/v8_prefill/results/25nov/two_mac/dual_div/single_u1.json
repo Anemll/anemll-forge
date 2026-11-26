@@ -1,0 +1,409 @@
+{
+ "label": "single_u1",
+ "banner": "BANNER [single_u1] prompts u1_code_agent.json sha dd1cee6ce18b40f3 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dd1cee6ce18b40f3",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-25 17:02:58",
+ "rungs": {
+  "code": [
+   {
+    "t0": 1795654984.073237,
+    "t_first": 1795654990.687486,
+    "t_last": 1795654999.391361,
+    "t_end": 1795654999.391423,
+    "ttft_s": 6.614248991012573,
+    "completion_tokens": 320,
+    "prompt_tokens": 3132,
+    "decode_tps": 36.65034224678441,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 3132,
+     "completion_tokens": 320,
+     "total_tokens": 3452,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 36.2,
+     "tok_verify": 4.38,
+     "accept_pct": 48,
+     "hist": "0:0% 1:15% 2:19% 3:27% 4:11% 5:12% 6:8% 7:7%",
+     "ms_cycle": 121,
+     "draft_ms": 12.9,
+     "verify_ms": 106.7,
+     "tree_cycles": 57,
+     "tree_tv": 3.98,
+     "tree_ms": 107.1,
+     "chain_cycles": 16,
+     "chain_tv": 5.81,
+     "chain_ms": 105.4,
+     "other_cycles": 0
+    },
+    "content": "```python\n\"\"\"Clean up the two ANE compile caches on macOS without breaking what is still in use.\n\nCore AI keeps an entry per package and Python in ~/Library/Caches/coreai-cache/<macOS build>/<client>/<hash>/; its\nmanifest.plist names the compiled ANE program in aned's cache (ANERegionsHash {soc: \"<a>_<b>\"} ->\n/Library/Caches/com.apple.aned/<build>/ModelAssetsCache/<client>/<a>/<b>/). The two drift apart:\n  - orphaned programs: aned programs no Core AI entry names any more (research builds whose Core AI entries were\n    purged or replaced). They only take disk space: 273 programs, 176 GB on the M6 on 17 Oct 2026.\n  - dangling entries: Core AI entries whose aned program is gone (aned's cache was cleaned). Loading one fails with\n    nilError instead of recompiling; removing the entry makes the next load compile again.\n  - failed compiles: Core AI specializations with no compiled MPSGraph package in them (an aborted or failed\n    compile), or compiled in another ANE bonded compile mode than this Mac's policy (a load that did not set\n    MPSGRAPH_ANE_BONDED_COMPILE_MODE: mode 0 keeps a second copy of the weights). Removing one makes the next load\n    compile it again; its aned program is then orphaned (--delete-orphans).\n  - stale",
+    "server_prefill": [
+     [
+      3132,
+      6.5
+     ]
+    ],
+    "sha": "4be3226800357249",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 8.703875064849854,
+     "mean_w": {
+      "system_power": 20.183609898484313,
+      "total_power": 25.499103546142578,
+      "cpu_power": 1.894766073142376,
+      "gpu_power": 0.015021577593805676,
+      "ane_power": 0.0,
+      "dram_power": 3.405705996922084
+     },
+     "energy_j": 221.94101153129486,
+     "net_total_w": 14.56758975982666,
+     "net_energy_j": 126.79448126551733
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 0
+   },
+   {
+    "t0": 1795654999.699643,
+    "t_first": 1795655008.654412,
+    "t_last": 1795655017.17807,
+    "t_end": 1795655017.1781209,
+    "ttft_s": 8.954769134521484,
+    "completion_tokens": 320,
+    "prompt_tokens": 4366,
+    "decode_tps": 37.425246133563455,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 4366,
+     "completion_tokens": 320,
+     "total_tokens": 4686,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 37.0,
+     "tok_verify": 4.51,
+     "accept_pct": 51,
+     "hist": "0:1% 1:6% 2:25% 3:21% 4:18% 5:14% 6:4% 7:10%",
+     "ms_cycle": 122,
+     "draft_ms": 13.0,
+     "verify_ms": 107.4,
+     "tree_cycles": 51,
+     "tree_tv": 4.1,
+     "tree_ms": 107.9,
+     "chain_cycles": 20,
+     "chain_tv": 5.8,
+     "chain_ms": 106.0,
+     "other_cycles": 0
+    },
+    "content": "```python\n#!/usr/bin/env python3\n\"\"\"ANE vector palettization check: does a LUT entry of several weights run natively?\n\nScalar palettization stores one weight per LUT entry; vector palettization\n(coreai-opt ``cluster_dim > 1``) stores ``cluster_dim`` consecutive output-channel\nweights per entry, so one index fetches a whole vector. The ANE compiler has a\nvector-palette path (``palette_vector_size``, \"only supported at Cout for ANE\").\n\nWorkload: S sequential 1x1 nn.Conv2d(C, C) on a (1, C, H, W) input with small\nH*W, so the run is weight-bandwidth bound. Every layer's weights are generated\nfrom a random LUT (unit-variance outputs), so compression is exact (UNIQUE mode,\nno k-means). If the ANE decompresses on the fly, time tracks compressed\nbits/weight; if the LUT is expanded before running, time matches dense FP16.\n\nVariants (bits/weight = n_bits / cluster_dim; LUT values = 2**n_bits * cluster_dim):\n  dense   FP16 weights                        16 bits/weight\n  s8/s4/s2  scalar, 256/16/4-entry LUT        8 / 4 / 2\n  v2n4    vector of 2,  16 entries (32 values)   2",
+    "server_prefill": [
+     [
+      4366,
+      8.8
+     ]
+    ],
+    "sha": "c8bb2248e31aec48",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 8.523658037185669,
+     "mean_w": {
+      "system_power": 22.184569090588322,
+      "total_power": 27.777923856462753,
+      "cpu_power": 2.063975367787454,
+      "gpu_power": 0.034779783262409776,
+      "ane_power": 0.0,
+      "dram_power": 3.4945996148245677
+     },
+     "energy_j": 236.76952393547026,
+     "net_total_w": 16.846410070146835,
+     "net_energy_j": 143.59303859213264
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 1
+   },
+   {
+    "t0": 1795655017.4873888,
+    "t_first": 1795655025.771262,
+    "t_last": 1795655034.479512,
+    "t_end": 1795655034.4795651,
+    "ttft_s": 8.283873081207275,
+    "completion_tokens": 320,
+    "prompt_tokens": 4032,
+    "decode_tps": 36.63192929958641,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 4033,
+     "completion_tokens": 320,
+     "total_tokens": 4353,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 36.2,
+     "tok_verify": 4.38,
+     "accept_pct": 49,
+     "hist": "0:0% 1:7% 2:32% 3:22% 4:14% 5:14% 6:5% 7:7%",
+     "ms_cycle": 121,
+     "draft_ms": 12.9,
+     "verify_ms": 106.8,
+     "tree_cycles": 53,
+     "tree_tv": 4.0,
+     "tree_ms": 107.4,
+     "chain_cycles": 20,
+     "chain_tv": 5.45,
+     "chain_ms": 105.3,
+     "other_cycles": 0
+    },
+    "content": "```python\n\"\"\"Guided first load of Core AI packages: the first start of a build on a macOS build compiles every package for the\nANE once (then it is cached and later starts take seconds). This module tells the user what is being compiled, how\nfar along it is, how long is left, that stopping is safe, and which build options compile faster.\n\nStandard library only; the package loads are passed in as callables. A cold load runs in a worker thread so the main\nthread can print a heartbeat and react to Ctrl-C immediately (finished packages stay cached; the next start resumes).\nEstimates come from cold compiles measured on the M6 (docs/research/M6_COMPUTE_ACCELERATION_2026-10-03.md) and are\nre-scaled by the compile times measured during the run.\"\"\"\nfrom __future__ import annotations\n\nimport functools\nimport logging\nimport math\nimport os\nimport re\nimport shutil\nimport signal\nimport subprocess\nimport sys\nimport threading\nimport time\nfrom pathlib import Path\n\nlogger = logging.getLogger(__name__)\n\nCACHE = Path.home() / \"Library/Caches/coreai-cache\"\nTAG = \"[ANE compile]\"\nHEARTBEAT_S = float(os.environ.get(\"ANE_COMPILE_HEARTBEAT_S\", \"30\"))\nHEAD_S, DRAFTER_S = 30.0, 60.0          # rough cold compile of the head / DFlash2 drafter packages\nSTATE_ENV = \"ANE_COMPILE_STATE",
+    "server_prefill": [
+     [
+      4033,
+      8.1
+     ]
+    ],
+    "sha": "d965dfb22d29ad0e",
+    "decode_power": {
+     "samples": 8,
+     "seconds": 8.708250045776367,
+     "mean_w": {
+      "system_power": 22.43335276649593,
+      "total_power": 28.16569495201111,
+      "cpu_power": 1.7440392344663174,
+      "gpu_power": 0.5340374161710852,
+      "ane_power": 0.0,
+      "dram_power": 3.454265534877777
+     },
+     "energy_j": 245.27391435517393,
+     "net_total_w": 17.23418116569519,
+     "net_energy_j": 150.07955892508335
+    },
+    "cat": "code",
+    "set": "edit-full-file",
+    "index": 2
+   }
+  ],
+  "agent": [
+   {
+    "t0": 1795655034.7860548,
+    "t_first": 1795655043.906771,
+    "t_last": 1795655047.5866911,
+    "t_end": 1795655047.587766,
+    "ttft_s": 9.120716094970703,
+    "completion_tokens": 217,
+    "prompt_tokens": 4386,
+    "tool_calls": 2,
+    "decode_tps": 58.696925059269034,
+    "usage": {
+     "prompt_tokens": 4386,
+     "completion_tokens": 217,
+     "total_tokens": 4603,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 217,
+     "tps": 55.3,
+     "tok_verify": 6.58,
+     "accept_pct": 80,
+     "hist": "0:0% 1:9% 2:6% 3:6% 4:9% 5:0% 6:6% 7:64%",
+     "ms_cycle": 119,
+     "draft_ms": 12.9,
+     "verify_ms": 104.7,
+     "tree_cycles": 4,
+     "tree_tv": 3.5,
+     "tree_ms": 109.2,
+     "chain_cycles": 29,
+     "chain_tv": 7.0,
+     "chain_ms": 104.0,
+     "other_cycles": 0
+    },
+    "content": "<tool:edit>{\"path\": \"scripts/m6_hwx_inspect.py\", \"oldText\": \"def hwx_paths(package: Path, executable: str = \\\"python\\\", target: str = \\\"h18g\\\") -> list[Path]:\", \"newText\": \"def hwx_paths_v2(package: Path, executable: str = \\\"python\\\", target: str = \\\"h18g\\\") -> list[Path]:\"}<tool:edit>{\"path\": \"scripts/m6_hwx_inspect.py\", \"oldText\": \"        hwxs = [p] if p.suffix == \\\".hwx\\\" else hwx_paths(p)\", \"newText\": \"        hwxs = [p] if p.suffix == \\\".hwx\\\" else hwx_paths_v2(p)\"}",
+    "server_prefill": [
+     [
+      4386,
+      8.8
+     ]
+    ],
+    "sha": "055584d339f6b7d0",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.679920196533203,
+     "mean_w": {
+      "system_power": 22.4374252598587,
+      "total_power": 27.78082275390625,
+      "cpu_power": 2.0336883821692973,
+      "gpu_power": 0.012909452149249797,
+      "ane_power": 0.0,
+      "dram_power": 3.296799659729004
+     },
+     "energy_j": 102.23121072840877,
+     "net_total_w": 16.849308967590332,
+     "net_energy_j": 62.00411236746368
+    },
+    "cat": "agent",
+    "set": "pi-edit",
+    "index": 0
+   },
+   {
+    "t0": 1795655047.8952909,
+    "t_first": 1795655055.911219,
+    "t_last": 1795655058.411493,
+    "t_end": 1795655058.532615,
+    "ttft_s": 8.015928030014038,
+    "completion_tokens": 146,
+    "prompt_tokens": 4439,
+    "tool_calls": 1,
+    "decode_tps": 57.99363968986098,
+    "usage": {
+     "prompt_tokens": 4439,
+     "completion_tokens": 146,
+     "total_tokens": 4585,
+     "prompt_tokens_details": {
+      "cached_tokens": 640
+     }
+    },
+    "server": {
+     "gen": 146,
+     "tps": 50.9,
+     "tok_verify": 6.08,
+     "accept_pct": 73,
+     "hist": "0:4% 1:8% 2:12% 3:0% 4:12% 5:0% 6:12% 7:50%",
+     "ms_cycle": 119,
+     "draft_ms": 12.9,
+     "verify_ms": 105.2,
+     "tree_cycles": 5,
+     "tree_tv": 2.6,
+     "tree_ms": 108.8,
+     "chain_cycles": 19,
+     "chain_tv": 7.0,
+     "chain_ms": 104.2,
+     "other_cycles": 0
+    },
+    "content": "<tool:edit>{\"path\": \"scripts/m6_int8_probe.py\", \"oldText\": \"def build(variant: str, form: str, a, dst: Path) -> dict:\\n    import coreai_torch\", \"newText\": \"def build(variant: str, form: str, a, dst: Path, verbose: bool = False) -> dict:\\n    if verbose:\\n        print(f\\\"   build args: variant={variant} form={form} a={a} dst={dst}\\\", flush=True)\\n    import coreai_torch\"}",
+    "server_prefill": [
+     [
+      3799,
+      7.7
+     ]
+    ],
+    "sha": "8ea9885707008e78",
+    "decode_power": {
+     "samples": 2,
+     "seconds": 2.500274181365967,
+     "mean_w": {
+      "system_power": 22.997952167904252,
+      "total_power": 28.06803607940674,
+      "cpu_power": 1.9026259634047968,
+      "gpu_power": 0.016319165596469145,
+      "ane_power": 0.0,
+      "dram_power": 3.1511387825012207
+     },
+     "energy_j": 70.1777859309891,
+     "net_total_w": 17.13652229309082,
+     "net_energy_j": 42.84600424781729
+    },
+    "cat": "agent",
+    "set": "pi-edit",
+    "index": 1
+   },
+   {
+    "t0": 1795655058.834568,
+    "t_first": 1795655065.054564,
+    "t_last": 1795655073.554511,
+    "t_end": 1795655073.555577,
+    "ttft_s": 6.219995975494385,
+    "completion_tokens": 320,
+    "prompt_tokens": 3473,
+    "tool_calls": 1,
+    "decode_tps": 37.52964545926745,
+    "usage": {
+     "prompt_tokens": 3473,
+     "completion_tokens": 320,
+     "total_tokens": 3793,
+     "prompt_tokens_details": {
+      "cached_tokens": 640
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 36.5,
+     "tok_verify": 4.44,
+     "accept_pct": 50,
+     "hist": "0:14% 1:15% 2:15% 3:10% 4:8% 5:7% 6:10% 7:21%",
+     "ms_cycle": 122,
+     "draft_ms": 13.0,
+     "verify_ms": 106.9,
+     "tree_cycles": 47,
+     "tree_tv": 3.19,
+     "tree_ms": 108.1,
+     "chain_cycles": 25,
+     "chain_tv": 6.88,
+     "chain_ms": 104.8,
+     "other_cycles": 0
+    },
+    "content": "<tool:edit>{\"path\": \"scripts/m6_layer_ablation.py\", \"oldText\": \"def _gdn_prefill_stub(self, h, conv_rows, conv_sel, conv_sel_out, rec, pend, commit, commit_last, valid, T):\", \"newText\": \"def _gdn_prefill_stub(self, h, conv_rows, conv_sel, conv_sel_out, rec, pend, commit, commit_last, valid, T):\\n    \\\"\\\"\\\"Timing probe for the GDN prefill entry with the core removed (no_gdn_core).\\n\\n    Parameters:\\n        self: the GDN mix module; only `proj` and `out` are used.\\n        h: input hidden states, shape (1, T, hidden).\\n        conv_rows: rows of the conv1d weight matrix (the part the real prefill would convolve over).\\n        conv_sel: selector matrix applied to conv_rows to form the conv input rows.\\n        conv_sel_out: selector matrix applied to the conv input rows to form the conv output.\\n        rec: recurrent state (scaled by 0.5 and passed through, as in the verify stub).\\n        pend: pending state (zeroed out here).\\n        commit: commit flag (unused).\\n        commit_last: commit-last flag (unused).\\n        valid: valid-row mask (unused).\\n        T: sequence length.\\n    \\\"\\\"\\\"\"}",
+    "server_prefill": [
+     [
+      2833,
+      5.9
+     ]
+    ],
+    "sha": "2ecbc4615968eeeb",
+    "decode_power": {
+     "samples": 7,
+     "seconds": 8.49994707107544,
+     "mean_w": {
+      "system_power": 22.144103475317092,
+      "total_power": 27.558940070016043,
+      "cpu_power": 1.8182292882146052,
+      "gpu_power": 0.04309885447759646,
+      "ane_power": 0.0,
+      "dram_power": 3.553508452006749
+     },
+     "energy_j": 234.24953193007642,
+     "net_total_w": 16.627426283700125,
+     "net_energy_j": 141.33224333965964
+    },
+    "cat": "agent",
+    "set": "pi-edit",
+    "index": 2
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005021095275879,
+  "mean_w": {
+   "system_power": 10.720826047691189,
+   "total_power": 10.931513786315918,
+   "cpu_power": 0.09425104810150538,
+   "gpu_power": 0.005560093059140084,
+   "ane_power": 0.0,
+   "dram_power": 0.11087659746408463
+  },
+  "energy_j": 54.712457103810266
+ },
+ "ended": "2026-11-25 17:04:33"
+}

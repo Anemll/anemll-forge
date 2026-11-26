@@ -1,0 +1,331 @@
+{
+ "label": "dual_long",
+ "banner": "BANNER [dual_long] prompts long_agent_v1.json sha 3d75cb7684c06fa6 gen 512 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/pp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "3d75cb7684c06fa6",
+ "gen": 512,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-25 16:52:41",
+ "rungs": {
+  "long": [
+   {
+    "t0": 1795654367.3449311,
+    "t_first": 1795654385.1253161,
+    "t_last": 1795654389.840457,
+    "t_end": 1795654389.974328,
+    "ttft_s": 17.78038501739502,
+    "completion_tokens": 229,
+    "prompt_tokens": 8622,
+    "tool_calls": 2,
+    "decode_tps": 48.35486546969788,
+    "usage": {
+     "prompt_tokens": 8622,
+     "completion_tokens": 229,
+     "total_tokens": 8851,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 229,
+     "tps": 41.2,
+     "tok_verify": 6.54,
+     "accept_pct": 79,
+     "hist": "0:0% 1:0% 2:17% 3:3% 4:9% 5:9% 6:6% 7:57%",
+     "ms_cycle": 151,
+     "draft_ms": 14.4,
+     "verify_ms": 111.6,
+     "tree_cycles": 14,
+     "tree_tv": 4.86,
+     "tree_ms": 113.6,
+     "chain_cycles": 21,
+     "chain_tv": 7.67,
+     "chain_ms": 110.2,
+     "other_cycles": 0
+    },
+    "content": "Public functions: `user_home`, `os_build`, `du`, `stale_compile_dirs`, `failed_specializations`, `program_refs`, `main`. Most already have hints; `failed_specializations`'s `entries` param and `main` lack them.\n\n<tool:edit>{\"path\": \"scripts/ane_cache_cleanup.py\", \"oldText\": \"def failed_specializations(entries, mode: int | None, cutoff: float) -> list[tuple[Path, str]]:\", \"newText\": \"def failed_specializations(entries: dict[Path, set[str]], mode: int | None, cutoff: float) -> list[tuple[Path, str]]:\"}<tool:edit>{\"path\": \"scripts/ane_cache_cleanup.py\", \"oldText\": \"def main():\", \"newText\": \"def main() -> None:\"}",
+    "server_prefill": [
+     [
+      8622,
+      17.0
+     ]
+    ],
+    "sha": "517917ef34d45844",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 4.7151408195495605,
+     "mean_w": {
+      "system_power": 18.43279162499837,
+      "total_power": 22.908491373062134,
+      "cpu_power": 1.8600077449827075,
+      "gpu_power": 0.009698881218644421,
+      "ane_power": 0.0,
+      "dram_power": 2.6059931218624115
+     },
+     "energy_j": 108.01676278742423,
+     "net_total_w": 10.931171655654907,
+     "net_energy_j": 51.542013679081606
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 0
+   },
+   {
+    "t0": 1795654390.287853,
+    "t_first": 1795654395.153406,
+    "t_last": 1795654398.248579,
+    "t_end": 1795654398.249731,
+    "ttft_s": 4.86555290222168,
+    "completion_tokens": 150,
+    "prompt_tokens": 10446,
+    "tool_calls": 1,
+    "decode_tps": 48.139472074503836,
+    "usage": {
+     "prompt_tokens": 10446,
+     "completion_tokens": 150,
+     "total_tokens": 10596,
+     "prompt_tokens_details": {
+      "cached_tokens": 8622
+     }
+    },
+    "server": {
+     "gen": 150,
+     "tps": 42.3,
+     "tok_verify": 6.25,
+     "accept_pct": 75,
+     "hist": "0:0% 1:8% 2:8% 3:4% 4:12% 5:8% 6:12% 7:46%",
+     "ms_cycle": 144,
+     "draft_ms": 14.5,
+     "verify_ms": 111.0,
+     "tree_cycles": 5,
+     "tree_tv": 3.8,
+     "tree_ms": 111.7,
+     "chain_cycles": 19,
+     "chain_tv": 6.89,
+     "chain_ms": 110.8,
+     "other_cycles": 0
+    },
+    "content": "<tool:edit>{\"path\": \"scripts/ane_compile_mode.py\", \"oldText\": \"if __name__ == \\\"__main__\\\":  # quick manual classification, e.g. `python scripts/ane_compile_mode.py`\\n    info = detect_soc()\", \"newText\": \"if __name__ == \\\"__main__\\\":  # quick manual classification, e.g. `python scripts/ane_compile_mode.py`\\n    if len(sys.argv) > 1:\\n        sys.exit(\\\"usage: python scripts/ane_compile_mode.py   (no arguments)\\\")\\n    info = detect_soc()\"}",
+    "server_prefill": [
+     [
+      1824,
+      4.4
+     ]
+    ],
+    "sha": "31ba769a69e3a9d1",
+    "decode_power": {
+     "samples": 2,
+     "seconds": 3.0951731204986572,
+     "mean_w": {
+      "system_power": 24.172525586917267,
+      "total_power": 29.306574821472168,
+      "cpu_power": 1.9845436687315816,
+      "gpu_power": 0.006242106617694633,
+      "ane_power": 0.0,
+      "dram_power": 3.1432634592056274
+     },
+     "energy_j": 90.70892264130339,
+     "net_total_w": 17.32925510406494,
+     "net_energy_j": 53.63704459636597
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 1
+   },
+   {
+    "t0": 1795654398.5562592,
+    "t_first": 1795654408.2371368,
+    "t_last": 1795654408.766218,
+    "t_end": 1795654408.766355,
+    "ttft_s": 9.680877685546875,
+    "completion_tokens": 19,
+    "prompt_tokens": 14850,
+    "tool_calls": 0,
+    "decode_tps": 34.02124889652553,
+    "usage": {
+     "prompt_tokens": 14850,
+     "completion_tokens": 19,
+     "total_tokens": 14869,
+     "prompt_tokens_details": {
+      "cached_tokens": 10446
+     }
+    },
+    "server": {
+     "gen": 19,
+     "tps": 21.5,
+     "tok_verify": 4.75,
+     "accept_pct": 54,
+     "hist": "0:0% 1:0% 2:50% 3:0% 4:25% 5:0% 6:0% 7:25%",
+     "ms_cycle": 193,
+     "draft_ms": 19.3,
+     "verify_ms": 119.8,
+     "tree_cycles": 4,
+     "tree_tv": 4.75,
+     "tree_ms": 119.8,
+     "chain_cycles": 0,
+     "chain_tv": 0.0,
+     "chain_ms": 0.0,
+     "other_cycles": 0
+    },
+    "content": "The only class is `ConvChain`, which already has a docstring. No changes needed.",
+    "server_prefill": [
+     [
+      4404,
+      9.3
+     ]
+    ],
+    "sha": "899f057d667baf45",
+    "decode_power": null,
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 2
+   },
+   {
+    "t0": 1795654409.078103,
+    "t_first": 1795654412.693852,
+    "t_last": 1795654413.835362,
+    "t_end": 1795654413.8354502,
+    "ttft_s": 3.615748882293701,
+    "completion_tokens": 36,
+    "prompt_tokens": 16187,
+    "tool_calls": 0,
+    "decode_tps": 30.66114155861516,
+    "usage": {
+     "prompt_tokens": 16187,
+     "completion_tokens": 36,
+     "total_tokens": 16223,
+     "prompt_tokens_details": {
+      "cached_tokens": 14850
+     }
+    },
+    "server": {
+     "gen": 36,
+     "tps": 25.0,
+     "tok_verify": 4.0,
+     "accept_pct": 43,
+     "hist": "0:0% 1:33% 2:11% 3:22% 4:11% 5:11% 6:0% 7:11%",
+     "ms_cycle": 152,
+     "draft_ms": 14.9,
+     "verify_ms": 115.8,
+     "tree_cycles": 7,
+     "tree_tv": 3.71,
+     "tree_ms": 117.1,
+     "chain_cycles": 2,
+     "chain_tv": 5.0,
+     "chain_ms": 111.2,
+     "other_cycles": 0
+    },
+    "content": "No bare `except:` clauses exist in `scripts/check_update_model.py` \u2014 the only `except` is already `except Exception as exc:` with logging. No changes needed.",
+    "server_prefill": [
+     [
+      1337,
+      3.3
+     ]
+    ],
+    "sha": "5fbdf22e5a784994",
+    "decode_power": {
+     "samples": 1,
+     "seconds": 1.141510009765625,
+     "mean_w": {
+      "system_power": 36.69834854913718,
+      "total_power": 45.6231803894043,
+      "cpu_power": 1.0780188094164556,
+      "gpu_power": 4.016717024457226,
+      "ane_power": 0.0,
+      "dram_power": 3.8300960063934326
+     },
+     "energy_j": 52.07931709184777,
+     "net_total_w": 33.64586067199707,
+     "net_energy_j": 38.407086744264234
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 3
+   },
+   {
+    "t0": 1795654414.140102,
+    "t_first": 1795654420.01867,
+    "t_last": 1795654420.216193,
+    "t_end": 1795654420.2164,
+    "ttft_s": 5.878568172454834,
+    "completion_tokens": 13,
+    "prompt_tokens": 18207,
+    "tool_calls": 0,
+    "decode_tps": 60.752456030446446,
+    "usage": {
+     "prompt_tokens": 18207,
+     "completion_tokens": 13,
+     "total_tokens": 18220,
+     "prompt_tokens_details": {
+      "cached_tokens": 16187
+     }
+    },
+    "server": {
+     "gen": 13,
+     "tps": 18.6,
+     "tok_verify": 6.5,
+     "accept_pct": 79,
+     "hist": "0:0% 1:0% 2:0% 3:0% 4:0% 5:50% 6:50% 7:0%",
+     "ms_cycle": 249,
+     "draft_ms": 20.8,
+     "verify_ms": 156.9,
+     "tree_cycles": 1,
+     "tree_tv": 6.0,
+     "tree_ms": 170.9,
+     "chain_cycles": 1,
+     "chain_tv": 7.0,
+     "chain_ms": 142.8,
+     "other_cycles": 0
+    },
+    "content": "I updated `scripts/coreai_chunk_ref.py` as requested.",
+    "server_prefill": [
+     [
+      2020,
+      5.3
+     ]
+    ],
+    "sha": "f0dcb835e01540d8",
+    "decode_power": {
+     "samples": 1,
+     "seconds": 0.19752287864685059,
+     "mean_w": {
+      "system_power": 34.82829058203418,
+      "total_power": 45.38658905029297,
+      "cpu_power": 2.8078545989130337,
+      "gpu_power": 3.722489290946101,
+      "ane_power": 0.0,
+      "dram_power": 4.027954578399658
+     },
+     "energy_j": 8.964889721175496,
+     "net_total_w": 33.40926933288574,
+     "net_energy_j": 6.599095052119537
+    },
+    "cat": "agent",
+    "set": "pi-long",
+    "index": 4
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005049228668213,
+  "mean_w": {
+   "system_power": 11.172499910632318,
+   "total_power": 11.977319717407227,
+   "cpu_power": 0.6529137168637458,
+   "gpu_power": 0.005161898264587121,
+   "ane_power": 0.0,
+   "dram_power": 0.14674419164657593
+  },
+  "energy_j": 59.94707481312162
+ },
+ "ended": "2026-11-25 16:53:40"
+}

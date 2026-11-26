@@ -708,6 +708,10 @@ def main():
     if os.environ.get("TREE") == "1":   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
         import tree_verify
         tree_verify.install(engine, S.log)
+        if os.environ.get("DUAL_PEER"):   # two-Mac dual-branch tree verify (branch RDMA, pipe/dual); off unless set
+            sys.path[:0] = [str(PIPE / "dual"), str(PIPE / "pp2")]
+            import dual_tree
+            dual_tree.install(engine, S.log)
     if os.environ.get("STREAM_PACE") == "1":   # 22 Nov 2026 (stream_pace.py): a cycle's tokens spread over the next cycle
         import stream_pace
         stream_pace.install(engine, S.log)
