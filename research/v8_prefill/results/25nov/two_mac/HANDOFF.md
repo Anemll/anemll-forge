@@ -182,7 +182,7 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
-### 26 Nov 13:05 PST [Claude] restore cause after w15: aned evicted the served `chunk_L32-39` program; I deleted its stale entry, then stopped (Anemll: no recompile)
+### 26 Nov 13:00 PST [Claude] restore cause after w15: aned evicted the served `chunk_L32-39` program; I deleted its stale entry, then stopped (Anemll: no recompile)
 
 - **Cause of the 12:45 and 12:51 restore failures:** at 12:37:27, during w15's cold compile, aned deleted the `model.hwx` of the served `v8_dec8ts_sa/chunk_L32-39.aimodel` (aned dir `C840DF84.../B7658E4B...F19B857D...`, only `model.src` left). Its Core AI entry stayed, so loads failed with `BridgeError: nilError`. tp2srv and the dual rollback both load this build. This is the 23 Nov purge again; the rest of the served build, head and drafter were intact.
 - **What I changed:** at 12:56:43 I deleted that one stale Core AI entry (`coreai_cache_delete.py --delete`, served python). I started a journaled `forge.py compile` and killed it at about 12:57:20, about 35 s in, on Anemll's order. Nothing of mine is running. Log: `review_tp2/repair_1300.out`, `review_tp2/repair_1300/`.
