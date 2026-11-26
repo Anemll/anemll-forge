@@ -99,7 +99,8 @@ class Tp2Bridge:
             self.log(f"tp2_only: loaded shared head {head_file.name} ({hfn}) for nohead drafter in {time.perf_counter() - t0:.2f}s")
 
         self.log(
-            f"tp2_only: bridge ready (T={self.T}, pf64=1, Lmax={self.Lmax}, ctx={self.ctx}, "
+            f"tp2_only: bridge ready (T={self.T}, pf64=1, pf128={int(getattr(self.cli, 'has_pf128', False))}, "
+            f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, Lmax={self.Lmax}, ctx={self.ctx}, "
             f"short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
         )
 
@@ -239,8 +240,10 @@ class Tp2Bridge:
         out_logits = None
         off = 0
         t_start = time.perf_counter()
+        n_pf128 = 0
         n_pf64 = 0
         n_chain = 0
+        use_pf128 = bool(getattr(self.cli, "has_pf128", False)) and os.environ.get("TP2_PF128", "1") == "1"
 
         while off < total:
             rem = total - off
@@ -257,9 +260,31 @@ class Tp2Bridge:
                 n_chain += 1
                 continue
 
+            p0 = self.pos
+            # 2-stream pipelined T=128 (2 x T=64) prefill: overlaps ALL RDMA + ANE + GPU!
+            if use_pf128 and rem > TP2_PF_T and (p0 + 2 * TP2_PF_T <= self.Lmax):
+                nv_tot = min(2 * TP2_PF_T, rem)
+                is_last = (off + nv_tot == total)
+                wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                emb_a = self._gather_ht(np.asarray(ids_list[off : off + TP2_PF_T], dtype=np.int64), TP2_PF_T)
+                emb_b = self._gather_ht(np.asarray(ids_list[off + TP2_PF_T : off + nv_tot], dtype=np.int64), TP2_PF_T)
+                res = self.cli.prefill128(
+                    p0, emb_a, emb_b, nv_tot=nv_tot,
+                    want_logits=bool(logits and is_last),
+                    want_taps=bool(wants),
+                )
+                self.pos = p0 + nv_tot
+                self.hi = max(self.hi, self.pos)
+                if wants and res["taps"] is not None:
+                    on_features(res["taps"].copy(), np.arange(p0, p0 + nv_tot, dtype=np.int64))
+                if logits and is_last:
+                    out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+                off += nv_tot
+                n_pf128 += 1
+                continue
+
             nv = min(TP2_PF_T, rem)
             is_last = (off + nv == total)
-            p0 = self.pos
             wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv)
             emb_ht = self._gather_ht(np.asarray(ids_list[off : off + nv], dtype=np.int64), TP2_PF_T)
             res = self.cli.prefill64(
@@ -277,9 +302,9 @@ class Tp2Bridge:
             n_pf64 += 1
 
         dt = time.perf_counter() - t_start
-        if total >= 64 or n_pf64 > 0:
+        if total >= 64 or n_pf64 > 0 or n_pf128 > 0:
             self.log(
-                f"tp2_pf64: {total} tok ({n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
+                f"tp2_pf: {total} tok ({n_pf128}xT128, {n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
                 f"({total / max(dt, 1e-9):.0f} tok/s)"
             )
         return out_logits

@@ -48,33 +48,47 @@ static void check_watch_pid(void) {
     }
 }
 
-static void send_exact(int fd, const void *buf, size_t n) {
+static void send_exact_to(int fd, const void *buf, size_t n, double timeout_s) {
     const uint8_t *w = (const uint8_t *)buf;
     size_t sent = 0;
+    double last_prog = now_us();
     while (sent < n) {
         ssize_t k = send(fd, w + sent, n - sent, 0);
         if (k < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             check_watch_pid();
+            if (timeout_s > 0.0 && (now_us() - last_prog) > timeout_s * 1e6) {
+                die("tcp send peer-dead timeout (%.1fs, %zu/%zu)", timeout_s, sent, n);
+            }
             continue;
         }
         if (k <= 0) die("tcp send (%zu/%zu): %s", sent, n, k < 0 ? strerror(errno) : "EOF");
         sent += (size_t)k;
+        last_prog = now_us();
     }
 }
 
-static void recv_exact(int fd, void *buf, size_t n) {
+static void recv_exact_to(int fd, void *buf, size_t n, double timeout_s) {
     uint8_t *r = (uint8_t *)buf;
     size_t got = 0;
+    double last_prog = now_us();
     while (got < n) {
         ssize_t k = recv(fd, r + got, n - got, 0);
         if (k < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             check_watch_pid();
+            if (timeout_s > 0.0 && (now_us() - last_prog) > timeout_s * 1e6) {
+                die("tcp recv peer-dead timeout (%.1fs, %zu/%zu)", timeout_s, got, n);
+            }
             continue;
         }
         if (k <= 0) die("tcp recv (%zu/%zu): %s", got, n, k < 0 ? strerror(errno) : "EOF");
         got += (size_t)k;
+        last_prog = now_us();
     }
 }
+
+static void send_exact(int fd, const void *buf, size_t n) { send_exact_to(fd, buf, n, 8.0); }
+static void recv_exact(int fd, void *buf, size_t n) { recv_exact_to(fd, buf, n, 8.0); }
+static void recv_exact_idle(int fd, void *buf, size_t n) { recv_exact_to(fd, buf, n, 0.0); }
 
 static void xfer_exact(int fd, void *in, const void *out, size_t n) {
     send_exact(fd, out, n);
@@ -247,10 +261,13 @@ int main(int argc, char **argv) {
             atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
             continue;
         }
-        if (op == HELPER_OP_TCP_RECV) {
+        if (op == HELPER_OP_TCP_RECV || op == HELPER_OP_TCP_RECV_IDLE) {
             uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
-            if (bytes > SHM_BULK_BYTES) die("op5 bytes %u > SHM_BULK_BYTES", bytes);
-            if (bytes > 0) recv_exact(tcp_fd, shm->bulk_buf, bytes);
+            if (bytes > SHM_BULK_BYTES) die("op5/7 bytes %u > SHM_BULK_BYTES", bytes);
+            if (bytes > 0) {
+                if (op == HELPER_OP_TCP_RECV_IDLE) recv_exact_idle(tcp_fd, shm->bulk_buf, bytes);
+                else recv_exact(tcp_fd, shm->bulk_buf, bytes);
+            }
             atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
             continue;
         }

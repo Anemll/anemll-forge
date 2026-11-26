@@ -548,6 +548,82 @@ int tp2_sample_dist_f16(
     return n_keep;
 }
 
+// ---- 6b. Sampling distribution directly from pre-merged RDMA top-K (0 TCP, < 1 us/row!) ----------------------------
+int tp2_sample_dist_topk(
+    const uint32_t *ids_in, const float *vals_in, int K,
+    double temp, double top_p,
+    const double *seen, double presence,
+    const int32_t *dry_toks, const double *dry_pens, int n_dry,
+    double min_p,
+    int64_t *out_ids, double *out_probs
+) {
+    int k = K;
+    if (k > 1024) k = 1024;
+    double z[1024];
+    for (int i = 0; i < k; i++) {
+        uint32_t id = ids_in[i];
+        double val = (double)vals_in[i];
+        if (presence != 0.0 && seen) val -= presence * seen[id];
+        if (n_dry > 0) {
+            for (int d = 0; d < n_dry; d++) {
+                if ((uint32_t)dry_toks[d] == id) { val -= dry_pens[d]; break; }
+            }
+        }
+        z[i] = val / temp;
+    }
+
+    double zmax = z[0];
+    for (int i = 1; i < k; i++) if (z[i] > zmax) zmax = z[i];
+    double p[1024], psum = 0.0, pmax = 0.0;
+    for (int i = 0; i < k; i++) {
+        p[i] = exp(z[i] - zmax);
+        psum += p[i];
+    }
+    double inv_s = 1.0 / psum;
+    for (int i = 0; i < k; i++) {
+        p[i] *= inv_s;
+        if (p[i] > pmax) pmax = p[i];
+    }
+    if (min_p > 0.0) {
+        double thr = min_p * pmax;
+        double ns = 0.0;
+        for (int i = 0; i < k; i++) {
+            if (p[i] < thr) p[i] = 0.0;
+            ns += p[i];
+        }
+        if (ns > 0.0) {
+            double inv_n = 1.0 / ns;
+            for (int i = 0; i < k; i++) p[i] *= inv_n;
+        }
+    }
+
+    int ord[1024];
+    for (int i = 0; i < k; i++) ord[i] = i;
+    for (int a = 1; a < k; a++) {
+        int key = ord[a], b = a - 1;
+        while (b >= 0 && p[ord[b]] < p[key]) { ord[b + 1] = ord[b]; b--; }
+        ord[b + 1] = key;
+    }
+
+    double cum = 0.0, keep_sum = 0.0;
+    int n_keep = 0;
+    for (int i = 0; i < k; i++) {
+        int oi = ord[i];
+        double pi = p[oi];
+        out_ids[n_keep] = (int64_t)ids_in[oi];
+        out_probs[n_keep] = pi;
+        n_keep++;
+        cum += pi;
+        keep_sum += pi;
+        if (cum >= top_p) break;
+    }
+    if (keep_sum > 0.0) {
+        double inv_k = 1.0 / keep_sum;
+        for (int i = 0; i < n_keep; i++) out_probs[i] *= inv_k;
+    }
+    return n_keep;
+}
+
 // ---- 7. Direct embedding gather + transpose emb[tok[0..T-1]] -> ctrl->emb[5120, T] ---------------------------------
 void tp2_gather_emb_ht(const __fp16 *emb_table, const int64_t *tok, int T, int H, __fp16 *dst_ht) {
     if (T == 8) {

@@ -22,12 +22,13 @@
 #define CTRL_XFER_BYTES  (8 * 1024 * 1024)     // 8 MiB host <-> rank0 control SHM transfer buffer
 
 // Helper shm->cmd_op values
-#define HELPER_OP_RDMA_EXCH    1u
-#define HELPER_OP_BARRIER      2u
-#define HELPER_OP_QUIT         3u
-#define HELPER_OP_TCP_SEND     4u
-#define HELPER_OP_TCP_RECV     5u
-#define HELPER_OP_RDMA_EXCH64  6u
+#define HELPER_OP_RDMA_EXCH      1u
+#define HELPER_OP_BARRIER        2u
+#define HELPER_OP_QUIT           3u
+#define HELPER_OP_TCP_SEND       4u
+#define HELPER_OP_TCP_RECV       5u  // active recv (fails fast on peer-dead timeout)
+#define HELPER_OP_RDMA_EXCH64    6u
+#define HELPER_OP_TCP_RECV_IDLE  7u  // idle wait for next RPC command on Rank 1 (loops on EAGAIN)
 
 typedef struct {
     _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf / pf_send_buf
@@ -59,6 +60,21 @@ typedef struct {
 #define TP2_OP_COMMIT     8u
 #define TP2_OP_QUIT       9u
 #define TP2_OP_PREFILL64 10u        // Option B: T=64 TP2 prefill block (p0, count=nv 1..64, flags: bit0=logits, bit1=taps)
+#define TP2_OP_PREFILL128 11u       // 2-stream pipelined 2xT=64 TP2 prefill (p0, count=nv 65..128, overlaps RDMA+ANE+GPU)
+
+// Feature capability bits returned in TP2_OP_PING resp.reserved:
+#define TP2_CAP_PF64       (1u << 0)
+#define TP2_CAP_PF128      (1u << 1)
+#define TP2_CAP_TOPK_RDMA  (1u << 2)
+
+// TP2_OP_VERIFY flags:
+//   bit 0: want full [T, VOCAB] fp16 logits in ctrl->logits (fallback when top_k==0 or top_k>1024)
+//   bit 1: want distributed NEON top-K via RDMA (K = (flags >> 16) & 0xFFF, 1..1024; zero TCP!)
+//          Result written to ctrl->xfer: uint32_t ids[T*K] followed by float vals[T*K].
+#define TP2_VFLAG_LOGITS     (1u << 0)
+#define TP2_VFLAG_TOPK_RDMA  (1u << 1)
+#define TP2_VFLAG_TOPK_SHIFT 16u
+#define TP2_VFLAG_TOPK_MASK  0xFFFu
 
 // Maximum KV rows per single PUSH_KV / PULL_KV call (3840 * 1032 B = 3.96 MB <= SHM_BULK_BYTES)
 #define TP2_KV_MAX_CHUNK 3840u

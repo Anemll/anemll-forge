@@ -52,6 +52,15 @@ TP2_OP_VERIFY = 7
 TP2_OP_COMMIT = 8
 TP2_OP_QUIT = 9
 TP2_OP_PREFILL64 = 10
+TP2_OP_PREFILL128 = 11
+
+TP2_CAP_PF64 = 1 << 0
+TP2_CAP_PF128 = 1 << 1
+TP2_CAP_TOPK_RDMA = 1 << 2
+
+TP2_VFLAG_LOGITS = 1 << 0
+TP2_VFLAG_TOPK_RDMA = 1 << 1
+TP2_VFLAG_TOPK_SHIFT = 16
 
 TP2_GDN_CS_BYTES = 3 * 5120 * 4
 TP2_GDN_S_ELEMS = 24 * 128 * 128
@@ -140,6 +149,10 @@ class Tp2Client:
         self.T = 8
         self.Lmax = 98304
         self.has_pf64 = False
+        self.has_pf128 = False
+        self.has_topk_rdma = False
+        self._pending_commit = False
+        self._last_commit_ms = 0.0
 
     def connect(self) -> dict:
         self.close()
@@ -161,9 +174,12 @@ class Tp2Client:
         self.T = info["T"]
         self.Lmax = info["Lmax"]
         self.has_pf64 = info["has_pf64"]
+        self.has_pf128 = info["has_pf128"]
+        self.has_topk_rdma = info["has_topk_rdma"]
         return info
 
     def close(self) -> None:
+        self._pending_commit = False
         if self.sock is not None:
             try:
                 self.sock.close()
@@ -178,9 +194,25 @@ class Tp2Client:
                 pass
             self.mm = None
 
+    def wait_commit(self) -> float:
+        """Complete an in-flight async commit RPC (no-op if none pending)."""
+        if not self._pending_commit:
+            return 0.0
+        assert self.sock is not None, "Tp2Client not connected"
+        self._pending_commit = False
+        raw = _recv_exact(self.sock, _RESP_STRUCT.size)
+        unp = _RESP_STRUCT.unpack(raw)
+        if unp[0] != 0:
+            raise RuntimeError(f"tp2_worker async commit failed with status={unp[0]}")
+        ms = float(unp[39])
+        self._last_commit_ms = ms
+        return ms
+
     def _rpc(self, op: int, layer: int = 0, p0: int = 0, count: int = 0, flags: int = 0,
              parent=None, depth=None, commit_path=None) -> tuple:
         assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
         par = [0] * TP2_MAX_T
         dep = [0] * TP2_MAX_T
         cpa = [0] * TP2_MAX_T
@@ -204,7 +236,15 @@ class Tp2Client:
 
     def ping(self) -> dict:
         u = self._rpc(TP2_OP_PING)
-        return {"status": u[0], "T": u[1], "Lmax": u[2], "has_pf64": bool(u[3] & 1)}
+        caps = int(u[3])
+        return {
+            "status": u[0],
+            "T": u[1],
+            "Lmax": u[2],
+            "has_pf64": bool(caps & TP2_CAP_PF64),
+            "has_pf128": bool(caps & TP2_CAP_PF128),
+            "has_topk_rdma": bool(caps & TP2_CAP_TOPK_RDMA),
+        }
 
     def reset(self, scrub_kv: bool = False) -> None:
         self._rpc(TP2_OP_RESET, flags=1 if scrub_kv else 0)
@@ -270,19 +310,34 @@ class Tp2Client:
 
         return unpack(0), unpack(rb)
 
-    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray | None, want_logits: bool = False) -> dict:
+    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray | None,
+               want_logits: bool = False, want_topk: int = 0) -> dict:
         T = self.T
         if emb_ht is not None:
             assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
             self.emb[: TP2_HID * T].reshape(TP2_HID, T)[:] = emb_ht
-        u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=1 if want_logits else 0, parent=parent, depth=depth)
+        flags = 0
+        use_topk = bool(want_topk and 1 <= want_topk <= 1024 and self.has_topk_rdma and not want_logits)
+        if want_logits:
+            flags |= TP2_VFLAG_LOGITS
+        elif use_topk:
+            flags |= TP2_VFLAG_TOPK_RDMA | (int(want_topk) << TP2_VFLAG_TOPK_SHIFT)
+        u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=flags, parent=parent, depth=depth)
         argmax = np.array(u[4 : 4 + T], dtype=np.int64)
         maxval = np.array(u[20 : 20 + T], dtype=np.float32)
         ms_layers, ms_head, ms_total = u[36], u[37], u[38]
+        topk_ids = topk_vals = None
+        if use_topk:
+            k = int(want_topk)
+            n_ids_b = T * k * 4
+            topk_ids = self.xfer[:n_ids_b].view(np.uint32).reshape(T, k)
+            topk_vals = self.xfer[n_ids_b : 2 * n_ids_b].view(np.float32).reshape(T, k)
         return {
             "argmax": argmax,
             "maxval": maxval,
             "logits": self.logits[:T] if want_logits else None,
+            "topk_ids": topk_ids,
+            "topk_vals": topk_vals,
             "taps": self.taps[:T],
             "ms_layers": ms_layers,
             "ms_head": ms_head,
@@ -293,6 +348,20 @@ class Tp2Client:
         u = self._rpc(TP2_OP_COMMIT, p0=p0, count=len(commit_path), commit_path=commit_path)
         return float(u[39])
 
+    def commit_async(self, p0: int, commit_path) -> None:
+        """Fire TP2_OP_COMMIT without blocking so GPU commit overlaps with the next cycle's ANE drafter."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
+        par = [0] * TP2_MAX_T
+        dep = [0] * TP2_MAX_T
+        cpa = [0] * TP2_MAX_T
+        for i, v in enumerate(commit_path):
+            cpa[i] = int(v)
+        pkt = _REQ_STRUCT.pack(TP2_OP_COMMIT, 0, int(p0), len(commit_path), 0, *par, *dep, *cpa)
+        self.sock.sendall(pkt)
+        self._pending_commit = True
+
     def prefill64(self, p0: int, emb_ht: np.ndarray, nv: int | None = None,
                   want_logits: bool = False, want_taps: bool = False) -> dict:
         """Run one Option B T=64 TP2 prefill block (in-place GDN + KV update, arbitrary p0, nv=1..64)."""
@@ -300,6 +369,8 @@ class Tp2Client:
         n_cols = int(emb_ht.shape[1])
         nv = n_cols if nv is None else int(nv)
         assert 1 <= nv <= TP2_PF_T and n_cols <= TP2_PF_T, (nv, n_cols)
+        if self._pending_commit:
+            self.wait_commit()
         buf = self.xfer[: TP2_HID * TP2_PF_T * 2].view(np.float16).reshape(TP2_HID, TP2_PF_T)
         if n_cols == TP2_PF_T:
             buf[:] = emb_ht
@@ -312,6 +383,40 @@ class Tp2Client:
         if want_taps:
             n_el = nv * TP2_NTAPS * TP2_HID
             taps = self.xfer[: n_el * 2].view(np.float16).reshape(nv, TP2_NTAPS * TP2_HID)
+        return {
+            "argmax": int(u[4]),
+            "maxval": float(u[20]),
+            "logits": self.logits[0] if want_logits else None,
+            "taps": taps,
+            "ms_layers": float(u[36]),
+            "ms_head": float(u[37]),
+            "ms_total": float(u[38]),
+        }
+
+    def prefill128(self, p0: int, emb_ht_a: np.ndarray, emb_ht_b: np.ndarray, nv_tot: int,
+                   want_logits: bool = False, want_taps: bool = False) -> dict:
+        """Run 2-stream pipelined 2xT=64 TP2 prefill (65..128 tokens, overlaps ALL RDMA + ANE + GPU!)."""
+        assert TP2_PF_T < nv_tot <= 2 * TP2_PF_T, nv_tot
+        assert emb_ht_a.shape == (TP2_HID, TP2_PF_T), emb_ht_a.shape
+        assert emb_ht_b.ndim == 2 and emb_ht_b.shape[0] == TP2_HID and emb_ht_b.shape[1] <= TP2_PF_T, emb_ht_b.shape
+        if self._pending_commit:
+            self.wait_commit()
+        pf_b = TP2_HID * TP2_PF_T * 2
+        buf_a = self.xfer[:pf_b].view(np.float16).reshape(TP2_HID, TP2_PF_T)
+        buf_b = self.xfer[pf_b : 2 * pf_b].view(np.float16).reshape(TP2_HID, TP2_PF_T)
+        buf_a[:] = emb_ht_a
+        nb = int(emb_ht_b.shape[1])
+        if nb == TP2_PF_T:
+            buf_b[:] = emb_ht_b
+        else:
+            buf_b[:, :nb] = emb_ht_b
+            buf_b[:, nb:] = 0
+        flags = (1 if want_logits else 0) | (2 if want_taps else 0)
+        u = self._rpc(TP2_OP_PREFILL128, p0=p0, count=nv_tot, flags=flags)
+        taps = None
+        if want_taps:
+            n_el = nv_tot * TP2_NTAPS * TP2_HID
+            taps = self.xfer[: n_el * 2].view(np.float16).reshape(nv_tot, TP2_NTAPS * TP2_HID)
         return {
             "argmax": int(u[4]),
             "maxval": float(u[20]),
@@ -446,6 +551,8 @@ class Tp2Verifier:
         self.topc = int(os.environ.get("TP2_TOPC", "4"))
         self.tau = float(os.environ.get("TP2_TAU", "1.5"))
         self.allow_sampled = os.environ.get("TP2_SAMPLED", "1") == "1"
+        self.use_topk_rdma = os.environ.get("TP2_TOPK_RDMA", "1") == "1"
+        self.async_commit = os.environ.get("TP2_ASYNC_COMMIT", "1") == "1"
         self.retry_s = float(os.environ.get("TP2_RETRY_S", "30"))
         # Short prompt additions (Pi tool turns, forced </think>): feed straight through TP2 instead of
         # pulling state back to forge, waking build_sa, and pushing back to TP2 (0 = off).
@@ -505,7 +612,8 @@ class Tp2Verifier:
         self.log(
             f"tp2: BANNER Arch 3A 64L TP2 {'ONLY (prefill+decode)' if self.tp2_only else 'verifier'} "
             f"| sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
-            f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} Lmax={self.cli.Lmax} "
+            f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} pf128={int(getattr(self.cli, 'has_pf128', False))} "
+            f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))} async_cm={int(self.async_commit)} Lmax={self.cli.Lmax} "
             f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'} "
             f"| fast_c={'on(drafter+samp)' if (self.fast and self.fast.can_drafter) else ('on(samp+emb)' if self.fast else 'off')}"
         )
@@ -838,12 +946,24 @@ class Tp2Verifier:
 
         # 2. Handover state if needed + run 64L TP2 verify
         t1 = time.perf_counter()
+        use_rdma_topk = bool(
+            temp > 0
+            and self.use_topk_rdma
+            and getattr(self.cli, "has_topk_rdma", False)
+            and self.fast is not None
+            and top_k
+            and 0 < int(top_k) <= 1024
+        )
         try:
+            if getattr(self.cli, "_pending_commit", False):
+                self.req["commit_ms"] += self.cli.wait_commit()
             self._ensure_tp2_synced()
+            want_lg = bool(temp > 0 and not use_rdma_topk)
+            want_tk = int(top_k) if use_rdma_topk else 0
             if self.fast is not None and self.cli.emb is not None and self.fast.gather_emb_into(tok, self.cli.emb, T):
-                out = self.cli.verify(p, parent, depth, None, want_logits=(temp > 0))
+                out = self.cli.verify(p, parent, depth, None, want_logits=want_lg, want_topk=want_tk)
             else:
-                out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=(temp > 0))
+                out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=want_lg, want_topk=want_tk)
         except Exception as e:  # noqa: BLE001
             was_dirty = self.mb_dirty
             self._drop(f"verify: {type(e).__name__}: {str(e)[:120]}")
@@ -854,19 +974,24 @@ class Tp2Verifier:
 
         t2 = eng.verify_end = time.perf_counter()
 
-        # 3. Accept walk (greedy fast-path uses global argmax directly; sampled uses full logits + walk_sampled)
+        # 3. Accept walk (greedy fast-path uses global argmax directly; sampled uses RDMA top-K or full logits)
         kids: dict[int, dict[int, int]] = {}
         for r_ in range(1, len(tok)):
             kids.setdefault(int(parent[r_]), {})[int(tok[r_])] = r_
 
         if temp > 0:
             lg = out["logits"]
+            tk_ids, tk_vals = out.get("topk_ids"), out.get("topk_vals")
             fast_s = self.fast
             min_p = float(getattr(eng, "min_p", 0.0))
             breakers = getattr(eng, "breakers", frozenset())
 
             def row_dist(v_, toks_):
                 h_ = None if hist is None else hist + toks_
+                if tk_ids is not None and tk_vals is not None and fast_s is not None:
+                    return fast_s.sample_dist_topk(
+                        tk_ids[v_], tk_vals[v_], temp, top_p, seen, presence, h_, dry, min_p, breakers, S.dry_matches
+                    )
                 if fast_s is not None and top_k and 0 < top_k <= 1024:
                     r_ = fast_s.sample_dist(lg[v_], temp, top_p, top_k, seen, presence, h_, dry, min_p, breakers, S.dry_matches)
                     if r_ is not None:
@@ -895,14 +1020,18 @@ class Tp2Verifier:
         k = k1 - 1
         t3 = time.perf_counter()
 
-        # 4. Commit accepted path on both Macs + feed DFlash2 taps
+        # 4. Copy DFlash2 taps, then launch commit (async overlapped with next cycle's ANE drafter!)
+        feats = np.array(out["taps"][path], dtype=np.float16, copy=True)
         try:
-            cm_ms = self.cli.commit(p, path)
+            if self.async_commit and hasattr(self.cli, "commit_async"):
+                self.cli.commit_async(p, path)
+                cm_ms = 0.0
+            else:
+                cm_ms = self.cli.commit(p, path)
         except Exception as e:  # noqa: BLE001
             self._drop(f"commit: {type(e).__name__}: {str(e)[:120]}")
             raise
 
-        feats = np.array(out["taps"][path], dtype=np.float16, copy=True)
         if lazy:
             d.add_context(feats, np.arange(p, p + k1), flush=False)
         else:
@@ -950,6 +1079,11 @@ class Tp2Verifier:
         return [int(tok[r_]) for r_ in path[1:]] + [int(nxt)], committed
 
     def request_end(self) -> None:
+        if self.connected and getattr(self.cli, "_pending_commit", False):
+            try:
+                self.req["commit_ms"] += self.cli.wait_commit()
+            except Exception as e:  # noqa: BLE001
+                self._drop(f"commit(end): {type(e).__name__}: {str(e)[:120]}")
         q = self.req
         if q["cycles"]:
             n = max(1, q["tp2"])

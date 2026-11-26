@@ -107,6 +107,16 @@ def load_fast_dispatch_lib(log=print) -> ctypes.CDLL | None:
         C_I64_P, C_F64_P,
     ]
 
+    lib.tp2_sample_dist_topk.restype = C_I32
+    lib.tp2_sample_dist_topk.argtypes = [
+        C_VOID_P, C_VOID_P, C_I32,
+        C_F64, C_F64,
+        C_F64_P, C_F64,
+        C_I32_P, C_F64_P, C_I32,
+        C_F64,
+        C_I64_P, C_F64_P,
+    ]
+
     lib.tp2_gather_emb_ht.restype = None
     lib.tp2_gather_emb_ht.argtypes = [C_VOID_P, C_I64_P, C_I32, C_I32, C_VOID_P]
 
@@ -386,6 +396,48 @@ class FastDispatch:
             float(temp),
             float(top_p),
             int(top_k),
+            seen_ptr,
+            float(presence),
+            self._dry_toks.ctypes.data_as(C_I32_P),
+            self._dry_pens.ctypes.data_as(C_F64_P),
+            n_dry,
+            float(min_p),
+            self._samp_ids.ctypes.data_as(C_I64_P),
+            self._samp_probs.ctypes.data_as(C_F64_P),
+        )
+        return self._samp_ids[:n_keep].copy(), self._samp_probs[:n_keep].copy()
+
+    def sample_dist_topk(
+        self,
+        ids_row: np.ndarray,
+        vals_row: np.ndarray,
+        temp: float,
+        top_p: float,
+        seen: np.ndarray | None,
+        presence: float,
+        hist,
+        dry,
+        min_p: float,
+        breakers,
+        dry_matches_fn,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Ultra-fast (< 1 us/row) sampling distribution from pre-merged RDMA top-K (uint32 ids, float32 vals)."""
+        n_dry = 0
+        if dry and dry[0] > 0 and hist is not None and len(hist) > dry[2]:
+            mult, base, allowed = dry
+            for t_id, mm in dry_matches_fn(hist, breakers).items():
+                if mm >= allowed and n_dry < 64:
+                    self._dry_toks[n_dry] = int(t_id)
+                    self._dry_pens[n_dry] = float(mult * (base ** min(mm - allowed, 24)))
+                    n_dry += 1
+
+        seen_ptr = seen.ctypes.data_as(C_F64_P) if (presence != 0.0 and seen is not None and seen.dtype == np.float64) else None
+        n_keep = self.lib.tp2_sample_dist_topk(
+            ids_row.ctypes.data,
+            vals_row.ctypes.data,
+            int(ids_row.shape[0]),
+            float(temp),
+            float(top_p),
             seen_ptr,
             float(presence),
             self._dry_toks.ctypes.data_as(C_I32_P),

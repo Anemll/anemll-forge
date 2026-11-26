@@ -7,8 +7,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PIPE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-B="${B:-/Volumes/SSD4TB/anemll-forge-research/release_vq3pA_sa_p64}"
-BUILD="${BUILD:-/Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa}"
+# Default to internal SSD served checkpoint & drafter (avoids exFAT SSD4TB mmap SIGBUS, de4d9fd)
+B="${B:-/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K}"
+BUILD="${BUILD:-$B/coreai/m6-192k}"
 PY="${PY:-/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python}"
 
 exec env \
