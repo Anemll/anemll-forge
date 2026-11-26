@@ -1,0 +1,50 @@
+=== ARCH 3A OPT RUN ON Mac.net 2026-11-26T03:54:13Z ===
+19:54:13 watchdog armed: pid 15032 (zsh), swap 371 MB, limit +1024 MB
+=== VERIFY_P64: L3 Full Attention Multi-Tile INT8 KV (64 history + 8 verify = 72 tokens) ===
+  CHECK L3 p0=64 mix_delta       rel=0.01128  cos=0.999937  max_abs=0.1203
+VERIFY_P64: PASS
+
+=== VERIFY_T16: L0..L3 Metal 4.1 T=16 GPU Half-Mixers (TP0+TP1 vs FP32 Ref) ===
+  CHECK L0 T=16 mix_delta        rel=0.00070  cos=1.000000  max_abs=0.0173
+  CHECK L1 T=16 mix_delta        rel=0.00023  cos=1.000000  max_abs=0.0100
+  CHECK L2 T=16 mix_delta        rel=0.00048  cos=1.000000  max_abs=0.0035
+  CHECK L3 T=16 mix_delta        rel=0.00236  cos=0.999997  max_abs=0.0329
+VERIFY_T16: PASS
+2026-11-25 19:54:14.523 tp2_arch3a_opt[15057:234588] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-25 19:54:16.987 tp2_arch3a_opt[15057:234685] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-25 19:54:27.566 tp2_arch3a_opt[15057:234862] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+
+=== BENCH_OPT: Rank0 vs Rank1, Shared T8+T16, ANE||GPU Co-Exec, and Full T=16 Arch 3A (iters=80) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+LOADED shared T8+T16 (T8 entries):  load 2478 ms | wired_delta +256.0 MiB | strideC=32
+LOADED shared T8+T16 (T16 entries): load 0 ms | wired_delta   +0.0 MiB | strideC=32
+LOADED Rank1 9216ch (T8):           load 10578 ms | wired_delta   +0.8 MiB | strideC=32
+LOADED Rank0 6144ch (T8):           load 9826 ms | wired_delta +141.2 MiB | strideC=32
+ANE_ROT4 Rank0_8192ch_T8 (shared)   med  580.6 us/L (p10 544.5 p90 669.6) | 64L=37.16 ms
+ANE_ROT4 Rank0_8192ch_T16 (shared)  med  516.6 us/L (p10 495.1 p90 528.9) | 64L=33.07 ms
+ANE_ROT4 Rank1_9216ch_T8            med  563.4 us/L (p10 552.9 p90 567.6) | 64L=36.06 ms
+ANE_ROT4 Rank0_6144ch_T8            med  449.0 us/L (p10 444.7 p90 454.2) | 64L=28.74 ms
+
+--- Simultaneous ANE || GPU Co-Execution Probe (4 distinct rotating buffers, KA active) ---
+COEXEC GPU_11.3MB(2Kch)       ALONE: wall 131.2 us/L (hw  68.2 us, 165.6 GB/s)
+COEXEC ANE_6K || GPU_11.3MB(2Kch): wall 454.7 us/L (ANE 437.5 us, GPU 137.0 us)
+COEXEC GPU_22.6MB(4Kch)       ALONE: wall 197.5 us/L (hw 138.4 us, 163.3 GB/s)
+COEXEC ANE_6K || GPU_22.6MB(4Kch): wall 486.5 us/L (ANE 470.1 us, GPU 260.2 us)
+
+--- Full 4-Layer Real-Weight T=16 Arch 3A (Metal 4.1 T=16 + Shared Core AI T=16 + KA + 2x26us sim RDMA) ---
+STANDALONE_T16 GPU_GDN_L0 (KA):            wall  401.3 us | hw  329.3 us
+STANDALONE_T16 GPU_GDN_L1 (KA):            wall  404.7 us | hw  329.9 us
+STANDALONE_T16 GPU_GDN_L2 (KA):            wall  405.1 us | hw  329.5 us
+STANDALONE_T16 GPU_ATTN_L3 (KA, ctx= 8192): wall  484.5 us | hw  409.0 us
+STANDALONE_T16 GPU_ATTN_L3 (KA, ctx=32768): wall  837.1 us | hw  726.0 us
+STANDALONE_T16 GPU_ATTN_L3 (KA, ctx=65536): wall 1256.8 us | hw 1134.1 us
+STANDALONE_T16 GPU_ATTN_L3 (KA, ctx=98304): wall 1670.9 us | hw 1547.6 us
+ARCH3A_T16_4L KA+2x26usRDMA ctx= 8192: 4L=4205.4us (p10 4059.2 p90 4249.7) | GPU4=1781.5(hw 1429.8) ANE4=2210.0 | 64L_PROJ=67.29 ms
+ARCH3A_T16_4L KA+2x26usRDMA ctx=32768: 4L=4395.1us (p10 4288.0 p90 4431.7) | GPU4=2108.3(hw 1748.9) ANE4=2067.5 | 64L_PROJ=70.32 ms
+ARCH3A_T16_4L KA+2x26usRDMA ctx=65536: 4L=5148.7us (p10 5126.6 p90 5187.3) | GPU4=2518.6(hw 2157.8) ANE4=2415.7 | 64L_PROJ=82.38 ms
+ARCH3A_T16_4L KA+2x26usRDMA ctx=98304: 4L=5551.9us (p10 5514.2 p90 5591.7) | GPU4=2929.8(hw 2570.1) ANE4=2410.8 | 64L_PROJ=88.83 ms
+--- Cleanup probe Core AI caches from same executable (Rule 8) ---
+DELETE_CACHE /Users/anemll/tp2/arch3a_opt/data/tp0_ffn_L00-03_T8_T16.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_4l/data/tp1_ffn_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_opt/data/tp0_ffn6k_L00-03_T8.aimodel -> rc=0 ok
+/dev/disk3s1s1   460Gi    13Gi   315Gi     4%    493k  3.3G    0%   /

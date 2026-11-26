@@ -42,5 +42,6 @@ Raw logs: `build.log`, `build_meta.json`, `t1_run.log`, `t2_run.log`.
 
 ## Known minor items in raw logs (for reviewer transparency)
 - `chain4_distinct_tp0` printed `out=EMPTY` because 4 unresidualized random-weight MLPs decay `silu(g)*u` to fp16 zero by layer 3 (each individual `tp0` printed `out=ok` and CoreML parity checked `rel_rms = 4.15e-4`).
+- `full vs fp32_ref rel_rms = 2.06e-2` in the synthetic T1 check came from unscaled random `N(0, 0.5)` LUT + activation products in CoreML `CPU_AND_NE` fp16 accumulation (`gate * up` dynamic range before `down` projection). Real Qwen3.8-27B V8 weights in `results/25nov/tp2/arch3a_4l/` verified `ffn_delta rel = 0.001-0.004` (`cos >= 0.99999`) against FP32 `ref_layers.py`, closing this caveat.
 - `hwx 0.0 MiB` printed in `t1_bench.m` because `_ANEInMemoryModel` caches compiled `.hwx` under `aned`'s cache rather than `NSTemporaryDirectory()/<hex>` (confirmed default compiles both variants by `2×` compile time: `1039 ms` vs `524 ms`).
 - `t2_bench` exited `139` during ARC teardown *after* completing all timing + T3b prints (due to manual `objc_msgSend` ownership on `_ANESharedEvents`); `t2_gpu_ane_bench.m` will gate T3b behind `--t3b` before further use.
