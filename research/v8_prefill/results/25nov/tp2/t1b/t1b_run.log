@@ -1,0 +1,45 @@
+=== T1b RUN ON m6b.local 2026-11-26T02:51:56Z ===
+18:51:56 watchdog armed: pid 11150 (zsh), swap 379 MB, limit +1024 MB
+--- 0. ANE framework option keys ---
+KEY kANEFDisableBondedNetworksKey        = kANEFDisableBondedNetworksKey
+KEY kANEFCompilerOptionsFilenameKey      = kANEFCompilerOptionsFilenameKey
+KEY kANEFEnableNonbondedNetworksKey      = (null)
+KEY kANEFModelLoadOptionKey              = (null)
+KEY kANEFSkipPreparePhaseKey             = kANEFSkipPreparePhaseKey
+KEY kANEFMemoryMapToURLKey               = (null)
+--- 1. Core AI cai_buffer_address ibv_reg_mr check ---
+COREAI_RDMA dev=rdma_en2 ptr=0x102d0c000 size=81920 -> OK (errno=0 ok)
+--- 2. Single-flavor bonded-only plist check on mlp_tp0 (50.7 MiB, iters=500) ---
+MODE default      hx=36677BE66A comp   958ms load   41ms med   551.1us (p10  493.6 p90  758.7)
+  wired: base=2072 comp=  -2.2 load=+144.2 eval=+144.3 unl=+161.7 MiB | ext: comp=+253.6 load=+152.6 eval=+152.6 unl= +51.2 | proc: load=+54.6 unl=+54.7
+MODE nonbonded    hx=36677BE66A comp   514ms load    4ms med   625.8us (p10  560.2 p90  896.2)
+  wired: base=2233 comp=  +0.0 load=  +0.0 eval= -66.8 unl= -69.4 MiB | ext: comp=  +0.0 load=  +0.0 eval=+101.5 unl=  +0.1 | proc: load=+54.6 unl=+54.7
+MODE copt_direct  hx=36677BE66A comp   981ms load    5ms med   540.7us (p10  494.9 p90  617.1)
+  wired: base=2109 comp= +17.5 load=+125.7 eval=+125.8 unl=+123.2 MiB | ext: comp=+152.1 load= +50.7 eval= +50.7 unl= -50.7 | proc: load=+54.6 unl=+54.7
+MODE plist_desc   hx=36677BE66A comp   988ms load    5ms med   537.0us (p10  494.1 p90  605.2)
+  wired: base=2126 comp= -19.7 load= +88.4 eval= +88.6 unl= +86.0 MiB | ext: comp=+202.9 load=+101.5 eval=+101.6 unl=  +0.2 | proc: load=+54.7 unl=+54.7
+MODE plist_file   hx=36677BE66A comp   983ms load    5ms med   536.7us (p10  483.1 p90  609.8)
+  wired: base=2107 comp=  -1.1 load=+107.0 eval=+107.2 unl=+107.2 MiB | ext: comp=+101.4 load=  -0.1 eval=  -0.1 unl=  -0.1 | proc: load=+54.6 unl=+54.7
+MODE plist_net    hx=36677BE66A comp  1020ms load    5ms med   548.3us (p10  496.4 p90  619.7)
+  wired: base=2214 comp=-108.1 load=-108.1 eval=-108.1 unl=  -2.7 MiB | ext: comp=+101.5 load=+101.5 eval=+101.5 unl=-101.2 | proc: load=+54.6 unl=+54.7
+MODE plist_both   hx=36677BE66A comp   998ms load    5ms med   539.0us (p10  495.4 p90  612.6)
+  wired: base=2211 comp=-104.0 load=  +4.1 eval=  +4.3 unl=  +1.6 MiB | ext: comp=+202.8 load=+101.4 eval=+101.4 unl=  +0.0 | proc: load=+54.7 unl=+54.7
+MODE plist_nested hx=36677BE66A comp   994ms load    5ms med   533.5us (p10  488.2 p90  593.0)
+  wired: base=2107 comp=  -9.6 load= +98.5 eval=+109.0 unl=+106.4 MiB | ext: comp=+202.9 load=+101.5 eval=+101.6 unl=  +0.2 | proc: load=+54.7 unl=+54.7
+--- 3. Wired + external memory check on mlp_full4 (383 MiB weights, fresh process per mode, iters=200) ---
+MODE nonbonded    hx=23F0DBEB4E comp  3900ms load    5ms med  3826.7us (p10 3807.0 p90 3838.1)
+  wired: base=2108 comp=  -0.2 load=+389.7 eval=+389.9 unl=+387.3 MiB | ext: comp=+780.8 load=+397.9 eval=+397.9 unl=-367.8 | proc: load=+387.0 unl=+387.1
+MODE default      hx=23F0DBEB4E comp  7290ms load   55ms med  2666.8us (p10 2653.4 p90 2685.3)
+  wired: base=2126 comp= -64.1 load=+747.0 eval=+747.6 unl=+747.6 MiB | ext: comp=+310.5 load=-455.3 eval=-455.3 unl=-455.3 | proc: load=+387.0 unl=+387.1
+MODE plist_file   hx=23F0DBEB4E comp  7403ms load   51ms med  2667.8us (p10 2655.9 p90 2692.1)
+  wired: base=2873 comp=-810.1 load=  -1.5 eval=  -1.5 unl=  -1.5 MiB | ext: comp=+382.5 load=-383.4 eval=-383.4 unl=-383.4 | proc: load=+387.0 unl=+387.0
+MODE plist_net    hx=23F0DBEB4E comp  7569ms load   53ms med  2668.8us (p10 2659.8 p90 2684.4)
+  wired: base=2872 comp=-813.0 load=  -1.9 eval=  -1.5 unl= +12.1 MiB | ext: comp=+766.4 load=  +0.5 eval=  +0.5 unl=-765.2 | proc: load=+387.0 unl=+387.0
+MODE plist_desc   hx=23F0DBEB4E comp  7550ms load   48ms med  2735.6us (p10 2717.5 p90 2753.8)
+  wired: base=2862 comp=-798.5 load= +12.6 eval= +12.6 unl= +18.7 MiB | ext: comp=+2297.9 load=+1532.0 eval=+1532.0 unl=+766.4 | proc: load=+387.0 unl=+387.1
+MODE plist_both   hx=23F0DBEB4E comp  7570ms load   54ms med  2673.8us (p10 2662.0 p90 2692.3)
+  wired: base=2110 comp= -60.1 load=+750.9 eval=+750.7 unl=+748.0 MiB | ext: comp= +20.4 load=-745.4 eval=-745.4 unl=-1511.1 | proc: load=+387.0 unl=+387.1
+--- 4. aned RSS + df -h / ---
+  PID    RSS      VSZ COMM
+  242   8784 489079072 /usr/libexec/aned
+/dev/disk3s1s1   460Gi    13Gi   316Gi     4%    493k  3.3G    0%   /
