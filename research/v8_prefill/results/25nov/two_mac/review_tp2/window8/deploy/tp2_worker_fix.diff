@@ -1,0 +1,4 @@
+1072c1072
+<     uint32_t slh = shmExchange(shm, seq, bestBytes);
+---
+>     uint32_t slh = shmExchange(shm, seq, msgBytes);   // 26 Nov (Claude): uniform size; the 64 B form died over real RDMA (local length error)

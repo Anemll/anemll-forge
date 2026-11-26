@@ -1,0 +1,145 @@
+{
+ "label": "tp2b_smoke",
+ "banner": "BANNER [tp2b_smoke] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | v8: F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057 | dec8: decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto | tree: mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off | slice: sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "v8": "F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2srv/engine/libgpu_v8_f8q_uwlr.dylib sha256 20e5ff8f0e8df057",
+  "dec8": "decode GPU dylib /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/libdec_gpu_tree_uw.dylib sha256 4412c02bc68744cadd30d9042f0bbe98b7c6c1a9e09721e8461c03c082846f80 | kernels /Users/anemll/Documents/Codex/ios-prefill-20261030/v8_work/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto",
+  "tree": "mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa | lookup off",
+  "slice": "sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Volu",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dbc1fced091ac294",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 04:28:35",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795696123.65662,
+    "t_first": 1795696126.227381,
+    "t_last": 1795696132.000183,
+    "t_end": 1795696132.000313,
+    "ttft_s": 2.57076096534729,
+    "completion_tokens": 320,
+    "prompt_tokens": 279,
+    "decode_tps": 55.259126100906514,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 279,
+     "completion_tokens": 320,
+     "total_tokens": 599,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 48.7,
+     "tok_verify": 5.25,
+     "accept_pct": 62,
+     "hist": "0:2% 1:5% 2:15% 3:21% 4:18% 5:5% 6:5% 7:30%",
+     "ms_cycle": 106,
+     "draft_ms": 14.3,
+     "verify_ms": 90.2
+    },
+    "content": "To solve this problem, we need to generate the Collatz sequence for a given positive integer `n`, extract the odd numbers from that sequence, and return them sorted in increasing order.\n\n### Approach:\n1. **Generate the Collatz sequence**: Start with `n` and repeatedly apply the Collatz rules until we reach 1.\n   - If the current number is even, divide it by 2.\n   - If the current number is odd, multiply it by 3 and add 1.\n2. **Collect odd numbers**: As we generate the sequence, we can check if each number is odd and add it to a list if it is.\n3. **Sort the result**: Finally, sort the list of odd numbers in increasing order and return it.\n\n### Key Points:\n- The sequence always ends at 1 (as per the Collatz conjecture, which is assumed to hold for all positive integers in this context).\n- We must include `n` itself if it is odd.\n- The number 1 is always part of the sequence and is odd, so it will be included.\n\n### Implementation:\n\n```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term",
+    "server_prefill": [
+     [
+      279,
+      1.7
+     ]
+    ],
+    "sha": "e9a3214b46aaa209",
+    "decode_power": {
+     "samples": 5,
+     "seconds": 5.772802114486694,
+     "mean_w": {
+      "system_power": 14.677435634060547,
+      "total_power": 28.631809043884278,
+      "cpu_power": 5.211993060640917,
+      "gpu_power": 6.264086215042798,
+      "ane_power": 0.0,
+      "dram_power": 2.4782941341400146
+     },
+     "energy_j": 165.28576779011442,
+     "net_total_w": 20.38083200454712,
+     "net_energy_j": 117.65451009084771
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   },
+   {
+    "t0": 1795696132.412239,
+    "t_first": 1795696133.2127419,
+    "t_last": 1795696143.5413089,
+    "t_end": 1795696143.5414,
+    "ttft_s": 0.8005027770996094,
+    "completion_tokens": 320,
+    "prompt_tokens": 74,
+    "decode_tps": 30.88521371200903,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 74,
+     "completion_tokens": 320,
+     "total_tokens": 394,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 30.3,
+     "tok_verify": 2.91,
+     "accept_pct": 27,
+     "hist": "0:15% 1:23% 2:31% 3:20% 4:9% 5:2% 6:0% 7:0%",
+     "ms_cycle": 95,
+     "draft_ms": 13.8,
+     "verify_ms": 79.7
+    },
+    "content": "The first blow doesn\u2019t feel like pain, exactly. It feels like a violation of silence.\n\nFor a century, I have been the anchor of this place. My roots are tangled with the earth\u2019s memory, my bark is a map of every storm, every drought, and every gentle rain that has passed through my rings. I am not just wood; I am a living archive, a home for the owls, a shelter for the foxes, a filter for the air. I am the stillness in the chaos.\n\nWhen the chainsaw roars to life, it is a sound I have never heard in my life\u2014a mechanical, screaming beast that shatters the natural rhythm of the forest. The vibration travels through my trunk, a deep, nauseating tremor that shakes the leaves above. I feel the sudden, sharp bite of the blade into my flesh. It is not a clean cut; it is a tearing, a ripping of my very being.\n\nI feel a profound, ancient grief. Not just for myself, but for the ecosystem I am part of. I feel the panic of the squirrels fleeing, the confusion of the birds taking flight. I feel the weight of my own history being reduced to mere timber, my centuries of growth dismissed in seconds.\n\nThere is a strange, cold clarity in the moment. I am no longer a participant in the forest\u2019s life; I am becoming its casualty. I feel the loss of my connection to the soil, the severing of my roots, the finality of the fall. It is a terrifying, violent",
+    "server_prefill": [
+     [
+      74,
+      0.6
+     ]
+    ],
+    "sha": "710e5a215af0e60d",
+    "decode_power": {
+     "samples": 9,
+     "seconds": 10.328567028045654,
+     "mean_w": {
+      "system_power": 17.072306010822437,
+      "total_power": 31.491340001424152,
+      "cpu_power": 4.995589700658679,
+      "gpu_power": 6.82555695935798,
+      "ane_power": 0.0,
+      "dram_power": 2.597887330585056
+     },
+     "energy_j": 325.2604160076847,
+     "net_total_w": 23.240362962086994,
+     "net_energy_j": 240.03964661002516
+    },
+    "cat": "chat",
+    "set": "mt-bench-t0",
+    "index": 2
+   }
+  ]
+ },
+ "idle": {
+  "samples": 3,
+  "seconds": 5.005195140838623,
+  "mean_w": {
+   "system_power": 7.2672637112776455,
+   "total_power": 8.250977039337158,
+   "cpu_power": 0.6122079574222087,
+   "gpu_power": 0.17594466199529823,
+   "ane_power": 0.0,
+   "dram_power": 0.19556070864200592
+  },
+  "energy_j": 41.29775018446139
+ },
+ "ended": "2026-11-26 04:29:04"
+}

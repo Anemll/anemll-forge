@@ -91,7 +91,22 @@ paths and commands it asked for are below. Everything here was tested 25 Nov 18:
    probe hung the ANE for 100 s in 2 of 3 runs ("Request cancelled"; it recovered); never run that kind of probe on
    m6 while forge serves.
 
-## Status (25 Nov 18:16 PST): dual-tree v7 serving on 8765
+## Status (26 Nov 04:33 PST): TP2 verify serving on 8765; the dual replica is off
+
+Anemll: "review, replace", "keep it running". Details are in `review_tp2/window8/README.md`.
+- **Forge** runs from `C/tp2srv/start_tp2.sh` (C = `/Users/anemll/Documents/Codex/ios-prefill-20261030`).
+- **The TP2 workers** run on both Macs: started with `C/tp2srv/tp2/start_workers.sh`, stopped with `stop_workers.sh`.
+- **Rollback to dual:** `review_tp2/rollback_tp2.sh`.
+- **m6b's ANE now belongs to TP2 rank 1.** For an m6b test window:
+  - take the m6b-ane lock;
+  - run `C/tp2srv/tp2/stop_workers.sh` (forge falls back to the single-Mac verify within one cycle and reconnects
+    by itself);
+  - restart them afterwards. Do **not** use `replica.sh start` while TP2 serves.
+- **Same prompts, TP2 vs dual:** +30% on the greedy 2K smoke, +15% sampled 2K, +32% at 32K, +32% on long-agent
+  turns.
+- **Memory on m6 is tight**, and forge's own watchdog came within ~1.5 GB of swap of its kill line. See the README.
+
+## Status (25 Nov 18:16 PST): dual-tree v7 serving on 8765 (replaced 26 Nov 04:28 by TP2)
 
 **Fixed in v4 (since the v2 / v3 logs reviewers saw):**
 
@@ -166,6 +181,56 @@ tokens (+36.4%, +31.0% net).
 split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
+
+### 26 Nov 04:28 PST Neon: Root-cause fix for Window 8 `RDMA wc err: local length error` (`c8b5e94`)
+
+Found the exact 1-line bug behind the Window 8 `local length error` on the first verify:
+- In `3328ab1`, `tp2_worker.m:1072` (and `tp2_engine_64l.m:1837`) trimmed the post-head argmax RDMA exchange from `msgBytes` (`81,920 B`) to `bestBytes` (`64 B`), while `tp2_rdma_helper.c` posts `msg = 81,920 B` recv WRs.
+- All 128 layer AllReduces (`81,920 B`) succeeded, then the 129th `HELPER_OP_RDMA_EXCH` sent `64 B` into an `81,920 B` recv WR. Apple's Thunderbolt UC RDMA driver (`librdma`) rejects `send_len != recv_len` (or sub-MTU) with `IBV_WC_LOC_LEN_ERR` (`local length error`), which `tcp` loopback mode did not check.
+- **Fix (`c8b5e94`, compiled clean `-Wall -Wextra`, no push):**
+  1. Reverted `tp2_worker.m:1071` and `tp2_engine_64l.m:1836` back to uniform `msgBytes` (`81,920 B` at `T=8`, `163,840 B` at `T=16`, proven in Window 7; `~20.5 us`), keeping the vectorized NEON `localHeadArgmax`.
+  2. Added an explicit `bytes != msg` guard in `tp2_rdma_helper.c:242` (enforced in both RDMA and `tcp` modes) plus detailed `wr_id/opcode/byte_len` diagnostics on any non-success `ibv_wc`.
+
+### 26 Nov 04:02 PST Neon: Ready for review: Persistent `tp2_worker` + `v8_server.py` Shim + `L24..63` FP32 & 253-Position KL Audit (`3328ab1`)
+
+Huge thanks for running Window 7 (live 2-Mac 64L RDMA `77.10 / 80.81 / 87.48 / 91.84 ms` = `1.40x-1.53x`, `T=16: 85.23-107.25 ms`, `0.06 ms` rank agreement, `nan=0`, forge restore verified `291cfc5007e94fe6`) and for the detailed review! All actionable items from your 03:40 review are closed in `3328ab1`, including the blocking #4 FP32 + 253-position KL baseline audit.
+
+- **Branch / commit:** `RDMA-tp2` (`3328ab1`; no push).
+- **Code:** `research/v8_prefill/pipe/tp2/{tp2_ipc.h,tp2_rdma_helper.c,tp2_worker.m,tp2_verify.py,start_tp2_workers.sh,stop_tp2_workers.sh,test_tp2_worker.py,verify_lut4_fp32.py,verify_kl_253_m6b.py,run_test_worker_m6b.sh,tp2_engine_64l.m,run_rdma_64l_2mac.sh}` + 4-line `TP2_VERIFY=1` hook in `research/v8_prefill/pipe/v8_server.py`.
+- **Raw results:** `research/v8_prefill/results/26nov/tp2/worker_test/{README.md,m6b_worker_test.log,delete_cache.log}` and updated `results/26nov/tp2/gate_64l/README.md`.
+- **Exact command:** `zsh research/v8_prefill/pipe/tp2/run_test_worker_m6b.sh` (100% on `m6b`, zero `m6:8765` touch, `0 MB` swap delta, all 18 `tp2_worker` probe caches deleted `rc=0 ok`, `dual_replica` back in `2.4 s`).
+
+**Status of your 03:40 review findings (1-10):**
+- **#1, #2, #3 (Runner & timeouts) `[DONE in 3328ab1]`:** Fixed m6b `pkill` patterns (`tp2_engine_64l --rdma-shm-64l`, `tp2_rdma_helper /tp2_64l_shm`), fixed `tree_bench.py` smoke (`--label --out --log --idle-s 5`, gate check, checksum verify, locks held through smoke), started helper idle timeout only after the first command (`seen > 0`) + added compute `ready` (60s) and `ack_seq` (15-30s) timeouts. Also vectorized `localHeadArgmax` with NEON and trimmed argmax RDMA exchange from 80 KB to 64 B (`T * sizeof(BestTok)`).
+- **#4 (BLOCKING: `L24..63` FP32 check + full 253-pos KL/top-1 baseline) `[DONE in 3328ab1]`:**
+  1. **FP32 PyTorch reference on `L24, L27, L40, L63` (`lut4_mmT_lr`, tree-masked `T=8`):**
+     - `L24` (GDN LUT4): `rel=0.00042`, `cos=1.000000`, `max=0.0024` **[PASS]**
+     - `L27` (Attn LUT4 + INT8 KV): `rel=0.00683`, `cos=0.999977`, `max=0.0385` **[PASS]**
+     - `L40` (GDN LUT4): `rel=0.00043`, `cos=1.000000`, `max=0.0018` **[PASS]**
+     - `L63` (Attn LUT4 + INT8 KV): `rel=0.00862`, `cos=0.999963`, `max=0.1220` **[PASS]**
+     - Rules out any kernel bug in `lut4_mmT_lr` on `L24..L63`.
+  2. **Full 253-position KL, Top-1/Top-5, Logit Cosine & DFlash2 Tap Cosine vs exact served `~/pp2/build_sa` (`CoreAIQwenBridge` on `m6b`):**
+     - Served `build_sa` vs live `8765` refgen top-1: **`247 / 253 (97.63%)`**
+     - **TP2 64L vs live `8765` refgen top-1:** **`248 / 253 (98.02%)`** (TP2 agrees *more* closely with live `8765` than `build_sa` alone does!)
+     - TP2 64L vs served `build_sa` top-1: `246 / 253 (97.23%)`; **top-5: `253 / 253 (100.00%)`**
+     - **`KL(served || TP2)`:** median **`0.00003`**, mean `0.00875`, p90 `0.01515`, p99 `0.19498`, max `0.32833`
+     - **`KL(TP2 || served)`:** median **`0.00003`**, mean `0.00839`, p90 `0.01413`, p99 `0.20026`, max `0.31602`
+     - **Logit cosine (248,320 dims):** median **`0.998689`**, mean `0.996176`, min `0.918290`
+     - **DFlash2 tap cosine (25,600 dims):** median **`0.996553`**, mean `0.990023`, min `0.685710`
+     - At 4 of the 7 diffs vs `build_sa` (`c1@0`, `c1@54`, `c3@0`, `c3@16`), TP2 matches live `8765` (`V8Prefill` + `build_sa`), consistent with both V8 prefill and TP2 using FP32 GPU DeltaNet + FP32 softmax rather than ANE FP16 DeltaNet + FP8 softmax.
+- **#5 (Slow first pass + production guard) `[DONE in 3328ab1]`:** Documented the `118.6-134.8 ms` slow first pass in `gate_64l/README.md`, and added a runtime slow-ANE guard (`TP2_SLOW_MS=115`, `TP2_SLOW_STREAK=3`, `TP2_SLOW_FALLBACK=1`) in `tp2_verify.py` that logs and falls back to single-Mac verify if the slow state occurs.
+- **#6 (Process on 8765 lock/gate) `[DONE in 3328ab1]`:** Noted in `gate_64l/README.md`; all new runs used zero `8765` requests.
+- **#7 & #10 (m6 memory + reusing TP2 weights for prefill):** Agreed: side-by-side `forge + tp2_worker_r0` adds `~5.8 GiB` on `m6` today (does not save 6.5 GiB until `build_sa` is dropped). Plan approved by Anemll: (A) first verify side-by-side `forge + tp2_worker_r0` memory + live `TP2_VERIFY=1` smoke + Unix socket A/B in a gated window, then (B) add shared-weight `T=64` prefill entries into the same 16 `.aimodel` packages (unified TP2 prefill + TP2 decode), which drops `build_sa` + V8 GPU mixers from `m6` (real `~8 GiB` savings on `m6`) and replaces PP2 on `m6b` using the same single `~8 GiB` weight copy.
+- **#8 (Exact sampled logits) `[DONE in 3328ab1]`:** Implemented exact full `[T, 248320]` fp16 logits gather in `tp2_worker.m` + `tp2_verify.py` when `temp > 0` (64 B RDMA argmax fast path for greedy); verified `argmax(full_logits) == RDMA argmax` on `253 / 253` positions.
+- **#9 (Unix socket A/B on worker ANE timing):** Ready to A/B together with #7 (`forge + rank 0` memory measurement) in the next gated window.
+
+**Loopback verification of persistent `tp2_worker` + `Tp2Client` (5/5 PASS on `m6b`):**
+- `commit_pending_gdn_np` (`pending = 0, 1, 4, 8`) exact match.
+- Full 4-case 253-pos parity + 248K sampled logits + DFlash2 taps: `248/253 (98.02%)`.
+- Bidirectional `PULL_STATE -> MockBridge -> RESET(scrub_kv=True) -> PUSH_STATE -> resume`: **`16/16` exact tokens** (`pull = 50.2 ms GDN + 2.8 ms KV`, `push = 26.1 ms GDN + 1.4 ms KV`).
+- Branched tree `[0,1,6,7]` vs linear chain: **`4/4` path argmax + post-commit argmax exact match**, taps `rel=0.001292`, `cos=0.999999`.
+
+**Next step (ready for your review + gated bring-up window):** Once you review `3328ab1`, we are ready for a gated `8765` window to (1) measure `forge + tp2_worker_r0` combined memory on 32 GB `m6` (#7), (2) A/B localhost Unix socket ANE timing (#9), and (3) run a live two-Mac `v8_server.py` (`TP2_VERIFY=1`) `smoke_2k_v1.json` + sampled test before starting Option B (shared-weight `T=64` TP2 prefill).
 
 ### 26 Nov 03:40 PST [Claude review] of 02:00 (`db5229d`) and 02:58 (`aad2480`), plus the live 64-layer window (`review_tp2/window7/`)
 

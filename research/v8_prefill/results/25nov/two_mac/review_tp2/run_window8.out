@@ -1,0 +1,77 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+04:16:22 === 1. baseline on the served dual forge ===
+04:16:22 MEM dual: total = 2048.00M  used = 846.19M  free = 1201.81M  (encrypted)
+  free 0.19 GiB wired 2.87 GiB compressor 1.99 GiB
+  pid 59641 python rss 3213 MB     phys_footprint: 5013 MB
+04:16:53 dual_smoke rc=0
+[dual_smoke] 2k code humaneval-t0:1 prompt 279 ttft 1.4s | gen 320 45.0 tok/s | 5.33 tok/verify, cycle 122 ms (verify 107.2) | 20.9 W | sha 4bd109d9af59cb4d
+[dual_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.4s | gen 320 23.1 tok/s | 2.81 tok/verify, cycle 122 ms (verify 107.3) | 22.0 W | sha 11852ccb43d5e353
+[dual_smoke] 2k SUMMARY tok/s 30.52 (token-weighted), tok/verify 3.680, output checksum e0d5b29e7ba45600
+04:17:24 dual_sampled rc=0
+[dual_sampled] 2k code humaneval-t0:1 prompt 279 ttft 1.0s | gen 320 41.4 tok/s | 5.16 tok/verify, cycle 127 ms (verify 107.3) | 24.5 W | sha 28eb349ef01f4da6
+[dual_sampled] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 23.2 tok/s | 2.83 tok/verify, cycle 123 ms (verify 107.5) | 22.9 W | sha 20b8e79bfb6e2d88
+[dual_sampled] 2k SUMMARY tok/s 29.75 (token-weighted), tok/verify 3.655, output checksum 1d10fb27dbb84ead
+04:18:40 dual_r32k rc=0
+[dual_r32k] 32k code humaneval-t0:1 prompt 32275 ttft 63.3s | gen 320 56.3 tok/s | 7.80 tok/verify, cycle 145 ms (verify 127.5) | 24.9 W | sha 1681b92d273f64ad
+[dual_r32k] 32k SUMMARY tok/s 56.26 (token-weighted), tok/verify 7.800, output checksum ca7b5ee3254b2679
+04:19:27 dual_long rc=0
+[dual_long] long agent pi-long:0 prompt 8622 ttft 16.3s | gen 229 52.7 tok/s | 6.54 tok/verify, cycle 140 ms (verify 113.8) | 27.2 W | sha 517917ef34d45844
+[dual_long] long agent pi-long:1 prompt 10446 ttft 4.6s | gen 150 53.7 tok/s | 6.25 tok/verify, cycle 128 ms (verify 110.4) | 34.3 W | sha 31ba769a69e3a9d1
+[dual_long] long agent pi-long:2 prompt 14850 ttft 9.1s | gen 19 39.2 tok/s | 4.75 tok/verify, cycle 166 ms (verify 116.9) | 49.4 W | sha 899f057d667baf45
+[dual_long] long SUMMARY tok/s 52.26 (token-weighted), tok/verify 6.316, output checksum 70feb375833d800e
+04:19:27 dual smoke checksum e0d5b29e7ba45600
+04:19:27 === 2. switch: forge + replica down, TP2 workers up, forge from tp2srv ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+04:19:27 stopping forge pid 59641
+replica stopped
+04:19:31 workers: journal attempts m6 9 m6b 9
+m6b helper 41984 worker 41985
+m6 helper 71659 worker 71660
+04:21:16 workers: rank 0: ok after 104 s
+WORKER LOAD Rank 0 (64L, T=8, Lmax=98304): ANE=87.16s  GPU=15.65s
+MEM [worker_after_load       ]: phys_footprint=5.77 GiB  rss=1.83 GiB | host wired=2.78 GiB  free=0.14 GiB
+WORKER R0: READY sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 (T=8 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, Lmax=98304): ANE=85.58s  GPU=1.25s
+MEM [worker_after_load       ]: phys_footprint=5.24 GiB  rss=0.56 GiB | host wired=2.78 GiB  free=0.12 GiB
+WORKER R1: ready, waiting for commands from R0 via helper...
+04:21:17 MEM workers: total = 2048.00M  used = 846.56M  free = 1201.44M  (encrypted)
+  free 0.14 GiB wired 2.81 GiB compressor 4.93 GiB
+  pid 71660 tp2_worker rss 1837 MB     phys_footprint: 5929 MB
+04:21:50 TP2 forge pid 71958
+[04:21:29] tp2: connected to tp2_worker_r0 (T=8, Lmax=98304)
+[04:21:29] tp2: BANNER Arch 3A 64L TP2 verifier | sock=/tmp/tp2srv_r0.sock ctrl_shm=/tp2srv_ctrl_r0 | connected=True T=8 Lmax=98304 | tree=on sampled=on
+04:21:50 === 3. the same benches on TP2 ===
+04:22:38 tp2_smoke rc=0
+[tp2_smoke] 2k code humaneval-t0:1 prompt 279 ttft 1.7s | gen 320 42.8 tok/s | 5.16 tok/verify, cycle 122 ms (verify 107.1) | 23.4 W | sha fde68879f5ed8e0f
+[tp2_smoke] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 22.9 tok/s | 2.81 tok/verify, cycle 124 ms (verify 107.9) | 22.6 W | sha 11852ccb43d5e353
+[tp2_smoke] 2k SUMMARY tok/s 29.79 (token-weighted), tok/verify 3.639, output checksum 9756d8d8e446b83f
+04:23:09 tp2_sampled rc=0
+[tp2_sampled] 2k code humaneval-t0:1 prompt 279 ttft 1.0s | gen 320 41.8 tok/s | 5.16 tok/verify, cycle 125 ms (verify 106.2) | 22.5 W | sha 28eb349ef01f4da6
+[tp2_sampled] 2k chat mt-bench-t0:2 prompt 74 ttft 0.6s | gen 320 23.2 tok/s | 2.83 tok/verify, cycle 123 ms (verify 107.5) | 22.2 W | sha 20b8e79bfb6e2d88
+[tp2_sampled] 2k SUMMARY tok/s 29.84 (token-weighted), tok/verify 3.655, output checksum 1d10fb27dbb84ead
+04:24:24 tp2_r32k rc=0
+[tp2_r32k] 32k code humaneval-t0:1 prompt 32275 ttft 62.4s | gen 320 59.9 tok/s | 7.62 tok/verify, cycle 131 ms (verify 116.1) | 28.7 W | sha 1681b92d273f64ad
+[tp2_r32k] 32k SUMMARY tok/s 59.89 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679
+04:25:08 tp2_long rc=0
+[tp2_long] long agent pi-long:0 prompt 8622 ttft 15.6s | gen 223 51.1 tok/s | 6.03 tok/verify, cycle 125 ms (verify 110.1) | 30.7 W | sha ff9baffef720f2b5
+[tp2_long] long agent pi-long:1 prompt 10446 ttft 4.3s | gen 150 57.3 tok/s | 6.25 tok/verify, cycle 125 ms (verify 109.2) | 39.2 W | sha d0a94db3fc12ee65
+[tp2_long] long agent pi-long:2 prompt 14850 ttft 8.7s | gen 14 34.4 tok/s | 2.80 tok/verify, cycle 127 ms (verify 112.1) | nan W | sha 90d3554ed427c00a
+[tp2_long] long SUMMARY tok/s 52.42 (token-weighted), tok/verify 5.865, output checksum 822b6abf2193f8d3
+[04:22:40] tp2: 1 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 1 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:22:54] tp2: 62 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 62 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:23:08] tp2: 113 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 113 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:23:10] tp2: connect failed (ConnectionRefusedError: [Errno 61] Connection refused); retry in 30s
+[04:23:10] tp2: 1 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 1 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:24:17] tp2: connect failed (ConnectionRefusedError: [Errno 61] Connection refused); retry in 30s
+[04:24:23] tp2: 42 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 42 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:24:25] tp2: 1 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 1 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:24:48] tp2: connect failed (ConnectionRefusedError: [Errno 61] Connection refused); retry in 30s
+[04:24:50] tp2: 37 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 37 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:24:58] tp2: 24 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 24 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[04:25:07] tp2: 5 cycles (0 tp2 [tree 0, chain 0, lookup 0, sampled 0], 5 fallback) | 0.00 tok/verify | verify 0.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+04:25:08 MEM tp2_after: total = 3072.00M  used = 1867.81M  free = 1204.19M  (encrypted)
+  free 0.59 GiB wired 18.63 GiB compressor 2.29 GiB
+  pid 71958 python rss 4130 MB     phys_footprint: 6271 MB
+04:25:08 TP2 serving; locks held for the keep / rollback decision
