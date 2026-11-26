@@ -270,10 +270,11 @@ class Tp2Client:
 
         return unpack(0), unpack(rb)
 
-    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray, want_logits: bool = False) -> dict:
+    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray | None, want_logits: bool = False) -> dict:
         T = self.T
-        assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
-        self.emb[: TP2_HID * T].reshape(TP2_HID, T)[:] = emb_ht
+        if emb_ht is not None:
+            assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
+            self.emb[: TP2_HID * T].reshape(TP2_HID, T)[:] = emb_ht
         u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=1 if want_logits else 0, parent=parent, depth=depth)
         argmax = np.array(u[4 : 4 + T], dtype=np.int64)
         maxval = np.array(u[20 : 20 + T], dtype=np.float32)
@@ -491,11 +492,22 @@ class Tp2Verifier:
 
             self._install_state_hooks()
             self._try_connect()
+
+        # Optional minimal C/NEON fast-dispatch library (libtp2_fast_dispatch.dylib, default ON)
+        self.fast = None
+        if os.environ.get("TP2_FAST_DISPATCH", "1") == "1":
+            try:
+                from tp2_fast_dispatch import FastDispatch
+                self.fast = FastDispatch(self.e.drafter, self.mb.emb, log=self.log)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"tp2: fast C dispatch unavailable ({type(e).__name__}: {e}); using Python dispatch")
+
         self.log(
             f"tp2: BANNER Arch 3A 64L TP2 {'ONLY (prefill+decode)' if self.tp2_only else 'verifier'} "
             f"| sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
             f"| connected={self.connected} T={self.cli.T} pf64={int(self.cli.has_pf64)} Lmax={self.cli.Lmax} "
-            f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'}"
+            f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'} "
+            f"| fast_c={'on(drafter+samp)' if (self.fast and self.fast.can_drafter) else ('on(samp+emb)' if self.fast else 'off')}"
         )
 
     @staticmethod
@@ -795,38 +807,47 @@ class Tp2Verifier:
             now = time.perf_counter()
             if now < eng.verify_end + S.DRAFT_GAP:
                 time.sleep(eng.verify_end + S.DRAFT_GAP - now)
-            path0, info = d.propose(anchor, p)
-            drafts = [int(t) for t in path0]
-            if self.use_tree and self.pc is not None and info is not None and hasattr(info, "_make_logits"):
-                f = info._make_logits
-                cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
-                raw, rr = cl["raw"], cl.get("r")
-                cand = info["cand"].numpy()
-                unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
-                    1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
+            if self.fast is not None and self.fast.can_drafter:
+                parent, tok, depth, is_tree_cyc = self.fast.propose_and_build_tree(
+                    anchor, p, T - 1, self.topc, self.tau, top_k=16, use_tree=self.use_tree
                 )
-                hp = info["hp"].numpy().astype(np.float32)
-                parent, tok, depth, _, ctok, _ = self.TV.build_tree(
-                    anchor, cand, unary, hp, self.pc, self.sc, n=T - 1, topc=self.topc, tau=self.tau
-                )
-                is_tree_cyc = not self.TV.is_chain(parent, tok, ctok)
             else:
-                tok = [int(anchor)] + drafts[: T - 1]
-                while len(tok) < T:
-                    tok.append(tok[-1])
-                parent = np.arange(-1, T - 1, dtype=np.int64)
-                depth = np.arange(T, dtype=np.int64)
-                tok = np.array(tok, dtype=np.int64)
-                is_tree_cyc = False
+                path0, info = d.propose(anchor, p)
+                drafts = [int(t) for t in path0]
+                if self.use_tree and self.pc is not None and info is not None and hasattr(info, "_make_logits"):
+                    f = info._make_logits
+                    cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
+                    raw, rr = cl["raw"], cl.get("r")
+                    cand = info["cand"].numpy()
+                    unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
+                        1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
+                    )
+                    hp = info["hp"].numpy().astype(np.float32)
+                    parent, tok, depth, _, ctok, _ = self.TV.build_tree(
+                        anchor, cand, unary, hp, self.pc, self.sc, n=T - 1, topc=self.topc, tau=self.tau
+                    )
+                    is_tree_cyc = not self.TV.is_chain(parent, tok, ctok)
+                else:
+                    tok = [int(anchor)] + drafts[: T - 1]
+                    while len(tok) < T:
+                        tok.append(tok[-1])
+                    parent = np.arange(-1, T - 1, dtype=np.int64)
+                    depth = np.arange(T, dtype=np.int64)
+                    tok = np.array(tok, dtype=np.int64)
+                    is_tree_cyc = False
 
         # 2. Handover state if needed + run 64L TP2 verify
         t1 = time.perf_counter()
         try:
             self._ensure_tp2_synced()
-            out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=(temp > 0))
+            if self.fast is not None and self.cli.emb is not None and self.fast.gather_emb_into(tok, self.cli.emb, T):
+                out = self.cli.verify(p, parent, depth, None, want_logits=(temp > 0))
+            else:
+                out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=(temp > 0))
         except Exception as e:  # noqa: BLE001
+            was_dirty = self.mb_dirty
             self._drop(f"verify: {type(e).__name__}: {str(e)[:120]}")
-            if not self.mb_dirty:
+            if not was_dirty and not self.tp2_only:
                 self.req["fallback"] += 1
                 return orig(anchor, samp, rng, seen, hist, dry)
             raise
@@ -840,9 +861,17 @@ class Tp2Verifier:
 
         if temp > 0:
             lg = out["logits"]
+            fast_s = self.fast
+            min_p = float(getattr(eng, "min_p", 0.0))
+            breakers = getattr(eng, "breakers", frozenset())
 
             def row_dist(v_, toks_):
-                return eng.dist(lg[v_], temp, top_p, top_k, seen, presence, None if hist is None else hist + toks_, dry)
+                h_ = None if hist is None else hist + toks_
+                if fast_s is not None and top_k and 0 < top_k <= 1024:
+                    r_ = fast_s.sample_dist(lg[v_], temp, top_p, top_k, seen, presence, h_, dry, min_p, breakers, S.dry_matches)
+                    if r_ is not None:
+                        return r_
+                return eng.dist(lg[v_], temp, top_p, top_k, seen, presence, h_, dry)
 
             def on_accept(t_):
                 seen[t_] = 1.0
