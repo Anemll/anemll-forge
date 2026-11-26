@@ -1,0 +1,49 @@
+--- [02:09:08] chunk_0 ---
+[chunk 0 L00-07] DONE in 80.9s: tp0_4k=250.5MB tp1_5k=304.5MB
+          5997953024  maximum resident set size
+          4916418632  peak memory footprint
+--- [02:10:30] chunk_1 ---
+[chunk 1 L08-15] DONE in 79.8s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6893060096  maximum resident set size
+          4916418608  peak memory footprint
+--- [02:11:52] chunk_2 ---
+[chunk 2 L16-23] DONE in 79.8s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6278299648  maximum resident set size
+          4285158944  peak memory footprint
+--- [02:13:13] chunk_3 ---
+[chunk 3 L24-31] DONE in 78.7s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6905479168  maximum resident set size
+          4919564336  peak memory footprint
+--- [02:14:32] chunk_4 ---
+[chunk 4 L32-39] DONE in 80.2s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6929416192  maximum resident set size
+          4919564360  peak memory footprint
+--- [02:15:54] chunk_5 ---
+[chunk 5 L40-47] DONE in 81.4s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6294913024  maximum resident set size
+          4284667424  peak memory footprint
+--- [02:17:17] chunk_6 ---
+[chunk 6 L48-55] DONE in 81.1s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6929088512  maximum resident set size
+          4919187504  peak memory footprint
+--- [02:18:39] chunk_7 ---
+[chunk 7 L56-63] DONE in 79.1s: tp0_4k=250.5MB tp1_5k=304.5MB
+          6929154048  maximum resident set size
+          4919302216  peak memory footprint
+--- [02:19:59] heads ---
+[head tp0 [0:124160]] DONE: 318.1MB
+[head tp1 [124160:248320]] DONE: 318.1MB
+[heads] DONE in 7.5s
+          7241072640  maximum resident set size
+          4305442648  peak memory footprint
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1126 02:20:09.005000 30316 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+[finalize tp0] wrote /Users/anemll/tp2/model64_sa_4k/tp0/manifest.json (8 chunks)
+[finalize tp1] wrote /Users/anemll/tp2/model64_sa_4k/tp1/manifest.json (8 chunks)
+5.3G	/Users/anemll/tp2/model64_sa_4k/tp0
+5.7G	/Users/anemll/tp2/model64_sa_4k/tp1
+2.2G	/Users/anemll/tp2/model64_sa_4k/tp0/ane
+3.1G	/Users/anemll/tp2/model64_sa_4k/tp0/gpu
+2.6G	/Users/anemll/tp2/model64_sa_4k/tp1/ane
+3.1G	/Users/anemll/tp2/model64_sa_4k/tp1/gpu
+/dev/disk3s1s1   460Gi    13Gi   281Gi     5%    493k  2.9G    0%   /

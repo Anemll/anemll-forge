@@ -1,0 +1,13 @@
+
+[c0_humaneval0] n=64: TF_greedy_match=63/64 (98.4%)
+  diff@0: REF='```' (71093) vs TP2='To' (1206)
+
+[c1_humaneval1] n=64: TF_greedy_match=63/64 (98.4%)
+  diff@2: REF=' the' (279) vs TP2=' this' (411)
+
+[c2_mbpp0] n=62: TF_greedy_match=62/62 (100.0%)
+
+[c3_gsm8k0] n=63: TF_greedy_match=60/63 (95.2%)
+  diff@11: REF=',' (11) vs TP2=' combined' (10539)
+  diff@20: REF=' girl' (3616) vs TP2=' individual' (3714)
+  diff@26: REF=' them' (1070) vs TP2=' those' (1782)

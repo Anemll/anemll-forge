@@ -1,0 +1,90 @@
+--- PART 1: Full 64L 2-Rank Streaming Token-Level Parity Gate (<2 GiB RAM/chunk, 0 swap; pre-warms ANE cache!) ---
+2026-11-26 02:49:28.586 tp2_engine_64l[33831:479344] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:49:31.806 tp2_engine_64l[33831:479435] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 0 (L00-07) DONE
+MEM [parity_chunk_end        ]: phys_footprint=0.86 GiB  rss=0.86 GiB | host wired=3.52 GiB  free=0.83 GiB
+2026-11-26 02:49:44.835 tp2_engine_64l[33879:479691] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:49:53.038 tp2_engine_64l[33879:479855] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 1 (L08-15) DONE
+MEM [parity_chunk_end        ]: phys_footprint=0.87 GiB  rss=0.86 GiB | host wired=3.51 GiB  free=0.84 GiB
+2026-11-26 02:50:06.042 tp2_engine_64l[33936:480092] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:50:14.287 tp2_engine_64l[33936:480266] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 2 (L16-23) DONE
+MEM [parity_chunk_end        ]: phys_footprint=0.87 GiB  rss=0.86 GiB | host wired=3.51 GiB  free=0.81 GiB
+2026-11-26 02:50:27.262 tp2_engine_64l[33995:480519] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:50:35.538 tp2_engine_64l[33995:480662] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 3 (L24-31) DONE
+MEM [parity_chunk_end        ]: phys_footprint=1.09 GiB  rss=1.08 GiB | host wired=3.72 GiB  free=0.79 GiB
+2026-11-26 02:50:48.648 tp2_engine_64l[34053:480935] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:50:56.936 tp2_engine_64l[34053:481094] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 4 (L32-39) DONE
+MEM [parity_chunk_end        ]: phys_footprint=1.09 GiB  rss=1.08 GiB | host wired=3.73 GiB  free=0.78 GiB
+2026-11-26 02:51:10.040 tp2_engine_64l[34110:481335] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:51:18.278 tp2_engine_64l[34110:481491] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 5 (L40-47) DONE
+MEM [parity_chunk_end        ]: phys_footprint=1.09 GiB  rss=1.08 GiB | host wired=3.75 GiB  free=0.78 GiB
+2026-11-26 02:51:31.379 tp2_engine_64l[34167:481742] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:51:39.665 tp2_engine_64l[34167:481902] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 6 (L48-55) DONE
+MEM [parity_chunk_end        ]: phys_footprint=1.09 GiB  rss=1.08 GiB | host wired=3.74 GiB  free=0.78 GiB
+2026-11-26 02:51:52.803 tp2_engine_64l[34224:482163] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:52:01.068 tp2_engine_64l[34224:482323] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_CHUNK 7 (L56-63) DONE
+MEM [parity_chunk_end        ]: phys_footprint=1.09 GiB  rss=1.08 GiB | host wired=3.81 GiB  free=0.76 GiB
+2026-11-26 02:52:14.007 tp2_engine_64l[34282:482586] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:52:19.901 tp2_engine_64l[34282:482701] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+PARITY_64L_TF [c0_humaneval0   ] prompt=142 gen= 64: greedy_match= 63/ 64 (98.4%) first_diff=0 mean_diff_gap=0.4531 max_diff_gap=0.4531
+PARITY_64L_TF [c1_humaneval1   ] prompt=279 gen= 64: greedy_match= 63/ 64 (98.4%) first_diff=2 mean_diff_gap=1.5938 max_diff_gap=1.5938
+PARITY_64L_TF [c2_mbpp0        ] prompt= 33 gen= 62: greedy_match= 62/ 62 (100.0%) first_diff=-1 mean_diff_gap=0.0000 max_diff_gap=0.0000
+PARITY_64L_TF [c3_gsm8k0       ] prompt= 76 gen= 63: greedy_match= 60/ 63 (95.2%) first_diff=11 mean_diff_gap=0.8438 max_diff_gap=1.4688
+
+=== FULL 64-LAYER 2-RANK TOKEN-LEVEL PARITY SUMMARY ===
+  Teacher-Forced Exact Greedy Match vs served v8_dec8ts_sa: 248 / 253 (98.02%)
+--- PART 2: Real 64L Rank 1 (5K ANE + 4K GPU + head_tp1_half) at Lmax=98304 (96K), cached steady-state ---
+MEM [before_load             ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.22 GiB  free=1.05 GiB
+LOAD Rank 1 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=0.10s  GPU=1.16s
+MEM [after_load_64L          ]: phys_footprint=5.23 GiB  rss=2.43 GiB | host wired=4.81 GiB  free=0.13 GiB
+DIAG_FINITE_L0-3x16  (ctx=8192, nan=0): 64L=68.76 ms | per-L us: mix=435.3 ffn=583.3 (ane=573.7 gpuhw=469.7)
+DIAG_FINITE_ALL_64L  (ctx=8192, nan=0): 64L=112.64 ms | per-L us: mix=557.9 ffn=1080.0 (ane=1029.5 gpuhw=365.7)
+REAL_64L_R1_T8  ctx= 8192: total=118.59 ms (p10 115.39 p90 119.35) | 64L=113.25 head=3.73 cm=1.61 | us/L: mix=558.9 ffn=1085.5 (ane=1034.8 g=365.7) | nan=0
+REAL_64L_R1_T8  ctx=32768: total=126.07 ms (p10 122.21 p90 126.65) | 64L=120.70 head=3.73 cm=1.61 | us/L: mix=618.2 ffn=1140.8 (ane=1090.5 g=362.1) | nan=0
+REAL_64L_R1_T8  ctx=65536: total=130.14 ms (p10 126.09 p90 130.40) | 64L=124.83 head=3.72 cm=1.61 | us/L: mix=689.3 ffn=1135.1 (ane=1084.7 g=362.7) | nan=0
+REAL_64L_R1_T8  ctx=98304: total=134.79 ms (p10 132.30 p90 135.61) | 64L=129.42 head=3.72 cm=1.61 | us/L: mix=759.9 ffn=1137.2 (ane=1086.6 g=363.1) | nan=0
+MEM [after_bench_64L         ]: phys_footprint=5.25 GiB  rss=2.41 GiB | host wired=9.97 GiB  free=0.49 GiB
+MEM [before_load             ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=9.97 GiB  free=0.49 GiB
+LOAD Rank 1 (64L, T=16, Lmax=98304): ANE(8 chunks+head)=0.09s  GPU=0.36s
+MEM [after_load_64L          ]: phys_footprint=5.25 GiB  rss=5.26 GiB | host wired=4.78 GiB  free=2.76 GiB
+REAL_64L_R1_T16 ctx= 8192: total=84.55 ms (p10 84.30 p90 84.91) | 64L=80.91 head=2.26 cm=1.38 | us/L: mix=542.7 ffn=622.6 (ane=614.9 g=492.3) | nan=0
+REAL_64L_R1_T16 ctx=32768: total=92.10 ms (p10 91.73 p90 92.44) | 64L=88.49 head=2.26 cm=1.37 | us/L: mix=632.7 ffn=651.3 (ane=643.6 g=473.2) | nan=0
+REAL_64L_R1_T16 ctx=65536: total=99.23 ms (p10 98.87 p90 99.51) | 64L=95.56 head=2.26 cm=1.37 | us/L: mix=742.8 ffn=652.7 (ane=644.7 g=473.0) | nan=0
+REAL_64L_R1_T16 ctx=98304: total=106.32 ms (p10 105.88 p90 106.56) | 64L=102.64 head=2.26 cm=1.37 | us/L: mix=852.8 ffn=653.2 (ane=645.6 g=472.7) | nan=0
+MEM [after_bench_64L         ]: phys_footprint=5.27 GiB  rss=5.26 GiB | host wired=9.99 GiB  free=0.48 GiB
+--- PART 3: DELETE_CACHE (all 18 packages, same executable) ---
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L00-07.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L08-15.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L16-23.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L24-31.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L32-39.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L40-47.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L48-55.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/tp0_ffn4k_L56-63.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp0/ane/head_tp0_half.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L00-07.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L08-15.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L16-23.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L24-31.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L32-39.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L40-47.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L48-55.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L56-63.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/head_tp1_half.aimodel -> rc=0 ok
+/dev/disk3s1s1   460Gi    13Gi   279Gi     5%    493k  2.9G    0%   /

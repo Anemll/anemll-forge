@@ -1,0 +1,51 @@
+--- Pass 1 (warm compile cache for tp1 9 packages) ---
+MEM [before_load             ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.14 GiB  free=2.07 GiB
+2026-11-26 02:54:26.054 tp2_engine_64l[34597:484512] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:54:29.622 tp2_engine_64l[34597:484619] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:54:40.215 tp2_engine_64l[34597:484818] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:54:50.823 tp2_engine_64l[34597:485040] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:55:01.400 tp2_engine_64l[34597:485222] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:55:12.041 tp2_engine_64l[34597:485404] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:55:22.631 tp2_engine_64l[34597:485597] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:55:33.259 tp2_engine_64l[34597:485789] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 02:55:43.771 tp2_engine_64l[34597:485975] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+LOAD Rank 1 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=85.67s  GPU=1.21s
+MEM [after_load_64L          ]: phys_footprint=5.24 GiB  rss=0.55 GiB | host wired=2.74 GiB  free=0.13 GiB
+DIAG_FINITE_L0-3x16  (ctx=8192, nan=0): 64L=68.80 ms | per-L us: mix=435.0 ffn=584.2 (ane=573.6 gpuhw=470.1)
+DIAG_FINITE_ALL_64L  (ctx=8192, nan=0): 64L=71.36 ms | per-L us: mix=469.4 ffn=588.8 (ane=578.4 gpuhw=472.5)
+REAL_64L_R1_T8  ctx= 8192: total=76.70 ms (p10 76.21 p90 76.99) | 64L=73.14 head=2.24 cm=1.31 | us/L: mix=469.5 ffn=617.1 (ane=608.1 g=464.5) | nan=0
+REAL_64L_R1_T8  ctx=32768: total=80.25 ms (p10 79.72 p90 80.29) | 64L=76.70 head=2.24 cm=1.31 | us/L: mix=527.5 ffn=612.3 (ane=603.9 g=461.5) | nan=0
+REAL_64L_R1_T8  ctx=65536: total=87.05 ms (p10 86.95 p90 87.29) | 64L=83.51 head=2.24 cm=1.30 | us/L: mix=600.7 ffn=647.8 (ane=639.4 g=433.0) | nan=0
+REAL_64L_R1_T8  ctx=98304: total=91.07 ms (p10 90.89 p90 91.53) | 64L=87.53 head=2.24 cm=1.31 | us/L: mix=669.0 ffn=641.1 (ane=632.9 g=443.6) | nan=0
+MEM [after_bench_64L         ]: phys_footprint=5.26 GiB  rss=0.46 GiB | host wired=9.94 GiB  free=0.53 GiB
+--- Pass 2 (CLEAN cached steady-state REAL 64L Rank 1 T=8, Lmax=98304) ---
+MEM [before_load             ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.13 GiB  free=5.85 GiB
+LOAD Rank 1 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=0.11s  GPU=0.35s
+MEM [after_load_64L          ]: phys_footprint=5.23 GiB  rss=5.23 GiB | host wired=4.75 GiB  free=0.58 GiB
+DIAG_FINITE_L0-3x16  (ctx=8192, nan=0): 64L=68.93 ms | per-L us: mix=435.1 ffn=586.0 (ane=576.1 gpuhw=469.1)
+DIAG_FINITE_ALL_64L  (ctx=8192, nan=0): 64L=71.00 ms | per-L us: mix=465.0 ffn=587.3 (ane=577.1 gpuhw=469.3)
+REAL_64L_R1_T8  ctx= 8192: total=76.17 ms (p10 75.91 p90 76.48) | 64L=72.63 head=2.24 cm=1.31 | us/L: mix=465.1 ffn=613.1 (ane=604.2 g=458.6) | nan=0
+REAL_64L_R1_T8  ctx=32768: total=80.15 ms (p10 79.47 p90 81.87) | 64L=76.62 head=2.24 cm=1.30 | us/L: mix=526.4 ffn=614.4 (ane=605.4 g=460.4) | nan=0
+REAL_64L_R1_T8  ctx=65536: total=86.91 ms (p10 86.53 p90 88.53) | 64L=83.36 head=2.25 cm=1.30 | us/L: mix=598.2 ffn=648.3 (ane=639.8 g=433.7) | nan=0
+REAL_64L_R1_T8  ctx=98304: total=90.87 ms (p10 89.92 p90 91.42) | 64L=87.31 head=2.25 cm=1.30 | us/L: mix=667.0 ffn=639.9 (ane=631.6 g=437.4) | nan=0
+MEM [after_bench_64L         ]: phys_footprint=5.25 GiB  rss=5.24 GiB | host wired=9.96 GiB  free=0.54 GiB
+--- Pass 3 (CLEAN cached steady-state REAL 64L Rank 1 T=16, Lmax=98304) ---
+MEM [before_load             ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.14 GiB  free=5.83 GiB
+LOAD Rank 1 (64L, T=16, Lmax=98304): ANE(8 chunks+head)=0.10s  GPU=0.36s
+MEM [after_load_64L          ]: phys_footprint=5.25 GiB  rss=5.26 GiB | host wired=4.75 GiB  free=0.55 GiB
+REAL_64L_R1_T16 ctx= 8192: total=84.43 ms (p10 83.86 p90 84.71) | 64L=80.79 head=2.26 cm=1.37 | us/L: mix=542.2 ffn=621.9 (ane=614.1 g=493.6) | nan=0
+REAL_64L_R1_T16 ctx=32768: total=91.87 ms (p10 91.07 p90 92.51) | 64L=88.25 head=2.26 cm=1.37 | us/L: mix=630.8 ffn=649.9 (ane=641.9 g=475.7) | nan=0
+REAL_64L_R1_T16 ctx=65536: total=99.22 ms (p10 98.84 p90 99.52) | 64L=95.58 head=2.26 cm=1.37 | us/L: mix=741.4 ffn=652.7 (ane=644.9 g=475.1) | nan=0
+REAL_64L_R1_T16 ctx=98304: total=106.23 ms (p10 105.79 p90 106.47) | 64L=102.59 head=2.26 cm=1.37 | us/L: mix=851.7 ffn=653.1 (ane=645.1 g=474.8) | nan=0
+MEM [after_bench_64L         ]: phys_footprint=5.28 GiB  rss=5.26 GiB | host wired=9.96 GiB  free=0.54 GiB
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L00-07.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L08-15.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L16-23.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L24-31.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L32-39.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L40-47.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L48-55.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/tp1_ffn5k_L56-63.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/head_tp1_half.aimodel -> rc=0 ok
+/dev/disk3s1s1   460Gi    13Gi   279Gi     5%    493k  2.9G    0%   /
