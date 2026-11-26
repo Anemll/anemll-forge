@@ -1,0 +1,7 @@
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.87 GiB  free=6.17 GiB
+LOAD Rank 0 (64L, T=16, Lmax=98304): ANE(8 chunks+head)=0.11s  GPU=9.88s
+MEM [rdma64_after_load       ]: phys_footprint=5.25 GiB  rss=4.92 GiB | host wired=4.99 GiB  free=0.31 GiB
+LIVE_2MAC_64L_R0_T16 ctx= 8192: total=85.23 ms (p10 84.93 p90 85.80) | 64L=80.68 head+rdma=3.19 commit=1.37 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=32768: total=93.46 ms (p10 92.86 p90 94.84) | 64L=88.80 head+rdma=3.19 commit=1.38 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=65536: total=100.10 ms (p10 99.44 p90 110.77) | 64L=95.52 head+rdma=3.18 commit=1.37 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=98304: total=107.25 ms (p10 106.79 p90 114.06) | 64L=102.67 head+rdma=3.19 commit=1.37 | nan=0

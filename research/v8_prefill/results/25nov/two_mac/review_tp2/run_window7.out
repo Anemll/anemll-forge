@@ -1,0 +1,52 @@
+03:27:19 source: aad2480 engine ba6b71c7 helper 6236e4e5
+m6b-built
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+gate ok (idle >= 5 min, no request in flight, no connections)
+03:27:22 stopping forge pid 33247
+replica stopped
+03:27:25 journal attempts: m6 9, m6b 9
+03:27:25 T=8: helpers + ranks (msg 81920 B, port 18678)
+03:29:24 T=8 done: rc0=0 rc1=0
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.87 GiB  free=4.94 GiB
+LOAD Rank 0 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=85.86s  GPU=15.81s
+MEM [rdma64_after_load       ]: phys_footprint=5.77 GiB  rss=2.25 GiB | host wired=2.86 GiB  free=0.13 GiB
+LIVE_2MAC_64L_R0_T8  ctx= 8192: total=77.10 ms (p10 76.31 p90 77.47) | 64L=73.08 head+rdma=2.70 commit=1.32 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=32768: total=80.81 ms (p10 80.35 p90 81.09) | 64L=76.77 head+rdma=2.70 commit=1.31 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=65536: total=87.48 ms (p10 86.90 p90 87.89) | 64L=83.42 head+rdma=2.72 commit=1.32 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=98304: total=91.84 ms (p10 91.28 p90 93.23) | 64L=87.83 head+rdma=2.71 commit=1.31 | nan=0
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.14 GiB  free=1.88 GiB
+LOAD Rank 1 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=85.73s  GPU=1.26s
+MEM [rdma64_after_load       ]: phys_footprint=5.24 GiB  rss=0.54 GiB | host wired=2.73 GiB  free=0.13 GiB
+LIVE_2MAC_64L_R1_T8  ctx= 8192: total=77.10 ms (p10 76.28 p90 77.47) | 64L=73.10 head+rdma=2.70 commit=1.30 | nan=0
+LIVE_2MAC_64L_R1_T8  ctx=32768: total=80.83 ms (p10 80.35 p90 81.07) | 64L=76.81 head+rdma=2.71 commit=1.30 | nan=0
+LIVE_2MAC_64L_R1_T8  ctx=65536: total=87.48 ms (p10 86.93 p90 87.93) | 64L=83.47 head+rdma=2.72 commit=1.30 | nan=0
+LIVE_2MAC_64L_R1_T8  ctx=98304: total=91.84 ms (p10 91.24 p90 93.23) | 64L=87.84 head+rdma=2.71 commit=1.29 | nan=0
+03:29:24 T=16: helpers + ranks (msg 163840 B, port 18686)
+03:29:53 T=16 done: rc0=0 rc1=0
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.87 GiB  free=6.17 GiB
+LOAD Rank 0 (64L, T=16, Lmax=98304): ANE(8 chunks+head)=0.11s  GPU=9.88s
+MEM [rdma64_after_load       ]: phys_footprint=5.25 GiB  rss=4.92 GiB | host wired=4.99 GiB  free=0.31 GiB
+LIVE_2MAC_64L_R0_T16 ctx= 8192: total=85.23 ms (p10 84.93 p90 85.80) | 64L=80.68 head+rdma=3.19 commit=1.37 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=32768: total=93.46 ms (p10 92.86 p90 94.84) | 64L=88.80 head+rdma=3.19 commit=1.38 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=65536: total=100.10 ms (p10 99.44 p90 110.77) | 64L=95.52 head+rdma=3.18 commit=1.37 | nan=0
+LIVE_2MAC_64L_R0_T16 ctx=98304: total=107.25 ms (p10 106.79 p90 114.06) | 64L=102.67 head+rdma=3.19 commit=1.37 | nan=0
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.14 GiB  free=5.78 GiB
+LOAD Rank 1 (64L, T=16, Lmax=98304): ANE(8 chunks+head)=0.09s  GPU=0.66s
+MEM [rdma64_after_load       ]: phys_footprint=5.25 GiB  rss=4.65 GiB | host wired=4.76 GiB  free=0.39 GiB
+LIVE_2MAC_64L_R1_T16 ctx= 8192: total=85.23 ms (p10 85.00 p90 85.70) | 64L=80.68 head+rdma=3.19 commit=1.35 | nan=0
+LIVE_2MAC_64L_R1_T16 ctx=32768: total=93.40 ms (p10 92.86 p90 94.84) | 64L=88.86 head+rdma=3.19 commit=1.35 | nan=0
+LIVE_2MAC_64L_R1_T16 ctx=65536: total=100.11 ms (p10 99.43 p90 110.74) | 64L=95.54 head+rdma=3.19 commit=1.35 | nan=0
+LIVE_2MAC_64L_R1_T16 ctx=98304: total=107.25 ms (p10 106.79 p90 114.07) | 64L=102.73 head+rdma=3.19 commit=1.34 | nan=0
+03:29:54 runs: ok
+03:29:54 restore: processes, caches, forge, smoke, replica, locks
+m6b: no tp2 processes
+03:29:56 delete_cache rc=0 lines: 18
+03:30:10 forge back: pid 59641
+03:30:40 forge after 30 s: pid 59641
+replica start: ok
+{"event": "ready", "load_s": 4.1, "ctx": 8192, "ladder": [8192, 16384, 32768, 65536, 98304], "P": 8, "t8": [8192, 16384, 32768, 65536], "port": 18766, "utc": "2026-11-26T11:30:45Z"}
+03:31:16 smoke PASS (291cfc5007e94fe6)
+m6b-ane: released by claude
+8765: released by claude

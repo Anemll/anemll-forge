@@ -1,0 +1,17 @@
+MEM [rdma64_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.87 GiB  free=4.94 GiB
+2026-11-26 03:27:30.404 tp2_engine_64l[59037:1189485] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:27:34.630 tp2_engine_64l[59037:1189631] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:27:44.697 tp2_engine_64l[59037:1189952] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:27:54.752 tp2_engine_64l[59037:1190161] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:28:05.374 tp2_engine_64l[59037:1190403] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:28:15.374 tp2_engine_64l[59037:1190657] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:28:25.253 tp2_engine_64l[59037:1190886] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:28:36.031 tp2_engine_64l[59037:1191106] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 03:28:47.062 tp2_engine_64l[59037:1191371] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+LOAD Rank 0 (64L, T=8, Lmax=98304): ANE(8 chunks+head)=85.86s  GPU=15.81s
+MEM [rdma64_after_load       ]: phys_footprint=5.77 GiB  rss=2.25 GiB | host wired=2.86 GiB  free=0.13 GiB
+LIVE_2MAC_64L_R0_T8  ctx= 8192: total=77.10 ms (p10 76.31 p90 77.47) | 64L=73.08 head+rdma=2.70 commit=1.32 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=32768: total=80.81 ms (p10 80.35 p90 81.09) | 64L=76.77 head+rdma=2.70 commit=1.31 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=65536: total=87.48 ms (p10 86.90 p90 87.89) | 64L=83.42 head+rdma=2.72 commit=1.32 | nan=0
+LIVE_2MAC_64L_R0_T8  ctx=98304: total=91.84 ms (p10 91.28 p90 93.23) | 64L=87.83 head+rdma=2.71 commit=1.31 | nan=0
