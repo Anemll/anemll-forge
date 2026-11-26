@@ -37,7 +37,7 @@ restore() {
     cd $SRV && nohup ./start_dual.sh > $O/forge_launcher.out 2>&1 &
     for i in {1..90}; do lsof -nP -iTCP:8765 -sTCP:LISTEN >/dev/null 2>&1 && break; sleep 2; done
     np=$(lsof -nP -t -iTCP:8765 -sTCP:LISTEN | head -1); say "forge back: pid $np"
-    nohup $WD $np 1024 /Volumes/SSD4TB/anemll-forge-research/coreai_seg_logs/watchdog_v8_server.log >/dev/null 2>&1 &
+    # (no extra watchdog: the launcher arms forge's own, which fires only on forge's own growth)
   fi
   $S/replica.sh start claude
   $S/lock.sh release m6b-ane claude; $S/lock.sh release 8765 claude
