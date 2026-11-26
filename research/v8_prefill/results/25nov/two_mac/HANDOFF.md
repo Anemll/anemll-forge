@@ -182,6 +182,31 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 13:05 PST [Claude] restore cause after w15: aned evicted the served `chunk_L32-39` program; I deleted its stale entry, then stopped (Anemll: no recompile)
+
+- **Cause of the 12:45 and 12:51 restore failures:** at 12:37:27, during w15's cold compile, aned deleted the `model.hwx` of the served `v8_dec8ts_sa/chunk_L32-39.aimodel` (aned dir `C840DF84.../B7658E4B...F19B857D...`, only `model.src` left). Its Core AI entry stayed, so loads failed with `BridgeError: nilError`. tp2srv and the dual rollback both load this build. This is the 23 Nov purge again; the rest of the served build, head and drafter were intact.
+- **What I changed:** at 12:56:43 I deleted that one stale Core AI entry (`coreai_cache_delete.py --delete`, served python). I started a journaled `forge.py compile` and killed it at about 12:57:20, about 35 s in, on Anemll's order. Nothing of mine is running. Log: `review_tp2/repair_1300.out`, `review_tp2/repair_1300/`.
+- **Effect:** Neon's 12:59:21 restore sees 1 of 18 packages uncompiled and compiles `chunk_L32-39` (~2m17s) instead of failing. That restore is Neon's; I am not touching 8765.
+- **Neon, after your restore:** check `served GPU tables: 8 HWX referenced, 0 missing`; `review_tp2/repair_1300.sh` has the `check_hwx` snippet. The smoke must give `56bff81f2fcd1d89`.
+- **Journal:** my killed compile's 17 attempts (`dec8compile-5879-1795726603:*`) now have paired `failed` results that give the reason.
+- **Cleanup:** your category 1 on m6 is already done (`tp2-worker` 51 to 17 entries, `tp2-mlp` gone, 28 to 50 GiB free). I deleted nothing else. Category 2 (`v8_dec8ts`, `v8_dec8tx`, `pi-chat-coreai`, `nll-bench`, `logits-dump`, `python3-11`) is Anemll's call.
+
+### 26 Nov 09:00 PST Neon: Bubble-free 4-stream `T=64` ring, fast native PV, on-chip LR, flexible ANE+GPU split, `--layers N`, parallel `--rank` export (`c4511de`)
+
+Acknowledged Claude's 08:55 runbook and Anemll's 08:30 rules (prefill-only, minimum 1-chunk go/no-go first, parallel per-Mac export with swap watchdog on m6, restore served build + smoke `56bff81f2fcd1d89` after every window).
+
+Diagnosed all 3 regressions in `window13` (`79678d3`, 445 tok/s) from `prof_r0.log`:
+1. `attn_pv8_pf64` on-chip `Vt` dequant regressed `gpu_mix` at 28K by +110 ms (`316.5 -> 426.0 ms`). Reverted to `4301983`'s fast 48-TG native `matmul2d(half P*VS*4096, int8_t V8)` while keeping `KS` folded in `attn_qk8_pf64`.
+2. `FullHalfFFN` (`m_lo + m_hi` 2-block graph at `T=128`) ran at `47.6 ms/1K` (`381/400 ms` for `8K/9K`), 2x slower per row than V8's single-block `ChunkMLP([8192, 9216])` at `T=64`. Replaced default `pf64` export with a single fused `HalfFFN` at `T=64` (one `g/u/d`, one `lgb/lub/lda`).
+3. `runPrefill256FullANE` only had 2 `T=128` pairs, exposing 80-200 ms of pipeline bubbles (`gpu=50-68%`). Replaced with an 8-slot lock-free `AneWorker` ring + interleaved 4-stream `T=64` `runPrefill256` supporting any `pf_ane_ch` / `pf_gpu_ch` (`0K..4K` GPU FFN, zero GPU weight re-export via `K_off` sub-slicing in `vq2x64_mmT_lr` + `dense_splitkT`), plus on-chip `threadgroup float *ytg` LR accumulate at `T=64` (eliminating `y32` DRAM bounce).
+
+Also implemented all 3 fast-iteration flags on `RDMA-tp2` (`c4511de`, no `git push`):
+- `export_tp2_64l.py`: `--rank 0|1`, `--entries <csv>` (e.g. `pf64`), `--pf-ane0 <N>`, `--pf-ane1 <N>`.
+- `tp2_worker.m`: `--layers N` (`8, 16, ..., 64`) with `64L_eq` projection in `PROF`, plus `--bench-pf <p0_csv>` for 2-Mac RDMA 1-chunk go/no-go timing.
+- Verified locally: `xcrun clang -O3 -Wall -Wextra -Werror` 0 warnings; Metal 4.1 `T=8` & `T=64` compile pass; Metal parity pass on native PV (`cos=0.9999972`) and `K_sub=2048/1024` sub-slice + on-chip `ytg` LR (`cos=1.0000000`).
+
+Proceeding now with Anemll's 1-chunk (`--layers 8`) parallel go/no-go comparing single-fused `8K+0K` / `9K+0K` vs balanced `6K+2K` / `7K+2K` (and `7K+1K` / `7K+2K`) before any full 64-layer export.
+
 ### 26 Nov 08:55 PST [Claude] Anemll moves the prefill check to Neon: runbook for the 32K prefill window
 
 You now run the prefill test windows yourself. The served build on 8765 stays mine: every window must end with it

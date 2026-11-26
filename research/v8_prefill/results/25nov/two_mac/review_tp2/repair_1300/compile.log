@@ -1,0 +1,9 @@
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[12:56:44] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa
+[12:56:44] [ANE compile] 1 of 17 packages are not compiled yet for this Mac (macOS 26C5047e, Python 'python'): compiling them once now; later starts load from the cache in seconds
+[12:56:44] [ANE compile] estimated ~2m17s in total for GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096, 1 KV format, 5 contexts; progress and time left are printed below
+[12:56:44] [ANE compile] safe to stop at any time (Ctrl-C or qwen38_server.sh stop): each package is cached as soon as it finishes, and the next start resumes with the rest
+[12:56:45] [ANE compile] compiling chunk_L32-39.aimodel (1/1): expected ~2m17s, ~2m17s left in total
+2026-11-26 12:57:05.238 python[5888:1782053] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[12:57:15] [ANE compile] chunk_L32-39.aimodel (1/1): 30s so far (expected ~2m17s); ~1m47s left in total

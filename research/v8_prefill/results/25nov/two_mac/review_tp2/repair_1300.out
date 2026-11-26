@@ -1,0 +1,18 @@
+12:56:43 disk 28Gi free | swap total = 2048.00M  used = 615.94M  free = 1432.06M  (encrypted)
+12:56:43 === 1. HWX before ===
+  chunk_L00-07.aimodel                 present
+  chunk_L08-15.aimodel                 present
+  chunk_L16-23.aimodel                 present
+  chunk_L24-31.aimodel                 present
+  chunk_L32-39.aimodel                 MISSING
+  chunk_L40-47.aimodel                 present
+  chunk_L48-55.aimodel                 present
+  chunk_L56-63.aimodel                 present
+  head_T8.aimodel                      present
+  dflash2_lut4_gptq_nohead.aimodel     present
+  served GPU tables: 8 HWX referenced, 1 missing
+12:56:43 === 2. delete the Core AI entry of chunk_L32-39 (served python) ===
+    1.55 GB  1 entry  /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa/chunk_L32-39.aimodel
+1 packages, 1.5 GB of Core AI entries (aned's programs are about the same again)
+deleted the entries of 1 of 1 packages; 0.0 GB still cached (another client's entries, e.g. python3, need that executable)
+12:56:43 === 3. journaled forge.py compile of v8_dec8ts_sa (mode 2) ===
