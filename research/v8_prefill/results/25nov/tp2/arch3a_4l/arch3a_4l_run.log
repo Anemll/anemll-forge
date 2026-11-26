@@ -1,0 +1,66 @@
+=== ARCH 3A 4-LAYER REAL-WEIGHT RUN ON Mac.net 2026-11-26T03:44:23Z ===
+19:18:18 watchdog armed: pid 11954 (zsh), swap 371 MB, limit +1024 MB
+19:31:52 watchdog armed: pid 13717 (zsh), swap 371 MB, limit +1024 MB
+2026-11-25 19:44:23.263 tp2_arch3a_4l[14686:229227] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+=== VERIFY v2 4-Layer Real-Weight Arch 3A TP2 (Rank 0 + Rank 1 vs FP32 Ref) ===
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+Loaded Core AI /Users/anemll/tp2/arch3a_4l/data/tp0_ffn_L00-03.aimodel in 2294 ms (inStrideC=32 outStrideC=32)
+2026-11-25 19:44:25.549 tp2_arch3a_4l[14686:229338] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+Loaded Core AI /Users/anemll/tp2/arch3a_4l/data/tp1_ffn_L00-03.aimodel in 10403 ms (inStrideC=32 outStrideC=32)
+--- Layer 0 (GDN) ---
+  CHECK mix_delta (TP0+TP1)  rel=0.00031  cos=1.000000  max_abs=0.0070
+  CHECK after_mix            rel=0.00020  cos=1.000000  max_abs=0.0070
+  CHECK ffn_delta (TP0+TP1)  rel=0.00122  cos=1.000000  max_abs=0.0985
+  CHECK after_layer          rel=0.00086  cos=1.000000  max_abs=0.0915
+  [cold timing: GPU0 3202us(hw 909) GPU1 1359us(hw 904) ANE0 3976792us ANE1 750541us]
+--- Layer 1 (GDN) ---
+  CHECK mix_delta (TP0+TP1)  rel=0.00058  cos=1.000000  max_abs=0.0159
+  CHECK after_mix            rel=0.00073  cos=1.000000  max_abs=0.0868
+  CHECK ffn_delta (TP0+TP1)  rel=0.00297  cos=0.999996  max_abs=0.0060
+  CHECK after_layer          rel=0.00072  cos=1.000000  max_abs=0.0766
+  [cold timing: GPU0 1459us(hw 904) GPU1 1239us(hw 921) ANE0 974458us ANE1 758875us]
+--- Layer 2 (GDN) ---
+  CHECK mix_delta (TP0+TP1)  rel=0.00193  cos=0.999999  max_abs=0.0132
+  CHECK after_mix            rel=0.00072  cos=1.000000  max_abs=0.0908
+  CHECK ffn_delta (TP0+TP1)  rel=0.00237  cos=0.999998  max_abs=0.0249
+  CHECK after_layer          rel=0.00095  cos=1.000000  max_abs=0.1070
+  [cold timing: GPU0 1501us(hw 931) GPU1 1306us(hw 925) ANE0 908333us ANE1 697584us]
+--- Layer 3 (Full Attention) ---
+  CHECK mix_delta (TP0+TP1)  rel=0.00270  cos=0.999996  max_abs=0.0299
+  CHECK after_mix            rel=0.00087  cos=1.000000  max_abs=0.0923
+  CHECK ffn_delta (TP0+TP1)  rel=0.00367  cos=0.999993  max_abs=0.0039
+  CHECK after_layer          rel=0.00100  cos=1.000000  max_abs=0.1117
+  [cold timing: GPU0 2067us(hw 856) GPU1 1852us(hw 850) ANE0 932166us ANE1 643792us]
+VERIFY RESULT: PASS
+
+=== BENCH v2 4-Layer Real-Weight Arch 3A TP2 Rank 0 (iters=100) ===
+Loaded Core AI /Users/anemll/tp2/arch3a_4l/data/tp0_ffn_L00-03.aimodel in 10 ms (inStrideC=32 outStrideC=32)
+STANDALONE ANE_FFN_L0 (8192ch bonded): med  595.5 us (p10  558.9 p90  676.2)
+STANDALONE ANE_FFN_L1 (8192ch bonded): med  560.6 us (p10  550.3 p90  574.8)
+STANDALONE ANE_FFN_L2 (8192ch bonded): med  554.0 us (p10  519.0 p90  571.1)
+STANDALONE ANE_FFN_L3 (8192ch bonded): med  526.9 us (p10  518.1 p90  537.1)
+--- GPU Stage HW Breakdown (KA active, median of 40 runs) ---
+  GDN_L0 qkv+z (vq2x16_mm8_lr, 11.5 MB): 153.0 us hw (75.2 GB/s)
+  GDN_L0 out   (vq2x16_mm8_lr,  4.6 MB):  74.8 us hw (61.5 GB/s)
+  GDN_L0 gdn_rec8 (24 heads, 1.5 MB S):   15.0 us hw
+  ATTN_L3 dec_attn_r4_tp2 (ctx= 8192):    75.4 us hw (9.4 us/1K keys)
+  ATTN_L3 dec_attn_r4_tp2 (ctx=32768):   264.5 us hw (8.3 us/1K keys)
+  ATTN_L3 dec_attn_r4_tp2 (ctx=65536):   502.2 us hw (7.8 us/1K keys)
+  ATTN_L3 dec_attn_r4_tp2 (ctx=98304):   744.4 us hw (7.8 us/1K keys)
+STANDALONE GPU_GDN_L0 (KA):            wall  403.1 us (p10 386.4 p90 427.3) | hw  301.2 us
+STANDALONE GPU_GDN_L1 (KA):            wall  406.4 us (p10 386.9 p90 428.5) | hw  301.1 us
+STANDALONE GPU_GDN_L2 (KA):            wall  395.0 us (p10 386.9 p90 429.5) | hw  302.8 us
+STANDALONE GPU_ATTN_L3 (KA, ctx=    0): wall  396.5 us (p10 379.7 p90 418.6) | hw  295.6 us
+STANDALONE GPU_ATTN_L3 (KA, ctx= 8192): wall  477.3 us (p10 461.3 p90 497.9) | hw  375.9 us
+STANDALONE GPU_ATTN_L3 (KA, ctx=32768): wall  689.0 us (p10 651.9 p90 703.9) | hw  559.4 us
+STANDALONE GPU_ATTN_L3 (KA, ctx=65536): wall  952.6 us (p10 934.9 p90 995.9) | hw  827.3 us
+STANDALONE GPU_ATTN_L3 (KA, ctx=98304): wall 1215.8 us (p10 1190.0 p90 1248.9) | hw 1088.4 us
+ARCH3A_4L NO_KA_NORDMA     ctx= 8192: 4L=4140.5us (p10 3997.6 p90 4207.8) | GPU4=1942.0(hw 1295.8) ANE4=2201.2 | 64L_PROJ=66.25 ms
+ARCH3A_4L KA+2x23usRDMA    ctx= 8192: 4L=4020.0us (p10 3830.2 p90 4110.2) | GPU4=1645.5(hw 1303.5) ANE4=2200.5 | 64L_PROJ=64.32 ms
+ARCH3A_4L KA+2x23usRDMA    ctx=32768: 4L=4220.1us (p10 4075.0 p90 4275.1) | GPU4=1841.6(hw 1483.8) ANE4=2204.3 | 64L_PROJ=67.52 ms
+ARCH3A_4L KA+2x23usRDMA    ctx=65536: 4L=4543.7us (p10 4416.6 p90 4612.6) | GPU4=2126.8(hw 1767.2) ANE4=2231.4 | 64L_PROJ=72.70 ms
+ARCH3A_4L KA+2x23usRDMA    ctx=98304: 4L=4981.2us (p10 4950.0 p90 5025.0) | GPU4=2383.0(hw 2027.7) ANE4=2411.5 | 64L_PROJ=79.70 ms
+--- Cleanup probe Core AI caches from same executable (Rule 8) ---
+DELETE_CACHE /Users/anemll/tp2/arch3a_4l/data/tp0_ffn_L00-03.aimodel -> rc=0 ok
+DELETE_CACHE /Users/anemll/tp2/arch3a_4l/data/tp1_ffn_L00-03.aimodel -> rc=0 ok
+/dev/disk3s1s1   460Gi    13Gi   315Gi     4%    493k  3.3G    0%   /
