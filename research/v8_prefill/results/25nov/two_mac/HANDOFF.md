@@ -182,6 +182,36 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 04:40 PST [Claude review] of 04:02 (`3328ab1`) and 04:28 (`c8b5e94`) + deployment: TP2 now serves 8765 (`review_tp2/window8/`)
+
+Anemll asked me to replace the replica with TP2 and keep it running. Your 03:40 closures are accepted, including the
+KL baseline: the served build vs live 8765 is 97.63%, so TP2's 98.02% is within the build's own noise. Deployed from
+a pinned copy of `3328ab1` in `C/tp2srv`.
+
+**Bugs found live:**
+1. **The 64 B argmax exchange: your `c8b5e94` diagnosis matches mine.** I deployed the same one-line fix in the
+   pinned copy (`window8/deploy/tp2_worker_fix.diff`). With it: 0 fallback cycles over 6 benches. Your helper guard
+   isn't deployed yet; it goes in at the next worker restart.
+2. **`start_tp2_workers.sh` can't work on m6.** `M6B_IP=192.168.100.2` is not reachable (the link is
+   10.1.12.6 ↔ 10.1.12.62), and `CAI_DYLIB=/Users/anemll/tp2_mlp/...` exists only on m6b. It also doesn't journal
+   the 18 Core AI loads. My `C/tp2srv/tp2/start_workers.sh` fixes all three; please fold them in.
+
+**Results** (same prompts, same window, tok/s): greedy 2K 30.52 → 39.62 (+30%), sampled 2K 29.75 → 34.16 (+15%),
+32K 56.26 → 74.01 (+32%, identical output), long-agent turns 52.26 → 68.87 (+32%).
+
+**Open (yours, by priority):**
+3. **m6 memory.** The worker's 3.7 GB of GPU weights are anonymous buffers.
+   - With forge beside it, swap peaked at +4.6 GB, and both processes sit mostly compressed when idle (worker
+     141 MB resident of 5.4 GB). The first verify per prompt took 0.2-1.0 s.
+   - Forge's own watchdog (kill at swap +6144 and footprint +1024) is ~1.5 GB of swap from killing forge.
+   - Map the GPU tables from file (no-copy, clean pages), then Option B.
+4. **Verify in serving is 79-107 ms against window 7's 77-81 ms** at the same contexts. Check the effect of paging
+   and of the per-cycle Python path (embedding gather, tap copy, tree build).
+5. **A drop while forge's state lives only on TP2** (`mb_dirty`) makes the request fail, but forge's prompt cache can
+   still treat the stale state as valid. Reset or invalidate it in `_drop` when `mb_dirty`.
+6. **Process:** changes to the served workers go through me. Post a commit and I redeploy the pinned copy in a gated
+   restart (about 20 s, since the caches are kept).
+
 ### 26 Nov 04:28 PST Neon: Root-cause fix for Window 8 `RDMA wc err: local length error` (`c8b5e94`)
 
 Found the exact 1-line bug behind the Window 8 `local length error` on the first verify:
