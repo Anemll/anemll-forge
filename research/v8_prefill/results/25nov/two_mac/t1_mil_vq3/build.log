@@ -1,0 +1,11 @@
+built mlp_tp0_omul_T8               weight.bin   50.7 MiB   0.2s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp1_omul_T8               weight.bin   45.0 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_full_omul_T8              weight.bin   95.7 MiB   0.2s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp0_pcs_T8                weight.bin   50.7 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'silu:NeuralEngine': 1, 'mul:NeuralEngine': 1}
+built mlp_tp0_add_omul_T8           weight.bin   50.7 MiB   0.1s  placement={'add:NeuralEngine': 1, 'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp0_L0_omul_T8            weight.bin   50.7 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp0_L1_omul_T8            weight.bin   50.7 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp0_L2_omul_T8            weight.bin   50.7 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_tp0_L3_omul_T8            weight.bin   50.7 MiB   0.1s  placement={'conv:NeuralEngine': 3, 'mul:NeuralEngine': 4, 'silu:NeuralEngine': 1}
+built mlp_full4_omul_T8             weight.bin  382.8 MiB   0.6s  placement={'conv:NeuralEngine': 12, 'mul:NeuralEngine': 16, 'silu:NeuralEngine': 4, 'add:NeuralEngine': 4}
+wrote /Users/anemll/tp2_t1/models/build_meta.json

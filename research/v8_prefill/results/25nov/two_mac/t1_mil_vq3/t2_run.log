@@ -1,0 +1,23 @@
+=== T2 + T3b RUN ON m6b.local 2026-11-26T02:39:52Z ===
+--- T1 chain4 output-verified rerun (bonded) ---
+loaded mlp_tp0_L0_omul_T8.mlmodelc     default     compile+load   1024 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L1_omul_T8.mlmodelc     default     compile+load   1001 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L2_omul_T8.mlmodelc     default     compile+load   1009 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L3_omul_T8.mlmodelc     default     compile+load   1006 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT chain4_distinct_tp0 (def)           median   1985.1 us  p10   1944.1  p90   2156.2  mean   2010.6  out=EMPTY
+--- T2 GPU <-> ANE alternating + T3b _ANESharedEvents (iters=250) ---
+GPU: Apple M6, 4x 21 MiB buffers, iters=250
+RESULT 1a. GPU standalone 21MB wall (per call)  median    285.8 us  p10    275.0  p90    298.9  mean    286.2
+RESULT 1b. GPU standalone 21MB hw   (per call)  median    145.3 us  p10    144.7  p90    146.1  mean    145.4
+RESULT 2.  ANE standalone bonded FFN (per call) median    496.7 us  p10    493.4  p90    534.0  mean    501.6
+RESULT 3a. ALT (no KA) total/layer              median    788.8 us  p10    782.8  p90    793.2  mean    787.4
+RESULT 3b. ALT (no KA) GPU wall/layer           median    297.0 us  p10    294.4  p90    298.9  mean    296.7
+RESULT 3c. ALT (no KA) GPU hw/layer             median    145.8 us  p10    145.0  p90    146.4  mean    145.8
+RESULT 3d. ALT (no KA) ANE wall/layer           median    491.3 us  p10    486.6  p90    495.3  mean    490.4
+RESULT 4a. ALT (with KA) total/layer            median    693.7 us  p10    660.4  p90    754.6  mean    695.8
+RESULT 4b. ALT (with KA) GPU wall/layer         median    217.8 us  p10    209.8  p90    223.6  mean    217.3
+RESULT 4c. ALT (with KA) GPU hw/layer           median    145.8 us  p10    145.2  p90    146.6  mean    145.9
+RESULT 4d. ALT (with KA) ANE wall/layer         median    474.1 us  p10    449.6  p90    530.9  mean    478.3
+RESULT 5.  ALT (KA + 2x23us RDMA) total/layer   median    762.2 us  p10    748.5  p90    793.8  mean    766.9
+--- Gate T3b: _ANESharedEvents probe ---
+T3b_SHARED_EVENTS: validate=1 eval=1 signaledValue=0 err=none

@@ -1,0 +1,52 @@
+=== T1 + T3a RUN ON m6b.local 2026-11-26T02:34:30Z ===
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C5047e
+--- Gate T3a: ibv_reg_mr on IOSurface ---
+RDMA_IOSURF dev=rdma_en2 addr=0x1028c4000 size=1376256 -> OK (errno=0 ok)
+--- CoreML MIL parity check (tp0+tp1 vs full, full vs fp32, pcs vs omul) ---
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1125 18:34:30.855000 10693 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+PARITY tp0+tp1 vs full:  rel_rms=4.149745e-04  finite=True
+PARITY full vs fp32_ref: rel_rms=2.063571e-02
+PARITY pcs vs omul:      rel_rms=0.000000e+00
+PARITY add(0.5x,0.5x):   rel_rms=0.000000e+00
+--- Private _ANEInMemoryModel NON-BONDED (T=8, iters=1500) ---
+loaded mlp_tp0_omul_T8.mlmodelc        non-bonded  compile+load    524 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_tp0_omul_T8.mlmodelc (nb)       median    575.8 us  p10    552.7  p90    597.1  mean    575.8  out=ok
+loaded mlp_tp1_omul_T8.mlmodelc        non-bonded  compile+load    479 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_tp1_omul_T8.mlmodelc (nb)       median    513.6 us  p10    499.7  p90    546.7  mean    518.6  out=ok
+loaded mlp_full_omul_T8.mlmodelc       non-bonded  compile+load    993 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_full_omul_T8.mlmodelc (nb)      median   1063.9 us  p10   1038.5  p90   1079.8  mean   1060.4  out=ok
+loaded mlp_tp0_pcs_T8.mlmodelc         non-bonded  compile+load    546 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_tp0_pcs_T8.mlmodelc (nb)        median    573.5 us  p10    552.6  p90    594.6  mean    574.4  out=ok
+loaded mlp_tp0_add_omul_T8.mlmodelc    non-bonded  compile+load    538 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_tp0_add_omul_T8.mlmodelc (nb)   median    577.6 us  p10    557.9  p90    598.4  mean    578.4  out=ok
+loaded mlp_full4_omul_T8.mlmodelc      non-bonded  compile+load   3931 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_full4_omul_T8.mlmodelc (nb)     median   3823.4 us  p10   3812.6  p90   3835.1  mean   3824.0  out=ok
+loaded mlp_tp0_L0_omul_T8.mlmodelc     non-bonded  compile+load    539 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L1_omul_T8.mlmodelc     non-bonded  compile+load    518 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L2_omul_T8.mlmodelc     non-bonded  compile+load    527 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L3_omul_T8.mlmodelc     non-bonded  compile+load    512 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT chain4_distinct_tp0 (nb)            median   2298.5 us  p10   2229.3  p90   2355.8  mean   2293.7  out=EMPTY
+--- Private _ANEInMemoryModel DEFAULT (bonded+nonbonded, T=8, iters=1500) ---
+loaded mlp_tp0_omul_T8.mlmodelc        default     compile+load   1039 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_tp0_omul_T8.mlmodelc (def)      median    496.5 us  p10    488.4  p90    532.1  mean    501.3  out=ok
+loaded mlp_full_omul_T8.mlmodelc       default     compile+load   1898 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_full_omul_T8.mlmodelc (def)     median    789.8 us  p10    778.8  p90    818.5  mean    792.5  out=ok
+loaded mlp_full4_omul_T8.mlmodelc      default     compile+load   7625 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT mlp_full4_omul_T8.mlmodelc (def)    median   2633.0 us  p10   2621.1  p90   2675.6  mean   2644.1  out=ok
+loaded mlp_tp0_L0_omul_T8.mlmodelc     default     compile+load   1020 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L1_omul_T8.mlmodelc     default     compile+load   1022 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L2_omul_T8.mlmodelc     default     compile+load   1032 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+loaded mlp_tp0_L3_omul_T8.mlmodelc     default     compile+load   1046 ms  hwx    0.0 MiB (ane0=0 ane1=0 nonbonded_flag=0)
+RESULT chain4_distinct_tp0 (def)           median   1992.8 us  p10   1934.3  p90   2029.7  mean   1990.9  out=EMPTY
+--- Public CoreML MLModel (outputBackings, T=8, iters=1000) ---
+loaded mlp_tp0_omul_T8.mlmodelc        CoreML     load    555 ms
+RESULT mlp_tp0_omul_T8.mlmodelc            median    592.0 us  p10    578.9  p90    629.5  mean    601.4  out=ok
+loaded mlp_full_omul_T8.mlmodelc       CoreML     load   1006 ms
+RESULT mlp_full_omul_T8.mlmodelc           median   1096.3 us  p10   1072.6  p90   1117.3  mean   1095.1  out=ok
+--- Core AI bonded baseline on same m6b ANE (qwen_vq3/mlp_tp1.aimodel, T=8) ---
+local: /Users/anemll/tp2_mlp/qwen_vq3/mlp_tp1.aimodel (Core AI), compute ANE, bonded mode 2
+  loaded in 0.0 s
+  [d8] T=8: first call 1.0 ms; median 498.2 us (p10 483.2, p90 536.8)
