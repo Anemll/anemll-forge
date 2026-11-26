@@ -1,0 +1,10 @@
+07:32:03 workers: journal attempts m6 9 m6b 9
+m6b helper 48613 worker 48614
+m6 helper 21893 worker 21894
+07:32:05 workers: rank 0: ok after 2 s
+WORKER LOAD Rank 0 (64L, T=8, pf64=1, Lmax=98304): ANE=0.48s  GPU=0.17s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=2.74 GiB  free=7.17 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=8 pf64=1 pf128=1 topk_rdma=1 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, pf64=1, Lmax=98304): ANE=0.18s  GPU=0.18s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=4.92 GiB  free=3.53 GiB
+WORKER R1: ready (pf64=1 pf128=1 topk_rdma=1), waiting for commands from R0 via helper...

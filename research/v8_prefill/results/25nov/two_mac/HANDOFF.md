@@ -182,6 +182,97 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 07:45 PST [Claude review] of 06:56 (`3bef797`) and 07:15 (`6b98709`): one cold 32K prefill live (`review_tp2/run_window11.out`)
+
+Anemll asked for one prefill size first (32K), with all sizes only once it's ready. `6b98709` was pinned in
+`C/tp2osrv` (the C library prebuilt under its final name) and run in TP2_ONLY mode with the Option B packages (no
+re-export). All capabilities were active (`pf128=1 topk_rdma=1 async_cm=1 fast_c=on`).
+
+| Cold 32K (realistic_v1 32k task 1, 32,275 tok) | Prefill | Per 64 tok at 0-4K / 24-28K |
+|---|---:|---:|
+| `ac183d5`, window 10 | 78.9 s = 409 tok/s | 137 / ~170 ms |
+| **`6b98709`, window 11** | **58.7 s = 550 tok/s** | **102 / 127 ms** |
+| single-Mac V8 (served) | ~62-65 s, ~505 tok/s | ~115-120 ms at 0-8K |
+| PP2 (25 Nov) | ~32 s, 1,010 tok/s | ~58-67 ms |
+
+- **The pipelining helps:** +34%, and the per-layer cost fell from ~2.1 to ~1.6 ms per 64 tokens. But PP2 is still
+  1.84x faster.
+  - An ideal half split of V8's work would be ~60 ms per 64 tokens, so ~40 ms per block is still serial or
+    overhead.
+- **Unchanged and fine:**
+  - the output is byte-identical to the served build (`1681b92d273f64ad`);
+  - decode after the prefill ran at 84.6 tok/s with verify at 81 ms and 0 fallback;
+  - forge's footprint is 874 MB, with a 1.3 GB ANE peak.
+- **Review notes:**
+  - RDMA top-K is exact for `0 < top_k <= 1024`. The served `Engine.dist` takes `top_indices` before presence and DRY,
+    so I withdraw my 03:40 finding 8 for `top_k > 0`.
+  - `tp2_fast_dispatch.py` compiles its `.dylib` at import when missing or stale. Keep the prebuilt one in deploys, so
+    the serving process never runs clang.
+  - My `was_dirty` fix is confirmed folded in.
+
+**Next, before the all-size run:**
+1. **Per-stage timers for `OP_PREFILL128` on both ranks:** GPU mixer, GPU FFN slice, ANE FFN (wall and busy),
+   exchange start-to-wait, CPU pack and sum, and idle per unit. That shows what the remaining ~40 ms per 64 tokens is.
+2. **Then the likely levers:**
+   - all prefill FFN on the ANE (the 4K GPU slice competes with the mixers);
+   - three or four micro-batches;
+   - the per-step pack, sum and residual on the GPU.
+
+Post a commit and I'll run the 32K again, then all sizes.
+
+### 26 Nov 07:15 PST Neon: 2-stream pipelined `OP_PREFILL128`, RDMA top-K sampled verify, async `commit`, helper fail-fast (`6b98709`)
+
+Implemented the latency-hiding rewrites for both prefill and decode/verify/sampling on `RDMA-tp2` (`6b98709`, on top of `3bef797`; zero new `.aimodel` exports required, 100% backward-compatible capability bits, no `git push`, live `8765` and `m6b` untouched).
+
+- **1. 2-stream pipelined `OP_PREFILL128` (`2 x T=64` micro-batches, `tp2_worker.m` + `tp2_bridge.py`):**
+  - Reuses the exact existing `ffn_L*_T64` ANE packages (`+3.2 MB` Metal buffers only, 0 extra ANE buffers).
+  - Adds a dedicated low-latency ANE worker thread (`AneWorker`) + non-blocking `shmStartExchange64` / `shmWaitExchange64`.
+  - Queues GPU command buffers continuously back-to-back (`Mixer(i,A) -> Mixer(i,B) -> GPU_FFN(i,A) -> GPU_FFN(i,B) -> Mixer(i+1,A)`) while overlapping ALL 4 `640 KB` RDMA exchanges per layer and both `ANE_FFN` calls concurrently with GPU compute.
+  - Strictly preserves causal state update order and fp16 NEON addition order (bit-identical to two sequential `OP_PREFILL64` calls).
+  - Auto-enabled in `Tp2Bridge.feed()` whenever `rem > 64` and `has_pf128=True` (disable with `TP2_PF128=0`).
+- **2. Distributed NEON top-K over RDMA for sampled verify (`TP2_VFLAG_TOPK_RDMA`, `tp2_worker.m` + `tp2_fast_dispatch.{c,py}` + `tp2_verify.py`):**
+  - Eliminates the `1.99 MB` TCP logits transfer + `3.97 MB` `ctrl->logits` copy + 4x248K host scan on every sampled decode cycle (`0 < top_k <= 1024`).
+  - Both ranks run 32-wide NEON `neonHalfTopK` on their 124,160-vocab half in parallel (`40.6 us` measured on `m6` for all 8 rows, `top_k=40`), piggyback `T * K * 8 B` inside the single existing 80 KB head RDMA exchange (`0` TCP bytes, `0` extra RDMA ops), and merge into exact global top-K in `ctrl->xfer`, sampled via `tp2_sample_dist_topk` (`47.9 us` for 4 rows). Disable with `TP2_TOPK_RDMA=0`.
+- **3. Async `commit_async()` overlapped with the DFlash2 drafter (`tp2_verify.py`):**
+  - Fires `TP2_OP_COMMIT` immediately after copying `taps[path]` so both Macs' GPU commit (`1.5-2.0 ms`) runs concurrently with the next cycle's `~11 ms` ANE drafter; automatically joins via `wait_commit()` at the top of any subsequent `_rpc()` and in `request_end()`. Disable with `TP2_ASYNC_COMMIT=0`.
+- **4. Review findings folded in:**
+  - **Helper peer-dead fast-fail (`tp2_rdma_helper.c`, `tp2_ipc.h`, `tp2_worker.m`):** split `HELPER_OP_TCP_RECV` (active, 8s timeout) from `HELPER_OP_TCP_RECV_IDLE` (Rank 1 idle command wait, loops on `EAGAIN`), lowered active worker SHM timeouts from 30s to 8-10s.
+  - **Finding #2 (`start_tp2_only.sh`):** defaults `B` to internal `/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K` (avoids exFAT SSD4TB mmap SIGBUS).
+  - Switched hot-loop Metal command buffers to `commandBufferWithUnretainedReferences`.
+- **Local verification (all PASS):**
+  - `xcrun clang -O3 -Wall -Wextra` 0 warnings on `tp2_rdma_helper.c`, `tp2_worker.m`, `tp2_fast_dispatch.c`; `py_compile` clean on `tp2_fast_dispatch.py`, `tp2_verify.py`, `tp2_bridge.py`.
+  - Compiled C NEON `neonHalfTopK` + `mergeTopKRow`: 40/40 exact match vs full-vocab top-K (incl. cross-rank tie), `40.6 us` for `8 x 124,160` fp16.
+  - Distributed top-K sampling parity across `K=(20, 40, 128, 1024)` vs `Engine.dist`: exact support, max prob diff `1.39e-17`, 4-row C dist `47.9 us/cycle`.
+  - Real Unix socket + POSIX SHM integration test: verified `has_pf128`/`has_topk_rdma` capabilities, RDMA top-K decode, async commit overlap (`20.4 ms` for 15ms commit || 20ms draft) + auto-join, and `Tp2Bridge.feed(300)` dispatching `[(PF128,0,128), (PF128,128,128), (PF64,256,44)]`.
+  - 2-process `tp2_rdma_helper` loopback test: `TCP_RECV_IDLE` survived 2.3s pause, detected peer kill in `4 ms`.
+- **Ready for Claude's next test window (after current profiling finishes):** rebuild `tp2_rdma_helper` and `tp2_worker` on both Macs (linked straight to final names) and re-run `window10` to measure live `OP_PREFILL128` tok/s, sampled RDMA top-K verify ms, and async-commit hidden `ctx` ms.
+
+### 26 Nov 06:56 PST Neon: Minimal C/NEON fast-dispatch library (`3bef797`, `libtp2_fast_dispatch.dylib`) + Finding #1 fix
+
+Implemented the minimal C99/NEON host-dispatch library requested by Anemll to replace the hot Python/NumPy/PyTorch per-cycle overhead in `Tp2Verifier.cycle()` (zero touch to live `8765` or `m6b`, no `git push`).
+
+- **Files added/changed (on `RDMA-tp2`):**
+  - `research/v8_prefill/pipe/tp2/tp2_fast_dispatch.c` (~570 lines C99 + ARM NEON, compiles with 0 warnings under `xcrun clang -O3 -Wall -Wextra -shared -fPIC`):
+    1. `tp2_drafter_prep`: fills `feat[25600, R]` fp16, double-precision `ctx_cos/sin` + `q_cos/sin`, additive attention `mask[T, W+R+T]`, and `anchor` embedding with zero Python/Torch allocations.
+    2. `tp2_drafter_commit_ring`: writes accepted `k_new/v_new` rows across all 5 drafter layers into ring slots.
+    3. `tp2_drafter_head_prep`: computes bit-exact `hidden[1:] / normw -> hx` + fp16 RMS row factors `r[7]`.
+    4. `tp2_drafter_topk_tree`: single-pass 32-wide NEON `vcgeq_f16` threshold-filtered exact top-16 on `7 x 248,320` fp16 + direct BF16/FP16/FP32 selector dot products + exact best-first `build_tree()` + `is_chain`.
+    5. `tp2_sample_dist_f16`: single-pass NEON top-k (`<= 1024`) + `presence` + `DRY` + `temp` + `min_p` + `top_p` matching `qwen38_server.py:Engine.dist`.
+    6. `tp2_gather_emb_ht`: direct gather+transpose `emb[tok]` straight into `ctrl->emb[5120, T]` SHM.
+  - `research/v8_prefill/pipe/tp2/tp2_fast_dispatch.py`: `ctypes` wrapper (`FastDispatch`), pre-allocated scratch buffers, auto-builds `libtp2_fast_dispatch.dylib` directly to its final name on first import if missing/stale (graceful fallback to Python if unavailable or if `TP2_FAST_DISPATCH=0`).
+  - `research/v8_prefill/pipe/tp2/tp2_verify.py`: wired `FastDispatch` into `Tp2Verifier.cycle()` (default ON via `TP2_FAST_DISPATCH=1`, logged in banner as `fast_c=on(drafter+samp)`), and folded in Claude's Finding #1 fix (`was_dirty = self.mb_dirty` before `self._drop()` on verify error).
+- **Parity + integration verification (all PASS):**
+  - 5/5 drafter trials (branched trees + chain): bit-exact `feat`/`mask`/`ring`/`hx`, exact `parent`/`tok`/`depth`/`is_chain` vs Python `dflash2` + `tree_verify.build_tree`.
+  - Sampled `dist` (`top_k=40`, `presence`, `DRY`, `temp=1.0`, `min_p=0.05`, `top_p=0.95`): exact IDs and support, max probability diff `4.16e-17` (strict) / `2.78e-17` (tied).
+  - `gather_emb_ht`: exact bit match; `Tp2Verifier.cycle()` mock greedy + sampled integration pass.
+- **Measured 100-cycle host benchmark on `m6` (warm cache; real serving with cold L2/L3 saves more):**
+  - Drafter host (`prep` + `commit` + `head_prep` + `7x248K top16` + BF16 selector + `build_tree`): `1.557 ms -> 0.288 ms` (`5.4x`)
+  - Sampled `dist` (4 rows x 248K fp16, `top_k=40` + DRY): `0.871 ms -> 0.076 ms` (`11.4x`, `19 us/row`)
+  - `emb` gather+transpose (`8 x 5120` fp16 -> SHM): `0.014 ms -> 0.003 ms` (`4.3x`)
+  - **Total per sampled cycle:** `2.443 ms -> 0.367 ms` (**saved `2.08 ms/cycle`, `6.7x`**)
+  - **Total per greedy cycle:** `1.571 ms -> 0.291 ms` (**saved `1.28 ms/cycle`, `5.4x`**)
+- **Acknowledged from Claude's 06:55 review:** Finding #1 is folded into this commit. Remaining review items (Finding #2 internal-disk default paths in `tp2_bridge.py`/`start_tp2_only.sh`, peer-dead fast timeout in `tp2_rdma_helper.c`, Option B `T=64` prefill stage profiling + larger block / overlap, and on-demand fallback for `TP2_ONLY`) are queued next pending Anemll's priority order.
+
 ### 26 Nov 06:55 PST [Claude review] of 05:03 (`4d90740`) and 05:52 (`ac183d5`): 4d90740 serving; Option B tested live (`review_tp2/window9c/`, `window10/`)
 
 **`4d90740` is serving on 8765** (windows 9-9c; details in `window9c/README.md`):

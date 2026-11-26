@@ -1,0 +1,36 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+07:31:56 MEM before: total = 2048.00M  used = 903.50M  free = 1144.50M  (encrypted) | System-wide memory free percentage: 72%
+  pid 11537 python Footprint: 4711 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 11501 tp2_worker Footprint: 1737 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 47571 Footprint: 1720 MB (16384 bytes per page) | System-wide memory free percentage: 87%
+07:31:56 === 1. switch to TP2_ONLY (Option B) ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+07:31:56 stopping forge pid 11537
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+07:32:03 workers: journal attempts m6 9 m6b 9
+07:32:05 workers: rank 0: ok after 2 s
+WORKER LOAD Rank 0 (64L, T=8, pf64=1, Lmax=98304): ANE=0.48s  GPU=0.17s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=2.74 GiB  free=7.17 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=8 pf64=1 pf128=1 topk_rdma=1 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, pf64=1, Lmax=98304): ANE=0.18s  GPU=0.18s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=4.92 GiB  free=3.53 GiB
+WORKER R1: ready (pf64=1 pf128=1 topk_rdma=1), waiting for commands from R0 via helper...
+07:32:09 FAILED: rank 1 not ready with pf64=1: MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=4.92 GiB  free=3.53 GiB
+WORKER R1: ready (pf64=1 pf128=1 topk_rdma=1), waiting for commands from R0 via helper...
+07:32:09 === restore: the served TP2 build (tp2srv) ===
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+07:32:44 forge pid 22002 (served)
+07:33:14 restore smoke PASS (56bff81f2fcd1d89)
+[07:33:13] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 75.0 ms, commit 1.47 ms | push 1x (48 ms), pull 2x (102 ms)
+07:33:14 MEM restored: total = 2048.00M  used = 903.50M  free = 1144.50M  (encrypted) | System-wide memory free percentage: 54%
+  pid 22002 python Footprint: 4710 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 21964 tp2_worker Footprint: 1756 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 48693 Footprint: 1739 MB (16384 bytes per page) | System-wide memory free percentage: 54%
+m6b-ane: released by claude
+8765: released by claude

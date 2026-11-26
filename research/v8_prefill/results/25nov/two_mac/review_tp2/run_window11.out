@@ -1,0 +1,71 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by claude
+m6b-ane: acquired by claude
+07:38:17 MEM before: total = 2048.00M  used = 895.50M  free = 1152.50M  (encrypted) | System-wide memory free percentage: 79%
+  pid 22002 python Footprint: 4710 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 21964 tp2_worker Footprint: 1737 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 48693 Footprint: 1720 MB (16384 bytes per page) | System-wide memory free percentage: 87%
+07:38:17 === 1. switch to TP2_ONLY (Option B) ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+07:38:18 stopping forge pid 22002
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+07:38:24 workers: journal attempts m6 9 m6b 9
+07:38:27 workers: rank 0: ok after 2 s
+WORKER LOAD Rank 0 (64L, T=8, pf64=1, Lmax=98304): ANE=0.47s  GPU=0.17s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=5.08 GiB  free=4.74 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=8 pf64=1 pf128=1 topk_rdma=1 Lmax=98304)
+WORKER LOAD Rank 1 (64L, T=8, pf64=1, Lmax=98304): ANE=0.18s  GPU=0.16s
+MEM [worker_after_load       ]: phys_footprint=1.78 GiB  rss=1.78 GiB | host wired=4.93 GiB  free=3.73 GiB
+WORKER R1: ready (pf64=1 pf128=1 topk_rdma=1), waiting for commands from R0 via helper...
+07:38:30 MEM workers: total = 2048.00M  used = 895.50M  free = 1152.50M  (encrypted) | System-wide memory free percentage: 79%
+  pid 24044 tp2_worker Footprint: 1838 MB (16384 bytes per page) | neural_peak: 2347 MB
+  m6b worker 48881 Footprint: 1821 MB (16384 bytes per page) | System-wide memory free percentage: 76%
+07:38:50 forge pid 24117 (tp2only)
+[07:38:31] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[07:38:31] tp2_only: bridge ready (T=8, pf64=1, pf128=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=8, head=shared)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 2.1s
+[07:38:33] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=8 pf64=1 pf128=1 topk_rdma=1 async_cm=1 Lmax=98304 | tree=on sampled=on 
+07:38:50 === 2. one cold 32K prefill (realistic_v1 32k task 1, as window 10) ===
+[07:38:31] tp2_only: bridge ready (T=8, pf64=1, pf128=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=8, head=shared)
+[07:38:33] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=8 pf64=1 pf128=1 topk_rdma=1 async_cm=1 Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+07:40:01 W_32k rc=0
+[W_32k] 32k code humaneval-t0:1 prompt 32275 ttft 58.8s | gen 320 84.6 tok/s | 7.80 tok/verify, cycle 94 ms (verify 81.2) | 43.5 W | sha 1681b92d273f64ad
+[W_32k] 32k SUMMARY tok/s 84.59 (token-weighted), tok/verify 7.800, output checksum ca7b5ee3254b2679
+[07:38:53] tp2_pf: 15 tok (0xT128, 1xT64, 0xT8) in 1646 ms (9 tok/s)
+[07:38:53] prefill: 15 tok in 1.7s (9 tok/s) | decoding ...
+[07:38:53] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 188.9 ms, commit 1.51 ms | push 0x (0 ms), pull 0x (0 ms)
+[07:38:53] prompt 15 (cached 0, prefill 15 in 1.7s) | gen 1 in 0.2s (4.8 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 209 (draft 20.2 v
+[07:39:04] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 6512 ms (629 tok/s)
+[07:39:11] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 6718 ms (610 tok/s)
+[07:39:18] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 7019 ms (584 tok/s)
+[07:39:25] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 7227 ms (567 tok/s)
+[07:39:33] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 7527 ms (544 tok/s)
+[07:39:33] prefill: 20480/32275 tok (63%) in 35s | 544 tok/s now, 585 average | ~0.4 min left at the current rate (it slows as the context grows)
+[07:39:41] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 7793 ms (526 tok/s)
+[07:39:49] tp2_pf: 4096 tok (32xT128, 0xT64, 0xT8) in 8102 ms (506 tok/s)
+[07:39:56] tp2_pf: 3335 tok (26xT128, 0xT64, 1xT8) in 6991 ms (477 tok/s)
+[07:39:57] tp2_pf: 268 tok (2xT128, 1xT64, 0xT8) in 707 ms (379 tok/s)
+[07:39:57] prefill: 32275 tok in 58.7s (550 tok/s) | decoding ...
+[07:40:00] tp2: 41 cycles (41 tp2 [tree 1, chain 40, lookup 0, sampled 0], 0 fallback) | 7.78 tok/verify | verify 80.9 ms, commit 1.65 ms | push 0x (0 ms), pull 0x (0 ms)
+[07:40:00] prompt 32275 (cached 0, prefill 32275 in 58.7s) | gen 320 in 3.9s (82.6 tok/s, 7.80 tok/verify, accept 97% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:2% 4:2% 5:2% 6:0% 7:93%), ms/cycle 94 (dra
+07:40:01 MEM after: total = 2048.00M  used = 895.50M  free = 1152.50M  (encrypted) | System-wide memory free percentage: 58%
+  pid 24117 python Footprint: 874 MB (16384 bytes per page) | neural_peak: 1319 MB
+  pid 24044 tp2_worker Footprint: 1869 MB (16384 bytes per page) | neural_peak: 2358 MB
+  m6b worker 48881 Footprint: 1851 MB (16384 bytes per page) | System-wide memory free percentage: 54%
+07:40:01 === restore: the served TP2 build (tp2srv) ===
+07:40:01 stopping forge pid 24117
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+07:40:39 forge pid 24677 (served)
+07:41:08 restore smoke PASS (56bff81f2fcd1d89)
+[07:41:07] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 75.0 ms, commit 1.45 ms | push 1x (46 ms), pull 2x (104 ms)
+07:41:08 MEM restored: total = 2048.00M  used = 895.50M  free = 1152.50M  (encrypted) | System-wide memory free percentage: 54%
+  pid 24677 python Footprint: 4711 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 24641 tp2_worker Footprint: 1756 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 49007 Footprint: 1739 MB (16384 bytes per page) | System-wide memory free percentage: 54%
+07:41:08 window 11 done
+m6b-ane: released by claude
+8765: released by claude
