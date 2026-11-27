@@ -130,7 +130,7 @@ mkdir -p "$OUT/logs"
 
 for c in 0 1 2 3 4 5 6 7; do
   EXPORT_DIR=/Volumes/SSD4TB/anemll-forge-research/exports/release_vq3pA_c1 \
-  MODEL=/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model \
+  MODEL=/Users/anemll/tp2deploy/src_model \
   MLP_SILU=tanh \
   $BPY "$EXP" --out "$OUT" --rank 0 --chunk "$c" \
     --entries t8,t16,pf64,pf64_8 --wl3a8 --fast-had --lr-i8 --dec-wl3a8 \
@@ -144,7 +144,7 @@ for c in 0 1 2 3 4 5 6 7; do
 done
 
 EXPORT_DIR=/Volumes/SSD4TB/anemll-forge-research/exports/release_vq3pA_c1 \
-MODEL=/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model \
+MODEL=/Users/anemll/tp2deploy/src_model \
 $BPY "$EXP" --out "$OUT" --rank 0 --finalize
 
 # Symlink unchanged head_tp0_half.aimodel and embed_tokens_fp16.npy (C1 does not touch lm_head or embed_tokens)
@@ -211,10 +211,10 @@ Always use **separate `OUT` directories** for Job B (GPTQ) and Job D (QAT) becau
 BPY=/Users/anemll/SourceRelease/GITHUB/ML_playground/ane-vector-lut/coreai/.venv/bin/python
 BUILD=/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02/coreai/dflash2_coreai_build.py
 OUT_B=/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/c1_jobB_gptq
-DRAFTER_BF16=<path to Job B BF16 checkpoint dir>
-DRAFT_EXP_B=<path to Job B LUT4 GPTQ export dir>
+DRAFTER_BF16=/Volumes/SSD4TB/anemll-forge-research/adapters/c1_bundle/drafter_jobb_lut4_gptq
+DRAFT_EXP_B="$DRAFTER_BF16"
 TARGET_EXP=/Volumes/SSD4TB/anemll-forge-research/exports/release_vq3pA_c1
-MODEL_DIR=/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+MODEL_DIR=/Volumes/SSD4TB/Qwen3.8-27B
 
 mkdir -p "$OUT_B"
 NO_HEAD=1 \
