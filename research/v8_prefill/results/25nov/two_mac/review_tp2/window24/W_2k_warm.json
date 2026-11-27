@@ -1,0 +1,88 @@
+{
+ "label": "W_2k_warm",
+ "banner": "BANNER [W_2k_warm] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dbc1fced091ac294",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 16:07:10",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795738036.367311,
+    "t_first": 1795738037.136696,
+    "t_last": 1795738041.947875,
+    "t_end": 1795738041.94794,
+    "ttft_s": 0.7693850994110107,
+    "completion_tokens": 320,
+    "prompt_tokens": 279,
+    "decode_tps": 66.30391534557242,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 279,
+     "completion_tokens": 320,
+     "total_tokens": 599,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 65.4,
+     "tok_verify": 5.61,
+     "accept_pct": 66,
+     "hist": "0:4% 1:2% 2:16% 3:12% 4:18% 5:7% 6:7% 7:35%",
+     "ms_cycle": 85,
+     "draft_ms": 11.5,
+     "verify_ms": 73.8
+    },
+    "content": "To solve this problem, we need to generate the Collatz sequence for a given positive integer `n`, extract the odd numbers from that sequence, and return them sorted in increasing order.\n\n### Approach:\n1. **Generate the Collatz sequence**: Start with `n` and repeatedly apply the Collatz rules until we reach 1.\n   - If the current number is even, divide it by 2.\n   - If the current number is odd, multiply it by 3 and add 1.\n2. **Collect odd numbers**: As we generate the sequence, we can check if each number is odd and add it to a list if it is.\n3. **Sort the result**: Finally, sort the list of odd numbers in increasing order and return it.\n\n### Key Points:\n- The sequence always ends at 1 (as per the Collatz conjecture, which is assumed to hold for all positive integers in this context).\n- We must include `n` itself if it is odd.\n- The number 1 is always part of the sequence and is odd, so it will be included.\n\n### Implementation:\n\n```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term",
+    "server_prefill": [
+     [
+      279,
+      0.7
+     ]
+    ],
+    "sha": "e9a3214b46aaa209",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 4.811178922653198,
+     "mean_w": {
+      "system_power": 15.21079719482897,
+      "total_power": 32.77076018834764,
+      "cpu_power": 5.0466988736170535,
+      "gpu_power": 9.767880022802313,
+      "ane_power": 0.0,
+      "dram_power": 2.745384097099304
+     },
+     "energy_j": 157.66599069750072,
+     "net_total_w": 18.527311930901348,
+     "net_energy_j": 89.13821265537369
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005061864852905,
+  "mean_w": {
+   "system_power": 13.057650010227292,
+   "total_power": 14.243448257446289,
+   "cpu_power": 0.2373607991376624,
+   "gpu_power": 0.6401681801795575,
+   "ane_power": 0.0,
+   "dram_power": 0.3082692679017782
+  },
+  "energy_j": 71.28933969734999
+ },
+ "ended": "2026-11-26 16:07:22"
+}

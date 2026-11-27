@@ -1,0 +1,86 @@
+[13:30:28] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-26 13:30:28  pid 15846  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_u15_data600_mat, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+[13:30:28] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[13:30:28] tp2_only: bridge ready (T=16, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=16, head=shared)
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[13:30:29] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, shared head)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 2.1s
+[13:30:30] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[13:30:30] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=16 pf64=1 pf128=1 pf256=1 topk_rdma=1 async_cm=1 Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (TP2-ONLY prefill+decode, speculative ON, ctx 98304)
+[13:30:48] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[13:30:48] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[13:30:49] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 29 ms)
+[13:30:49] prefill: 15 tok in 1.7s (9 tok/s) | decoding ...
+[13:30:50] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 210.7 ms, commit 1.51 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:30:50] prompt 15 (cached 0, prefill 15 in 1.7s) | gen 1 in 0.2s (4.3 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 232 (draft 21.3 verify 210.8 sample 0.0 ctx 0.0 host 0.2)) | stop | ctx 16/98240 (96K entry)
+[13:30:55] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 279 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[13:30:55] request: prompt 279 tok | cache: cold (no reusable state), reused 0 | prefilling 279 tok ...
+[13:30:55] tp2_only: snapshot at pos=11 (48 GDN layers pulled in 29 ms)
+[13:30:55] tp2_pf: 268 tok (1xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 608 ms (441 tok/s)
+[13:30:55] tp2_only: snapshot at pos=279 (48 GDN layers pulled in 28 ms)
+[13:30:55] prefill: 279 tok in 0.8s (332 tok/s) | decoding ...
+[13:30:59] tp2_only: snapshot at pos=535 (48 GDN layers pulled in 28 ms)
+[13:30:59] decode snapshots: 1 taken (29 ms); kept: dec0, gen, system
+[13:30:59] tp2: 40 cycles (40 tp2 [tree 1, chain 39, lookup 0, sampled 0], 0 fallback) | 8.00 tok/verify | verify 84.0 ms, commit 1.91 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:30:59] prompt 279 (cached 0, prefill 279 in 0.9s) | gen 320 in 3.9s (81.2 tok/s, 8.00 tok/verify, accept 100% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:100%), ms/cycle 98 (draft 12.1 verify 85.5 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 599/98240 (96K entry)
+[13:31:00] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 599 tok, prompt 74 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_coll'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly'
+[13:31:00] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 32 ms)
+[13:31:00] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[13:31:00] request: prompt 74 tok | cache: restore 'system' snapshot, reused 11 | prefilling 63 tok ...
+[13:31:00] tp2_pf: 63 tok (0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 160 ms (394 tok/s)
+[13:31:00] tp2_only: snapshot at pos=74 (48 GDN layers pulled in 27 ms)
+[13:31:00] snapshots dropped (their KV rows were rewritten): dec0
+[13:31:00] prefill: 63 tok in 0.2s (337 tok/s) | decoding ...
+[13:31:08] tp2_only: snapshot at pos=330 (48 GDN layers pulled in 27 ms)
+[13:31:10] decode snapshots: 1 taken (27 ms); kept: dec1, gen, system
+[13:31:10] tp2: 101 cycles (101 tp2 [tree 101, chain 0, lookup 0, sampled 0], 0 fallback) | 3.16 tok/verify | verify 83.4 ms, commit 1.60 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:31:10] prompt 74 (cached 11, prefill 63 in 0.2s) | gen 320 in 9.9s (32.3 tok/s, 3.17 tok/verify, accept 31% (accepted/7 per cycle: 0:13% 1:25% 2:23% 3:22% 4:11% 5:5% 6:2% 7:0%), ms/cycle 98 (draft 12.7 verify 84.9 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 393/98240 (96K entry)
+[13:31:12] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 393 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[13:31:12] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 10 ms): this prompt rewrites them
+[13:31:12] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[13:31:12] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 39 ms)
+[13:31:12] snapshots dropped (their KV rows were rewritten): dec1, system
+[13:31:12] prefill: 15 tok in 0.2s (63 tok/s) | decoding ...
+[13:31:12] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 87.8 ms, commit 1.46 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:31:12] prompt 15 (cached 0, prefill 15 in 0.3s) | gen 1 in 0.1s (10.0 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 100 (draft 11.9 verify 87.9 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[13:31:17] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 32275 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n'
+[13:31:17] request: prompt 32275 tok | cache: cold (no reusable state), reused 0 | prefilling 32275 tok ...
+[13:31:21] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3847 ms (1065 tok/s)
+[13:31:25] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4029 ms (1017 tok/s)
+[13:31:29] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4292 ms (954 tok/s)
+[13:31:34] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4434 ms (924 tok/s)
+[13:31:39] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4782 ms (856 tok/s)
+[13:31:44] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 5011 ms (817 tok/s)
+[13:31:49] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 5303 ms (772 tok/s)
+[13:31:49] prefill: 28672/32275 tok (89%) in 32s | 772 tok/s now, 904 average | ~0.1 min left at the current rate (it slows as the context grows)
+[13:31:54] tp2_pf: 3335 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 5126 ms (651 tok/s)
+[13:31:54] tp2_only: snapshot at pos=32007 (48 GDN layers pulled in 28 ms)
+[13:31:55] tp2_pf: 268 tok (1xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 856 ms (313 tok/s)
+[13:31:55] tp2_only: snapshot at pos=32275 (48 GDN layers pulled in 39 ms)
+[13:31:55] prefill: 32275 tok in 37.8s (855 tok/s) | decoding ...
+[13:31:58] tp2_only: snapshot at pos=32531 (48 GDN layers pulled in 39 ms)
+[13:31:59] decode snapshots: 1 taken (39 ms); kept: dec2, gen, sysk, system
+[13:31:59] tp2: 40 cycles (40 tp2 [tree 2, chain 38, lookup 0, sampled 0], 0 fallback) | 8.00 tok/verify | verify 95.4 ms, commit 1.93 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:31:59] prompt 32275 (cached 0, prefill 32275 in 37.8s) | gen 320 in 4.4s (73.4 tok/s, 8.00 tok/verify, accept 100% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:100%), ms/cycle 108 (draft 12.3 verify 95.5 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 32595/98240 (96K entry)

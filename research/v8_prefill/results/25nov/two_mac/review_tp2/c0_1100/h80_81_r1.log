@@ -1,0 +1,4 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.18 GiB  free=8.19 GiB
+2026-11-26 12:04:59.031 tp2_worker[62584:804314] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+tp2_worker: missing /Users/anemll/tp2/c0_h81/tp1/gpu/L0/ffn_gate.scale
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.

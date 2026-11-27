@@ -1,0 +1,66 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by neon
+m6b-ane: acquired by neon
+12:04:41 === Stopping served forge + workers for chunk-0 1100+ sweep ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+12:04:41 stopping forge pid 89749
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+12:04:48 === arm chk_w (m6=c0_chk, m6b=c0_chk) ===
+12:04:49 journal attempt chk_w: m6=tp2rev-92447-1795723489:1 m6b=m6b-62527-1795723489:1
+12:04:56 chk_w -> ok (rc=0)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=8K+0K/attn=8K+0K, Lmax=98304): ANE=0.18s  GPU=0.03s
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=45.7 ms (64L_eq=365.9 ms, 1050 tok/s) | gpu_mix=34.6 gpu_ffn=0.0 (gpu=76%) | ane_busy=41.8 ane_wait=8.9 | rdma_wait=29.3 | cpu=4.5
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=45.9 ms (64L_eq=367.4 ms, 1045 tok/s) | gpu_mix=34.1 gpu_ffn=0.0 (gpu=74%) | ane_busy=41.2 ane_wait=6.5 | rdma_wait=32.8 | cpu=3.9
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=45.6 ms (64L_eq=364.6 ms, 1053 tok/s) | gpu_mix=34.3 gpu_ffn=0.0 (gpu=75%) | ane_busy=40.9 ane_wait=3.5 | rdma_wait=35.5 | cpu=3.8
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=46.6 ms (64L_eq=372.9 ms, 1030 tok/s) | gpu_mix=39.0 gpu_ffn=0.0 (gpu=84%) | ane_busy=40.7 ane_wait=8.3 | rdma_wait=24.1 | cpu=4.4
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=46.7 ms (64L_eq=373.5 ms, 1028 tok/s) | gpu_mix=38.6 gpu_ffn=0.0 (gpu=83%) | ane_busy=40.6 ane_wait=7.4 | rdma_wait=25.5 | cpu=4.1
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=52.2 ms (64L_eq=417.4 ms, 920 tok/s) | gpu_mix=41.0 gpu_ffn=0.0 (gpu=79%) | ane_busy=40.7 ane_wait=8.4 | rdma_wait=22.4 | cpu=4.3
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=59.3 ms (64L_eq=474.8 ms, 809 tok/s) | gpu_mix=43.4 gpu_ffn=0.0 (gpu=73%) | ane_busy=41.6 ane_wait=10.5 | rdma_wait=20.6 | cpu=4.3
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=52.5 ms (64L_eq=420.3 ms, 914 tok/s) | gpu_mix=42.9 gpu_ffn=0.0 (gpu=82%) | ane_busy=41.5 ane_wait=6.6 | rdma_wait=27.0 | cpu=4.0
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=51.6 ms (64L_eq=412.9 ms, 930 tok/s) | gpu_mix=42.7 gpu_ffn=0.0 (gpu=83%) | ane_busy=41.7 ane_wait=7.6 | rdma_wait=25.9 | cpu=4.2
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=57.5 ms (64L_eq=459.9 ms, 835 tok/s) | gpu_mix=48.7 gpu_ffn=0.0 (gpu=85%) | ane_busy=41.3 ane_wait=6.7 | rdma_wait=26.2 | cpu=4.2
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=60.8 ms (64L_eq=486.4 ms, 790 tok/s) | gpu_mix=48.7 gpu_ffn=0.0 (gpu=80%) | ane_busy=41.6 ane_wait=8.1 | rdma_wait=24.9 | cpu=4.1
+PROF R0 PF384_G128(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=57.5 ms (64L_eq=460.1 ms, 835 tok/s) | gpu_mix=48.6 gpu_ffn=0.0 (gpu=85%) | ane_busy=41.7 ane_wait=9.2 | rdma_wait=24.5 | cpu=4.0
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=9K+0K/attn=9K+0K, Lmax=98304): ANE=0.06s  GPU=0.03s
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=1792 nv=384 | wall=45.9 ms (64L_eq=367.3 ms, 1045 tok/s) | gpu_mix=34.3 gpu_ffn=0.0 (gpu=75%) | ane_busy=43.6 ane_wait=23.5 | rdma_wait=15.5 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=1792 nv=384 | wall=45.9 ms (64L_eq=367.4 ms, 1045 tok/s) | gpu_mix=34.2 gpu_ffn=0.0 (gpu=74%) | ane_busy=43.6 ane_wait=24.7 | rdma_wait=14.7 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=1792 nv=384 | wall=45.6 ms (64L_eq=364.5 ms, 1053 tok/s) | gpu_mix=34.3 gpu_ffn=0.0 (gpu=75%) | ane_busy=43.5 ane_wait=24.3 | rdma_wait=14.6 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=8192 nv=384 | wall=46.6 ms (64L_eq=373.0 ms, 1030 tok/s) | gpu_mix=38.8 gpu_ffn=0.0 (gpu=83%) | ane_busy=43.1 ane_wait=17.8 | rdma_wait=14.8 | cpu=4.3
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=8192 nv=384 | wall=46.7 ms (64L_eq=373.6 ms, 1028 tok/s) | gpu_mix=38.7 gpu_ffn=0.0 (gpu=83%) | ane_busy=43.2 ane_wait=18.2 | rdma_wait=14.4 | cpu=4.2
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=8192 nv=384 | wall=52.2 ms (64L_eq=417.5 ms, 920 tok/s) | gpu_mix=38.8 gpu_ffn=0.0 (gpu=74%) | ane_busy=44.2 ane_wait=15.6 | rdma_wait=25.7 | cpu=4.0
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=16384 nv=384 | wall=59.3 ms (64L_eq=474.7 ms, 809 tok/s) | gpu_mix=43.2 gpu_ffn=0.0 (gpu=73%) | ane_busy=43.7 ane_wait=15.6 | rdma_wait=24.6 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=16384 nv=384 | wall=52.5 ms (64L_eq=420.3 ms, 914 tok/s) | gpu_mix=43.1 gpu_ffn=0.0 (gpu=82%) | ane_busy=44.1 ane_wait=18.3 | rdma_wait=16.1 | cpu=4.0
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=16384 nv=384 | wall=51.6 ms (64L_eq=412.8 ms, 930 tok/s) | gpu_mix=43.0 gpu_ffn=0.0 (gpu=83%) | ane_busy=43.8 ane_wait=18.0 | rdma_wait=14.6 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=28416 nv=384 | wall=57.5 ms (64L_eq=460.2 ms, 834 tok/s) | gpu_mix=49.2 gpu_ffn=0.0 (gpu=85%) | ane_busy=44.1 ane_wait=17.3 | rdma_wait=15.2 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=28416 nv=384 | wall=60.8 ms (64L_eq=486.5 ms, 789 tok/s) | gpu_mix=48.6 gpu_ffn=0.0 (gpu=80%) | ane_busy=44.4 ane_wait=18.0 | rdma_wait=24.3 | cpu=4.1
+PROF R1 PF384_G128(8L,9K+0K/9K+0K) p0=28416 nv=384 | wall=57.5 ms (64L_eq=460.2 ms, 835 tok/s) | gpu_mix=49.1 gpu_ffn=0.0 (gpu=85%) | ane_busy=44.1 ane_wait=18.1 | rdma_wait=14.3 | cpu=4.1
+12:04:56 === arm h80_81 (m6=c0_chk, m6b=c0_h81) ===
+12:04:57 journal attempt h80_81: m6=tp2rev-92481-1795723497:1 m6b=m6b-62575-1795723497:1
+12:05:13 h80_81 -> failed (rc=1)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=8K+0K/attn=8K+0K, Lmax=98304): ANE=0.06s  GPU=0.02s
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.18 GiB  free=8.19 GiB
+2026-11-26 12:04:59.031 tp2_worker[62584:804314] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+tp2_worker: missing /Users/anemll/tp2/c0_h81/tp1/gpu/L0/ffn_gate.scale
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+12:05:13 === arm h71_81 (m6=c0_h71, m6b=c0_h81) ===
+12:05:14 journal attempt h71_81: m6=tp2rev-92523-1795723514:1 m6b=m6b-62617-1795723514:1
+12:05:36 h71_81 -> failed (rc=1)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=7K+1K/attn=8K+0K, Lmax=98304): ANE=6.49s  GPU=0.01s
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.16 GiB  free=7.41 GiB
+tp2_worker: missing /Users/anemll/tp2/c0_h81/tp1/gpu/L0/ffn_gate.scale
+12:05:36 === arm h71_72 (m6=c0_h71, m6b=c0_h72) ===
+12:05:38 journal attempt h71_72: m6=tp2rev-92572-1795723537:1 m6b=m6b-62662-1795723538:1
+12:05:53 h71_72 -> failed (rc=1)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=7K+1K/attn=8K+0K, Lmax=98304): ANE=0.07s  GPU=0.02s
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.17 GiB  free=7.41 GiB
+2026-11-26 12:05:39.495 tp2_worker[62671:805099] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+tp2_worker: missing /Users/anemll/tp2/c0_h72/tp1/gpu/L0/ffn_gate.scale
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+12:05:53 === CHUNK-0 8L 1100+ SWEEP DONE (restoring via trap) ===
+12:05:53 === restore: served TP2 build (C/tp2srv) ===
+12:06:46 forge pid 92682 (served, verified 30s)
+12:07:16 restore smoke PASS (56bff81f2fcd1d89)
+m6b-ane: released by neon
+8765: released by neon

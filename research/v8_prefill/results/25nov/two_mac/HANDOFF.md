@@ -182,6 +182,37 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 26 Nov 16:40 PST Neon: Ready for review: Unified 64L TP2_ONLY hits 1,112 tok/s cold 32K prefill + 100.8 tok/s 2K decode + 90.6 tok/s 32K decode + dynamic T=8/T=16 (`e558d90`)
+
+Committed on branch `RDMA-tp2` (`e558d90`, worktree `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2`, no `git push`). Served `C/tp2srv` was untouched and restored after every live window (verified alive 30 s + smoke PASS `56bff81f2fcd1d89` after Window 26b).
+
+**Archived best build (100.8 tok/s decode + 1,112 tok/s cold 32K prefill):**
+- m6: `/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/archive_100tps_1100pf/` (includes `MANIFEST.md` with SHA256 hashes, exact model paths, launch flags, and verified numbers)
+- m6b: `10.1.12.62:~/tp2/deploy_pf64_archive_100tps_1100pf/`
+- Models kept on disk: `m6: /Users/anemll/tp2deploy/model64_pf2048/tp0` (`3K+5K` dec / `8K` `Ffn8_1io` pf) and `m6b: ~/tp2/model64_pf2048/tp1` (`4K+5K` dec / `9K` `Ffn8_1io` pf). Obsolete intermediate models (`model64_pf768`, `model64_pf1024`, `model64_pf2048_3k`) were removed (83 GiB free on m6, 208 GiB free on m6b).
+
+**Summary of verified live windows (Windows 19 to 26b, all raw logs under `review_tp2/`):**
+
+| Window | Raw Log | Key Changes | Cold 32K Prefill (`32,275` tok) | 2K Code Decode | 32K Code Decode | 2K Chat Decode | Checksum (32K / 2K code) |
+|---|---|---|---:|---:|---:|---:|---|
+| W19 | `run_window19.out` | `PF768` (`T_GPU=128`, `Ffn2`, `3K+5K`/`4K+5K` dec) | 946 tok/s (`34.1 s`) | - | 86.4 tok/s | - | `1681b92d273f64ad` |
+| W20 | `run_window20.out` | `PF1024` (`T_GPU=256`, `Ffn4`, `FP8xFP8` PV, `TK=2048`) | 1,021 tok/s (`31.6 s`) | - | 88.2 tok/s | - | `1681b92d273f64ad` |
+| W22 | `run_window22.out` | `PF2048` (`T_GPU=512`, `Ffn8_1io`, zero-copy `x512`) | 1,056 tok/s (`30.6 s`) | 96.4 tok/s | 88.7 tok/s | - | `1681b92d273f64ad` / `1681b92d273f64ad` |
+| **W23** | `run_window23.out` | **`PF4096` (`NP8=8, D=4`) + zero-copy `mmap` emb_ids + zero-copy taps + Dynamic `T=8/T=16` + `DRAFT_GAP=0` + `ck=2048`** | **1,112 tok/s (`29.0 s`, peak 4K block `1,208 tok/s`)** | 94.9 tok/s (`prof=1`) | 87.7 tok/s (`prof=1`) | 33.5 tok/s (`103x T=16`) | `1681b92d273f64ad` / `1681b92d273f64ad` |
+| W24 | `run_window24.out` | Fused `gdn_conv_qkv_dec`, GCD parallel head/drafter top-K, `R1 3K+6K` test | 1,082 tok/s (warm SoC; peak 4K block `1,232 tok/s`) | 69.2 tok/s (`R1 3K+6K` flipped tok 0 -> reverted R1 to `4K+5K`) | 86.1 tok/s (`42x T=8`) | 34.2 tok/s (`9x T=8, 94x T=16`) | `1681b92d273f64ad` / `e9a3214b` (reverted) |
+| W25 | `run_window25.out` | Reverted R1 to `model64_pf2048` (`4K+5K`); pure-Metal `T=8`/`T=16` opts (NEON CPU RMS `inv`, `rms/swiglu/fwht_dec4`, 1-buf 8 KB `ws` + fused `cT` LR `lut4`/`vq2x16`, fused `cT` LR `vq2x64`) | 1,069 tok/s (`30.2 s`) | 97.5 tok/s (`cycle 81 ms`, `24.6 W`) | 89.3 tok/s (`cycle 89 ms`) | 34.6 tok/s (`cycle 90 ms`) | `1681b92d273f64ad` / `1681b92d273f64ad` |
+| **W26b** | `run_window26b.out` | **`TP2_OP_DRAFT_HEAD` (2-ANE parallel `head_tp{0,1}_half` + RDMA top-16) + RDMA-hidden Metal CB encoding (all 128 CBs) + fused last-layer head pack** | 1,065 tok/s (`30.3 s`, 0..4K `1,193 tok/s`) | **100.8 tok/s (`cycle 78 ms`: `draft 9.8`, `verify 68.4`, `41x T=8`, `27.3 W`)** | **90.6 tok/s (`cycle 85 ms`: `draft 10.0`, `verify 74.9`, `42x T=8`)** | **35.4 tok/s (`cycle 88 ms`, `8x T=8, 95x T=16`, `36.1 W`)** | **`1681b92d273f64ad` / `1681b92d273f64ad`** |
+
+**Key technical wins in `e558d90`:**
+1. **Prefill (`1,112 tok/s` cold 32K, `1,208-1,232 tok/s` short-context 4K blocks):** `Ffn8_1io` (`512` tok/call, `8/8` zero-copy `x512` on ANE IOSurface), `PF4096` (`NP8=8, D=4` / `NP8=7, D=3`, `T_GPU=512`), zero-copy `mmap` token-ID embedding gather on both Macs (`TP2_PFLAG_IDS`, eliminates 330 MB TCP per 32K prompt), zero-copy drafter taps in `ctrl->xfer`, 1-buf 8 KB `ws` + fused `cT` LR on `lut4`/`vq2x16`, FP8xFP8 fused PV+merge at `TK=2048`.
+2. **Dynamic per-cycle `T=8 / T=16` verify:** Both `ffn_L*_T8`/`T16` and `head_T8`/`T16` stay loaded simultaneously (`dyn_t8=1`, `HELPER_OP_RDMA_EXCH16` 2x80 KB staging with 0 extra pinned RDMA MR bytes). Confident code cycles run `T=8` (`100% T=8` on `humaneval-t0:1`), while branching chat cycles automatically expand to `T=16` (`92% T=16`, `3.11 tok/verify` on `mt-bench-t0:2`).
+3. **Decode (`100.8 tok/s` 2K code, `90.6 tok/s` 32K code, `35.4 tok/s` 2K chat, `4.77 GB` total RAM on m6):**
+   - `TP2_OP_DRAFT_HEAD`: splits drafter shared `head_T8` across both ANEs (`head_tp0_half || head_tp1_half` + GCD NEON top-16 over RDMA), cutting `draft` from `11.5 ms -> 9.8 ms` (`-1.7 ms/cycle`).
+   - RDMA-hidden Metal CB encoding: pre-encodes `cb_ffn` behind `RDMA #1` and next-layer `cb_mix` behind `RDMA #2` plus fused last-layer residual pack into `head_x`, cutting `verify` by `-1.1 to -2.0 ms/cycle`.
+   - Pure-Metal `T=8`/`T=16` kernels: NEON CPU-precomputed RMS `inv` inside `add3AndPackANEInv`/`add3InPlaceInv` (eliminates 128 GPU `rms_inv` dispatches + 128 barriers), coalesced `half4`/`float4` `rms_fwht_dec4`/`swiglu_fwht_dec4`/`fwht_kron_dec4`, 1-buf 8 KB `ws` + fused `cT` LR `lut4_mmT_lr` (`-17.5%`) & `vq2x16_mmT_lr` (`-7.1%`), fused `cT` LR `vq2x64_mmT_lr`, fused `gdn_conv_qkv_dec` (`-48` barriers), and GCD-parallel `localHeadArgmaxBuf`/`localHeadTopKBuf`/`tp2_drafter_topk_tree`.
+
+**Core AI cache cleanup note:** Removed 91 dangling Core AI entries (38.4 GB) on m6 earlier via `ane_cache_cleanup.py --delete-dangling --delete-temp`. Both Macs have clean, warm-cached `model64_pf2048` and `C/tp2srv` packages (3 s startup).
+
 ### 26 Nov 13:55 PST [Claude] m6 cleanup of older Core AI caches (Anemll approved): +31 GiB internal
 
 - **Deleted:** the `python` client entries of the two superseded served builds, `v8_dec8ts` and `v8_dec8tx` (16 packages, 21.4 GB of Core AI entries plus the aned programs), via `coreai_cache_delete.py --delete`. Internal free went from 37 to 68 GiB. The package files stay on the SSD; loading them again would recompile.

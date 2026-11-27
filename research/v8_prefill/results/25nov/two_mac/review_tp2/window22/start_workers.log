@@ -1,0 +1,10 @@
+14:53:39 workers: journal attempts m6 9 m6b 9
+m6b helper 69900 worker 69901
+m6 helper 37792 worker 37793
+14:53:43 workers: rank 0: ok after 3 s
+WORKER R0: x512 zero-copy on ANE IOSurface = 4/4 (xst=512)
+MEM [worker_after_load       ]: phys_footprint=2.66 GiB  rss=2.67 GiB | host wired=6.44 GiB  free=0.98 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=8 pf64=1 pf128=1 pf256=1 topk_rdma=1 prof=1 Lmax=98304)
+WORKER R1: x512 zero-copy on ANE IOSurface = 4/4 (xst=512)
+MEM [worker_after_load       ]: phys_footprint=2.66 GiB  rss=2.67 GiB | host wired=6.20 GiB  free=2.65 GiB
+WORKER R1: ready (pf64=1 pf128=1 pf256=1 pf384=0 pf768=0 pf1024=0 pf2048=1 tgpu=512 topk_rdma=1 prof=1), waiting for commands from R0 via helper...

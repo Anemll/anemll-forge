@@ -1,0 +1,28 @@
+PROF R0 VERIFY p0=0 T=16 | wall=1661.8 ms | gpu_mix=27.4 gpu_ffn=21.2 (gpu=3%) | ane=142.4 | rdma=32.0 | cpu=3.1
+PROF R0 VERIFY p0=311 T=16 | wall=79.6 ms | gpu_mix=26.2 gpu_ffn=27.0 (gpu=67%) | ane=37.8 | rdma=8.3 | cpu=1.1
+PROF R0 VERIFY p0=375 T=16 | wall=79.7 ms | gpu_mix=26.2 gpu_ffn=26.6 (gpu=66%) | ane=38.2 | rdma=8.0 | cpu=1.1
+PROF R0 VERIFY p0=439 T=16 | wall=80.0 ms | gpu_mix=26.2 gpu_ffn=26.9 (gpu=66%) | ane=38.8 | rdma=7.3 | cpu=1.1
+PROF R0 VERIFY p0=503 T=16 | wall=79.3 ms | gpu_mix=26.3 gpu_ffn=27.0 (gpu=67%) | ane=38.1 | rdma=7.4 | cpu=1.1
+PROF R0 VERIFY p0=567 T=16 | wall=88.0 ms | gpu_mix=26.3 gpu_ffn=30.7 (gpu=65%) | ane=39.5 | rdma=7.4 | cpu=1.1
+PROF R0 VERIFY p0=83 T=16 | wall=79.6 ms | gpu_mix=26.1 gpu_ffn=26.4 (gpu=66%) | ane=38.3 | rdma=7.5 | cpu=1.1
+PROF R0 VERIFY p0=114 T=16 | wall=79.7 ms | gpu_mix=25.8 gpu_ffn=26.3 (gpu=65%) | ane=38.3 | rdma=7.7 | cpu=1.1
+PROF R0 VERIFY p0=138 T=16 | wall=79.4 ms | gpu_mix=25.9 gpu_ffn=26.3 (gpu=66%) | ane=38.5 | rdma=7.3 | cpu=1.1
+PROF R0 VERIFY p0=170 T=16 | wall=79.1 ms | gpu_mix=25.8 gpu_ffn=26.2 (gpu=66%) | ane=37.9 | rdma=7.9 | cpu=1.1
+PROF R0 VERIFY p0=195 T=16 | wall=79.6 ms | gpu_mix=25.9 gpu_ffn=26.4 (gpu=66%) | ane=38.4 | rdma=7.3 | cpu=1.1
+PROF R0 VERIFY p0=218 T=16 | wall=79.6 ms | gpu_mix=26.1 gpu_ffn=26.4 (gpu=66%) | ane=38.8 | rdma=6.3 | cpu=1.2
+PROF R0 VERIFY p0=244 T=16 | wall=90.4 ms | gpu_mix=26.0 gpu_ffn=26.4 (gpu=58%) | ane=38.5 | rdma=7.4 | cpu=1.2
+PROF R0 VERIFY p0=269 T=16 | wall=79.6 ms | gpu_mix=26.1 gpu_ffn=26.4 (gpu=66%) | ane=38.3 | rdma=7.6 | cpu=1.2
+PROF R0 VERIFY p0=288 T=16 | wall=79.3 ms | gpu_mix=25.9 gpu_ffn=26.4 (gpu=66%) | ane=38.1 | rdma=7.7 | cpu=1.2
+PROF R0 VERIFY p0=309 T=16 | wall=83.8 ms | gpu_mix=26.1 gpu_ffn=26.7 (gpu=63%) | ane=38.7 | rdma=6.9 | cpu=1.1
+PROF R0 VERIFY p0=338 T=16 | wall=77.7 ms | gpu_mix=25.9 gpu_ffn=26.4 (gpu=67%) | ane=38.3 | rdma=6.2 | cpu=1.1
+PROF R0 VERIFY p0=365 T=16 | wall=79.1 ms | gpu_mix=25.9 gpu_ffn=26.3 (gpu=66%) | ane=38.3 | rdma=7.5 | cpu=1.1
+PROF R0 VERIFY p0=389 T=16 | wall=80.4 ms | gpu_mix=26.2 gpu_ffn=26.3 (gpu=65%) | ane=38.4 | rdma=7.6 | cpu=1.2
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=5120 nv=1024 | wall=976.4 ms (64L_eq=976.4 ms, 1049 tok/s) | gpu_mix=829.5 gpu_ffn=0.0 (gpu=85%) | ane_busy=866.4 ane_wait=38.7 | rdma_wait=517.2 | cpu=125.7
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=13312 nv=1024 | wall=1087.1 ms (64L_eq=1087.1 ms, 942 tok/s) | gpu_mix=986.4 gpu_ffn=0.0 (gpu=91%) | ane_busy=866.6 ane_wait=15.4 | rdma_wait=438.4 | cpu=126.5
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=21504 nv=1024 | wall=1215.6 ms (64L_eq=1215.6 ms, 842 tok/s) | gpu_mix=1105.4 gpu_ffn=0.0 (gpu=91%) | ane_busy=862.2 ane_wait=16.8 | rdma_wait=427.2 | cpu=126.5
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=29696 nv=1024 | wall=1358.2 ms (64L_eq=1358.2 ms, 754 tok/s) | gpu_mix=1229.0 gpu_ffn=0.0 (gpu=90%) | ane_busy=851.8 ane_wait=9.3 | rdma_wait=406.1 | cpu=125.7
+PROF R0 VERIFY p0=32307 T=16 | wall=90.1 ms | gpu_mix=33.5 gpu_ffn=25.7 (gpu=66%) | ane=41.8 | rdma=7.3 | cpu=1.1
+PROF R0 VERIFY p0=32371 T=16 | wall=90.0 ms | gpu_mix=33.4 gpu_ffn=25.7 (gpu=66%) | ane=41.5 | rdma=7.3 | cpu=1.1
+PROF R0 VERIFY p0=32435 T=16 | wall=92.2 ms | gpu_mix=34.6 gpu_ffn=25.7 (gpu=65%) | ane=39.9 | rdma=7.4 | cpu=1.1
+PROF R0 VERIFY p0=32499 T=16 | wall=89.9 ms | gpu_mix=33.5 gpu_ffn=25.7 (gpu=66%) | ane=41.1 | rdma=7.6 | cpu=1.1
+PROF R0 VERIFY p0=32563 T=16 | wall=105.8 ms | gpu_mix=33.5 gpu_ffn=25.8 (gpu=56%) | ane=41.2 | rdma=23.6 | cpu=1.1

@@ -1,0 +1,15 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.16 GiB  free=5.47 GiB
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=8K+1K/attn=9K+0K, Lmax=98304): ANE=0.07s  GPU=0.02s
+MEM [worker_after_load       ]: phys_footprint=0.42 GiB  rss=0.43 GiB | host wired=2.60 GiB  free=5.02 GiB
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=1792 nv=768 | wall=88.5 ms (64L_eq=707.8 ms, 1085 tok/s) | gpu_mix=69.2 gpu_ffn=15.9 (gpu=96%) | ane_busy=76.1 ane_wait=0.8 | rdma_wait=29.2 | cpu=10.4
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=1792 nv=768 | wall=91.2 ms (64L_eq=729.5 ms, 1053 tok/s) | gpu_mix=68.7 gpu_ffn=16.1 (gpu=93%) | ane_busy=76.7 ane_wait=0.5 | rdma_wait=35.7 | cpu=10.1
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=1792 nv=768 | wall=93.1 ms (64L_eq=744.8 ms, 1031 tok/s) | gpu_mix=68.4 gpu_ffn=16.9 (gpu=92%) | ane_busy=80.7 ane_wait=0.5 | rdma_wait=55.9 | cpu=10.6
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=8192 nv=768 | wall=94.9 ms (64L_eq=759.5 ms, 1011 tok/s) | gpu_mix=76.4 gpu_ffn=15.9 (gpu=97%) | ane_busy=75.7 ane_wait=0.3 | rdma_wait=30.1 | cpu=10.2
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=8192 nv=768 | wall=94.9 ms (64L_eq=759.3 ms, 1011 tok/s) | gpu_mix=76.3 gpu_ffn=16.0 (gpu=97%) | ane_busy=75.8 ane_wait=0.2 | rdma_wait=31.5 | cpu=10.3
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=8192 nv=768 | wall=94.8 ms (64L_eq=758.3 ms, 1013 tok/s) | gpu_mix=76.3 gpu_ffn=15.9 (gpu=97%) | ane_busy=75.9 ane_wait=0.3 | rdma_wait=30.1 | cpu=10.2
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=16384 nv=768 | wall=102.9 ms (64L_eq=823.3 ms, 933 tok/s) | gpu_mix=84.1 gpu_ffn=16.0 (gpu=97%) | ane_busy=77.9 ane_wait=0.5 | rdma_wait=29.4 | cpu=10.1
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=16384 nv=768 | wall=102.9 ms (64L_eq=822.9 ms, 933 tok/s) | gpu_mix=83.9 gpu_ffn=16.1 (gpu=97%) | ane_busy=77.8 ane_wait=0.5 | rdma_wait=31.0 | cpu=10.3
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=16384 nv=768 | wall=102.9 ms (64L_eq=823.5 ms, 933 tok/s) | gpu_mix=83.7 gpu_ffn=16.4 (gpu=97%) | ane_busy=78.8 ane_wait=0.5 | rdma_wait=39.0 | cpu=10.4
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=28416 nv=768 | wall=125.2 ms (64L_eq=1001.9 ms, 767 tok/s) | gpu_mix=94.2 gpu_ffn=16.6 (gpu=88%) | ane_busy=81.3 ane_wait=0.5 | rdma_wait=68.4 | cpu=10.1
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=28416 nv=768 | wall=114.1 ms (64L_eq=912.9 ms, 841 tok/s) | gpu_mix=95.1 gpu_ffn=16.2 (gpu=98%) | ane_busy=79.0 ane_wait=0.5 | rdma_wait=34.9 | cpu=10.3
+PROF R1 PF768_G128(8L,D=4,8K+1K/9K+0K) p0=28416 nv=768 | wall=124.4 ms (64L_eq=995.6 ms, 771 tok/s) | gpu_mix=95.6 gpu_ffn=16.5 (gpu=90%) | ane_busy=81.1 ane_wait=0.5 | rdma_wait=56.4 | cpu=10.0

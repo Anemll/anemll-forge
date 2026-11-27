@@ -1,0 +1,4 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.73 GiB  free=8.64 GiB
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=8K+0K/attn=8K+0K, Lmax=98304): ANE=0.06s  GPU=0.02s
+MEM [worker_after_load       ]: phys_footprint=0.40 GiB  rss=0.41 GiB | host wired=3.46 GiB  free=8.19 GiB
+tp2_worker: shmExchange64 timeout (10s) -- helper or peer died?

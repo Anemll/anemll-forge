@@ -1,0 +1,86 @@
+[13:38:28] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-26 13:38:28  pid 18184  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_u15_data600_mat, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+[13:38:28] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[13:38:28] tp2_only: bridge ready (T=8, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=8, head=shared)
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[13:38:29] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, shared head)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 2.1s
+[13:38:30] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[13:38:30] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=8 pf64=1 pf128=1 pf256=1 topk_rdma=1 async_cm=1 Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (TP2-ONLY prefill+decode, speculative ON, ctx 98304)
+[13:38:47] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[13:38:47] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[13:38:49] tp2_pf: 15 tok (0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT8) in 1071 ms (14 tok/s)
+[13:38:49] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 27 ms)
+[13:38:49] prefill: 15 tok in 1.1s (14 tok/s) | decoding ...
+[13:38:49] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 778.1 ms, commit 1.54 ms | push 0x (0 ms), pull 0x (0 ms)
+[13:38:49] prompt 15 (cached 0, prefill 15 in 1.1s) | gen 1 in 0.8s (1.2 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 803 (draft 24.9 verify 778.3 sample 0.0 ctx 0.1 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[13:38:54] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 32275 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n'
+[13:38:54] request: prompt 32275 tok | cache: cold (no reusable state), reused 0 | prefilling 32275 tok ...
+[13:38:58] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 3831 ms (1069 tok/s)
+[13:39:02] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 3944 ms (1039 tok/s)
+[13:39:06] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4026 ms (1018 tok/s)
+[13:39:10] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4121 ms (994 tok/s)
+[13:39:15] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4224 ms (970 tok/s)
+[13:39:19] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4390 ms (933 tok/s)
+[13:39:24] tp2_pf: 4096 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4562 ms (898 tok/s)
+[13:39:28] tp2_pf: 3335 tok (4xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT8) in 4292 ms (777 tok/s)
+[13:39:28] prefill: 32007/32275 tok (99%) in 33s | 777 tok/s now, 959 average | ~0.0 min left at the current rate (it slows as the context grows)
+[13:39:28] tp2_only: snapshot at pos=32007 (48 GDN layers pulled in 31 ms)
+[13:39:28] snapshots dropped (their KV rows were rewritten): gen
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 63968)
+Traceback (most recent call last):
+  File "/Users/anemll/.local/share/uv/python/cpython-3.11.16-macos-aarch64-none/lib/python3.11/socketserver.py", line 691, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/Users/anemll/.local/share/uv/python/cpython-3.11.16-macos-aarch64-none/lib/python3.11/socketserver.py", line 361, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/Users/anemll/.local/share/uv/python/cpython-3.11.16-macos-aarch64-none/lib/python3.11/socketserver.py", line 755, in __init__
+    self.handle()
+  File "/Users/anemll/.local/share/uv/python/cpython-3.11.16-macos-aarch64-none/lib/python3.11/http/server.py", line 440, in handle
+    self.handle_one_request()
+  File "/Users/anemll/.local/share/uv/python/cpython-3.11.16-macos-aarch64-none/lib/python3.11/http/server.py", line 428, in handle_one_request
+    method()
+  File "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02/scripts/qwen38_server.py", line 1111, in do_POST
+    text, finish, n, reused, dt = engine.generate(ids, max_tokens, temp, top_p, top_k, stop,
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/tp2_verify.py", line 1243, in generate
+    return gen0(*a, **k)
+           ^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/v8_server.py", line 326, in generate
+    return super().generate(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02/scripts/qwen38_server.py", line 704, in generate
+    return self._generate(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02/scripts/qwen38_server.py", line 710, in _generate
+    logits, reused = self.prefill(ids)
+                     ^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/v8_server.py", line 713, in prefill
+    logits = self._feed(ids[i:j], ingest, **({"logits": j == len(ids)} if FEED_LOGITS_KW else {}))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02/scripts/qwen38_server.py", line 493, in _feed
+    return self.model.feed(ids, on_features=ingest or self.drafter.add_context, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/tp2_bridge.py", line 342, in feed
+    res = self.cli.prefill256(
+          ^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/tp2_verify.py", line 468, in prefill256
+    u = self._rpc(TP2_OP_PREFILL256, p0=p0, count=nv_tot, flags=flags)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/tp2_verify.py", line 250, in _rpc
+    raise RuntimeError(f"tp2_worker op={op} failed with status={status}")
+RuntimeError: tp2_worker op=12 failed with status=-8
+----------------------------------------

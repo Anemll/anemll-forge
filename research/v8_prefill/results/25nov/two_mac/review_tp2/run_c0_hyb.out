@@ -1,0 +1,38 @@
+gate ok (idle >= 5 min, no request in flight, no connections)
+8765: acquired by neon
+m6b-ane: acquired by neon
+09:30:35 === Stopping served forge + workers for chunk-0 8L hybrid go/no-go ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+09:30:35 stopping forge pid 50942
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+09:30:42 === split hyb_t8pf64: R0=/Users/anemll/tp2deploy/model64_hyb/tp0 | R1=/Users/anemll/tp2/model64_hyb/tp1 ===
+09:30:43 journal attempt hyb_t8pf64: m6=tp2rev-54558-1795714243:1 m6b=m6b-55924-1795714243:1
+09:30:56 hyb_t8pf64 -> ok (rc=0)
+WORKER LOAD Rank 0 (8L, T=8, dec=1, pf64=1, pf_split=7K+1K/attn=8K+0K, Lmax=98304): ANE=6.75s  GPU=0.02s
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=1792 nv=256 | wall=38.3 ms (64L_eq=306.5 ms, 835 tok/s) | gpu_mix=24.4 gpu_ffn=6.9 (gpu=82%) | ane_busy=32.0 ane_wait=0.0 | rdma_wait=25.1 | cpu=2.2
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=1792 nv=256 | wall=36.5 ms (64L_eq=292.1 ms, 876 tok/s) | gpu_mix=24.8 gpu_ffn=6.8 (gpu=86%) | ane_busy=29.8 ane_wait=1.0 | rdma_wait=12.5 | cpu=2.5
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=1792 nv=256 | wall=34.3 ms (64L_eq=274.8 ms, 932 tok/s) | gpu_mix=24.6 gpu_ffn=6.8 (gpu=91%) | ane_busy=29.8 ane_wait=0.5 | rdma_wait=14.7 | cpu=2.6
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=8192 nv=256 | wall=36.5 ms (64L_eq=292.2 ms, 876 tok/s) | gpu_mix=27.7 gpu_ffn=6.8 (gpu=95%) | ane_busy=28.5 ane_wait=0.8 | rdma_wait=12.9 | cpu=2.4
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=8192 nv=256 | wall=36.6 ms (64L_eq=293.1 ms, 873 tok/s) | gpu_mix=28.0 gpu_ffn=6.9 (gpu=95%) | ane_busy=29.9 ane_wait=0.8 | rdma_wait=14.8 | cpu=2.5
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=8192 nv=256 | wall=43.7 ms (64L_eq=349.3 ms, 733 tok/s) | gpu_mix=28.0 gpu_ffn=6.7 (gpu=79%) | ane_busy=28.1 ane_wait=0.8 | rdma_wait=9.9 | cpu=2.2
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=28416 nv=256 | wall=45.2 ms (64L_eq=361.4 ms, 708 tok/s) | gpu_mix=36.1 gpu_ffn=6.6 (gpu=95%) | ane_busy=30.8 ane_wait=1.0 | rdma_wait=17.6 | cpu=2.4
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=28416 nv=256 | wall=45.6 ms (64L_eq=364.5 ms, 702 tok/s) | gpu_mix=36.3 gpu_ffn=6.8 (gpu=95%) | ane_busy=29.6 ane_wait=1.0 | rdma_wait=9.8 | cpu=2.2
+PROF R0 PF256(8L,7K+1K/8K+0K) p0=28416 nv=256 | wall=45.2 ms (64L_eq=361.7 ms, 708 tok/s) | gpu_mix=36.1 gpu_ffn=6.7 (gpu=95%) | ane_busy=31.1 ane_wait=1.0 | rdma_wait=15.5 | cpu=2.4
+WORKER LOAD Rank 1 (8L, T=8, dec=1, pf64=1, pf_split=8K+1K/attn=9K+0K, Lmax=98304): ANE=7.64s  GPU=0.03s
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=1792 nv=256 | wall=38.3 ms (64L_eq=306.5 ms, 835 tok/s) | gpu_mix=24.5 gpu_ffn=6.6 (gpu=81%) | ane_busy=36.3 ane_wait=15.3 | rdma_wait=11.1 | cpu=2.5
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=1792 nv=256 | wall=36.5 ms (64L_eq=291.9 ms, 877 tok/s) | gpu_mix=24.6 gpu_ffn=6.9 (gpu=86%) | ane_busy=32.6 ane_wait=2.2 | rdma_wait=13.6 | cpu=2.5
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=1792 nv=256 | wall=34.4 ms (64L_eq=274.8 ms, 932 tok/s) | gpu_mix=24.5 gpu_ffn=7.0 (gpu=92%) | ane_busy=31.6 ane_wait=2.3 | rdma_wait=9.6 | cpu=2.5
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=8192 nv=256 | wall=36.5 ms (64L_eq=292.1 ms, 876 tok/s) | gpu_mix=27.7 gpu_ffn=7.0 (gpu=95%) | ane_busy=30.9 ane_wait=1.0 | rdma_wait=9.7 | cpu=2.4
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=8192 nv=256 | wall=36.6 ms (64L_eq=293.1 ms, 873 tok/s) | gpu_mix=28.0 gpu_ffn=6.8 (gpu=95%) | ane_busy=30.0 ane_wait=1.0 | rdma_wait=9.5 | cpu=2.3
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=8192 nv=256 | wall=43.7 ms (64L_eq=349.4 ms, 733 tok/s) | gpu_mix=27.4 gpu_ffn=7.1 (gpu=79%) | ane_busy=34.0 ane_wait=1.0 | rdma_wait=26.8 | cpu=2.4
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=28416 nv=256 | wall=45.2 ms (64L_eq=361.5 ms, 708 tok/s) | gpu_mix=36.4 gpu_ffn=6.8 (gpu=96%) | ane_busy=30.6 ane_wait=1.2 | rdma_wait=9.5 | cpu=2.3
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=28416 nv=256 | wall=45.6 ms (64L_eq=364.6 ms, 702 tok/s) | gpu_mix=36.1 gpu_ffn=6.8 (gpu=94%) | ane_busy=33.0 ane_wait=1.2 | rdma_wait=19.1 | cpu=2.4
+PROF R1 PF256(8L,8K+1K/9K+0K) p0=28416 nv=256 | wall=45.2 ms (64L_eq=361.8 ms, 708 tok/s) | gpu_mix=36.1 gpu_ffn=7.0 (gpu=95%) | ane_busy=32.6 ane_wait=1.2 | rdma_wait=9.7 | cpu=2.4
+09:30:56 === CHUNK-0 8L HYBRID DONE (restoring via trap) ===
+09:30:56 === restore: served TP2 build (C/tp2srv) ===
+09:31:45 forge pid 54664 (served, verified 30s)
+09:32:14 restore smoke PASS (56bff81f2fcd1d89)
+m6b-ane: released by neon
+8765: released by neon

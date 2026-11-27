@@ -1,0 +1,2 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.16 GiB  free=7.41 GiB
+tp2_worker: missing /Users/anemll/tp2/c0_h81/tp1/gpu/L0/ffn_gate.scale

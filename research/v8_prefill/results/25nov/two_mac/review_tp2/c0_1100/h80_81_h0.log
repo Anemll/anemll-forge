@@ -1,0 +1,2 @@
+HELPER: RDMA 2xQP RTS READY (dev=rdma_en3 shm=/tp2o_1100_r0 msg=81920 B pf64=655360 B [chunk=655360 B] bulk=4194304 B)
+tp2_rdma_helper: RDMA64 exchange timeout (5s)

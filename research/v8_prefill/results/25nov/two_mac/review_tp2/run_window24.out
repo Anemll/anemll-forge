@@ -1,0 +1,98 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by neon
+m6b-ane: acquired by neon
+16:05:30 MEM before: total = 2048.00M  used = 1130.06M  free = 917.94M  (encrypted) | System-wide memory free percentage: 82%
+  pid 54665 python Footprint: 4561 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 54613 tp2_worker Footprint: 1754 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 74334 Footprint: 1720 MB (16384 bytes per page) | System-wide memory free percentage: 87%
+16:05:30 === 1. switch to TP2_ONLY (window 24: R0 3K+5K/8K + R1 3K+6K/9K, PF4096 + fused dec + GCD topk + dyn T=8/16) ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+16:05:30 stopping forge pid 54665
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+DELETE_CACHE /Users/anemll/tp2/model64_sa_4k/tp1/ane/head_tp1_half.aimodel -> rc=0 ok
+16:05:39 workers: journal attempts m6 9 m6b 9
+16:05:42 workers: rank 0: ok after 3 s
+WORKER R0: x512 zero-copy on ANE IOSurface = 8/8 (xst=512)
+MEM [worker_after_load       ]: phys_footprint=2.82 GiB  rss=2.83 GiB | host wired=6.22 GiB  free=1.82 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=16 dyn_t8=1 emb_ids=1 pf64=1 pf4096=1 topk_rdma=1 prof=0 Lmax=98304)
+WORKER R1: x512 zero-copy on ANE IOSurface = 8/8 (xst=512)
+MEM [worker_after_load       ]: phys_footprint=2.83 GiB  rss=2.84 GiB | host wired=6.26 GiB  free=0.62 GiB
+WORKER R1: ready (T=16 dyn_t8=1 emb_ids=1 pf64=1 pf128=1 pf256=1 pf384=0 pf768=0 pf1024=0 pf2048=1 pf4096=1 tgpu=512 topk_rdma=1 prof=0), waiting for commands from R0 via helper...
+16:05:43 rank 1 ready check: 1 after 1 s
+16:05:43 MEM workers: total = 2048.00M  used = 1130.06M  free = 917.94M  (encrypted) | System-wide memory free percentage: 75%
+  pid 55384 tp2_worker Footprint: 3105 MB (16384 bytes per page) | neural_peak: 3609 MB
+  m6b worker 74488 Footprint: 2895 MB (16384 bytes per page) | System-wide memory free percentage: 70%
+16:06:03 forge pid 55458 (tp2only, verified 15s)
+[16:05:44] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[16:05:44] tp2_only: bridge ready (T=16, dyn_t8=1, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=0, pf2048=1, pf4096=1, emb_ids=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=16, head=shared)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 2.1s
+[16:05:46] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=16 dyn_t8=1 pf64=1 pf4096=1 emb_ids=1 topk_rdma=1 async_cm=1 draft_gap=0.0ms Lmax=98304 | tr
+16:06:03 === 2. 2K smoke (smoke_2k_v1.json 2k 1,8) -- targeting >= 100 tok/s code + dynamic T=16 chat! ===
+16:06:27 W_2k rc=0
+[W_2k] 2k code humaneval-t0:1 prompt 279 ttft 0.8s | gen 320 65.9 tok/s | 5.61 tok/verify, cycle 86 ms (verify 74.0) | 29.8 W | sha e9a3214b46aaa209
+[W_2k] 2k chat mt-bench-t0:2 prompt 74 ttft 0.3s | gen 320 34.2 tok/s | 3.11 tok/verify, cycle 91 ms (verify 79.4) | 33.5 W | sha 46e5a45e3964c13a
+[W_2k] 2k SUMMARY tok/s 45.00 (token-weighted), tok/verify 4.002, output checksum 9cd48b776249104e
+[16:06:06] prefill: 15 tok in 2.3s (7 tok/s) | decoding ...
+[16:06:06] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, sampled 0], 0 fallback) | 1.00 tok/verify | verify 362.2 ms, commit 1.51 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:06:06] prompt 15 (cached 0, prefill 15 in 2.3s) | gen 1 in 0.5s (2.1 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 476 (draft 113.2 verify 362.5 sample 
+[16:06:12] tp2_pf: 268 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 0xT64, 1xT16) in 408 ms (657 tok/s)
+[16:06:12] prefill: 279 tok in 0.7s (428 tok/s) | decoding ...
+[16:06:17] tp2: 57 cycles (57 tp2 [tree 30, chain 27, lookup 0, t8 40, t16 17, sampled 0], 0 fallback) | 5.63 tok/verify | verify 73.4 ms, commit 2.25 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:06:17] prompt 279 (cached 0, prefill 279 in 0.7s) | gen 320 in 4.9s (65.0 tok/s, 5.61 tok/verify, accept 66% (accepted/7 per cycle: 0:4% 1:2% 2:16% 3:12% 4:18% 5:7% 6:7% 7:35%), ms/cycle 86 (draft 11.5 verify 74.0 sa
+[16:06:18] tp2_pf: 63 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 149 ms (422 tok/s)
+[16:06:18] prefill: 63 tok in 0.2s (358 tok/s) | decoding ...
+[16:06:27] tp2: 103 cycles (103 tp2 [tree 103, chain 0, lookup 0, t8 9, t16 94, sampled 0], 0 fallback) | 3.11 tok/verify | verify 78.0 ms, commit 1.85 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:06:27] prompt 74 (cached 11, prefill 63 in 0.2s) | gen 320 in 9.4s (33.9 tok/s, 3.11 tok/verify, accept 30% (accepted/7 per cycle: 0:12% 1:28% 2:20% 3:23% 4:11% 5:6% 6:0% 7:0%), ms/cycle 91 (draft 11.8 verify 79.4 sa
+16:06:27 === 3. Cold 32K prefill + full 320-tok decode (realistic_v1.json 32k 1) -- targeting >= 1,115 tok/s pf + >= 93 tok/s dec! ===
+16:07:09 W_32k rc=0
+[W_32k] 32k code humaneval-t0:1 prompt 32275 ttft 30.0s | gen 320 86.1 tok/s | 7.62 tok/verify, cycle 90 ms (verify 77.6) | 44.1 W | sha 1681b92d273f64ad
+[W_32k] 32k SUMMARY tok/s 86.09 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679
+[16:06:27] prompt 74 (cached 11, prefill 63 in 0.2s) | gen 320 in 9.4s (33.9 tok/s, 3.11 tok/verify, accept 30% (accepted/7 per cycle: 0:12% 1:28% 2:20% 3:23% 4:11% 5:6% 6:0% 7:0%), ms/cycle 91 (draft 11.8 verify 79.4 sa
+[16:06:29] prefill: 15 tok in 0.2s (69 tok/s) | decoding ...
+[16:06:29] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, sampled 0], 0 fallback) | 1.00 tok/verify | verify 78.9 ms, commit 1.47 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:06:29] prompt 15 (cached 0, prefill 15 in 0.2s) | gen 1 in 0.1s (10.8 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 92 (draft 12.9 verify 79.0 sample 0.
+[16:06:38] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3351 ms (1222 tok/s)
+[16:06:41] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3324 ms (1232 tok/s)
+[16:06:44] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3374 ms (1214 tok/s)
+[16:06:48] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3555 ms (1152 tok/s)
+[16:06:52] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3742 ms (1095 tok/s)
+[16:06:56] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3903 ms (1049 tok/s)
+[16:07:00] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4074 ms (1006 tok/s)
+[16:07:04] tp2_pf: 3335 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3881 ms (859 tok/s)
+[16:07:04] tp2_pf: 268 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 0xT64, 1xT16) in 538 ms (498 tok/s)
+[16:07:04] prefill: 32275 tok in 29.8s (1082 tok/s) | decoding ...
+[16:07:08] tp2: 42 cycles (42 tp2 [tree 1, chain 41, lookup 0, t8 42, t16 0, sampled 0], 0 fallback) | 7.76 tok/verify | verify 77.0 ms, commit 2.69 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:07:08] prompt 32275 (cached 0, prefill 32275 in 29.8s) | gen 320 in 3.8s (84.1 tok/s, 7.62 tok/verify, accept 97% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:2% 4:5% 5:0% 6:0% 7:93%), ms/cycle 90 (draft 11.9 verify 77.6 
+16:07:09 === 4. 2K code repeat (warm clocks, confirm >= 100 tok/s!) ===
+16:07:22 W_2k_warm rc=0
+[W_2k_warm] 2k code humaneval-t0:1 prompt 279 ttft 0.8s | gen 320 66.3 tok/s | 5.61 tok/verify, cycle 85 ms (verify 73.8) | 32.8 W | sha e9a3214b46aaa209
+[W_2k_warm] 2k SUMMARY tok/s 66.30 (token-weighted), tok/verify 5.610, output checksum 6096b953fd4fb338
+[16:07:08] prompt 32275 (cached 0, prefill 32275 in 29.8s) | gen 320 in 3.8s (84.1 tok/s, 7.62 tok/verify, accept 97% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:2% 4:5% 5:0% 6:0% 7:93%), ms/cycle 90 (draft 11.9 verify 77.6 
+[16:07:11] prefill: 15 tok in 0.2s (64 tok/s) | decoding ...
+[16:07:11] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, sampled 0], 0 fallback) | 1.00 tok/verify | verify 82.1 ms, commit 1.44 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:07:11] prompt 15 (cached 0, prefill 15 in 0.6s) | gen 1 in 0.1s (10.5 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 95 (draft 12.5 verify 82.2 sample 0.
+[16:07:17] tp2_pf: 268 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 0xT64, 1xT16) in 395 ms (678 tok/s)
+[16:07:17] prefill: 279 tok in 0.7s (418 tok/s) | decoding ...
+[16:07:21] tp2: 57 cycles (57 tp2 [tree 30, chain 27, lookup 0, t8 40, t16 17, sampled 0], 0 fallback) | 5.63 tok/verify | verify 73.7 ms, commit 1.95 ms | push 0x (0 ms), pull 0x (0 ms)
+[16:07:21] prompt 279 (cached 0, prefill 279 in 0.7s) | gen 320 in 4.9s (65.4 tok/s, 5.61 tok/verify, accept 66% (accepted/7 per cycle: 0:4% 1:2% 2:16% 3:12% 4:18% 5:7% 6:7% 7:35%), ms/cycle 85 (draft 11.5 verify 73.8 sa
+16:07:22 MEM after: total = 2048.00M  used = 1130.06M  free = 917.94M  (encrypted) | System-wide memory free percentage: 50%
+  pid 55458 python Footprint: 2180 MB (16384 bytes per page) | neural_peak: 1319 MB
+  pid 55384 tp2_worker Footprint: 3147 MB (16384 bytes per page) | neural_peak: 3647 MB
+  m6b worker 74488 Footprint: 2936 MB (16384 bytes per page) | System-wide memory free percentage: 41%
+16:07:22 window 24 done (restoring served build via trap)
+16:07:22 === restore: the served TP2 build (tp2srv) ===
+16:07:22 stopping forge pid 55458
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+16:08:14 forge pid 56107 (served, verified 30s)
+16:08:44 restore smoke PASS (56bff81f2fcd1d89)
+[16:08:44] tp2: 117 cycles (117 tp2 [tree 117, chain 0, lookup 0, sampled 0], 0 fallback) | 2.75 tok/verify | verify 75.7 ms, commit 1.47 ms | push 1x (50 ms), pull 2x (104 ms)
+16:08:44 MEM restored: total = 2048.00M  used = 1130.06M  free = 917.94M  (encrypted) | System-wide memory free percentage: 53%
+  pid 56107 python Footprint: 4557 MB (16384 bytes per page) | neural_peak: 15 GB
+  pid 56069 tp2_worker Footprint: 1756 MB (16384 bytes per page) | neural_peak: 2229 MB
+  m6b worker 74617 Footprint: 1739 MB (16384 bytes per page) | System-wide memory free percentage: 53%
+m6b-ane: released by neon
+8765: released by neon

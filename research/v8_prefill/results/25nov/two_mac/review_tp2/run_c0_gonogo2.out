@@ -1,0 +1,84 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by neon
+m6b-ane: acquired by neon
+09:15:48 === Stopping served forge + workers for chunk-0 8L go/no-go ===
+gate ok (idle >= 0 min, no request in flight, no connections)
+09:15:48 stopping forge pid 49169
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+09:15:55 === split 8k_c81: R0=/Users/anemll/tp2deploy/c0_r0_8k/tp0 | R1=/Users/anemll/tp2/c0_r1_9k_c81/tp1 ===
+09:15:56 journal attempt 8k_c81: m6=tp2rev-50770-1795713356:1 m6b=m6b-55081-1795713356:1
+09:16:07 8k_c81 -> ok (rc=0)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf_split=8K_ANE+0K_GPU, Lmax=98304): ANE=0.13s  GPU=0.02s
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=43.4 ms (64L_eq=347.4 ms, 737 tok/s) | gpu_mix=32.4 gpu_ffn=0.0 (gpu=75%) | ane_busy=35.1 ane_wait=0.0 | rdma_wait=33.7 | cpu=1.7
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=42.8 ms (64L_eq=342.4 ms, 748 tok/s) | gpu_mix=26.6 gpu_ffn=0.0 (gpu=62%) | ane_busy=36.8 ane_wait=0.0 | rdma_wait=37.1 | cpu=1.9
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=42.5 ms (64L_eq=339.9 ms, 753 tok/s) | gpu_mix=24.7 gpu_ffn=0.0 (gpu=58%) | ane_busy=36.8 ane_wait=0.7 | rdma_wait=37.1 | cpu=1.8
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=41.7 ms (64L_eq=333.8 ms, 767 tok/s) | gpu_mix=27.9 gpu_ffn=0.0 (gpu=67%) | ane_busy=36.6 ane_wait=3.0 | rdma_wait=33.1 | cpu=2.1
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=46.1 ms (64L_eq=369.0 ms, 694 tok/s) | gpu_mix=28.6 gpu_ffn=0.0 (gpu=62%) | ane_busy=35.1 ane_wait=1.3 | rdma_wait=28.9 | cpu=2.1
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=40.1 ms (64L_eq=320.9 ms, 798 tok/s) | gpu_mix=27.9 gpu_ffn=0.0 (gpu=70%) | ane_busy=36.2 ane_wait=2.2 | rdma_wait=30.9 | cpu=2.2
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=48.1 ms (64L_eq=384.4 ms, 666 tok/s) | gpu_mix=36.9 gpu_ffn=0.0 (gpu=77%) | ane_busy=34.9 ane_wait=6.4 | rdma_wait=21.1 | cpu=2.2
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=46.8 ms (64L_eq=374.7 ms, 683 tok/s) | gpu_mix=37.0 gpu_ffn=0.0 (gpu=79%) | ane_busy=35.4 ane_wait=3.7 | rdma_wait=22.6 | cpu=2.2
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=64.7 ms (64L_eq=517.4 ms, 495 tok/s) | gpu_mix=40.8 gpu_ffn=0.0 (gpu=63%) | ane_busy=34.7 ane_wait=1.6 | rdma_wait=22.0 | cpu=2.1
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf_split=9K_ANE+0K_GPU, Lmax=98304): ANE=5.53s  GPU=0.03s
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=43.4 ms (64L_eq=347.4 ms, 737 tok/s) | gpu_mix=24.7 gpu_ffn=0.0 (gpu=57%) | ane_busy=40.9 ane_wait=24.1 | rdma_wait=16.3 | cpu=1.8
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=42.8 ms (64L_eq=342.2 ms, 748 tok/s) | gpu_mix=24.4 gpu_ffn=0.0 (gpu=57%) | ane_busy=40.8 ane_wait=27.8 | rdma_wait=11.3 | cpu=1.8
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=42.5 ms (64L_eq=340.0 ms, 753 tok/s) | gpu_mix=24.6 gpu_ffn=0.0 (gpu=58%) | ane_busy=40.5 ane_wait=28.3 | rdma_wait=9.9 | cpu=1.8
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=41.7 ms (64L_eq=333.8 ms, 767 tok/s) | gpu_mix=27.7 gpu_ffn=0.0 (gpu=66%) | ane_busy=39.8 ane_wait=26.7 | rdma_wait=9.8 | cpu=1.9
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=46.1 ms (64L_eq=369.0 ms, 694 tok/s) | gpu_mix=27.7 gpu_ffn=0.0 (gpu=60%) | ane_busy=39.2 ane_wait=20.9 | rdma_wait=19.7 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=40.1 ms (64L_eq=320.8 ms, 798 tok/s) | gpu_mix=28.0 gpu_ffn=0.0 (gpu=70%) | ane_busy=38.2 ane_wait=23.7 | rdma_wait=10.0 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=48.1 ms (64L_eq=384.5 ms, 666 tok/s) | gpu_mix=37.4 gpu_ffn=0.0 (gpu=78%) | ane_busy=35.6 ane_wait=11.6 | rdma_wait=10.8 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=46.9 ms (64L_eq=375.0 ms, 683 tok/s) | gpu_mix=36.3 gpu_ffn=0.0 (gpu=77%) | ane_busy=37.6 ane_wait=17.0 | rdma_wait=11.0 | cpu=1.9
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=64.7 ms (64L_eq=517.6 ms, 495 tok/s) | gpu_mix=35.9 gpu_ffn=0.0 (gpu=55%) | ane_busy=40.1 ane_wait=14.3 | rdma_wait=38.7 | cpu=1.9
+09:16:07 === split 8k_c54: R0=/Users/anemll/tp2deploy/c0_r0_8k/tp0 | R1=/Users/anemll/tp2/c0_r1_9k_c54/tp1 ===
+09:16:08 journal attempt 8k_c54: m6=tp2rev-50806-1795713368:1 m6b=m6b-55126-1795713368:1
+09:16:18 8k_c54 -> ok (rc=0)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf_split=8K_ANE+0K_GPU, Lmax=98304): ANE=0.08s  GPU=0.01s
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=43.3 ms (64L_eq=346.1 ms, 740 tok/s) | gpu_mix=24.4 gpu_ffn=0.0 (gpu=56%) | ane_busy=36.7 ane_wait=0.2 | rdma_wait=38.2 | cpu=1.9
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=42.4 ms (64L_eq=339.1 ms, 755 tok/s) | gpu_mix=24.5 gpu_ffn=0.0 (gpu=58%) | ane_busy=36.9 ane_wait=1.6 | rdma_wait=36.2 | cpu=2.0
+PROF R0 PF256(8L,8K+0K) p0=1792 nv=256 | wall=42.8 ms (64L_eq=342.2 ms, 748 tok/s) | gpu_mix=24.5 gpu_ffn=0.0 (gpu=57%) | ane_busy=36.7 ane_wait=0.5 | rdma_wait=37.5 | cpu=1.9
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=42.6 ms (64L_eq=340.7 ms, 751 tok/s) | gpu_mix=27.7 gpu_ffn=0.0 (gpu=65%) | ane_busy=36.7 ane_wait=1.1 | rdma_wait=36.0 | cpu=2.0
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=42.7 ms (64L_eq=342.0 ms, 749 tok/s) | gpu_mix=27.6 gpu_ffn=0.0 (gpu=64%) | ane_busy=36.6 ane_wait=1.2 | rdma_wait=36.5 | cpu=1.9
+PROF R0 PF256(8L,8K+0K) p0=8192 nv=256 | wall=42.7 ms (64L_eq=341.6 ms, 749 tok/s) | gpu_mix=27.6 gpu_ffn=0.0 (gpu=65%) | ane_busy=36.6 ane_wait=1.1 | rdma_wait=36.6 | cpu=1.9
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=46.8 ms (64L_eq=374.1 ms, 684 tok/s) | gpu_mix=36.3 gpu_ffn=0.0 (gpu=78%) | ane_busy=34.8 ane_wait=3.1 | rdma_wait=23.8 | cpu=2.2
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=46.7 ms (64L_eq=373.6 ms, 685 tok/s) | gpu_mix=36.4 gpu_ffn=0.0 (gpu=78%) | ane_busy=34.7 ane_wait=2.9 | rdma_wait=24.0 | cpu=2.2
+PROF R0 PF256(8L,8K+0K) p0=28416 nv=256 | wall=46.3 ms (64L_eq=370.0 ms, 692 tok/s) | gpu_mix=36.3 gpu_ffn=0.0 (gpu=79%) | ane_busy=35.0 ane_wait=6.9 | rdma_wait=19.6 | cpu=2.1
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf_split=9K_ANE+0K_GPU, Lmax=98304): ANE=5.34s  GPU=0.01s
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=43.3 ms (64L_eq=346.2 ms, 739 tok/s) | gpu_mix=24.5 gpu_ffn=0.0 (gpu=57%) | ane_busy=41.0 ane_wait=28.9 | rdma_wait=10.9 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=42.4 ms (64L_eq=339.0 ms, 755 tok/s) | gpu_mix=24.5 gpu_ffn=0.0 (gpu=58%) | ane_busy=40.5 ane_wait=28.2 | rdma_wait=9.3 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=42.8 ms (64L_eq=342.2 ms, 748 tok/s) | gpu_mix=24.5 gpu_ffn=0.0 (gpu=57%) | ane_busy=40.9 ane_wait=28.5 | rdma_wait=9.8 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=42.6 ms (64L_eq=340.7 ms, 751 tok/s) | gpu_mix=27.5 gpu_ffn=0.0 (gpu=65%) | ane_busy=40.6 ane_wait=27.7 | rdma_wait=10.0 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=42.7 ms (64L_eq=342.0 ms, 749 tok/s) | gpu_mix=27.5 gpu_ffn=0.0 (gpu=64%) | ane_busy=40.8 ane_wait=28.2 | rdma_wait=9.8 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=42.7 ms (64L_eq=341.5 ms, 750 tok/s) | gpu_mix=27.5 gpu_ffn=0.0 (gpu=64%) | ane_busy=40.8 ane_wait=28.1 | rdma_wait=9.7 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=46.8 ms (64L_eq=374.0 ms, 684 tok/s) | gpu_mix=36.2 gpu_ffn=0.0 (gpu=77%) | ane_busy=38.2 ane_wait=17.2 | rdma_wait=10.1 | cpu=2.1
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=46.7 ms (64L_eq=373.7 ms, 685 tok/s) | gpu_mix=36.2 gpu_ffn=0.0 (gpu=78%) | ane_busy=38.2 ane_wait=17.2 | rdma_wait=10.1 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=46.3 ms (64L_eq=370.0 ms, 692 tok/s) | gpu_mix=36.4 gpu_ffn=0.0 (gpu=79%) | ane_busy=37.7 ane_wait=16.3 | rdma_wait=9.6 | cpu=2.0
+09:16:18 === split 7k8k_tk2k: R0=/Users/anemll/tp2deploy/c0_r0_7k/tp0 | R1=/Users/anemll/tp2/c0_r1_8k/tp1 ===
+09:16:19 journal attempt 7k8k_tk2k: m6=tp2rev-50843-1795713379:1 m6b=m6b-55170-1795713379:1
+09:16:25 7k8k_tk2k -> ok (rc=0)
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf_split=7K_ANE+1K_GPU, Lmax=98304): ANE=0.12s  GPU=0.01s
+PROF R0 PF256(8L,7K+1K) p0=1792 nv=256 | wall=37.8 ms (64L_eq=302.3 ms, 847 tok/s) | gpu_mix=24.7 gpu_ffn=9.0 (gpu=89%) | ane_busy=31.1 ane_wait=0.0 | rdma_wait=17.5 | cpu=2.8
+PROF R0 PF256(8L,7K+1K) p0=1792 nv=256 | wall=34.8 ms (64L_eq=278.7 ms, 919 tok/s) | gpu_mix=24.4 gpu_ffn=8.9 (gpu=96%) | ane_busy=26.4 ane_wait=0.7 | rdma_wait=16.0 | cpu=2.3
+PROF R0 PF256(8L,7K+1K) p0=1792 nv=256 | wall=34.7 ms (64L_eq=278.0 ms, 921 tok/s) | gpu_mix=24.5 gpu_ffn=8.9 (gpu=96%) | ane_busy=26.5 ane_wait=0.7 | rdma_wait=15.0 | cpu=2.1
+PROF R0 PF256(8L,7K+1K) p0=8192 nv=256 | wall=37.8 ms (64L_eq=302.6 ms, 846 tok/s) | gpu_mix=27.5 gpu_ffn=8.8 (gpu=96%) | ane_busy=26.7 ane_wait=0.7 | rdma_wait=15.4 | cpu=2.2
+PROF R0 PF256(8L,7K+1K) p0=8192 nv=256 | wall=37.8 ms (64L_eq=302.1 ms, 847 tok/s) | gpu_mix=27.5 gpu_ffn=8.9 (gpu=96%) | ane_busy=27.0 ane_wait=0.7 | rdma_wait=15.1 | cpu=2.2
+PROF R0 PF256(8L,7K+1K) p0=8192 nv=256 | wall=37.9 ms (64L_eq=303.0 ms, 845 tok/s) | gpu_mix=27.5 gpu_ffn=8.9 (gpu=96%) | ane_busy=27.5 ane_wait=0.7 | rdma_wait=15.8 | cpu=2.3
+PROF R0 PF256(8L,7K+1K) p0=28416 nv=256 | wall=47.8 ms (64L_eq=382.1 ms, 670 tok/s) | gpu_mix=37.2 gpu_ffn=8.9 (gpu=97%) | ane_busy=28.8 ane_wait=0.9 | rdma_wait=13.4 | cpu=2.2
+PROF R0 PF256(8L,7K+1K) p0=28416 nv=256 | wall=46.5 ms (64L_eq=371.7 ms, 689 tok/s) | gpu_mix=35.8 gpu_ffn=8.9 (gpu=96%) | ane_busy=30.6 ane_wait=0.9 | rdma_wait=17.4 | cpu=2.2
+PROF R0 PF256(8L,7K+1K) p0=28416 nv=256 | wall=46.4 ms (64L_eq=371.5 ms, 689 tok/s) | gpu_mix=36.2 gpu_ffn=8.6 (gpu=97%) | ane_busy=28.4 ane_wait=0.9 | rdma_wait=12.4 | cpu=2.3
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf_split=8K_ANE+1K_GPU, Lmax=98304): ANE=0.03s  GPU=0.01s
+PROF R1 PF256(8L,8K+1K) p0=1792 nv=256 | wall=37.8 ms (64L_eq=302.3 ms, 847 tok/s) | gpu_mix=24.6 gpu_ffn=9.0 (gpu=89%) | ane_busy=33.7 ane_wait=4.7 | rdma_wait=18.7 | cpu=2.4
+PROF R1 PF256(8L,8K+1K) p0=1792 nv=256 | wall=34.8 ms (64L_eq=278.6 ms, 919 tok/s) | gpu_mix=25.0 gpu_ffn=8.7 (gpu=97%) | ane_busy=28.9 ane_wait=0.8 | rdma_wait=9.4 | cpu=2.1
+PROF R1 PF256(8L,8K+1K) p0=1792 nv=256 | wall=34.7 ms (64L_eq=278.0 ms, 921 tok/s) | gpu_mix=24.9 gpu_ffn=8.7 (gpu=97%) | ane_busy=28.9 ane_wait=0.8 | rdma_wait=9.3 | cpu=2.1
+PROF R1 PF256(8L,8K+1K) p0=8192 nv=256 | wall=37.8 ms (64L_eq=302.6 ms, 846 tok/s) | gpu_mix=27.9 gpu_ffn=8.8 (gpu=97%) | ane_busy=29.1 ane_wait=0.8 | rdma_wait=9.4 | cpu=2.1
+PROF R1 PF256(8L,8K+1K) p0=8192 nv=256 | wall=37.8 ms (64L_eq=302.1 ms, 847 tok/s) | gpu_mix=28.0 gpu_ffn=8.7 (gpu=97%) | ane_busy=29.0 ane_wait=0.8 | rdma_wait=9.3 | cpu=2.1
+PROF R1 PF256(8L,8K+1K) p0=8192 nv=256 | wall=37.9 ms (64L_eq=303.0 ms, 845 tok/s) | gpu_mix=28.1 gpu_ffn=8.7 (gpu=97%) | ane_busy=29.0 ane_wait=0.8 | rdma_wait=9.4 | cpu=2.1
+PROF R1 PF256(8L,8K+1K) p0=28416 nv=256 | wall=47.8 ms (64L_eq=382.2 ms, 670 tok/s) | gpu_mix=36.3 gpu_ffn=8.8 (gpu=94%) | ane_busy=30.5 ane_wait=1.0 | rdma_wait=13.1 | cpu=2.2
+PROF R1 PF256(8L,8K+1K) p0=28416 nv=256 | wall=46.5 ms (64L_eq=371.7 ms, 689 tok/s) | gpu_mix=36.4 gpu_ffn=8.7 (gpu=97%) | ane_busy=30.4 ane_wait=1.0 | rdma_wait=9.4 | cpu=2.2
+PROF R1 PF256(8L,8K+1K) p0=28416 nv=256 | wall=46.4 ms (64L_eq=371.5 ms, 689 tok/s) | gpu_mix=36.3 gpu_ffn=8.8 (gpu=97%) | ane_busy=30.4 ane_wait=1.0 | rdma_wait=9.6 | cpu=2.1
+09:16:25 === ALL CHUNK-0 8L SPLITS DONE (restoring via trap) ===
+09:16:25 === restore: served TP2 build (C/tp2srv) ===
+09:17:18 forge pid 50942 (served, verified 30s)
+09:17:48 restore smoke PASS (56bff81f2fcd1d89)
+m6b-ane: released by neon
+8765: released by neon

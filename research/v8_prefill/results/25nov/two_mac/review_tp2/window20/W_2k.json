@@ -1,0 +1,143 @@
+{
+ "label": "W_2k",
+ "banner": "BANNER [W_2k] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dbc1fced091ac294",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 14:19:00",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795731546.093868,
+    "t_first": 1795731546.9775958,
+    "t_last": 1795731552.1122591,
+    "t_end": 1795731552.112362,
+    "ttft_s": 0.8837277889251709,
+    "completion_tokens": 320,
+    "prompt_tokens": 279,
+    "decode_tps": 62.12676054179868,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 279,
+     "completion_tokens": 320,
+     "total_tokens": 599,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 61.1,
+     "tok_verify": 5.25,
+     "accept_pct": 62,
+     "hist": "0:2% 1:5% 2:15% 3:21% 4:18% 5:5% 6:5% 7:30%",
+     "ms_cycle": 85,
+     "draft_ms": 12.3,
+     "verify_ms": 72.9
+    },
+    "content": "To solve this problem, we need to generate the Collatz sequence for a given positive integer `n`, extract the odd numbers from that sequence, and return them sorted in increasing order.\n\n### Approach:\n1. **Generate the Collatz sequence**: Start with `n` and repeatedly apply the Collatz rules until we reach 1.\n   - If the current number is even, divide it by 2.\n   - If the current number is odd, multiply it by 3 and add 1.\n2. **Collect odd numbers**: As we generate the sequence, we can check if each number is odd and add it to a list if it is.\n3. **Sort the result**: Finally, sort the list of odd numbers in increasing order and return it.\n\n### Key Points:\n- The sequence always ends at 1 (as per the Collatz conjecture, which is assumed to hold for all positive integers in this context).\n- We must include `n` itself if it is odd.\n- The number 1 is always part of the sequence and is odd, so it will be included.\n\n### Implementation:\n\n```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term",
+    "server_prefill": [
+     [
+      279,
+      0.8
+     ]
+    ],
+    "sha": "e9a3214b46aaa209",
+    "decode_power": {
+     "samples": 4,
+     "seconds": 5.134663343429565,
+     "mean_w": {
+      "system_power": 11.258616470866352,
+      "total_power": 29.001285972722915,
+      "cpu_power": 5.389900984025232,
+      "gpu_power": 9.504207052091125,
+      "ane_power": 0.0,
+      "dram_power": 2.848561465740204
+     },
+     "energy_j": 148.9118399964584,
+     "net_total_w": 16.600547495016006,
+     "net_energy_j": 85.23822270352018
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   },
+   {
+    "t0": 1795731552.419157,
+    "t_first": 1795731552.718548,
+    "t_last": 1795731562.247798,
+    "t_end": 1795731562.247862,
+    "ttft_s": 0.2993910312652588,
+    "completion_tokens": 320,
+    "prompt_tokens": 74,
+    "decode_tps": 33.4758772336394,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 74,
+     "completion_tokens": 320,
+     "total_tokens": 394,
+     "prompt_tokens_details": {
+      "cached_tokens": 11
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 33.3,
+     "tok_verify": 2.86,
+     "accept_pct": 26,
+     "hist": "0:14% 1:29% 2:24% 3:28% 4:2% 5:4% 6:0% 7:0%",
+     "ms_cycle": 86,
+     "draft_ms": 12.7,
+     "verify_ms": 72.8
+    },
+    "content": "The first blow doesn\u2019t feel like pain, exactly. It feels like a violation of silence.\n\nFor a century, I have been the anchor of this place. My roots are tangled with the earth\u2019s memory, my bark is a map of every storm, every drought, and every gentle rain that has passed through my rings. I am not just wood; I am a living archive, a home for the owls, a shelter for the beetles, a filter for the air. I am the stillness in the chaos.\n\nWhen the chainsaw roars to life, it is a sound I have never heard in my life. It is a scream of metal against the natural order. It is loud, violent, and utterly alien.\n\nAs the blade bites into my bark, I feel a sharp, hot tearing. It is not just the outer layer; it is the skin of my being. I feel the vibration travel down through my trunk, shaking the leaves above, startling the birds from their nests. I feel the sap\u2014the lifeblood of my existence\u2014oozing out, sticky and warm, staining the ground. It is a slow bleed, but it is immediate and undeniable.\n\nI do not feel fear in the way you do. I do not panic. But I feel a profound, deep sorrow. It is the sorrow of a house being demolished while the family is still inside. It is the grief of a story being cut short before the final chapter is written.\n\nI feel the weight of my own history pressing down on me. Every ring in my trunk represents",
+    "server_prefill": [
+     [
+      63,
+      0.2
+     ]
+    ],
+    "sha": "4add010fa021352d",
+    "decode_power": {
+     "samples": 8,
+     "seconds": 9.529249906539917,
+     "mean_w": {
+      "system_power": 18.811854047429055,
+      "total_power": 35.72280550003052,
+      "cpu_power": 4.707220573829504,
+      "gpu_power": 9.350141731442626,
+      "ane_power": 0.0,
+      "dram_power": 2.8535891473293304
+     },
+     "energy_j": 340.41154097250944,
+     "net_total_w": 23.32206702232361,
+     "net_energy_j": 222.24180499279493
+    },
+    "cat": "chat",
+    "set": "mt-bench-t0",
+    "index": 2
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.005047082901001,
+  "mean_w": {
+   "system_power": 10.834386107744088,
+   "total_power": 12.40073847770691,
+   "cpu_power": 0.619612706890537,
+   "gpu_power": 0.7093632264811369,
+   "ane_power": 0.0,
+   "dram_power": 0.23737643659114838
+  },
+  "energy_j": 62.066279943665165
+ },
+ "ended": "2026-11-26 14:19:22"
+}

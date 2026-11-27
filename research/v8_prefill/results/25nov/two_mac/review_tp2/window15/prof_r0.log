@@ -1,0 +1,14 @@
+PROF R0 VERIFY p0=15 T=8 | wall=775.1 ms | gpu_mix=21.4 gpu_ffn=21.9 (gpu=6%) | ane=49.7 | rdma=42.9 | cpu=1.4
+PROF R0 PF768_G128(64L,D=4,8K+0K/8K+0K) p0=4864 nv=768 | wall=759.3 ms (64L_eq=759.3 ms, 1011 tok/s) | gpu_mix=638.9 gpu_ffn=0.0 (gpu=84%) | ane_busy=682.5 ane_wait=10.7 | rdma_wait=506.5 | cpu=81.9
+PROF R0 PF768_G128(64L,D=4,8K+0K/8K+0K) p0=10496 nv=768 | wall=764.5 ms (64L_eq=764.5 ms, 1005 tok/s) | gpu_mix=703.6 gpu_ffn=0.0 (gpu=92%) | ane_busy=669.9 ane_wait=1.1 | rdma_wait=349.7 | cpu=85.5
+PROF R0 PF256(64L,8K+0K/8K+0K) p0=16128 nv=256 | wall=338.3 ms (64L_eq=338.3 ms, 757 tok/s) | gpu_mix=269.0 gpu_ffn=0.0 (gpu=80%) | ane_busy=219.6 ane_wait=5.9 | rdma_wait=83.8 | cpu=19.6
+PROF R0 PF768_G128(64L,D=4,8K+0K/8K+0K) p0=21248 nv=768 | wall=829.5 ms (64L_eq=829.5 ms, 926 tok/s) | gpu_mix=800.7 gpu_ffn=0.0 (gpu=97%) | ane_busy=691.0 ane_wait=0.4 | rdma_wait=289.1 | cpu=86.9
+PROF R0 PF768_G128(64L,D=4,8K+0K/8K+0K) p0=26880 nv=768 | wall=898.6 ms (64L_eq=898.6 ms, 855 tok/s) | gpu_mix=850.0 gpu_ffn=0.0 (gpu=95%) | ane_busy=698.9 ane_wait=0.4 | rdma_wait=297.0 | cpu=87.4
+PROF R0 PF128(64L,8K+0K/8K+0K) p0=30080 nv=128 | wall=297.2 ms (64L_eq=297.2 ms, 431 tok/s) | gpu_mix=135.6 gpu_ffn=0.0 (gpu=46%) | ane_busy=119.7 ane_wait=122.7 | rdma_wait=48.1 | cpu=6.8
+PROF R0 PF128(64L,8K+0K/8K+0K) p0=31104 nv=128 | wall=307.3 ms (64L_eq=307.3 ms, 417 tok/s) | gpu_mix=138.1 gpu_ffn=0.0 (gpu=45%) | ane_busy=120.0 ane_wait=122.9 | rdma_wait=47.9 | cpu=7.1
+PROF R0 PF128(64L,8K+0K/8K+0K) p0=32007 nv=128 | wall=299.0 ms (64L_eq=299.0 ms, 428 tok/s) | gpu_mix=138.2 gpu_ffn=0.0 (gpu=46%) | ane_busy=118.7 ane_wait=121.6 | rdma_wait=47.7 | cpu=7.0
+PROF R0 VERIFY p0=32323 T=8 | wall=75.4 ms | gpu_mix=26.2 gpu_ffn=28.9 (gpu=73%) | ane=36.5 | rdma=5.6 | cpu=0.8
+PROF R0 VERIFY p0=32387 T=8 | wall=75.4 ms | gpu_mix=26.2 gpu_ffn=28.6 (gpu=73%) | ane=36.4 | rdma=5.8 | cpu=0.8
+PROF R0 VERIFY p0=32451 T=8 | wall=76.5 ms | gpu_mix=26.5 gpu_ffn=28.7 (gpu=72%) | ane=36.6 | rdma=6.0 | cpu=0.8
+PROF R0 VERIFY p0=32515 T=8 | wall=75.5 ms | gpu_mix=26.2 gpu_ffn=28.6 (gpu=73%) | ane=36.5 | rdma=5.8 | cpu=0.8
+PROF R0 VERIFY p0=32569 T=8 | wall=75.6 ms | gpu_mix=26.2 gpu_ffn=28.6 (gpu=73%) | ane=36.4 | rdma=6.0 | cpu=0.8

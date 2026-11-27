@@ -1,0 +1,143 @@
+{
+ "label": "W_2k",
+ "banner": "BANNER [W_2k] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "dbc1fced091ac294",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 13:09:23",
+ "rungs": {
+  "2k": [
+   {
+    "t0": 1795727369.463354,
+    "t_first": 1795727370.3062341,
+    "t_last": 1795727373.806582,
+    "t_end": 1795727373.8066392,
+    "ttft_s": 0.8428800106048584,
+    "completion_tokens": 320,
+    "prompt_tokens": 279,
+    "decode_tps": 91.1337996745978,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 279,
+     "completion_tokens": 320,
+     "total_tokens": 599,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 88.9,
+     "tok_verify": 7.8,
+     "accept_pct": 97,
+     "hist": "0:0% 1:0% 2:0% 3:2% 4:2% 5:2% 6:0% 7:93%",
+     "ms_cycle": 87,
+     "draft_ms": 12.0,
+     "verify_ms": 75.0
+    },
+    "content": "```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the sequence will always reach 1.\n\n    Note: \n        1. Collatz(1) is [1].\n        2. returned list sorted in increasing order.\n\n    For example:\n    get_odd_collatz(5) returns [1, 5] # The collatz sequence for 5 is [5, 16, 8, 4, 2, 1], so the odd numbers are only 1, and 5.\n    \"\"\"\n    odd_numbers = set()\n    current = n\n    while True:\n        if current % 2 == 1:\n            odd_numbers.add(current)\n        if current == 1:\n            break\n        if current % 2 == 0:\n            current = current // 2\n        else:\n            current = 3 * current + 1\n    return",
+    "server_prefill": [
+     [
+      279,
+      0.7
+     ]
+    ],
+    "sha": "1681b92d273f64ad",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.500347852706909,
+     "mean_w": {
+      "system_power": 14.591296746062971,
+      "total_power": 31.30580927912685,
+      "cpu_power": 5.387212580031275,
+      "gpu_power": 8.707401514578933,
+      "ane_power": 0.0,
+      "dram_power": 2.6198984384536743
+     },
+     "energy_j": 109.58122228744371,
+     "net_total_w": 15.50327422205898,
+     "net_energy_j": 54.26685263311053
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   },
+   {
+    "t0": 1795727374.11485,
+    "t_first": 1795727374.4445639,
+    "t_last": 1795727384.405165,
+    "t_end": 1795727384.405225,
+    "ttft_s": 0.3297138214111328,
+    "completion_tokens": 320,
+    "prompt_tokens": 74,
+    "decode_tps": 32.02617965254217,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 74,
+     "completion_tokens": 320,
+     "total_tokens": 394,
+     "prompt_tokens_details": {
+      "cached_tokens": 11
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 31.9,
+     "tok_verify": 2.81,
+     "accept_pct": 26,
+     "hist": "0:16% 1:28% 2:26% 3:24% 4:3% 5:4% 6:0% 7:0%",
+     "ms_cycle": 88,
+     "draft_ms": 12.4,
+     "verify_ms": 75.4
+    },
+    "content": "The first blow doesn\u2019t feel like pain, exactly. It feels like a violation of silence.\n\nFor a century, I have been the anchor of this place. My roots are tangled with the earth\u2019s memory, my bark is a map of every storm, every drought, and every gentle rain that has passed through my rings. I am not just wood; I am a living archive, a home for the owls, a shelter for the beetles, a filter for the air. I am the stillness in the chaos.\n\nWhen the chainsaw roars to life, it is a sound I have never heard in my life. It is a scream of metal against the natural order. It is loud, violent, and utterly alien.\n\nAs the blade bites into my bark, I feel a sharp, hot tearing. It is not just the outer layer; it is the skin of my being. I feel the vibration travel down through my trunk, shaking the leaves above, startling the birds from their nests. I feel the sap\u2014the lifeblood of my existence\u2014oozing out, sticky and warm, staining the ground. It is a slow bleed, but it is immediate and undeniable.\n\nI do not feel fear in the way you do. I do not panic. But I feel a profound, deep sorrow. It is the sorrow of a house being demolished while the family is still inside. It is the grief of a story being cut short before the final chapter is written.\n\nI feel the weight of my own history pressing down on me. Every ring in my trunk represents",
+    "server_prefill": [
+     [
+      63,
+      0.2
+     ]
+    ],
+    "sha": "4add010fa021352d",
+    "decode_power": {
+     "samples": 8,
+     "seconds": 9.960601091384888,
+     "mean_w": {
+      "system_power": 18.16181162123085,
+      "total_power": 35.10594582557678,
+      "cpu_power": 5.089482972557821,
+      "gpu_power": 8.881655205510569,
+      "ane_power": 0.0,
+      "dram_power": 2.972996026277542
+     },
+     "energy_j": 349.67632230433884,
+     "net_total_w": 19.30341076850891,
+     "net_energy_j": 192.27357436826065
+    },
+    "cat": "chat",
+    "set": "mt-bench-t0",
+    "index": 2
+   }
+  ]
+ },
+ "idle": {
+  "samples": 2,
+  "seconds": 5.00040078163147,
+  "mean_w": {
+   "system_power": 12.714848480485916,
+   "total_power": 15.802535057067871,
+   "cpu_power": 1.8092384442730287,
+   "gpu_power": 0.7353080934610023,
+   "ane_power": 0.0,
+   "dram_power": 0.5431400388479233
+  },
+  "energy_j": 79.01900865112088
+ },
+ "ended": "2026-11-26 13:09:44"
+}

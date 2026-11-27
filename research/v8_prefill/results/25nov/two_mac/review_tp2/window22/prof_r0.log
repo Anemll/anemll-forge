@@ -1,0 +1,10 @@
+PROF R0 VERIFY p0=15 T=8 | wall=955.4 ms | gpu_mix=20.9 gpu_ffn=22.7 (gpu=5%) | ane=50.1 | rdma=31.1 | cpu=2.5
+PROF R0 PF2048_G512_F8(64L,D=2,8K+0K/8K+0K) p0=6144 nv=2048 | wall=1691.7 ms (64L_eq=1691.7 ms, 1211 tok/s) | gpu_mix=1426.1 gpu_ffn=0.0 (gpu=84%) | ane_busy=1529.4 ane_wait=12.1 | rdma_wait=1150.4 | cpu=210.9
+PROF R0 PF2048_G512_F8(64L,D=2,8K+0K/8K+0K) p0=14336 nv=2048 | wall=1809.8 ms (64L_eq=1809.8 ms, 1132 tok/s) | gpu_mix=1631.4 gpu_ffn=0.0 (gpu=90%) | ane_busy=1527.4 ane_wait=13.2 | rdma_wait=927.2 | cpu=217.1
+PROF R0 PF2048_G512_F8(64L,D=2,8K+0K/8K+0K) p0=22528 nv=2048 | wall=1958.3 ms (64L_eq=1958.3 ms, 1046 tok/s) | gpu_mix=1791.4 gpu_ffn=0.0 (gpu=91%) | ane_busy=1508.5 ane_wait=9.2 | rdma_wait=895.7 | cpu=219.6
+PROF R0 PF1287_G512_F8(64L,D=1,8K+0K/8K+0K) p0=30720 nv=1287 | wall=1680.7 ms (64L_eq=1680.7 ms, 766 tok/s) | gpu_mix=1479.2 gpu_ffn=0.0 (gpu=88%) | ane_busy=1163.6 ane_wait=106.5 | rdma_wait=696.7 | cpu=154.9
+PROF R0 VERIFY p0=32323 T=8 | wall=84.6 ms | gpu_mix=25.7 gpu_ffn=27.1 (gpu=62%) | ane=31.1 | rdma=20.1 | cpu=0.8
+PROF R0 VERIFY p0=32387 T=8 | wall=72.0 ms | gpu_mix=25.7 gpu_ffn=26.9 (gpu=73%) | ane=32.4 | rdma=6.6 | cpu=0.8
+PROF R0 VERIFY p0=32451 T=8 | wall=71.7 ms | gpu_mix=25.7 gpu_ffn=27.1 (gpu=74%) | ane=32.6 | rdma=5.9 | cpu=0.8
+PROF R0 VERIFY p0=32515 T=8 | wall=71.8 ms | gpu_mix=25.7 gpu_ffn=27.2 (gpu=74%) | ane=32.3 | rdma=6.2 | cpu=0.8
+PROF R0 VERIFY p0=32570 T=8 | wall=71.8 ms | gpu_mix=25.8 gpu_ffn=26.9 (gpu=73%) | ane=32.8 | rdma=6.1 | cpu=0.8

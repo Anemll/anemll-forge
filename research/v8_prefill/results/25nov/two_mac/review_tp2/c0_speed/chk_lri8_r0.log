@@ -1,0 +1,17 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.68 GiB  free=7.69 GiB
+2026-11-26 10:37:43.319 tp2_worker[72741:1648208] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+WORKER LOAD Rank 0 (8L, T=8, dec=0, pf64=1, pf64_2=1, pf_split=8K+0K/attn=8K+0K, Lmax=98304): ANE=6.16s  GPU=0.01s
+MEM [worker_after_load       ]: phys_footprint=0.36 GiB  rss=0.40 GiB | host wired=3.41 GiB  free=6.50 GiB
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=46.1 ms (64L_eq=368.5 ms, 1042 tok/s) | gpu_mix=38.4 gpu_ffn=0.0 (gpu=83%) | ane_busy=40.7 ane_wait=2.8 | rdma_wait=34.6 | cpu=4.5
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=45.9 ms (64L_eq=367.2 ms, 1046 tok/s) | gpu_mix=37.9 gpu_ffn=0.0 (gpu=83%) | ane_busy=40.3 ane_wait=1.4 | rdma_wait=36.0 | cpu=4.0
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=1792 nv=384 | wall=46.3 ms (64L_eq=370.4 ms, 1037 tok/s) | gpu_mix=38.5 gpu_ffn=0.0 (gpu=83%) | ane_busy=40.6 ane_wait=2.2 | rdma_wait=36.0 | cpu=4.1
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=47.8 ms (64L_eq=382.7 ms, 1003 tok/s) | gpu_mix=43.2 gpu_ffn=0.0 (gpu=90%) | ane_busy=40.7 ane_wait=7.5 | rdma_wait=26.1 | cpu=4.6
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=48.1 ms (64L_eq=384.5 ms, 999 tok/s) | gpu_mix=43.6 gpu_ffn=0.0 (gpu=91%) | ane_busy=40.4 ane_wait=5.5 | rdma_wait=27.5 | cpu=4.4
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=8192 nv=384 | wall=47.9 ms (64L_eq=383.5 ms, 1001 tok/s) | gpu_mix=43.3 gpu_ffn=0.0 (gpu=90%) | ane_busy=40.7 ane_wait=8.1 | rdma_wait=25.3 | cpu=4.6
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=52.9 ms (64L_eq=423.2 ms, 907 tok/s) | gpu_mix=47.6 gpu_ffn=0.0 (gpu=90%) | ane_busy=41.1 ane_wait=6.9 | rdma_wait=27.7 | cpu=4.7
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=53.0 ms (64L_eq=424.1 ms, 905 tok/s) | gpu_mix=47.5 gpu_ffn=0.0 (gpu=90%) | ane_busy=41.8 ane_wait=8.4 | rdma_wait=26.6 | cpu=4.5
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=16384 nv=384 | wall=52.8 ms (64L_eq=422.7 ms, 909 tok/s) | gpu_mix=48.0 gpu_ffn=0.0 (gpu=91%) | ane_busy=42.0 ane_wait=10.0 | rdma_wait=23.1 | cpu=4.7
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=59.3 ms (64L_eq=474.1 ms, 810 tok/s) | gpu_mix=54.2 gpu_ffn=0.0 (gpu=91%) | ane_busy=41.5 ane_wait=7.8 | rdma_wait=24.9 | cpu=4.6
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=59.3 ms (64L_eq=474.4 ms, 810 tok/s) | gpu_mix=53.3 gpu_ffn=0.0 (gpu=90%) | ane_busy=41.2 ane_wait=8.4 | rdma_wait=26.7 | cpu=4.5
+PROF R0 PF384(8L,8K+0K/8K+0K) p0=28416 nv=384 | wall=59.1 ms (64L_eq=472.7 ms, 812 tok/s) | gpu_mix=53.9 gpu_ffn=0.0 (gpu=91%) | ane_busy=41.0 ane_wait=6.4 | rdma_wait=27.0 | cpu=4.4

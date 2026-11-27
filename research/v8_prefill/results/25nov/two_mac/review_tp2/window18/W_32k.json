@@ -1,0 +1,52 @@
+{
+ "label": "W_32k",
+ "banner": "BANNER [W_32k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-26 13:38:47",
+ "rungs": {
+  "32k": [
+   {
+    "t0": 1795729134.9065468,
+    "t_first": null,
+    "t_last": null,
+    "t_end": 1795729168.409353,
+    "ttft_s": 33.502806186676025,
+    "completion_tokens": 0,
+    "prompt_tokens": 32275,
+    "decode_tps": null,
+    "reasoning_chars": 0,
+    "usage": null,
+    "server": null,
+    "content": "",
+    "server_prefill": [],
+    "sha": "e3b0c44298fc1c14",
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 3,
+  "seconds": 5.005066871643066,
+  "mean_w": {
+   "system_power": 10.588258203534009,
+   "total_power": 12.730523427327475,
+   "cpu_power": 1.288623982546705,
+   "gpu_power": 0.5527423589967684,
+   "ane_power": 0.0,
+   "dram_power": 0.3008988822499911
+  },
+  "energy_j": 63.71712106479269
+ },
+ "ended": "2026-11-26 13:39:28"
+}

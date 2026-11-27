@@ -1,0 +1,5 @@
+PROF R0 VERIFY p0=15 T=8 | wall=775.3 ms | gpu_mix=21.6 gpu_ffn=20.0 (gpu=5%) | ane=52.9 | rdma=10.4 | cpu=2.5
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=7168 nv=1024 | wall=959.9 ms (64L_eq=959.9 ms, 1067 tok/s) | gpu_mix=814.0 gpu_ffn=0.0 (gpu=85%) | ane_busy=857.2 ane_wait=49.3 | rdma_wait=486.5 | cpu=130.5
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=15360 nv=1024 | wall=1005.2 ms (64L_eq=1005.2 ms, 1019 tok/s) | gpu_mix=920.8 gpu_ffn=0.0 (gpu=92%) | ane_busy=861.8 ane_wait=11.1 | rdma_wait=484.5 | cpu=125.4
+PROF R0 PF1024_G256_F4(64L,D=2,8K+0K/8K+0K) p0=23552 nv=1024 | wall=1110.8 ms (64L_eq=1110.8 ms, 922 tok/s) | gpu_mix=1013.5 gpu_ffn=0.0 (gpu=91%) | ane_busy=861.9 ane_wait=14.7 | rdma_wait=465.8 | cpu=126.7
+PROF R0 PF519_G256_F4(64L,D=1,8K+0K/8K+0K) p0=31488 nv=519 | wall=844.1 ms (64L_eq=844.1 ms, 615 tok/s) | gpu_mix=743.0 gpu_ffn=0.0 (gpu=88%) | ane_busy=648.1 ane_wait=120.1 | rdma_wait=340.2 | cpu=87.2

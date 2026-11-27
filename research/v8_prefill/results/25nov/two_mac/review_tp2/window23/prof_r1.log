@@ -1,0 +1,8 @@
+PROF R1 VERIFY p0=0 T=16 | wall=1972.6 ms | gpu_mix=25.0 gpu_ffn=23.8 (gpu=2%) | ane=148.3 | rdma=179.3 | cpu=3.0
+PROF R1 PF4096_G512_F8(64L,D=4,9K+0K/9K+0K) p0=8192 nv=4096 | wall=3411.9 ms (64L_eq=3411.9 ms, 1201 tok/s) | gpu_mix=3033.9 gpu_ffn=0.0 (gpu=89%) | ane_busy=3404.0 ane_wait=1553.2 | rdma_wait=1200.1 | cpu=448.6
+PROF R1 PF4096_G512_F8(64L,D=4,9K+0K/9K+0K) p0=24576 nv=4096 | wall=3804.2 ms (64L_eq=3804.2 ms, 1077 tok/s) | gpu_mix=3776.1 gpu_ffn=0.0 (gpu=99%) | ane_busy=3295.1 ane_wait=237.3 | rdma_wait=1416.2 | cpu=460.9
+PROF R1 VERIFY p0=32307 T=8 | wall=71.4 ms | gpu_mix=25.1 gpu_ffn=27.9 (gpu=74%) | ane=35.9 | rdma=2.8 | cpu=0.8
+PROF R1 VERIFY p0=32371 T=8 | wall=71.7 ms | gpu_mix=25.2 gpu_ffn=27.9 (gpu=74%) | ane=36.0 | rdma=2.9 | cpu=0.8
+PROF R1 VERIFY p0=32435 T=8 | wall=71.6 ms | gpu_mix=25.2 gpu_ffn=28.5 (gpu=75%) | ane=35.5 | rdma=3.2 | cpu=0.9
+PROF R1 VERIFY p0=32499 T=8 | wall=72.1 ms | gpu_mix=25.2 gpu_ffn=28.0 (gpu=74%) | ane=35.9 | rdma=3.4 | cpu=0.8
+PROF R1 VERIFY p0=32556 T=16 | wall=104.1 ms | gpu_mix=31.1 gpu_ffn=26.8 (gpu=56%) | ane=43.3 | rdma=5.9 | cpu=2.5

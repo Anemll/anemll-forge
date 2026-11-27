@@ -1,0 +1,10 @@
+14:15:28 workers: journal attempts m6 9 m6b 9
+m6b helper 68764 worker 68765
+m6 helper 28383 worker 28384
+14:17:50 workers: rank 0: ok after 140 s
+WORKER LOAD Rank 0 (64L, T=8, dec=1, pf64=1, pf64_2=0, pf64_4=0, pf_split=8K+0K/attn=8K+0K, Lmax=98304): ANE=138.00s  GPU=0.25s
+MEM [worker_after_load       ]: phys_footprint=2.71 GiB  rss=2.85 GiB | host wired=3.50 GiB  free=0.41 GiB
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=8 pf64=1 pf128=1 pf256=1 topk_rdma=1 prof=1 Lmax=98304)
+2026-11-26 14:16:58.750 tp2_worker[68765:883324] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 14:17:16.102 tp2_worker[68765:883547] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-26 14:17:33.936 tp2_worker[68765:883755] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).

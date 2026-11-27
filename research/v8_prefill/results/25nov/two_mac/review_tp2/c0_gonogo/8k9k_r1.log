@@ -1,0 +1,14 @@
+MEM [worker_before_load      ]: phys_footprint=0.00 GiB  rss=0.01 GiB | host wired=2.19 GiB  free=10.63 GiB
+2026-11-26 09:08:38.819 tp2_worker[54372:700851] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+WORKER LOAD Rank 1 (8L, T=8, dec=0, pf64=1, pf_split=9K_ANE+0K_GPU, Lmax=98304): ANE=5.03s  GPU=0.05s
+MEM [worker_after_load       ]: phys_footprint=0.26 GiB  rss=0.27 GiB | host wired=3.05 GiB  free=8.92 GiB
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=43.2 ms (64L_eq=345.3 ms, 741 tok/s) | gpu_mix=25.2 gpu_ffn=0.0 (gpu=58%) | ane_busy=41.1 ane_wait=28.9 | rdma_wait=9.3 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=45.3 ms (64L_eq=362.2 ms, 707 tok/s) | gpu_mix=24.9 gpu_ffn=0.0 (gpu=55%) | ane_busy=41.3 ane_wait=25.4 | rdma_wait=14.9 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=1792 nv=256 | wall=42.9 ms (64L_eq=343.1 ms, 746 tok/s) | gpu_mix=24.9 gpu_ffn=0.0 (gpu=58%) | ane_busy=41.0 ane_wait=28.8 | rdma_wait=9.4 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=41.6 ms (64L_eq=333.1 ms, 769 tok/s) | gpu_mix=28.9 gpu_ffn=0.0 (gpu=69%) | ane_busy=39.6 ane_wait=24.1 | rdma_wait=9.5 | cpu=2.1
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=41.4 ms (64L_eq=330.9 ms, 774 tok/s) | gpu_mix=28.7 gpu_ffn=0.0 (gpu=69%) | ane_busy=39.4 ane_wait=23.8 | rdma_wait=9.4 | cpu=2.1
+PROF R1 PF256(8L,9K+0K) p0=8192 nv=256 | wall=41.1 ms (64L_eq=329.2 ms, 778 tok/s) | gpu_mix=28.8 gpu_ffn=0.0 (gpu=70%) | ane_busy=39.2 ane_wait=23.2 | rdma_wait=9.4 | cpu=2.1
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=49.5 ms (64L_eq=396.3 ms, 646 tok/s) | gpu_mix=39.1 gpu_ffn=0.0 (gpu=79%) | ane_busy=38.3 ane_wait=17.2 | rdma_wait=9.5 | cpu=2.0
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=59.0 ms (64L_eq=472.0 ms, 542 tok/s) | gpu_mix=38.4 gpu_ffn=0.0 (gpu=65%) | ane_busy=38.8 ane_wait=17.5 | rdma_wait=23.3 | cpu=1.9
+PROF R1 PF256(8L,9K+0K) p0=28416 nv=256 | wall=49.1 ms (64L_eq=392.7 ms, 652 tok/s) | gpu_mix=38.5 gpu_ffn=0.0 (gpu=78%) | ane_busy=38.3 ane_wait=17.5 | rdma_wait=9.6 | cpu=2.0
