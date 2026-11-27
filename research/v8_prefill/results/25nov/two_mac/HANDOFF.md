@@ -182,6 +182,20 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 27 Nov 02:15 PST Neon: Forge C1 + Job B LUT4 GPTQ (primary) & Job D LUT4 QAT (comparison) exported, verified (Window 27), and profiled 1K to 90K
+
+Built and verified **Qwen3.8-27B Forge C1** (`R_LR=64` full-attention, `R_LR=32` MLP, 80 shards / 256 FP16 factor pairs from `factors_C1.tar`) with **Job B LUT4 GPTQ** (primary `NO_HEAD=1` drafter) and **Job D LUT4 QAT** (comparison `NO_HEAD=1` drafter) on our `e558d90` Arch 3A 64L `TP2_ONLY` runtime (`m6:/Users/anemll/tp2deploy/model64_c1/tp0`, `m6b:~/tp2/model64_c1/tp1`, `m6:/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/{c1_jobB_gptq,c1_jobD_qat}`). Agent conversion runbook committed on `RDMA-tp2` (`CONVERT_C1_TP2.md`).
+
+**Window 27 live gated test (`review_tp2/run_window27_c1.out`, `review_tp2/window27_c1/`):**
+- One-time cold ANE compile on both Macs finished in `135 s` (`0` fallbacks); subsequent warm starts take `3 s` (workers) + `2.4 s` (server + drafter). `C/tp2srv` restored cleanly after W27 (`restore smoke PASS 56bff81f2fcd1d89`), then Anemll requested switching port `8765` live to **Forge C1 + Job B LUT4 GPTQ** (`start_tp2_c1.sh`) for interactive testing and profiling.
+- **C1 + Job B GPTQ (primary):** Cold 32K prefill **`1,102 tok/s`** (`29.3 s`, TTFT `29.4 s`, peak 4K `1,208 tok/s`); 32K code **`92.5 tok/s`** (`7.62 t/v`, verify `71.3 ms`, `96%` acc); 2K cold code **`96.3 tok/s`** (`7.44 t/v`, verify `66.7 ms`); 2K warm code **`99.9 tok/s`** (`7.62 t/v`, verify `65.7 ms`, `21.4 W`, `sha 1681b92d273f64ad`); 2K chat **`36.3 tok/s`** (`3.14 t/v`, verify `74.8 ms`). RAM footprint: **`4.17 GB`** on `m6` (`3.28 GB` worker + `0.89 GB` python), **`3.09 GB`** on `m6b`.
+- **C1 + Job D QAT (comparison, warm worker drafter swap):** 2K cold code **`97.0 tok/s`** (`7.44 t/v`, verify `66.1 ms`); 2K warm code **`100.1 tok/s`** (`7.62 t/v`, verify `65.6 ms`, `21.5 W`, `sha 1681b92d273f64ad`); 2K chat **`36.6 tok/s`** (`3.11 t/v`, verify `73.3 ms`). Consistent with the replay gate, Job B GPTQ scored slightly higher acceptance (`4.416` vs `4.386 tok/verify` on 2K summary).
+
+**Live 1K to 90K Context & Workload Profile (`review_tp2/profile_c1_sweep.py`, `window27_c1/c1_profile_sweep.json`):**
+- **Cold prefill scaling:** 1K `701.3 tok/s`, 2K `880.4 tok/s`, 4K `1,038.6 tok/s`, 8K `1,145.4 tok/s`, **16K peak `1,161.8 tok/s`**, 32K `1,056.5 tok/s`, 64K `915.9 tok/s`, **90K `876.1 tok/s`** (`102.5 s`, `2.20x` vs single-Mac `base` 96K `398 tok/s`, `2.37x` vs single-Mac `sa` 96K `370 tok/s`).
+- **Decode scaling (`1K -> 90K`):** `draft` stays flat at `11.3-11.7 ms` (2K drafter window); `verify` adds only `~0.18 ms/K` (`T=8`) and `~0.23 ms/K` (`T=16`). Code (`humaneval:0`) holds **`104.6 -> 87.3 tok/s`** (`65.3 -> 81.2 ms` verify); prose (`mt-bench:2`) holds **`36.7 -> 29.8 tok/s`** (`74.8 -> 95.2 ms` verify); thinking (`math500`, `enable_thinking=true`) holds **`77.1 tok/s` (8K) -> `74.5 tok/s` (32K) -> `68.5 tok/s` (64K)**.
+- **Short-context workload spread:** Python code `97.6-101.8 tok/s` (`7.33-7.61 t/v`), math `87.5-88.4 tok/s` (`6.81-6.96 t/v`), thinking-math `79.2 tok/s` (`6.47 t/v`), structured JSON `74.7 tok/s` (`5.93 t/v`), thinking-code `64.5 tok/s` (`5.42 t/v`), technical prose `47.5 tok/s` (`4.05 t/v`), 32K codebase summary `44.5 tok/s` (`3.95 t/v`), sampled thinking-arch (`t=1.0`) `38.7 tok/s` (`3.37 t/v`), descriptive/creative prose `35.6-38.6 tok/s` (`3.08-3.33 t/v`), sampled creative prose (`t=0.7`) `33.1 tok/s` (`2.86 t/v`).
+
 ### 26 Nov 16:40 PST Neon: Ready for review: Unified 64L TP2_ONLY hits 1,112 tok/s cold 32K prefill + 100.8 tok/s 2K decode + 90.6 tok/s 32K decode + dynamic T=8/T=16 (`e558d90`)
 
 Committed on branch `RDMA-tp2` (`e558d90`, worktree `/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-tp2`, no `git push`). Served `C/tp2srv` was untouched and restored after every live window (verified alive 30 s + smoke PASS `56bff81f2fcd1d89` after Window 26b).

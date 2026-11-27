@@ -1,0 +1,5 @@
+BANNER [C1_jobB_2k_warm] prompts smoke_2k_v1.json sha dbc1fced091ac294 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[C1_jobB_2k_warm] warmup ttft 0.30s
+[C1_jobB_2k_warm] idle 13.8 W
+[C1_jobB_2k_warm] 2k code humaneval-t0:1 prompt 279 ttft 0.6s | gen 320 99.9 tok/s | 7.62 tok/verify, cycle 77 ms (verify 65.7) | 21.4 W | sha 1681b92d273f64ad
+[C1_jobB_2k_warm] 2k SUMMARY tok/s 99.93 (token-weighted), tok/verify 7.620, output checksum ca7b5ee3254b2679

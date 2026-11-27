@@ -1,0 +1,5 @@
+BANNER [C1_jobB_32k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[C1_jobB_32k] warmup ttft 2.06s
+[C1_jobB_32k] idle 9.9 W
+[C1_jobB_32k] 32k code humaneval-t0:1 prompt 32275 ttft 29.4s | gen 320 92.5 tok/s | 7.62 tok/verify, cycle 83 ms (verify 71.3) | 45.0 W | sha 0845a1641e4981f7
+[C1_jobB_32k] 32k SUMMARY tok/s 92.54 (token-weighted), tok/verify 7.620, output checksum 21e86d55c341bcf5

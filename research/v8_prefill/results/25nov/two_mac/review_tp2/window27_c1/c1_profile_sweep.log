@@ -1,0 +1,39 @@
+Loaded corpus_96k: 97538 tokens
+
+=== PART 1: Decode Workload Profile (Short Context) ===
+  code_humaneval       | p= 149 gen=175 | dec=101.8 (srv  98.2) tok/s | t/v=7.61 acc=94.4% | cyc= 77.5ms (d=11.3 v= 66.0) | rc=0 cc=559
+  code_mbpp            | p=  40 gen= 88 | dec= 97.6 (srv  91.3) tok/s | t/v=7.33 acc=90.5% | cyc= 80.3ms (d=11.8 v= 68.4) | rc=0 cc=364
+  code_json_schema     | p=  77 gen=320 | dec= 74.7 (srv  72.4) tok/s | t/v=5.93 acc=70.1% | cyc= 81.9ms (d=11.7 v= 69.7) | rc=0 cc=1052
+  math_gsm8k           | p=  83 gen=320 | dec= 88.4 (srv  86.6) tok/s | t/v=6.96 acc=86.6% | cyc= 80.3ms (d=11.4 v= 68.2) | rc=0 cc=838
+  math_500             | p=  78 gen=320 | dec= 87.5 (srv  86.1) tok/s | t/v=6.81 acc=84.5% | cyc= 79.1ms (d=11.4 v= 67.0) | rc=0 cc=830
+  prose_creative       | p=  79 gen=320 | dec= 35.6 (srv  35.4) tok/s | t/v=3.08 acc=29.5% | cyc= 86.9ms (d=11.8 v= 74.8) | rc=0 cc=1279
+  prose_descriptive    | p=  59 gen=220 | dec= 38.6 (srv  38.2) tok/s | t/v=3.33 acc=33.3% | cyc= 87.3ms (d=11.7 v= 75.4) | rc=0 cc=942
+  prose_technical      | p=  68 gen=320 | dec= 47.5 (srv  47.1) tok/s | t/v=4.05 acc=43.4% | cyc= 86.0ms (d=11.6 v= 73.9) | rc=0 cc=1155
+  prose_sampled_t07    | p=  82 gen=320 | dec= 33.1 (srv  32.9) tok/s | t/v=2.86 acc=26.5% | cyc= 86.8ms (d=11.7 v= 74.7) | rc=0 cc=1369
+  think_math500        | p= 115 gen=498 | dec= 79.2 (srv  78.4) tok/s | t/v=6.47 acc=73.3% | cyc= 82.5ms (d=11.3 v= 68.8) | rc=725 cc=509
+  think_code_he0       | p= 187 gen=434 | dec= 64.5 (srv  64.0) tok/s | t/v=5.42 acc=58.6% | cyc= 84.8ms (d=11.4 v= 71.0) | rc=1053 cc=500
+  think_arch_t10       | p= 129 gen=512 | dec= 38.7 (srv  38.6) tok/s | t/v=3.37 acc=31.3% | cyc= 87.3ms (d=11.6 v= 74.3) | rc=1238 cc=975
+
+=== PART 2: Context-Size Scaling Sweep (Cold Prefill + Multi-Type Decode) ===
+  [1k ] COLD PF=  860 tok in  1.23s ( 701.3 tok/s, ttft= 1.30s, cached=0) | CODE dec=104.6 tok/s (t/v=7.71, v= 65.3ms, d=11.3ms)
+  [1k ] cached=  729 pf=  63 | PROSE dec= 36.7 tok/s (t/v=3.17, v= 74.8ms, d=11.6ms)
+  [2k ] COLD PF= 1884 tok in  2.14s ( 880.4 tok/s, ttft= 2.23s, cached=0) | CODE dec=101.6 tok/s (t/v=7.71, v= 67.5ms, d=11.3ms)
+  [2k ] cached= 1753 pf=  63 | PROSE dec= 34.6 tok/s (t/v=2.99, v= 75.9ms, d=11.5ms)
+  [4k ] COLD PF= 3932 tok in  3.79s (1038.6 tok/s, ttft= 3.88s, cached=0) | CODE dec=100.5 tok/s (t/v=7.71, v= 68.2ms, d=11.3ms)
+  [4k ] cached= 3801 pf=  63 | PROSE dec= 43.2 tok/s (t/v=3.64, v= 78.0ms, d=11.4ms)
+  [8k ] COLD PF= 8028 tok in  7.01s (1145.4 tok/s, ttft= 7.13s, cached=0) | CODE dec= 99.5 tok/s (t/v=7.71, v= 68.9ms, d=11.7ms)
+  [8k ] cached= 7897 pf=  63 | PROSE dec= 43.6 tok/s (t/v=3.74, v= 77.8ms, d=11.4ms)
+  [8k ] cached=    0 pf=7990 | THINK dec= 77.1 tok/s (t/v=6.51, v= 71.1ms, d=11.5ms, rc=475)
+  [16k] COLD PF=16220 tok in 13.96s (1161.8 tok/s, ttft=14.13s, cached=0) | CODE dec= 94.4 tok/s (t/v=7.36, v= 69.5ms, d=11.3ms)
+  [16k] cached=16089 pf=  63 | PROSE dec= 37.8 tok/s (t/v=3.40, v= 78.5ms, d=11.7ms)
+  [32k] COLD PF=32601 tok in 30.86s (1056.5 tok/s, ttft=31.14s, cached=0) | CODE dec= 96.8 tok/s (t/v=7.71, v= 71.4ms, d=11.4ms)
+  [32k] cached=32470 pf=  63 | PROSE dec= 34.4 tok/s (t/v=3.00, v= 81.8ms, d=11.3ms)
+  [32k] cached=    0 pf=32563 | THINK dec= 74.5 tok/s (t/v=6.62, v= 75.5ms, d=11.3ms, rc=515)
+  [32k] cached=32470 pf=  43 | SUMRY dec= 44.5 tok/s (t/v=3.95, v= 77.7ms, d=11.4ms)
+  [64k] COLD PF=65371 tok in 71.37s ( 915.9 tok/s, ttft=71.72s, cached=0) | CODE dec= 91.1 tok/s (t/v=7.71, v= 77.7ms, d=11.3ms)
+  [64k] cached=65240 pf=  63 | PROSE dec= 31.6 tok/s (t/v=3.23, v= 91.0ms, d=11.4ms)
+  [64k] cached=    0 pf=65333 | THINK dec= 68.5 tok/s (t/v=6.51, v= 81.3ms, d=11.4ms, rc=520)
+  [90k] COLD PF=89834 tok in 102.53s ( 876.1 tok/s, ttft=103.36s, cached=0) | CODE dec= 87.3 tok/s (t/v=7.71, v= 81.2ms, d=11.3ms)
+  [90k] cached=89703 pf=  63 | PROSE dec= 29.8 tok/s (t/v=3.17, v= 95.2ms, d=11.5ms)
+
+Saved full profile to /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v8/research/v8_prefill/results/25nov/two_mac/review_tp2/window27_c1/c1_profile_sweep.json

@@ -1,0 +1,88 @@
+{
+ "label": "C1_jobB_32k",
+ "banner": "BANNER [C1_jobB_32k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 320 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)",
+ "banner_parts": {
+  "tree": "mode=chain (no tree banner: the served chain path)",
+  "slice": "off (no slice banner)",
+  "lookup": "off (no prompt-lookup line)"
+ },
+ "prompts_sha": "693e3097d942e5a5",
+ "gen": 320,
+ "temp": 0.0,
+ "think": 0,
+ "seed": -1,
+ "started": "2026-11-27 00:30:10",
+ "rungs": {
+  "32k": [
+   {
+    "t0": 1795768217.355784,
+    "t_first": 1795768246.789859,
+    "t_last": 1795768250.236832,
+    "t_end": 1795768250.23691,
+    "ttft_s": 29.434075117111206,
+    "completion_tokens": 320,
+    "prompt_tokens": 32275,
+    "decode_tps": 92.54497037278253,
+    "reasoning_chars": 0,
+    "usage": {
+     "prompt_tokens": 32275,
+     "completion_tokens": 320,
+     "total_tokens": 32595,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "server": {
+     "gen": 320,
+     "tps": 90.7,
+     "tok_verify": 7.62,
+     "accept_pct": 96,
+     "hist": "0:0% 1:0% 2:0% 3:2% 4:5% 5:0% 6:5% 7:88%",
+     "ms_cycle": 83,
+     "draft_ms": 11.9,
+     "verify_ms": 71.3
+    },
+    "content": "```python\ndef get_odd_collatz(n):\n    \"\"\"\n    Given a positive integer n, return a sorted list that has the odd numbers in collatz sequence.\n\n    The Collatz conjecture is a conjecture in mathematics that concerns a sequence defined\n    as follows: start with any positive integer n. Then each term is obtained from the \n    previous term as follows: if the previous term is even, the next term is one half of \n    the previous term. If the previous term is odd, the next term is 3 times the previous\n    term plus 1. The conjecture is that no matter what value of n, the sequence will always reach 1.\n\n    Note: \n        1. Collatz(1) is [1].\n        2. returned list sorted in increasing order.\n\n    For example:\n    get_odd_collatz(5) returns [1, 5] # The collatz sequence for 5 is [5, 16, 8, 4, 2, 1], so the odd numbers are only 1, and 5.\n    \"\"\"\n    odds = set()\n    current = n\n    while True:\n        if current % 2 == 1:\n            odds.add(current)\n        if current == 1:\n            break\n        if current % 2 == 0:\n            current = current // 2\n        else:\n            current = 3 * current + 1\n    return sorted(od",
+    "server_prefill": [
+     [
+      32275,
+      29.3
+     ]
+    ],
+    "sha": "0845a1641e4981f7",
+    "decode_power": {
+     "samples": 3,
+     "seconds": 3.4469728469848633,
+     "mean_w": {
+      "system_power": 27.12825239580668,
+      "total_power": 44.956668853759766,
+      "cpu_power": 5.0177048918096245,
+      "gpu_power": 9.92015618436856,
+      "ane_power": 0.0,
+      "dram_power": 2.8905553817749023
+     },
+     "energy_j": 154.96441682980003,
+     "net_total_w": 35.08873462677002,
+     "net_energy_j": 120.94991549353381
+    },
+    "cat": "code",
+    "set": "humaneval-t0",
+    "index": 1
+   }
+  ]
+ },
+ "idle": {
+  "samples": 4,
+  "seconds": 5.002021789550781,
+  "mean_w": {
+   "system_power": 7.721509620532914,
+   "total_power": 9.867934226989746,
+   "cpu_power": 1.4046095337455182,
+   "gpu_power": 0.4906553837878063,
+   "ane_power": 0.0,
+   "dram_power": 0.25115968892350793
+  },
+  "energy_j": 49.359622021256655
+ },
+ "ended": "2026-11-27 00:30:50"
+}
