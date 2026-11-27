@@ -1,0 +1,529 @@
+[00:48:26] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-27 00:48:26  pid 80260  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_vq3pA_c1, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+[00:48:26] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[00:48:26] tp2_only: bridge ready (T=16, dyn_t8=1, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=0, pf2048=1, pf4096=1, emb_ids=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=16, head=shared)
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[00:48:28] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, shared head)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 2.4s
+[00:48:29] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[00:48:29] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=16 dyn_t8=1 pf64=1 pf4096=1 emb_ids=1 draft_head=1 topk_rdma=1 async_cm=1 draft_gap=0.0ms Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (TP2-ONLY prefill+decode, speculative ON, ctx 98304)
+[00:48:39] thinking off (max_tokens 128) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:48:39] request: prompt 33 tok | cache: cold (no reusable state), reused 0 | prefilling 33 tok ...
+[00:48:40] tp2_pf: 33 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 1056 ms (31 tok/s)
+[00:48:40] tp2_only: snapshot at pos=33 (48 GDN layers pulled in 27 ms)
+[00:48:40] prefill: 33 tok in 1.1s (30 tok/s) | decoding ...
+[00:48:42] tp2: 14 cycles (14 tp2 [tree 8, chain 6, lookup 0, t8 8, t16 6, sampled 0], 0 fallback) | 5.79 tok/verify | verify 126.2 ms, commit 0.11 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:48:42] prompt 33 (cached 0, prefill 33 in 1.1s) | gen 81 in 2.0s (41.3 tok/s, 5.79 tok/verify, accept 68% (accepted/7 per cycle: 0:0% 1:0% 2:21% 3:0% 4:21% 5:21% 6:7% 7:29%), ms/cycle 140 (draft 11.9 verify 128.1 sample 0.0 ctx 0.0 host 0.0)) | stop | ctx 114/98240 (96K entry)
+[00:51:07] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[cache] model state 114 tok, prompt 5936 tok, first difference at 1:
+   state : '<|im_start|>user\nWrite a Python one-liner to check if a number is prime, and explain it in one sentence.<|im_end|>'
+   prompt: '<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n{"type": "function",'
+[00:51:07] request: prompt 5936 tok | cache: cold (no reusable state), reused 0 | prefilling 5936 tok ...
+[00:51:12] tp2_pf: 5925 tok (2xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 5342 ms (1109 tok/s)
+[00:51:12] tp2_only: snapshot at pos=5925 (48 GDN layers pulled in 35 ms)
+[00:51:12] tp2_only: snapshot at pos=5936 (48 GDN layers pulled in 26 ms)
+[00:51:12] prefill: 5936 tok in 5.6s (1069 tok/s) | decoding ...
+[00:51:13] tp2: 7 cycles (7 tp2 [tree 7, chain 0, lookup 0, t8 6, t16 1, sampled 7], 0 fallback) | 3.00 tok/verify | verify 68.8 ms, commit 0.22 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:51:13] prompt 5936 (cached 0, prefill 5936 in 5.6s) | gen 21 in 0.6s (36.3 tok/s, 3.00 tok/verify, accept 29% (accepted/7 per cycle: 0:29% 1:14% 2:29% 3:0% 4:14% 5:14% 6:0% 7:0%), ms/cycle 83 (draft 11.5 verify 69.8 sample 0.4 ctx 0.0 host 0.9)) | thinking 10 + answer 10 tok | stop | ctx 5957/98240 (96K entry)
+[00:51:19] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[00:51:19] request: prompt 7358 tok | cache: continue (model state is a prefix of the prompt), reused 5957 | prefilling 1401 tok ...
+[00:51:20] tp2_pf: 1401 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 1455 ms (963 tok/s)
+[00:51:21] tp2_only: snapshot at pos=7358 (48 GDN layers pulled in 41 ms)
+[00:51:21] prefill: 1401 tok in 1.5s (936 tok/s) | decoding ...
+[00:51:28] tp2_only: snapshot at pos=7614 (48 GDN layers pulled in 30 ms)
+[00:51:31] decode: 333 tok, 10s, 33.2 tok/s, 2.95 tok/verify, accept 28%, ms/cycle 89 (draft 11.7 verify 76.6 sample 0.1 ctx 0.0 host 0.1)
+[00:51:37] tp2_only: snapshot at pos=7871 (48 GDN layers pulled in 29 ms)
+[00:51:41] decode: 636 tok, 20s, 31.6 tok/s, 2.79 tok/verify, accept 26%, ms/cycle 88 (draft 11.6 verify 76.1 sample 0.1 ctx 0.0 host 0.1)
+[00:51:44] tp2_only: snapshot at pos=8128 (48 GDN layers pulled in 29 ms)
+[00:51:50] tp2_only: snapshot at pos=8385 (48 GDN layers pulled in 29 ms)
+[00:51:51] decode: 1049 tok, 30s, 34.7 tok/s, 3.04 tok/verify, accept 29%, ms/cycle 87 (draft 11.6 verify 75.4 sample 0.1 ctx 0.0 host 0.1)
+[00:51:57] tp2_only: snapshot at pos=8641 (48 GDN layers pulled in 31 ms)
+[00:52:01] decode: 1402 tok, 40s, 34.8 tok/s, 3.05 tok/verify, accept 29%, ms/cycle 87 (draft 11.6 verify 75.5 sample 0.1 ctx 0.0 host 0.1)
+[00:52:06] tp2_only: snapshot at pos=8897 (48 GDN layers pulled in 38 ms)
+[00:52:11] decode: 1734 tok, 50s, 34.5 tok/s, 3.02 tok/verify, accept 29%, ms/cycle 87 (draft 11.6 verify 75.4 sample 0.1 ctx 0.0 host 0.1)
+[00:52:13] tp2_only: snapshot at pos=9157 (48 GDN layers pulled in 36 ms)
+[00:52:20] tp2_only: snapshot at pos=9413 (48 GDN layers pulled in 32 ms)
+[00:52:21] decode: 2086 tok, 60s, 34.6 tok/s, 3.03 tok/verify, accept 29%, ms/cycle 87 (draft 11.6 verify 75.4 sample 0.1 ctx 0.0 host 0.1)
+[00:52:28] tp2_only: snapshot at pos=9670 (48 GDN layers pulled in 29 ms)
+[00:52:31] decode: 2412 tok, 70s, 34.3 tok/s, 3.00 tok/verify, accept 29%, ms/cycle 87 (draft 11.5 verify 75.4 sample 0.1 ctx 0.0 host 0.1)
+[00:52:36] tp2_only: snapshot at pos=9926 (48 GDN layers pulled in 27 ms)
+[00:52:41] decode: 2701 tok, 80s, 33.6 tok/s, 2.95 tok/verify, accept 28%, ms/cycle 88 (draft 11.5 verify 75.8 sample 0.1 ctx 0.0 host 0.1)
+[00:52:44] tp2_only: snapshot at pos=10186 (48 GDN layers pulled in 28 ms)
+[00:52:51] decode: 3080 tok, 91s, 34.0 tok/s, 3.00 tok/verify, accept 29%, ms/cycle 88 (draft 11.5 verify 76.0 sample 0.1 ctx 0.0 host 0.1)
+[00:52:51] tp2_only: snapshot at pos=10444 (48 GDN layers pulled in 27 ms)
+[00:52:59] tp2_only: snapshot at pos=10702 (48 GDN layers pulled in 26 ms)
+[00:53:01] decode: 3416 tok, 101s, 34.0 tok/s, 3.00 tok/verify, accept 29%, ms/cycle 88 (draft 11.5 verify 76.2 sample 0.1 ctx 0.0 host 0.1)
+[00:53:07] tp2_only: snapshot at pos=10959 (48 GDN layers pulled in 27 ms)
+[00:53:11] decode: 3722 tok, 111s, 33.6 tok/s, 2.98 tok/verify, accept 28%, ms/cycle 88 (draft 11.5 verify 76.4 sample 0.1 ctx 0.0 host 0.1)
+[00:53:15] tp2_only: snapshot at pos=11218 (48 GDN layers pulled in 25 ms)
+[00:53:21] decode: 4062 tok, 121s, 33.7 tok/s, 2.98 tok/verify, accept 28%, ms/cycle 88 (draft 11.5 verify 76.6 sample 0.1 ctx 0.0 host 0.1)
+[00:53:23] tp2_only: snapshot at pos=11476 (48 GDN layers pulled in 27 ms)
+[00:53:30] tp2_only: snapshot at pos=11734 (48 GDN layers pulled in 25 ms)
+[00:53:31] decode: 4434 tok, 131s, 33.9 tok/s, 3.01 tok/verify, accept 29%, ms/cycle 88 (draft 11.5 verify 76.7 sample 0.1 ctx 0.0 host 0.1)
+[00:53:37] tp2_only: snapshot at pos=11995 (48 GDN layers pulled in 27 ms)
+[00:53:41] decode: 4782 tok, 141s, 34.0 tok/s, 3.02 tok/verify, accept 29%, ms/cycle 89 (draft 11.5 verify 76.8 sample 0.1 ctx 0.0 host 0.1)
+[00:53:44] tp2_only: snapshot at pos=12251 (48 GDN layers pulled in 27 ms)
+[00:53:51] decode: 5132 tok, 151s, 34.0 tok/s, 3.03 tok/verify, accept 29%, ms/cycle 89 (draft 11.5 verify 76.9 sample 0.1 ctx 0.0 host 0.1)
+[00:53:52] tp2_only: snapshot at pos=12509 (48 GDN layers pulled in 28 ms)
+[00:53:59] tp2_only: snapshot at pos=12766 (48 GDN layers pulled in 27 ms)
+[00:54:01] decode: 5474 tok, 161s, 34.0 tok/s, 3.03 tok/verify, accept 29%, ms/cycle 89 (draft 11.5 verify 76.9 sample 0.1 ctx 0.0 host 0.1)
+[00:54:07] tp2_only: snapshot at pos=13028 (48 GDN layers pulled in 26 ms)
+[00:54:12] decode: 5898 tok, 171s, 34.5 tok/s, 3.07 tok/verify, accept 30%, ms/cycle 89 (draft 11.5 verify 76.9 sample 0.1 ctx 0.0 host 0.1)
+[00:54:12] tp2_only: snapshot at pos=13290 (48 GDN layers pulled in 27 ms)
+[00:54:15] tp2_pf: 26 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 163 ms (159 tok/s)
+[00:54:15] [think] reasoning budget 6144 reached at 6145 tokens: thinking closed
+[00:54:16] tp2_only: snapshot at pos=13551 (48 GDN layers pulled in 24 ms)
+[00:54:19] tp2_only: snapshot at pos=13808 (48 GDN layers pulled in 28 ms)
+[00:54:22] decode: 6621 tok, 181s, 36.6 tok/s, 3.24 tok/verify, accept 32%, ms/cycle 88 (draft 11.5 verify 76.5 sample 0.1 ctx 0.0 host 0.2)
+[00:54:23] tp2_only: snapshot at pos=14071 (48 GDN layers pulled in 28 ms)
+[00:54:26] tp2_only: snapshot at pos=14327 (48 GDN layers pulled in 27 ms)
+[00:54:32] decode: 7224 tok, 191s, 37.8 tok/s, 3.34 tok/verify, accept 33%, ms/cycle 88 (draft 11.5 verify 76.2 sample 0.1 ctx 0.0 host 0.2)
+[00:54:32] tp2_only: snapshot at pos=14588 (48 GDN layers pulled in 26 ms)
+[00:54:36] tp2_only: snapshot at pos=14846 (48 GDN layers pulled in 26 ms)
+[00:54:40] tp2_only: snapshot at pos=15103 (48 GDN layers pulled in 26 ms)
+[00:54:42] decode: 7828 tok, 201s, 38.9 tok/s, 3.43 tok/verify, accept 35%, ms/cycle 88 (draft 11.5 verify 76.0 sample 0.1 ctx 0.0 host 0.2)
+[00:54:44] tp2_only: snapshot at pos=15361 (48 GDN layers pulled in 27 ms)
+[00:54:50] tp2_only: snapshot at pos=15619 (48 GDN layers pulled in 27 ms)
+[00:54:52] decode: 8355 tok, 211s, 39.6 tok/s, 3.48 tok/verify, accept 35%, ms/cycle 88 (draft 11.5 verify 75.8 sample 0.1 ctx 0.0 host 0.2)
+[00:54:55] tp2_only: snapshot at pos=15879 (48 GDN layers pulled in 27 ms)
+[00:54:59] tp2_only: snapshot at pos=16139 (48 GDN layers pulled in 27 ms)
+[00:55:02] decode: 8881 tok, 221s, 40.2 tok/s, 3.53 tok/verify, accept 36%, ms/cycle 87 (draft 11.5 verify 75.7 sample 0.1 ctx 0.0 host 0.2)
+[00:55:05] tp2_only: snapshot at pos=16395 (48 GDN layers pulled in 25 ms)
+[00:55:09] tp2_only: snapshot at pos=16651 (48 GDN layers pulled in 27 ms)
+[00:55:12] decode: 9427 tok, 231s, 40.8 tok/s, 3.58 tok/verify, accept 37%, ms/cycle 87 (draft 11.5 verify 75.5 sample 0.1 ctx 0.0 host 0.2)
+[00:55:14] tp2_only: snapshot at pos=16908 (48 GDN layers pulled in 27 ms)
+[00:55:18] tp2_only: snapshot at pos=17166 (48 GDN layers pulled in 27 ms)
+[00:55:22] decode: 9972 tok, 241s, 41.4 tok/s, 3.62 tok/verify, accept 37%, ms/cycle 87 (draft 11.5 verify 75.4 sample 0.1 ctx 0.0 host 0.2)
+[00:55:24] tp2_only: snapshot at pos=17426 (48 GDN layers pulled in 27 ms)
+[00:55:28] tp2_only: snapshot at pos=17689 (48 GDN layers pulled in 27 ms)
+[00:55:32] decode: 10540 tok, 251s, 42.0 tok/s, 3.67 tok/verify, accept 38%, ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)
+[00:55:33] tp2_only: snapshot at pos=17949 (48 GDN layers pulled in 27 ms)
+[00:55:37] tp2_only: snapshot at pos=18206 (48 GDN layers pulled in 28 ms)
+[00:55:42] decode: 11040 tok, 261s, 42.3 tok/s, 3.70 tok/verify, accept 38%, ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)
+[00:55:43] tp2_only: snapshot at pos=18462 (48 GDN layers pulled in 26 ms)
+[00:55:48] tp2_only: snapshot at pos=18718 (48 GDN layers pulled in 26 ms)
+[00:55:52] decode: 11590 tok, 271s, 42.7 tok/s, 3.74 tok/verify, accept 39%, ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)
+[00:55:52] tp2_only: snapshot at pos=18976 (48 GDN layers pulled in 26 ms)
+[00:55:57] tp2_only: snapshot at pos=19233 (48 GDN layers pulled in 26 ms)
+[00:56:02] decode: 12119 tok, 281s, 43.1 tok/s, 3.77 tok/verify, accept 39%, ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)
+[00:56:02] tp2_only: snapshot at pos=19492 (48 GDN layers pulled in 28 ms)
+[00:56:06] tp2_only: snapshot at pos=19752 (48 GDN layers pulled in 28 ms)
+[00:56:10] tp2_only: snapshot at pos=20012 (48 GDN layers pulled in 26 ms)
+[00:56:12] decode: 12789 tok, 291s, 43.9 tok/s, 3.84 tok/verify, accept 40%, ms/cycle 87 (draft 11.5 verify 75.2 sample 0.1 ctx 0.0 host 0.2)
+[00:56:14] tp2_only: snapshot at pos=20270 (48 GDN layers pulled in 27 ms)
+[00:56:18] tp2_only: snapshot at pos=20531 (48 GDN layers pulled in 27 ms)
+[00:56:22] decode: 13370 tok, 301s, 44.4 tok/s, 3.88 tok/verify, accept 41%, ms/cycle 87 (draft 11.5 verify 75.2 sample 0.1 ctx 0.0 host 0.2)
+[00:56:23] tp2_only: snapshot at pos=20792 (48 GDN layers pulled in 25 ms)
+[00:56:27] tp2_only: snapshot at pos=21054 (48 GDN layers pulled in 27 ms)
+[00:56:31] tp2_only: snapshot at pos=21314 (48 GDN layers pulled in 28 ms)
+[00:56:32] decode: 14003 tok, 311s, 45.0 tok/s, 3.93 tok/verify, accept 42%, ms/cycle 87 (draft 11.5 verify 75.1 sample 0.1 ctx 0.0 host 0.2)
+[00:56:36] tp2_only: snapshot at pos=21571 (48 GDN layers pulled in 26 ms)
+[00:56:40] tp2_only: snapshot at pos=21829 (48 GDN layers pulled in 26 ms)
+[00:56:42] decode: 14574 tok, 321s, 45.3 tok/s, 3.96 tok/verify, accept 42%, ms/cycle 87 (draft 11.5 verify 75.2 sample 0.1 ctx 0.0 host 0.2)
+[00:56:45] tp2_only: snapshot at pos=22090 (48 GDN layers pulled in 27 ms)
+[00:56:49] tp2_only: snapshot at pos=22347 (48 GDN layers pulled in 26 ms)
+[00:56:52] decode: 15201 tok, 332s, 45.9 tok/s, 4.01 tok/verify, accept 43%, ms/cycle 87 (draft 11.5 verify 75.1 sample 0.1 ctx 0.0 host 0.2)
+[00:56:53] tp2_only: snapshot at pos=22603 (48 GDN layers pulled in 25 ms)
+[00:56:57] tp2_only: snapshot at pos=22859 (48 GDN layers pulled in 28 ms)
+[00:57:02] decode: 15714 tok, 342s, 46.0 tok/s, 4.02 tok/verify, accept 43%, ms/cycle 87 (draft 11.5 verify 75.1 sample 0.1 ctx 0.0 host 0.2)
+[00:57:03] tp2_only: snapshot at pos=23117 (48 GDN layers pulled in 28 ms)
+[00:57:12] tp2_only: snapshot at pos=23374 (48 GDN layers pulled in 27 ms)
+[00:57:12] decode: 16039 tok, 352s, 45.6 tok/s, 3.99 tok/verify, accept 43%, ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)
+[00:57:13] decode snapshots: 62 taken (1703 ms); kept: dec0, dec1, dec2, gen, system
+[00:57:13] tp2: 4028 cycles (4028 tp2 [tree 3447, chain 581, lookup 0, t8 1470, t16 2558, sampled 4028], 0 fallback) | 3.98 tok/verify | verify 74.7 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:57:13] prompt 7358 (cached 5957, prefill 1401 in 1.5s) | gen 16074 in 352.7s (45.6 tok/s, 3.99 tok/verify, accept 43% (accepted/7 per cycle: 0:11% 1:17% 2:20% 3:16% 4:12% 5:9% 6:6% 7:9%), ms/cycle 87 (draft 11.5 verify 75.3 sample 0.1 ctx 0.0 host 0.2)) | THINK closed at 6145 (budget) | thinking 6168 + answer 9905 tok | tool_calls | ctx 23432/98240 (96K entry)
+[00:57:13] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[00:57:13] request: prompt 23549 tok | cache: continue (model state is a prefix of the prompt), reused 23432 | prefilling 117 tok ...
+[00:57:14] tp2_pf: 117 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 0xT16) in 197 ms (594 tok/s)
+[00:57:14] tp2_only: snapshot at pos=23549 (48 GDN layers pulled in 26 ms)
+[00:57:14] prefill: 117 tok in 0.2s (522 tok/s) | decoding ...
+[00:57:18] tp2_only: snapshot at pos=23808 (48 GDN layers pulled in 40 ms)
+[00:57:23] tp2_only: snapshot at pos=24067 (48 GDN layers pulled in 26 ms)
+[00:57:24] decode: 550 tok, 10s, 54.9 tok/s, 4.70 tok/verify, accept 53%, ms/cycle 85 (draft 11.4 verify 73.4 sample 0.1 ctx 0.0 host 0.1)
+[00:57:27] tp2_only: snapshot at pos=24327 (48 GDN layers pulled in 26 ms)
+[00:57:33] tp2_only: snapshot at pos=24588 (48 GDN layers pulled in 24 ms)
+[00:57:34] decode: 1091 tok, 20s, 54.5 tok/s, 4.66 tok/verify, accept 52%, ms/cycle 85 (draft 11.4 verify 73.4 sample 0.1 ctx 0.0 host 0.1)
+[00:57:37] tp2_only: snapshot at pos=24846 (48 GDN layers pulled in 27 ms)
+[00:57:41] tp2_only: snapshot at pos=25102 (48 GDN layers pulled in 28 ms)
+[00:57:44] decode: 1734 tok, 30s, 57.7 tok/s, 4.91 tok/verify, accept 56%, ms/cycle 85 (draft 11.5 verify 73.0 sample 0.1 ctx 0.0 host 0.1)
+[00:57:45] tp2_only: snapshot at pos=25362 (48 GDN layers pulled in 27 ms)
+[00:57:50] tp2_only: snapshot at pos=25623 (48 GDN layers pulled in 25 ms)
+[00:57:54] decode: 2310 tok, 40s, 57.6 tok/s, 4.90 tok/verify, accept 56%, ms/cycle 85 (draft 11.5 verify 73.0 sample 0.1 ctx 0.0 host 0.1)
+[00:57:54] tp2_only: snapshot at pos=25879 (48 GDN layers pulled in 27 ms)
+[00:57:58] tp2_only: snapshot at pos=26140 (48 GDN layers pulled in 27 ms)
+[00:58:02] tp2_only: snapshot at pos=26400 (48 GDN layers pulled in 27 ms)
+[00:58:04] decode: 2952 tok, 50s, 58.9 tok/s, 5.01 tok/verify, accept 57%, ms/cycle 85 (draft 11.5 verify 72.9 sample 0.1 ctx 0.0 host 0.1)
+[00:58:06] tp2_only: snapshot at pos=26656 (48 GDN layers pulled in 28 ms)
+[00:58:11] tp2_only: snapshot at pos=26917 (48 GDN layers pulled in 28 ms)
+[00:58:14] decode: 3561 tok, 60s, 59.2 tok/s, 5.04 tok/verify, accept 58%, ms/cycle 85 (draft 11.5 verify 72.8 sample 0.1 ctx 0.0 host 0.1)
+[00:58:15] tp2_only: snapshot at pos=27177 (48 GDN layers pulled in 24 ms)
+[00:58:19] tp2_only: snapshot at pos=27435 (48 GDN layers pulled in 27 ms)
+[00:58:23] tp2_only: snapshot at pos=27692 (48 GDN layers pulled in 27 ms)
+[00:58:24] decode: 4174 tok, 70s, 59.4 tok/s, 5.07 tok/verify, accept 58%, ms/cycle 85 (draft 11.5 verify 72.9 sample 0.1 ctx 0.0 host 0.2)
+[00:58:27] tp2_only: snapshot at pos=27950 (48 GDN layers pulled in 28 ms)
+[00:58:31] tp2_only: snapshot at pos=28213 (48 GDN layers pulled in 41 ms)
+[00:58:31] decode snapshots: 18 taken (507 ms); kept: dec0, dec1, dec2, gen, system
+[00:58:31] tp2: 912 cycles (912 tp2 [tree 632, chain 280, lookup 0, t8 623, t16 289, sampled 912], 0 fallback) | 5.12 tok/verify | verify 72.7 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:58:31] prompt 23549 (cached 23432, prefill 117 in 0.2s) | gen 4665 in 77.9s (59.9 tok/s, 5.12 tok/verify, accept 59% (accepted/7 per cycle: 0:3% 1:9% 2:13% 3:16% 4:16% 5:15% 6:10% 7:19%), ms/cycle 85 (draft 11.5 verify 73.0 sample 0.1 ctx 0.0 host 0.2)) | thinking 33 + answer 4631 tok | tool_calls | ctx 28214/98240 (96K entry)
+[00:58:31] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[00:58:31] request: prompt 28259 tok | cache: continue (model state is a prefix of the prompt), reused 28214 | prefilling 45 tok ...
+[00:58:32] tp2_pf: 45 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 170 ms (264 tok/s)
+[00:58:32] tp2_only: snapshot at pos=28259 (48 GDN layers pulled in 25 ms)
+[00:58:32] prefill: 45 tok in 0.2s (229 tok/s) | decoding ...
+[00:58:39] tp2_only: snapshot at pos=28516 (48 GDN layers pulled in 25 ms)
+[00:58:42] decode: 388 tok, 10s, 38.6 tok/s, 3.53 tok/verify, accept 36%, ms/cycle 91 (draft 11.5 verify 79.4 sample 0.1 ctx 0.0 host 0.1)
+[00:58:45] tp2_only: snapshot at pos=28773 (48 GDN layers pulled in 25 ms)
+[00:58:51] tp2_only: snapshot at pos=29031 (48 GDN layers pulled in 25 ms)
+[00:58:51] decode snapshots: 3 taken (75 ms); kept: dec0, dec1, dec2, gen, system
+[00:58:51] tp2: 214 cycles (214 tp2 [tree 206, chain 8, lookup 0, t8 49, t16 165, sampled 214], 0 fallback) | 3.64 tok/verify | verify 77.6 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:58:51] prompt 28259 (cached 28214, prefill 45 in 0.2s) | gen 778 in 19.3s (40.2 tok/s, 3.64 tok/verify, accept 38% (accepted/7 per cycle: 0:9% 1:16% 2:23% 3:25% 4:14% 5:8% 6:2% 7:2%), ms/cycle 90 (draft 11.5 verify 78.4 sample 0.1 ctx 0.0 host 0.1)) | thinking 253 + answer 524 tok | stop | ctx 29037/98240 (96K entry)
+[01:00:50] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[cache] model state 29037 tok, prompt 5955 tok, first difference at 5928:
+   state : "/pag2\n</cwd><|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\nJust a simple greeting, that's all.\n</think>\n\nHi! What can"
+   prompt: '/pag2\n</cwd><|im_end|>\n<|im_start|>user\nmake a game of tetris in HTML save in ./tetris-tp2/, test and fix<|im_end|>\n<|im_start|>assistant'
+[01:00:50] tp2_only: restored snapshot pos=5925 (48 GDN layers pushed in 51 ms)
+[01:00:50] drafter ring (fix): snapshot slots 2048, kept by position 0 (0 hold another prompt's rows), hidden 2048 -> all written back
+[01:00:50] request: prompt 5955 tok | cache: restore 'system' snapshot, reused 5925 | prefilling 30 tok ...
+[01:00:50] tp2_pf: 30 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 363 ms (83 tok/s)
+[01:00:50] tp2_only: snapshot at pos=5955 (48 GDN layers pulled in 26 ms)
+[01:00:50] snapshots dropped (their KV rows were rewritten): dec0, dec1, dec2
+[01:00:50] prefill: 30 tok in 0.4s (77 tok/s) | decoding ...
+[01:00:52] tp2: 24 cycles (24 tp2 [tree 20, chain 4, lookup 0, t8 6, t16 18, sampled 24], 0 fallback) | 3.58 tok/verify | verify 73.9 ms, commit 0.07 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:00:52] prompt 5955 (cached 5925, prefill 30 in 0.5s) | gen 86 in 2.1s (41.4 tok/s, 3.58 tok/verify, accept 37% (accepted/7 per cycle: 0:8% 1:33% 2:25% 3:8% 4:0% 5:8% 6:8% 7:8%), ms/cycle 86 (draft 11.6 verify 74.7 sample 0.1 ctx 0.0 host 0.1)) | thinking 52 + answer 33 tok | tool_calls | ctx 6041/98240 (96K entry)
+[01:00:52] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:00:52] request: prompt 6060 tok | cache: continue (model state is a prefix of the prompt), reused 6041 | prefilling 19 tok ...
+[01:00:52] tp2_pf: 19 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 166 ms (115 tok/s)
+[01:00:52] tp2_only: snapshot at pos=6060 (48 GDN layers pulled in 26 ms)
+[01:00:52] prefill: 19 tok in 0.2s (99 tok/s) | decoding ...
+[01:00:58] tp2_only: snapshot at pos=6317 (48 GDN layers pulled in 27 ms)
+[01:01:02] tp2_only: snapshot at pos=6580 (48 GDN layers pulled in 26 ms)
+[01:01:02] decode: 537 tok, 10s, 53.4 tok/s, 4.59 tok/verify, accept 51%, ms/cycle 85 (draft 11.6 verify 73.6 sample 0.1 ctx 0.0 host 0.1)
+[01:01:06] tp2_only: snapshot at pos=6838 (48 GDN layers pulled in 27 ms)
+[01:01:09] tp2_only: snapshot at pos=7096 (48 GDN layers pulled in 25 ms)
+[01:01:12] tp2_only: snapshot at pos=7352 (48 GDN layers pulled in 24 ms)
+[01:01:12] decode: 1330 tok, 20s, 66.3 tok/s, 5.52 tok/verify, accept 64%, ms/cycle 83 (draft 11.5 verify 70.9 sample 0.1 ctx 0.0 host 0.1)
+[01:01:16] tp2_only: snapshot at pos=7610 (48 GDN layers pulled in 23 ms)
+[01:01:19] tp2_only: snapshot at pos=7872 (48 GDN layers pulled in 24 ms)
+[01:01:22] decode: 2023 tok, 30s, 67.2 tok/s, 5.56 tok/verify, accept 65%, ms/cycle 82 (draft 11.5 verify 70.4 sample 0.1 ctx 0.0 host 0.1)
+[01:01:23] tp2_only: snapshot at pos=8130 (48 GDN layers pulled in 27 ms)
+[01:01:28] tp2_only: snapshot at pos=8392 (48 GDN layers pulled in 26 ms)
+[01:01:32] tp2_only: snapshot at pos=8653 (48 GDN layers pulled in 28 ms)
+[01:01:32] decode: 2661 tok, 40s, 66.3 tok/s, 5.48 tok/verify, accept 64%, ms/cycle 82 (draft 11.5 verify 70.2 sample 0.1 ctx 0.0 host 0.2)
+[01:01:35] tp2_only: snapshot at pos=8910 (48 GDN layers pulled in 28 ms)
+[01:01:39] tp2_only: snapshot at pos=9171 (48 GDN layers pulled in 26 ms)
+[01:01:42] tp2_only: snapshot at pos=9427 (48 GDN layers pulled in 27 ms)
+[01:01:42] decode: 3426 tok, 50s, 68.3 tok/s, 5.63 tok/verify, accept 66%, ms/cycle 82 (draft 11.5 verify 70.0 sample 0.1 ctx 0.0 host 0.2)
+[01:01:45] tp2_only: snapshot at pos=9685 (48 GDN layers pulled in 26 ms)
+[01:01:48] tp2_only: snapshot at pos=9944 (48 GDN layers pulled in 24 ms)
+[01:01:51] tp2_only: snapshot at pos=10202 (48 GDN layers pulled in 26 ms)
+[01:01:52] decode: 4247 tok, 60s, 70.6 tok/s, 5.79 tok/verify, accept 68%, ms/cycle 82 (draft 11.5 verify 69.7 sample 0.1 ctx 0.0 host 0.2)
+[01:01:54] tp2_only: snapshot at pos=10459 (48 GDN layers pulled in 28 ms)
+[01:01:58] tp2_only: snapshot at pos=10716 (48 GDN layers pulled in 27 ms)
+[01:01:58] decode snapshots: 18 taken (468 ms); kept: dec0, dec1, dec2, gen, system
+[01:01:58] tp2: 803 cycles (803 tp2 [tree 340, chain 463, lookup 0, t8 656, t16 147, sampled 803], 0 fallback) | 5.81 tok/verify | verify 69.1 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:01:58] prompt 6060 (cached 6041, prefill 19 in 0.2s) | gen 4668 in 65.9s (70.8 tok/s, 5.81 tok/verify, accept 69% (accepted/7 per cycle: 0:4% 1:9% 2:8% 3:8% 4:9% 5:11% 6:12% 7:39%), ms/cycle 82 (draft 11.5 verify 69.7 sample 0.1 ctx 0.0 host 0.2)) | thinking 144 + answer 4523 tok | tool_calls | ctx 10728/98240 (96K entry)
+[01:01:58] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:01:58] request: prompt 10754 tok | cache: continue (model state is a prefix of the prompt), reused 10728 | prefilling 26 tok ...
+[01:01:58] tp2_pf: 26 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 157 ms (166 tok/s)
+[01:01:58] tp2_only: snapshot at pos=10754 (48 GDN layers pulled in 27 ms)
+[01:01:58] prefill: 26 tok in 0.2s (141 tok/s) | decoding ...
+[01:02:05] tp2_only: snapshot at pos=11011 (48 GDN layers pulled in 27 ms)
+[01:02:09] decode: 463 tok, 10s, 46.0 tok/s, 4.03 tok/verify, accept 43%, ms/cycle 87 (draft 11.5 verify 75.7 sample 0.1 ctx 0.0 host 0.1)
+[01:02:09] tp2_only: snapshot at pos=11267 (48 GDN layers pulled in 28 ms)
+[01:02:12] decode snapshots: 2 taken (55 ms); kept: dec0, dec1, dec2, gen, system
+[01:02:12] tp2: 159 cycles (159 tp2 [tree 113, chain 46, lookup 0, t8 82, t16 77, sampled 159], 0 fallback) | 4.81 tok/verify | verify 72.9 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:02:12] prompt 10754 (cached 10728, prefill 26 in 0.2s) | gen 764 in 13.6s (56.2 tok/s, 4.81 tok/verify, accept 54% (accepted/7 per cycle: 0:8% 1:13% 2:13% 3:14% 4:13% 5:11% 6:8% 7:20%), ms/cycle 85 (draft 11.4 verify 73.5 sample 0.1 ctx 0.0 host 0.1)) | thinking 276 + answer 487 tok | tool_calls | ctx 11518/98240 (96K entry)
+[01:02:12] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:02:12] request: prompt 11550 tok | cache: continue (model state is a prefix of the prompt), reused 11518 | prefilling 32 tok ...
+[01:02:12] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 158 ms (202 tok/s)
+[01:02:12] tp2_only: snapshot at pos=11550 (48 GDN layers pulled in 27 ms)
+[01:02:12] prefill: 32 tok in 0.2s (173 tok/s) | decoding ...
+[01:02:15] tp2: 27 cycles (27 tp2 [tree 22, chain 5, lookup 0, t8 13, t16 14, sampled 27], 0 fallback) | 3.56 tok/verify | verify 73.7 ms, commit 0.05 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:02:15] prompt 11550 (cached 11518, prefill 32 in 0.2s) | gen 96 in 2.3s (41.2 tok/s, 3.56 tok/verify, accept 37% (accepted/7 per cycle: 0:15% 1:26% 2:26% 3:11% 4:4% 5:0% 6:0% 7:19%), ms/cycle 86 (draft 11.8 verify 74.3 sample 0.1 ctx 0.0 host 0.1)) | thinking 26 + answer 69 tok | tool_calls | ctx 11646/98240 (96K entry)
+[01:02:15] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:02:15] request: prompt 11782 tok | cache: continue (model state is a prefix of the prompt), reused 11646 | prefilling 136 tok ...
+[01:02:15] tp2_pf: 136 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 256 ms (530 tok/s)
+[01:02:15] tp2_only: snapshot at pos=11782 (48 GDN layers pulled in 24 ms)
+[01:02:15] prefill: 136 tok in 0.3s (484 tok/s) | decoding ...
+[01:02:24] tp2_only: snapshot at pos=12040 (48 GDN layers pulled in 27 ms)
+[01:02:25] decode: 299 tok, 10s, 29.8 tok/s, 2.72 tok/verify, accept 24%, ms/cycle 91 (draft 11.7 verify 79.1 sample 0.1 ctx 0.0 host 0.1)
+[01:02:32] tp2_only: snapshot at pos=12297 (48 GDN layers pulled in 28 ms)
+[01:02:35] decode: 674 tok, 20s, 33.5 tok/s, 3.01 tok/verify, accept 29%, ms/cycle 89 (draft 11.7 verify 77.6 sample 0.1 ctx 0.0 host 0.1)
+[01:02:37] tp2_only: snapshot at pos=12555 (48 GDN layers pulled in 28 ms)
+[01:02:41] tp2_only: snapshot at pos=12812 (48 GDN layers pulled in 28 ms)
+[01:02:45] decode: 1230 tok, 30s, 40.9 tok/s, 3.60 tok/verify, accept 37%, ms/cycle 88 (draft 11.6 verify 75.8 sample 0.1 ctx 0.0 host 0.1)
+[01:02:46] tp2_only: snapshot at pos=13072 (48 GDN layers pulled in 28 ms)
+[01:02:52] tp2_only: snapshot at pos=13330 (48 GDN layers pulled in 28 ms)
+[01:02:55] decode: 1746 tok, 40s, 43.5 tok/s, 3.81 tok/verify, accept 40%, ms/cycle 87 (draft 11.6 verify 75.4 sample 0.1 ctx 0.0 host 0.1)
+[01:02:56] tp2_only: snapshot at pos=13587 (48 GDN layers pulled in 27 ms)
+[01:03:01] tp2_only: snapshot at pos=13843 (48 GDN layers pulled in 27 ms)
+[01:03:02] decode snapshots: 8 taken (221 ms); kept: dec0, dec1, dec2, gen, system
+[01:03:02] tp2: 536 cycles (536 tp2 [tree 435, chain 101, lookup 0, t8 214, t16 322, sampled 536], 0 fallback) | 3.99 tok/verify | verify 74.2 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:02] prompt 11782 (cached 11646, prefill 136 in 0.3s) | gen 2138 in 46.8s (45.7 tok/s, 3.99 tok/verify, accept 43% (accepted/7 per cycle: 0:13% 1:16% 2:21% 3:13% 4:10% 5:10% 6:6% 7:11%), ms/cycle 87 (draft 11.6 verify 75.0 sample 0.1 ctx 0.0 host 0.1)) | thinking 456 + answer 1681 tok | tool_calls | ctx 13920/98240 (96K entry)
+[01:03:02] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:02] request: prompt 13946 tok | cache: continue (model state is a prefix of the prompt), reused 13920 | prefilling 26 tok ...
+[01:03:02] tp2_pf: 26 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 158 ms (165 tok/s)
+[01:03:02] tp2_only: snapshot at pos=13946 (48 GDN layers pulled in 23 ms)
+[01:03:02] prefill: 26 tok in 0.2s (143 tok/s) | decoding ...
+[01:03:05] tp2: 30 cycles (30 tp2 [tree 25, chain 5, lookup 0, t8 6, t16 24, sampled 30], 0 fallback) | 3.43 tok/verify | verify 77.2 ms, commit 0.05 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:05] prompt 13946 (cached 13920, prefill 26 in 0.2s) | gen 103 in 2.7s (38.6 tok/s, 3.43 tok/verify, accept 35% (accepted/7 per cycle: 0:17% 1:30% 2:13% 3:13% 4:13% 5:0% 6:0% 7:13%), ms/cycle 89 (draft 11.4 verify 77.4 sample 0.1 ctx 0.0 host 0.1)) | thinking 69 + answer 33 tok | tool_calls | ctx 14049/98240 (96K entry)
+[01:03:05] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:05] request: prompt 14222 tok | cache: continue (model state is a prefix of the prompt), reused 14049 | prefilling 173 tok ...
+[01:03:05] tp2_pf: 173 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 1xT64, 0xT16) in 348 ms (497 tok/s)
+[01:03:05] tp2_only: snapshot at pos=14222 (48 GDN layers pulled in 26 ms)
+[01:03:05] prefill: 173 tok in 0.4s (462 tok/s) | decoding ...
+[01:03:12] tp2_only: snapshot at pos=14481 (48 GDN layers pulled in 24 ms)
+[01:03:13] decode snapshots: 1 taken (24 ms); kept: dec0, dec1, dec2, gen, system
+[01:03:13] tp2: 93 cycles (93 tp2 [tree 84, chain 9, lookup 0, t8 20, t16 73, sampled 93], 0 fallback) | 3.70 tok/verify | verify 76.5 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:13] prompt 14222 (cached 14049, prefill 173 in 0.4s) | gen 344 in 8.3s (41.5 tok/s, 3.70 tok/verify, accept 39% (accepted/7 per cycle: 0:13% 1:10% 2:31% 3:19% 4:12% 5:4% 6:4% 7:6%), ms/cycle 89 (draft 11.4 verify 77.2 sample 0.1 ctx 0.0 host 0.1)) | thinking 168 + answer 175 tok | tool_calls | ctx 14566/98240 (96K entry)
+[01:03:14] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:14] request: prompt 14598 tok | cache: continue (model state is a prefix of the prompt), reused 14566 | prefilling 32 tok ...
+[01:03:14] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 159 ms (201 tok/s)
+[01:03:14] tp2_only: snapshot at pos=14598 (48 GDN layers pulled in 25 ms)
+[01:03:14] prefill: 32 tok in 0.2s (173 tok/s) | decoding ...
+[01:03:15] tp2: 18 cycles (18 tp2 [tree 12, chain 6, lookup 0, t8 9, t16 9, sampled 18], 0 fallback) | 3.89 tok/verify | verify 74.2 ms, commit 0.08 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:15] prompt 14598 (cached 14566, prefill 32 in 0.2s) | gen 70 in 1.6s (44.8 tok/s, 3.89 tok/verify, accept 41% (accepted/7 per cycle: 0:22% 1:17% 2:22% 3:0% 4:11% 5:0% 6:11% 7:17%), ms/cycle 87 (draft 11.6 verify 74.9 sample 0.1 ctx 0.0 host 0.1)) | thinking 13 + answer 56 tok | tool_calls | ctx 14668/98240 (96K entry)
+[01:03:15] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:15] request: prompt 15124 tok | cache: continue (model state is a prefix of the prompt), reused 14668 | prefilling 456 tok ...
+[01:03:16] tp2_pf: 456 tok (0xT2048, 0xT1024, 0xT768, 2xT256, 0xT128, 0xT64, 0xT16) in 618 ms (738 tok/s)
+[01:03:16] tp2_only: snapshot at pos=15124 (48 GDN layers pulled in 23 ms)
+[01:03:16] prefill: 456 tok in 0.6s (711 tok/s) | decoding ...
+[01:03:25] tp2_only: snapshot at pos=15384 (48 GDN layers pulled in 29 ms)
+[01:03:26] decode: 305 tok, 10s, 30.3 tok/s, 2.77 tok/verify, accept 25%, ms/cycle 91 (draft 11.5 verify 79.5 sample 0.1 ctx 0.0 host 0.1)
+[01:03:30] tp2_only: snapshot at pos=15646 (48 GDN layers pulled in 27 ms)
+[01:03:31] decode snapshots: 2 taken (56 ms); kept: dec0, dec1, dec2, gen, system
+[01:03:31] tp2: 169 cycles (169 tp2 [tree 151, chain 18, lookup 0, t8 32, t16 137, sampled 169], 0 fallback) | 3.38 tok/verify | verify 77.1 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:31] prompt 15124 (cached 14668, prefill 456 in 0.6s) | gen 571 in 15.1s (37.8 tok/s, 3.38 tok/verify, accept 34% (accepted/7 per cycle: 0:14% 1:22% 2:22% 3:22% 4:7% 5:3% 6:2% 7:7%), ms/cycle 89 (draft 11.5 verify 77.5 sample 0.1 ctx 0.0 host 0.1)) | thinking 344 + answer 226 tok | tool_calls | ctx 15695/98240 (96K entry)
+[01:03:31] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:31] request: prompt 15727 tok | cache: continue (model state is a prefix of the prompt), reused 15695 | prefilling 32 tok ...
+[01:03:31] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 161 ms (199 tok/s)
+[01:03:31] tp2_only: snapshot at pos=15727 (48 GDN layers pulled in 23 ms)
+[01:03:31] prefill: 32 tok in 0.2s (173 tok/s) | decoding ...
+[01:03:33] tp2: 15 cycles (15 tp2 [tree 10, chain 5, lookup 0, t8 7, t16 8, sampled 15], 0 fallback) | 4.80 tok/verify | verify 73.6 ms, commit 0.10 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:33] prompt 15727 (cached 15695, prefill 32 in 0.2s) | gen 72 in 1.3s (55.8 tok/s, 4.80 tok/verify, accept 54% (accepted/7 per cycle: 0:0% 1:20% 2:13% 3:20% 4:13% 5:7% 6:0% 7:27%), ms/cycle 86 (draft 11.7 verify 74.0 sample 0.1 ctx 0.0 host 0.1)) | thinking 38 + answer 33 tok | tool_calls | ctx 15799/98240 (96K entry)
+[01:03:33] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:03:33] request: prompt 15969 tok | cache: continue (model state is a prefix of the prompt), reused 15799 | prefilling 170 tok ...
+[01:03:33] tp2_pf: 170 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 1xT64, 0xT16) in 341 ms (499 tok/s)
+[01:03:33] tp2_only: snapshot at pos=15969 (48 GDN layers pulled in 26 ms)
+[01:03:33] prefill: 170 tok in 0.4s (462 tok/s) | decoding ...
+[01:03:39] tp2_only: snapshot at pos=16225 (48 GDN layers pulled in 28 ms)
+[01:03:40] decode snapshots: 1 taken (28 ms); kept: dec0, dec1, dec2, gen, system
+[01:03:40] tp2: 83 cycles (83 tp2 [tree 78, chain 5, lookup 0, t8 20, t16 63, sampled 83], 0 fallback) | 3.49 tok/verify | verify 76.4 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:03:40] prompt 15969 (cached 15799, prefill 170 in 0.4s) | gen 290 in 7.4s (39.2 tok/s, 3.49 tok/verify, accept 36% (accepted/7 per cycle: 0:12% 1:19% 2:23% 3:18% 4:16% 5:7% 6:2% 7:2%), ms/cycle 89 (draft 11.6 verify 77.0 sample 0.1 ctx 0.0 host 0.1)) | thinking 40 + answer 249 tok | stop | ctx 16259/98240 (96K entry)
+[01:04:45] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:04:45] request: prompt 16275 tok | cache: continue (model state is a prefix of the prompt), reused 16259 | prefilling 16 tok ...
+[01:04:45] tp2_only: snapshot at pos=16275 (48 GDN layers pulled in 28 ms)
+[01:04:45] prefill: 16 tok in 0.3s (52 tok/s) | decoding ...
+[01:04:52] tp2_only: snapshot at pos=16532 (48 GDN layers pulled in 27 ms)
+[01:04:55] decode: 415 tok, 10s, 41.2 tok/s, 3.74 tok/verify, accept 39%, ms/cycle 90 (draft 11.4 verify 78.9 sample 0.1 ctx 0.0 host 0.1)
+[01:04:58] tp2_only: snapshot at pos=16791 (48 GDN layers pulled in 28 ms)
+[01:05:06] decode: 769 tok, 20s, 38.2 tok/s, 3.48 tok/verify, accept 35%, ms/cycle 91 (draft 11.5 verify 79.0 sample 0.1 ctx 0.0 host 0.1)
+[01:05:06] tp2_only: snapshot at pos=17053 (48 GDN layers pulled in 27 ms)
+[01:05:10] tp2_only: snapshot at pos=17309 (48 GDN layers pulled in 27 ms)
+[01:05:15] tp2_only: snapshot at pos=17566 (48 GDN layers pulled in 26 ms)
+[01:05:16] decode: 1303 tok, 30s, 43.3 tok/s, 3.89 tok/verify, accept 41%, ms/cycle 89 (draft 11.5 verify 77.7 sample 0.1 ctx 0.0 host 0.1)
+[01:05:19] decode snapshots: 5 taken (136 ms); kept: dec0, dec1, dec2, gen, system
+[01:05:19] tp2: 370 cycles (370 tp2 [tree 314, chain 56, lookup 0, t8 148, t16 222, sampled 370], 0 fallback) | 3.95 tok/verify | verify 77.0 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:05:19] prompt 16275 (cached 16259, prefill 16 in 0.3s) | gen 1460 in 33.2s (44.0 tok/s, 3.95 tok/verify, accept 42% (accepted/7 per cycle: 0:11% 1:17% 2:22% 3:14% 4:12% 5:10% 6:6% 7:8%), ms/cycle 89 (draft 11.5 verify 77.5 sample 0.1 ctx 0.0 host 0.1)) | thinking 757 + answer 702 tok | tool_calls | ctx 17735/98240 (96K entry)
+[01:05:19] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:05:19] request: prompt 17760 tok | cache: continue (model state is a prefix of the prompt), reused 17735 | prefilling 25 tok ...
+[01:05:19] tp2_pf: 25 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 161 ms (155 tok/s)
+[01:05:19] tp2_only: snapshot at pos=17760 (48 GDN layers pulled in 26 ms)
+[01:05:19] prefill: 25 tok in 0.2s (133 tok/s) | decoding ...
+[01:05:22] tp2: 32 cycles (32 tp2 [tree 26, chain 6, lookup 0, t8 8, t16 24, sampled 32], 0 fallback) | 3.16 tok/verify | verify 77.4 ms, commit 0.04 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:05:22] prompt 17760 (cached 17735, prefill 25 in 0.2s) | gen 101 in 2.9s (35.3 tok/s, 3.16 tok/verify, accept 31% (accepted/7 per cycle: 0:19% 1:31% 2:25% 3:6% 4:3% 5:3% 6:0% 7:12%), ms/cycle 89 (draft 11.5 verify 77.8 sample 0.1 ctx 0.0 host 0.1)) | thinking 68 + answer 32 tok | tool_calls | ctx 17861/98240 (96K entry)
+[01:05:22] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:05:22] request: prompt 18600 tok | cache: continue (model state is a prefix of the prompt), reused 17861 | prefilling 739 tok ...
+[01:05:23] tp2_pf: 739 tok (0xT2048, 0xT1024, 0xT768, 3xT256, 0xT128, 0xT64, 0xT16) in 959 ms (770 tok/s)
+[01:05:23] tp2_only: snapshot at pos=18600 (48 GDN layers pulled in 26 ms)
+[01:05:23] prefill: 739 tok in 1.0s (750 tok/s) | decoding ...
+[01:05:30] tp2_only: snapshot at pos=18856 (48 GDN layers pulled in 26 ms)
+[01:05:33] decode: 349 tok, 10s, 34.8 tok/s, 3.17 tok/verify, accept 31%, ms/cycle 91 (draft 11.5 verify 79.1 sample 0.1 ctx 0.0 host 0.1)
+[01:05:38] tp2_only: snapshot at pos=19112 (48 GDN layers pulled in 27 ms)
+[01:05:43] decode: 633 tok, 20s, 31.6 tok/s, 2.89 tok/verify, accept 27%, ms/cycle 91 (draft 11.5 verify 79.5 sample 0.1 ctx 0.0 host 0.1)
+[01:05:48] tp2_only: snapshot at pos=19369 (48 GDN layers pulled in 28 ms)
+[01:05:53] decode: 917 tok, 30s, 30.5 tok/s, 2.79 tok/verify, accept 25%, ms/cycle 91 (draft 11.5 verify 79.5 sample 0.1 ctx 0.0 host 0.1)
+[01:05:56] tp2_only: snapshot at pos=19625 (48 GDN layers pulled in 28 ms)
+[01:05:57] decode snapshots: 4 taken (109 ms); kept: dec0, dec1, dec2, gen, system
+[01:05:57] tp2: 371 cycles (371 tp2 [tree 362, chain 9, lookup 0, t8 43, t16 328, sampled 371], 0 fallback) | 2.89 tok/verify | verify 78.6 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:05:57] prompt 18600 (cached 17861, prefill 739 in 1.0s) | gen 1072 in 33.8s (31.7 tok/s, 2.89 tok/verify, accept 27% (accepted/7 per cycle: 0:20% 1:26% 2:25% 3:16% 4:5% 5:5% 6:1% 7:2%), ms/cycle 91 (draft 11.5 verify 79.2 sample 0.1 ctx 0.0 host 0.1)) | thinking 987 + answer 84 tok | tool_calls | ctx 19672/98240 (96K entry)
+[01:05:57] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:05:57] request: prompt 20866 tok | cache: continue (model state is a prefix of the prompt), reused 19672 | prefilling 1194 tok ...
+[01:05:58] tp2_pf: 1194 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 1626 ms (734 tok/s)
+[01:05:58] tp2_only: snapshot at pos=20866 (48 GDN layers pulled in 27 ms)
+[01:05:58] prefill: 1194 tok in 1.7s (722 tok/s) | decoding ...
+[01:06:06] tp2_only: snapshot at pos=21122 (48 GDN layers pulled in 28 ms)
+[01:06:08] decode: 341 tok, 10s, 34.0 tok/s, 3.16 tok/verify, accept 31%, ms/cycle 93 (draft 11.5 verify 80.8 sample 0.1 ctx 0.0 host 0.1)
+[01:06:12] tp2_only: snapshot at pos=21382 (48 GDN layers pulled in 27 ms)
+[01:06:18] decode: 703 tok, 20s, 35.1 tok/s, 3.21 tok/verify, accept 32%, ms/cycle 91 (draft 11.5 verify 79.6 sample 0.1 ctx 0.0 host 0.1)
+[01:06:20] tp2_only: snapshot at pos=21640 (48 GDN layers pulled in 27 ms)
+[01:06:25] tp2_only: snapshot at pos=21899 (48 GDN layers pulled in 28 ms)
+[01:06:28] decode: 1219 tok, 30s, 40.6 tok/s, 3.65 tok/verify, accept 38%, ms/cycle 90 (draft 11.5 verify 77.9 sample 0.1 ctx 0.0 host 0.1)
+[01:06:30] tp2_only: snapshot at pos=22155 (48 GDN layers pulled in 27 ms)
+[01:06:34] tp2_only: snapshot at pos=22412 (48 GDN layers pulled in 28 ms)
+[01:06:38] tp2_only: snapshot at pos=22670 (48 GDN layers pulled in 29 ms)
+[01:06:38] decode: 1833 tok, 40s, 45.7 tok/s, 4.07 tok/verify, accept 44%, ms/cycle 89 (draft 11.5 verify 76.9 sample 0.1 ctx 0.0 host 0.1)
+[01:06:38] decode snapshots: 7 taken (193 ms); kept: dec0, dec1, dec2, gen, system
+[01:06:38] tp2: 452 cycles (452 tp2 [tree 376, chain 76, lookup 0, t8 187, t16 265, sampled 452], 0 fallback) | 4.08 tok/verify | verify 76.3 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:06:38] prompt 20866 (cached 19672, prefill 1194 in 1.7s) | gen 1844 in 40.3s (45.8 tok/s, 4.08 tok/verify, accept 44% (accepted/7 per cycle: 0:8% 1:19% 2:20% 3:15% 4:12% 5:10% 6:5% 7:11%), ms/cycle 89 (draft 11.5 verify 76.9 sample 0.1 ctx 0.0 host 0.1)) | thinking 726 + answer 1117 tok | tool_calls | ctx 22710/98240 (96K entry)
+[01:06:38] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:06:38] request: prompt 22737 tok | cache: continue (model state is a prefix of the prompt), reused 22710 | prefilling 27 tok ...
+[01:06:39] tp2_pf: 27 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 170 ms (159 tok/s)
+[01:06:39] tp2_only: snapshot at pos=22737 (48 GDN layers pulled in 27 ms)
+[01:06:39] prefill: 27 tok in 0.2s (136 tok/s) | decoding ...
+[01:06:41] tp2: 20 cycles (20 tp2 [tree 15, chain 5, lookup 0, t8 6, t16 14, sampled 20], 0 fallback) | 4.55 tok/verify | verify 80.7 ms, commit 0.07 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:06:41] prompt 22737 (cached 22710, prefill 27 in 0.2s) | gen 91 in 1.9s (49.1 tok/s, 4.55 tok/verify, accept 51% (accepted/7 per cycle: 0:10% 1:0% 2:35% 3:5% 4:20% 5:10% 6:0% 7:20%), ms/cycle 93 (draft 11.5 verify 80.9 sample 0.1 ctx 0.0 host 0.1)) | thinking 56 + answer 34 tok | tool_calls | ctx 22828/98240 (96K entry)
+[01:06:42] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:06:42] request: prompt 23117 tok | cache: continue (model state is a prefix of the prompt), reused 22828 | prefilling 289 tok ...
+[01:06:43] tp2_pf: 289 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 1xT64, 0xT16) in 545 ms (531 tok/s)
+[01:06:43] tp2_only: snapshot at pos=23117 (48 GDN layers pulled in 28 ms)
+[01:06:43] prefill: 289 tok in 0.6s (504 tok/s) | decoding ...
+[01:06:45] tp2: 24 cycles (24 tp2 [tree 17, chain 7, lookup 0, t8 13, t16 11, sampled 24], 0 fallback) | 4.67 tok/verify | verify 78.8 ms, commit 0.07 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:06:45] prompt 23117 (cached 22828, prefill 289 in 0.6s) | gen 112 in 2.2s (51.2 tok/s, 4.67 tok/verify, accept 52% (accepted/7 per cycle: 0:8% 1:12% 2:12% 3:21% 4:8% 5:8% 6:12% 7:17%), ms/cycle 91 (draft 11.7 verify 79.2 sample 0.1 ctx 0.0 host 0.1)) | thinking 28 + answer 83 tok | tool_calls | ctx 23229/98240 (96K entry)
+[01:06:45] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:06:45] request: prompt 23262 tok | cache: continue (model state is a prefix of the prompt), reused 23229 | prefilling 33 tok ...
+[01:06:45] tp2_pf: 33 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 166 ms (199 tok/s)
+[01:06:45] tp2_only: snapshot at pos=23262 (48 GDN layers pulled in 26 ms)
+[01:06:45] prefill: 33 tok in 0.2s (172 tok/s) | decoding ...
+[01:06:47] tp2: 18 cycles (18 tp2 [tree 13, chain 5, lookup 0, t8 8, t16 10, sampled 18], 0 fallback) | 4.44 tok/verify | verify 77.9 ms, commit 0.09 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:06:47] prompt 23262 (cached 23229, prefill 33 in 0.2s) | gen 80 in 1.6s (49.2 tok/s, 4.44 tok/verify, accept 49% (accepted/7 per cycle: 0:6% 1:28% 2:17% 3:11% 4:0% 5:6% 6:11% 7:22%), ms/cycle 90 (draft 11.5 verify 78.5 sample 0.1 ctx 0.0 host 0.1)) | thinking 45 + answer 34 tok | tool_calls | ctx 23342/98240 (96K entry)
+[01:06:49] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:06:49] request: prompt 23410 tok | cache: continue (model state is a prefix of the prompt), reused 23342 | prefilling 68 tok ...
+[01:06:50] tp2_pf: 68 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 0xT16) in 296 ms (230 tok/s)
+[01:06:50] tp2_only: snapshot at pos=23410 (48 GDN layers pulled in 29 ms)
+[01:06:50] prefill: 68 tok in 0.3s (208 tok/s) | decoding ...
+[01:06:59] tp2_only: snapshot at pos=23668 (48 GDN layers pulled in 25 ms)
+[01:07:00] decode: 295 tok, 10s, 29.3 tok/s, 2.81 tok/verify, accept 26%, ms/cycle 96 (draft 11.8 verify 83.6 sample 0.1 ctx 0.0 host 0.1)
+[01:07:07] tp2_only: snapshot at pos=23926 (48 GDN layers pulled in 30 ms)
+[01:07:10] decode: 626 tok, 20s, 31.1 tok/s, 2.97 tok/verify, accept 28%, ms/cycle 95 (draft 11.7 verify 83.1 sample 0.1 ctx 0.0 host 0.1)
+[01:07:14] tp2_only: snapshot at pos=24185 (48 GDN layers pulled in 27 ms)
+[01:07:20] decode: 985 tok, 30s, 32.6 tok/s, 3.07 tok/verify, accept 30%, ms/cycle 94 (draft 11.6 verify 81.9 sample 0.1 ctx 0.0 host 0.1)
+[01:07:21] tp2_only: snapshot at pos=24442 (48 GDN layers pulled in 28 ms)
+[01:07:29] tp2_only: snapshot at pos=24700 (48 GDN layers pulled in 27 ms)
+[01:07:30] decode: 1317 tok, 40s, 32.7 tok/s, 3.06 tok/verify, accept 29%, ms/cycle 93 (draft 11.6 verify 81.2 sample 0.1 ctx 0.0 host 0.1)
+[01:07:37] tp2_only: snapshot at pos=24957 (48 GDN layers pulled in 28 ms)
+[01:07:40] decode: 1750 tok, 50s, 34.8 tok/s, 3.21 tok/verify, accept 32%, ms/cycle 92 (draft 11.6 verify 80.2 sample 0.1 ctx 0.0 host 0.1)
+[01:07:41] tp2_only: snapshot at pos=25214 (48 GDN layers pulled in 27 ms)
+[01:07:45] tp2_only: snapshot at pos=25477 (48 GDN layers pulled in 26 ms)
+[01:07:47] decode snapshots: 8 taken (218 ms); kept: dec0, dec1, dec2, gen, system
+[01:07:47] tp2: 631 cycles (631 tp2 [tree 561, chain 70, lookup 0, t8 185, t16 446, sampled 631], 0 fallback) | 3.51 tok/verify | verify 78.7 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:07:47] prompt 23410 (cached 23342, prefill 68 in 0.3s) | gen 2213 in 57.6s (38.4 tok/s, 3.51 tok/verify, accept 36% (accepted/7 per cycle: 0:15% 1:20% 2:22% 3:17% 4:8% 5:8% 6:3% 7:6%), ms/cycle 91 (draft 11.6 verify 79.1 sample 0.1 ctx 0.0 host 0.1)) | thinking 1415 + answer 797 tok | tool_calls | ctx 25623/98240 (96K entry)
+[01:07:47] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:07:47] request: prompt 25649 tok | cache: continue (model state is a prefix of the prompt), reused 25623 | prefilling 26 tok ...
+[01:07:47] tp2_pf: 26 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 166 ms (156 tok/s)
+[01:07:47] tp2_only: snapshot at pos=25649 (48 GDN layers pulled in 26 ms)
+[01:07:47] prefill: 26 tok in 0.2s (134 tok/s) | decoding ...
+[01:07:55] tp2_only: snapshot at pos=25908 (48 GDN layers pulled in 28 ms)
+[01:07:57] decode: 356 tok, 10s, 35.6 tok/s, 3.27 tok/verify, accept 32%, ms/cycle 92 (draft 11.6 verify 79.8 sample 0.1 ctx 0.0 host 0.1)
+[01:08:01] tp2_only: snapshot at pos=26167 (48 GDN layers pulled in 28 ms)
+[01:08:07] decode snapshots: 2 taken (56 ms); kept: dec0, dec1, dec2, gen, system
+[01:08:07] tp2: 211 cycles (211 tp2 [tree 190, chain 21, lookup 0, t8 45, t16 166, sampled 211], 0 fallback) | 3.57 tok/verify | verify 78.9 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:08:07] prompt 25649 (cached 25623, prefill 26 in 0.2s) | gen 754 in 19.3s (39.1 tok/s, 3.57 tok/verify, accept 37% (accepted/7 per cycle: 0:12% 1:20% 2:25% 3:18% 4:8% 5:7% 6:3% 7:7%), ms/cycle 91 (draft 11.6 verify 79.2 sample 0.1 ctx 0.0 host 0.1)) | thinking 704 + answer 49 tok | tool_calls | ctx 26403/98240 (96K entry)
+[01:09:44] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:09:44] request: prompt 26442 tok | cache: continue (model state is a prefix of the prompt), reused 26403 | prefilling 39 tok ...
+[01:09:44] tp2_pf: 39 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 347 ms (112 tok/s)
+[01:09:44] tp2_only: snapshot at pos=26442 (48 GDN layers pulled in 25 ms)
+[01:09:44] prefill: 39 tok in 0.4s (104 tok/s) | decoding ...
+[01:09:51] tp2_only: snapshot at pos=26701 (48 GDN layers pulled in 27 ms)
+[01:09:55] decode: 430 tok, 10s, 42.9 tok/s, 3.91 tok/verify, accept 41%, ms/cycle 91 (draft 11.5 verify 79.1 sample 0.1 ctx 0.0 host 0.1)
+[01:09:56] tp2_only: snapshot at pos=26957 (48 GDN layers pulled in 27 ms)
+[01:10:02] tp2_only: snapshot at pos=27216 (48 GDN layers pulled in 24 ms)
+[01:10:03] decode snapshots: 3 taken (79 ms); kept: dec0, dec1, dec2, gen, system
+[01:10:03] tp2: 205 cycles (205 tp2 [tree 170, chain 35, lookup 0, t8 83, t16 122, sampled 205], 0 fallback) | 4.19 tok/verify | verify 77.2 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:10:03] prompt 26442 (cached 26403, prefill 39 in 0.4s) | gen 859 in 18.4s (46.7 tok/s, 4.19 tok/verify, accept 46% (accepted/7 per cycle: 0:9% 1:16% 2:21% 3:12% 4:11% 5:14% 6:5% 7:12%), ms/cycle 89 (draft 11.5 verify 77.6 sample 0.1 ctx 0.0 host 0.1)) | thinking 646 + answer 212 tok | tool_calls | ctx 27301/98240 (96K entry)
+[01:10:03] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:10:03] request: prompt 27333 tok | cache: continue (model state is a prefix of the prompt), reused 27301 | prefilling 32 tok ...
+[01:10:03] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 175 ms (183 tok/s)
+[01:10:03] tp2_only: snapshot at pos=27333 (48 GDN layers pulled in 26 ms)
+[01:10:03] prefill: 32 tok in 0.2s (159 tok/s) | decoding ...
+[01:10:09] tp2_only: snapshot at pos=27592 (48 GDN layers pulled in 26 ms)
+[01:10:13] decode: 398 tok, 10s, 39.5 tok/s, 3.62 tok/verify, accept 37%, ms/cycle 91 (draft 11.5 verify 79.6 sample 0.1 ctx 0.0 host 0.1)
+[01:10:17] tp2_only: snapshot at pos=27850 (48 GDN layers pulled in 28 ms)
+[01:10:23] decode: 750 tok, 20s, 37.3 tok/s, 3.42 tok/verify, accept 35%, ms/cycle 91 (draft 11.6 verify 79.7 sample 0.1 ctx 0.0 host 0.1)
+[01:10:24] tp2_only: snapshot at pos=28106 (48 GDN layers pulled in 28 ms)
+[01:10:30] tp2_only: snapshot at pos=28368 (48 GDN layers pulled in 27 ms)
+[01:10:33] decode: 1160 tok, 30s, 38.5 tok/s, 3.50 tok/verify, accept 36%, ms/cycle 91 (draft 11.5 verify 79.1 sample 0.1 ctx 0.0 host 0.1)
+[01:10:36] tp2_only: snapshot at pos=28626 (48 GDN layers pulled in 28 ms)
+[01:10:41] tp2_only: snapshot at pos=28885 (48 GDN layers pulled in 27 ms)
+[01:10:43] decode: 1702 tok, 40s, 42.3 tok/s, 3.82 tok/verify, accept 40%, ms/cycle 90 (draft 11.5 verify 78.1 sample 0.1 ctx 0.0 host 0.1)
+[01:10:46] tp2_only: snapshot at pos=29142 (48 GDN layers pulled in 25 ms)
+[01:10:50] tp2_only: snapshot at pos=29399 (48 GDN layers pulled in 27 ms)
+[01:10:51] decode snapshots: 8 taken (217 ms); kept: dec0, dec1, dec2, gen, system
+[01:10:51] tp2: 536 cycles (536 tp2 [tree 433, chain 103, lookup 0, t8 219, t16 317, sampled 536], 0 fallback) | 4.02 tok/verify | verify 77.3 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:10:51] prompt 27333 (cached 27301, prefill 32 in 0.2s) | gen 2153 in 48.1s (44.7 tok/s, 4.02 tok/verify, accept 43% (accepted/7 per cycle: 0:11% 1:17% 2:20% 3:18% 4:10% 5:8% 6:6% 7:11%), ms/cycle 89 (draft 11.5 verify 77.7 sample 0.1 ctx 0.0 host 0.1)) | thinking 1061 + answer 1091 tok | tool_calls | ctx 29486/98240 (96K entry)
+[01:10:51] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:10:51] request: prompt 29512 tok | cache: continue (model state is a prefix of the prompt), reused 29486 | prefilling 26 tok ...
+[01:10:51] tp2_pf: 26 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 169 ms (154 tok/s)
+[01:10:51] tp2_only: snapshot at pos=29512 (48 GDN layers pulled in 24 ms)
+[01:10:51] prefill: 26 tok in 0.2s (134 tok/s) | decoding ...
+[01:10:59] tp2_only: snapshot at pos=29770 (48 GDN layers pulled in 28 ms)
+[01:11:02] decode: 338 tok, 10s, 33.5 tok/s, 3.13 tok/verify, accept 30%, ms/cycle 93 (draft 11.5 verify 81.3 sample 0.1 ctx 0.0 host 0.1)
+[01:11:04] decode snapshots: 1 taken (28 ms); kept: dec0, dec1, dec2, gen, system
+[01:11:04] tp2: 131 cycles (131 tp2 [tree 119, chain 12, lookup 0, t8 21, t16 110, sampled 131], 0 fallback) | 3.35 tok/verify | verify 80.4 ms, commit 0.01 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:11:04] prompt 29512 (cached 29486, prefill 26 in 0.2s) | gen 439 in 12.1s (36.2 tok/s, 3.35 tok/verify, accept 34% (accepted/7 per cycle: 0:15% 1:24% 2:24% 3:14% 4:11% 5:5% 6:2% 7:7%), ms/cycle 92 (draft 11.5 verify 80.7 sample 0.1 ctx 0.0 host 0.1)) | thinking 396 + answer 42 tok | tool_calls | ctx 29951/98240 (96K entry)
+[01:11:04] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:11:04] request: prompt 30223 tok | cache: continue (model state is a prefix of the prompt), reused 29951 | prefilling 272 tok ...
+[01:11:04] tp2_pf: 272 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 0xT64, 1xT16) in 462 ms (588 tok/s)
+[01:11:04] tp2_only: snapshot at pos=30223 (48 GDN layers pulled in 26 ms)
+[01:11:04] prefill: 272 tok in 0.5s (555 tok/s) | decoding ...
+[01:11:10] tp2_only: snapshot at pos=30480 (48 GDN layers pulled in 27 ms)
+[01:11:14] decode: 394 tok, 10s, 39.4 tok/s, 3.61 tok/verify, accept 37%, ms/cycle 92 (draft 11.7 verify 79.7 sample 0.1 ctx 0.0 host 0.1)
+[01:11:17] tp2_only: snapshot at pos=30737 (48 GDN layers pulled in 27 ms)
+[01:11:24] tp2_only: snapshot at pos=30994 (48 GDN layers pulled in 28 ms)
+[01:11:24] decode: 810 tok, 20s, 40.4 tok/s, 3.73 tok/verify, accept 39%, ms/cycle 92 (draft 11.6 verify 80.2 sample 0.1 ctx 0.0 host 0.1)
+[01:11:29] tp2_only: snapshot at pos=31250 (48 GDN layers pulled in 27 ms)
+[01:11:34] decode: 1194 tok, 30s, 39.7 tok/s, 3.66 tok/verify, accept 38%, ms/cycle 92 (draft 11.6 verify 80.2 sample 0.1 ctx 0.0 host 0.1)
+[01:11:36] tp2_only: snapshot at pos=31508 (48 GDN layers pulled in 27 ms)
+[01:11:41] tp2_only: snapshot at pos=31770 (48 GDN layers pulled in 27 ms)
+[01:11:44] decode: 1654 tok, 40s, 41.2 tok/s, 3.78 tok/verify, accept 40%, ms/cycle 91 (draft 11.6 verify 79.7 sample 0.1 ctx 0.0 host 0.1)
+[01:11:48] tp2_only: snapshot at pos=32031 (48 GDN layers pulled in 25 ms)
+[01:11:54] tp2_only: snapshot at pos=32287 (48 GDN layers pulled in 27 ms)
+[01:11:54] decode: 2092 tok, 50s, 41.7 tok/s, 3.82 tok/verify, accept 40%, ms/cycle 91 (draft 11.6 verify 79.6 sample 0.1 ctx 0.0 host 0.1)
+[01:12:00] tp2_only: snapshot at pos=32544 (48 GDN layers pulled in 28 ms)
+[01:12:04] decode: 2498 tok, 60s, 41.4 tok/s, 3.81 tok/verify, accept 40%, ms/cycle 92 (draft 11.6 verify 79.7 sample 0.1 ctx 0.0 host 0.1)
+[01:12:06] tp2_only: snapshot at pos=32801 (48 GDN layers pulled in 28 ms)
+[01:12:09] decode snapshots: 10 taken (273 ms); kept: dec0, dec1, dec2, gen, system
+[01:12:09] tp2: 704 cycles (704 tp2 [tree 603, chain 101, lookup 0, t8 200, t16 504, sampled 704], 0 fallback) | 3.83 tok/verify | verify 79.2 ms, commit 0.00 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:12:09] prompt 30223 (cached 29951, prefill 272 in 0.5s) | gen 2697 in 64.5s (41.8 tok/s, 3.83 tok/verify, accept 40% (accepted/7 per cycle: 0:13% 1:18% 2:22% 3:15% 4:10% 5:6% 6:5% 7:10%), ms/cycle 91 (draft 11.5 verify 79.5 sample 0.1 ctx 0.0 host 0.1)) | thinking 2440 + answer 256 tok | tool_calls | ctx 32920/98240 (96K entry)
+[01:12:09] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:12:09] request: prompt 32952 tok | cache: continue (model state is a prefix of the prompt), reused 32920 | prefilling 32 tok ...
+[01:12:09] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 172 ms (186 tok/s)
+[01:12:09] tp2_only: snapshot at pos=32952 (48 GDN layers pulled in 24 ms)
+[01:12:09] prefill: 32 tok in 0.2s (161 tok/s) | decoding ...
+[01:12:12] tp2: 37 cycles (37 tp2 [tree 31, chain 6, lookup 0, t8 10, t16 27, sampled 37], 0 fallback) | 3.70 tok/verify | verify 81.0 ms, commit 0.04 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:12:12] prompt 32952 (cached 32920, prefill 32 in 0.2s) | gen 137 in 3.4s (39.7 tok/s, 3.70 tok/verify, accept 39% (accepted/7 per cycle: 0:11% 1:22% 2:24% 3:14% 4:16% 5:0% 6:0% 7:14%), ms/cycle 93 (draft 11.5 verify 81.4 sample 0.1 ctx 0.0 host 0.1)) | thinking 103 + answer 33 tok | tool_calls | ctx 33089/98240 (96K entry)
+[01:12:12] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:12:12] request: prompt 33368 tok | cache: continue (model state is a prefix of the prompt), reused 33089 | prefilling 279 tok ...
+[01:12:13] tp2_pf: 279 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 0xT128, 1xT64, 0xT16) in 527 ms (529 tok/s)
+[01:12:13] tp2_only: snapshot at pos=33368 (48 GDN layers pulled in 25 ms)
+[01:12:13] prefill: 279 tok in 0.6s (504 tok/s) | decoding ...
+[01:12:19] tp2_only: snapshot at pos=33624 (48 GDN layers pulled in 26 ms)
+[01:12:19] decode snapshots: 1 taken (27 ms); kept: dec0, dec1, dec2, gen, system
+[01:12:19] tp2: 69 cycles (69 tp2 [tree 54, chain 15, lookup 0, t8 19, t16 50, sampled 69], 0 fallback) | 4.29 tok/verify | verify 81.0 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:12:19] prompt 33368 (cached 33089, prefill 279 in 0.6s) | gen 296 in 6.4s (45.9 tok/s, 4.29 tok/verify, accept 47% (accepted/7 per cycle: 0:9% 1:16% 2:13% 3:28% 4:9% 5:4% 6:4% 7:17%), ms/cycle 93 (draft 11.5 verify 81.3 sample 0.1 ctx 0.0 host 0.1)) | thinking 145 + answer 150 tok | tool_calls | ctx 33664/98240 (96K entry)
+[01:12:19] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:12:19] request: prompt 33696 tok | cache: continue (model state is a prefix of the prompt), reused 33664 | prefilling 32 tok ...
+[01:12:20] tp2_pf: 32 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 170 ms (188 tok/s)
+[01:12:20] tp2_only: snapshot at pos=33696 (48 GDN layers pulled in 24 ms)
+[01:12:20] prefill: 32 tok in 0.2s (164 tok/s) | decoding ...
+[01:12:26] tp2_only: snapshot at pos=33953 (48 GDN layers pulled in 28 ms)
+[01:12:27] decode snapshots: 1 taken (29 ms); kept: dec0, dec1, dec2, gen, system
+[01:12:27] tp2: 74 cycles (74 tp2 [tree 69, chain 5, lookup 0, t8 20, t16 54, sampled 74], 0 fallback) | 3.62 tok/verify | verify 80.6 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:12:27] prompt 33696 (cached 33664, prefill 32 in 0.2s) | gen 268 in 6.9s (38.9 tok/s, 3.62 tok/verify, accept 37% (accepted/7 per cycle: 0:18% 1:18% 2:20% 3:12% 4:12% 5:8% 6:7% 7:5%), ms/cycle 93 (draft 11.5 verify 81.0 sample 0.1 ctx 0.0 host 0.1)) | thinking 185 + answer 82 tok | tool_calls | ctx 33964/98240 (96K entry)
+[01:12:27] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[01:12:27] request: prompt 34358 tok | cache: continue (model state is a prefix of the prompt), reused 33964 | prefilling 394 tok ...
+[01:12:27] tp2_pf: 394 tok (0xT2048, 0xT1024, 0xT768, 1xT256, 1xT128, 0xT64, 1xT16) in 701 ms (562 tok/s)
+[01:12:27] tp2_only: snapshot at pos=34358 (48 GDN layers pulled in 26 ms)
+[01:12:27] prefill: 394 tok in 0.7s (541 tok/s) | decoding ...
+[01:12:32] tp2: 53 cycles (53 tp2 [tree 48, chain 5, lookup 0, t8 21, t16 32, sampled 53], 0 fallback) | 3.94 tok/verify | verify 80.9 ms, commit 0.03 ms | push 0x (0 ms), pull 0x (0 ms)
+[01:12:32] prompt 34358 (cached 33964, prefill 394 in 0.7s) | gen 209 in 4.9s (42.3 tok/s, 3.94 tok/verify, accept 42% (accepted/7 per cycle: 0:8% 1:17% 2:26% 3:11% 4:19% 5:6% 6:6% 7:8%), ms/cycle 93 (draft 11.6 verify 81.4 sample 0.1 ctx 0.0 host 0.1)) | thinking 43 + answer 165 tok | stop | ctx 34567/98240 (96K entry)
