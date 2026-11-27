@@ -1,0 +1,5 @@
+waited 0s, alive=no
+chunk_L00-07.aimodel:ffn_L0 loaded 0.3s, running
+OK chunk_L00-07.aimodel:ffn_L0 median 1.58 ms
+
+[exited with code 0]
