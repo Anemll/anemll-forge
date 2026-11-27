@@ -73,6 +73,8 @@ typedef struct {
 #define TP2_OP_PREFILL1024 15u      // NP4x T_GPU=256 + Ffn4 cross-layer pipelined TP2 prefill (NP4=2..4, 257..1024 tok)
 #define TP2_OP_PREFILL2048 16u      // NP8x T_GPU=512 + Ffn8_1io cross-layer pipelined TP2 prefill (NP8=2..8, 513..4096 tok)
 #define TP2_OP_DRAFT_HEAD  17u      // Distributed 2-ANE shared draft head (head_T8 on R0+R1) + RDMA merged top-K!
+#define TP2_OP_DRAFT_SYNC  18u      // Sync Python drafter KV ring (slot_pos + 5L K/V) to TP2 GPU drafter on prefill/restore
+#define TP2_OP_DRAFT_STEP  19u      // Full 5-layer TP2 Metal 4 GPU DFlash2 drafter + direct 2-ANE head_T8 + optional fused commit!
 
 // Feature capability bits returned in TP2_OP_PING resp.reserved:
 #define TP2_CAP_PF64       (1u << 0)
@@ -87,6 +89,14 @@ typedef struct {
 #define TP2_CAP_EMB_IDS    (1u << 9)
 #define TP2_CAP_PF4096     (1u << 10)
 #define TP2_CAP_DRAFT_HEAD (1u << 11)
+#define TP2_CAP_GPU_DRAFT  (1u << 12)
+
+// TP2_OP_DRAFT_STEP flags:
+#define TP2_DFLAG_COMMIT      (1u << 0)  // Fuse commitRank64 + ingest accepted last_taps[commit_path] before drafting!
+#define TP2_DFLAG_XFER_TAPS   (1u << 1)  // Ingest count raw taps [count, 25600] fp16 from ctrl->xfer instead of last_taps
+#define TP2_DFLAG_INGEST_ONLY (1u << 2)  // Only run optional commit + fc + 5L ctx_kv ingest (skip 5L draft body + head)
+#define TP2_DFLAG_TOPK_SHIFT  8u
+#define TP2_DFLAG_TOPK_MASK   0xFFu
 
 // Prefill flags:
 #define TP2_PFLAG_IDS      (1u << 3)  // ctrl->xfer holds int32_t token IDs[nv_tot] instead of fp16 embeddings!
@@ -97,6 +107,7 @@ typedef struct {
 //          Result written to ctrl->xfer: uint32_t ids[T*K] followed by float vals[T*K].
 #define TP2_VFLAG_LOGITS     (1u << 0)
 #define TP2_VFLAG_TOPK_RDMA  (1u << 1)
+#define TP2_VFLAG_EMB_IDS    (1u << 2) // req.commit_path[0..T-1] holds token IDs -> skip 80/160 KB TCP emb send!
 #define TP2_VFLAG_TOPK_SHIFT 16u
 #define TP2_VFLAG_TOPK_MASK  0xFFFu
 

@@ -147,9 +147,15 @@ static void neon_topk_f16(const __fp16 *row, int V, int K, ValIdx *out) {
 // ---- 2. Drafter pre-run prep: RoPE + feat fill + additive mask + anchor embedding ----------------------------------
 static void fill_rope_rows(void *cos_dst, void *sin_dst, int is_f16, int64_t row_stride,
                            const int64_t *pos, int nrows, int dim, double theta) {
+    static double c_theta = -1.0;
+    static int c_dim = -1;
+    static double inv[64];
     int half = dim / 2;
-    double inv[64];
-    for (int j = 0; j < half; j++) inv[j] = 1.0 / pow(theta, (double)(2 * j) / (double)dim);
+    if (theta != c_theta || dim != c_dim) {
+        for (int j = 0; j < half; j++) inv[j] = 1.0 / pow(theta, (double)(2 * j) / (double)dim);
+        c_theta = theta;
+        c_dim = dim;
+    }
     for (int r = 0; r < nrows; r++) {
         double p = (double)pos[r];
         int64_t base = (int64_t)r * row_stride;
@@ -206,11 +212,12 @@ void tp2_drafter_prep(
     for (int t = 0; t < T && t < 16; t++) qpos[t] = p0 + t;
     fill_rope_rows(q_cos, q_sin, q_rope_f16, q_rope_stride, qpos, T, 128, theta);
 
-    // 3. Attention mask: [T, W + R + T]
+    // 3. Attention mask: [T, W + R + T] (4-way GCD parallel for W=2048)
     const float NEG = -1e4f;
     const __fp16 NEG16 = (__fp16)NEG;
     const __fp16 ZERO16 = (__fp16)0.0f;
-    for (int t = 0; t < T; t++) {
+    dispatch_apply((size_t)T, par_q, ^(size_t tu) {
+        int t = (int)tu;
         int64_t qp = p0 + t;
         if (mask_f16) {
             __fp16 *m = (__fp16 *)mask_dst + (int64_t)t * mask_row_stride;
@@ -233,7 +240,7 @@ void tp2_drafter_prep(
             }
             for (int q = 0; q < T; q++) m[W + R + q] = 0.0f;
         }
-    }
+    });
 
     // 4. Anchor embedding (optional: pass anchor_emb = NULL if Python handles unrot)
     if (anchor_emb && anchor_dst) {
@@ -281,22 +288,47 @@ void tp2_drafter_head_prep(
     float *out_r
 ) {
     int n_out = T - 1;
-    double ss[16] = {0};
-    for (int c = 0; c < H; c++) {
-        float nw = normw[c];
-        const __fp16 *src = hidden + (int64_t)c * hid_c_stride;
-        __fp16 *dst = hx + (int64_t)c * hx_c_stride;
-        for (int t = 0; t < n_out; t++) {
-            float v = (float)src[(int64_t)(t + 1) * hid_t_stride] / nw;
-            __fp16 vh = (__fp16)v;
-            dst[(int64_t)t * hx_t_stride] = vh;
-            float vf = (float)vh;
-            ss[t] += (double)vf * (double)vf;
+    double part_ss[4][16];
+    memset(part_ss, 0, sizeof part_ss);
+    double (*pss)[16] = part_ss;
+    int chunk = (H + 3) / 4;
+    dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply(4, par_q, ^(size_t sl) {
+        int c0 = (int)sl * chunk, c1 = c0 + chunk;
+        if (c1 > H) c1 = H;
+        double ls[16] = {0};
+        if (hid_t_stride == 1 && hx_t_stride == 1 && n_out == 7) {
+            for (int c = c0; c < c1; c++) {
+                float inv_nw = 1.0f / normw[c];
+                const __fp16 *src = hidden + (int64_t)c * hid_c_stride + 1;
+                __fp16 *dst = hx + (int64_t)c * hx_c_stride;
+                for (int t = 0; t < 7; t++) {
+                    __fp16 vh = (__fp16)((float)src[t] * inv_nw);
+                    dst[t] = vh;
+                    float vf = (float)vh;
+                    ls[t] += (double)vf * (double)vf;
+                }
+                dst[7] = (__fp16)0.0f;
+            }
+        } else {
+            for (int c = c0; c < c1; c++) {
+                float inv_nw = 1.0f / normw[c];
+                const __fp16 *src = hidden + (int64_t)c * hid_c_stride;
+                __fp16 *dst = hx + (int64_t)c * hx_c_stride;
+                for (int t = 0; t < n_out; t++) {
+                    __fp16 vh = (__fp16)((float)src[(int64_t)(t + 1) * hid_t_stride] * inv_nw);
+                    dst[(int64_t)t * hx_t_stride] = vh;
+                    float vf = (float)vh;
+                    ls[t] += (double)vf * (double)vf;
+                }
+                dst[(int64_t)n_out * hx_t_stride] = (__fp16)0.0f;
+            }
         }
-        dst[(int64_t)n_out * hx_t_stride] = (__fp16)0.0f;
-    }
+        for (int t = 0; t < n_out; t++) pss[sl][t] = ls[t];
+    });
     for (int t = 0; t < n_out; t++) {
-        out_r[t] = sqrtf((float)(ss[t] / (double)H) + 1e-6f);
+        double tot = part_ss[0][t] + part_ss[1][t] + part_ss[2][t] + part_ss[3][t];
+        out_r[t] = sqrtf((float)(tot / (double)H) + 1e-6f);
     }
 }
 
@@ -429,7 +461,10 @@ static void _drafter_build_tree_core(
         pred = cand[d][best];
         if (out_parent[d + 1] != d || out_tok[d + 1] != pred) is_ch = 0;
     }
-    if (out_is_chain) *out_is_chain = is_ch;
+    if (out_is_chain) {
+        out_is_chain[0] = is_ch;
+        out_is_chain[1] = (n_tok >= 8 && out_depth[7] == 7) ? (int32_t)(prob[7] * 10000.0 + 0.5) : 0;
+    }
 
     #undef SCORE_CHILDREN
     #undef PUSH_NODE
@@ -694,4 +729,41 @@ void tp2_gather_emb_ht(const __fp16 *emb_table, const int64_t *tok, int T, int H
             for (int t = 0; t < T; t++) d[t] = rp[t][c];
         }
     }
+}
+
+// ---- 8. Single-pass 32-wide NEON exact FP16 argmax (248K fp16 in ~10 us, matching np.argmax(row.astype(f32))) ------
+int32_t tp2_argmax_f16(const __fp16 *row, int V) {
+    if (V <= 0) return 0;
+    float best_v = (float)row[0];
+    int32_t best_i = 0;
+    float16x8_t vbest = vdupq_n_f16((float16_t)best_v);
+    int i = 1;
+    while (i < V && (i & 7)) {
+        float v = (float)row[i];
+        if (v > best_v) { best_v = v; best_i = i; vbest = vdupq_n_f16((float16_t)best_v); }
+        i++;
+    }
+    int V32 = V - 31;
+    for (; i < V32; i += 32) {
+        float16x8_t v0 = vld1q_f16((const float16_t *)(row + i));
+        float16x8_t v1 = vld1q_f16((const float16_t *)(row + i + 8));
+        float16x8_t v2 = vld1q_f16((const float16_t *)(row + i + 16));
+        float16x8_t v3 = vld1q_f16((const float16_t *)(row + i + 24));
+        uint16x8_t m = vorrq_u16(
+            vorrq_u16(vcgtq_f16(v0, vbest), vcgtq_f16(v1, vbest)),
+            vorrq_u16(vcgtq_f16(v2, vbest), vcgtq_f16(v3, vbest))
+        );
+        if (__builtin_expect(vmaxvq_u16(m) != 0, 0)) {
+            for (int j = 0; j < 32; j++) {
+                float v = (float)row[i + j];
+                if (v > best_v) { best_v = v; best_i = i + j; }
+            }
+            vbest = vdupq_n_f16((float16_t)best_v);
+        }
+    }
+    for (; i < V; i++) {
+        float v = (float)row[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    return best_i;
 }

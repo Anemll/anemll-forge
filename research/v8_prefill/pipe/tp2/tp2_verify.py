@@ -59,6 +59,8 @@ TP2_OP_PREFILL768 = 14
 TP2_OP_PREFILL1024 = 15
 TP2_OP_PREFILL2048 = 16
 TP2_OP_DRAFT_HEAD = 17
+TP2_OP_DRAFT_SYNC = 18
+TP2_OP_DRAFT_STEP = 19
 
 TP2_CAP_PF64 = 1 << 0
 TP2_CAP_PF128 = 1 << 1
@@ -72,10 +74,16 @@ TP2_CAP_DYN_T8 = 1 << 8
 TP2_CAP_EMB_IDS = 1 << 9
 TP2_CAP_PF4096 = 1 << 10
 TP2_CAP_DRAFT_HEAD = 1 << 11
+TP2_CAP_GPU_DRAFT = 1 << 12
+TP2_DFLAG_COMMIT = 1 << 0
+TP2_DFLAG_XFER_TAPS = 1 << 1
+TP2_DFLAG_INGEST_ONLY = 1 << 2
+TP2_DFLAG_TOPK_SHIFT = 8
 TP2_PFLAG_IDS = 1 << 3
 
 TP2_VFLAG_LOGITS = 1 << 0
 TP2_VFLAG_TOPK_RDMA = 1 << 1
+TP2_VFLAG_EMB_IDS = 1 << 2
 TP2_VFLAG_TOPK_SHIFT = 16
 
 TP2_GDN_CS_BYTES = 3 * 5120 * 4
@@ -176,6 +184,7 @@ class Tp2Client:
         self.has_emb_ids = False
         self.has_topk_rdma = False
         self.has_draft_head = False
+        self.has_gpu_draft = False
         self._pending_commit = False
         self._last_commit_ms = 0.0
 
@@ -210,6 +219,7 @@ class Tp2Client:
         self.has_emb_ids = info["has_emb_ids"]
         self.has_topk_rdma = info["has_topk_rdma"]
         self.has_draft_head = info["has_draft_head"]
+        self.has_gpu_draft = info["has_gpu_draft"]
         return info
 
     def close(self) -> None:
@@ -287,11 +297,120 @@ class Tp2Client:
             "has_emb_ids": bool(caps & TP2_CAP_EMB_IDS),
             "has_topk_rdma": bool(caps & TP2_CAP_TOPK_RDMA),
             "has_draft_head": bool(caps & TP2_CAP_DRAFT_HEAD),
+            "has_gpu_draft": bool(caps & TP2_CAP_GPU_DRAFT),
         }
+
+    def draft_sync_ring(self, ring, slot_pos: np.ndarray) -> float:
+        """Sync Python CoreAIDrafter KV ring (slot_pos + 5L K/V) to TP2 Metal 4 GPU drafter on both Macs."""
+        sp = np.ascontiguousarray(slot_pos, dtype=np.int64)
+        if not np.any(sp >= 0):
+            u = self._rpc(TP2_OP_DRAFT_SYNC, flags=1)
+            return float(u[38])
+        xf = self.xfer
+        sp_b = 2048 * 8
+        kv_b = 4 * 2048 * 128 * 2
+        xf[:sp_b] = sp.view(np.uint8)
+        off = sp_b
+        for l in range(5):
+            rk, rv = ring[l]
+            for arr in (rk[0:4], rv[0:4], rk[4:8], rv[4:8]):
+                b = np.ascontiguousarray(arr, dtype=np.float16).view(np.uint8).ravel()
+                xf[off : off + kv_b] = b
+                off += kv_b
+        u = self._rpc(TP2_OP_DRAFT_SYNC, flags=0)
+        return float(u[38])
+
+    def draft_step(
+        self,
+        anchor: int,
+        p0: int,
+        anchor_emb: np.ndarray | None = None,
+        commit_p0: int = 0,
+        commit_path=None,
+        xfer_rows=None,
+        top_k: int = 16,
+        ingest_only: bool = False,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, dict]:
+        """Run full 5-layer TP2 Metal 4 GPU DFlash2 drafter + direct 2-ANE head_T8 + optional fused commit."""
+        flags = (int(top_k) & 0xFF) << TP2_DFLAG_TOPK_SHIFT
+        parent = None
+        cpa = None
+        count = 0
+        layer = 0
+        if ingest_only:
+            flags |= TP2_DFLAG_INGEST_ONLY
+        if commit_path is not None and len(commit_path) > 0:
+            flags |= TP2_DFLAG_COMMIT
+            layer = int(commit_p0)
+            count = len(commit_path)
+            cpa = commit_path
+        elif xfer_rows is not None and len(xfer_rows) > 0:
+            flags |= TP2_DFLAG_XFER_TAPS
+            count = len(xfer_rows)
+            parent = [int(pos_) for _, pos_ in xfer_rows]
+            xf_b = count * 12800 * 2
+            r0_v = self.xfer[:xf_b].view(np.float16).reshape(count, 12800)
+            r1_v = self.xfer[xf_b : 2 * xf_b].view(np.float16).reshape(count, 12800)
+            for j, (f_, _) in enumerate(xfer_rows):
+                fa = np.asarray(f_, dtype=np.float16).reshape(-1)
+                r0_v[j] = fa[:12800]
+                r1_v[j] = fa[12800:25600]
+        depth = None
+        if not ingest_only:
+            if self.has_emb_ids:
+                depth = [int(anchor)]
+            else:
+                depth = [-1]
+                assert anchor_emb is not None
+                self.emb[:TP2_HID] = np.asarray(anchor_emb, dtype=np.float16).reshape(-1)
+        u = self._rpc(
+            TP2_OP_DRAFT_STEP,
+            layer=layer,
+            p0=int(p0),
+            count=count,
+            flags=flags,
+            parent=parent,
+            depth=depth,
+            commit_path=cpa,
+        )
+        prof = {
+            "gpu_ms": float(u[36]),
+            "head_ms": float(u[37]),
+            "cm_ms": float(u[39]),
+            "tot_ms": float(u[38]),
+        }
+        if ingest_only:
+            return None, None, None, None, prof
+        n = 7 * int(top_k)
+        ids = self.xfer[: n * 4].view(np.uint32).reshape(7, int(top_k))
+        vals = self.xfer[n * 4 : n * 8].view(np.float32).reshape(7, int(top_k))
+        r_out = self.xfer[n * 8 : n * 8 + 32].view(np.float32)[:7]
+        hp_out = self.xfer[n * 8 + 32 : n * 8 + 32 + 7 * 256 * 2].view(np.float16).reshape(7, 256)
+        return ids, vals, r_out, hp_out, prof
 
     def draft_head(self, n_depth: int = 7, top_k: int = 16) -> tuple[np.ndarray, np.ndarray]:
         """Run distributed 2-ANE shared draft head (head_T8 on R0+R1) on ctrl->emb [5120, 8] fp16 -> (ids, vals) [n_depth, top_k]."""
-        self._rpc(TP2_OP_DRAFT_HEAD, count=int(n_depth), flags=int(top_k))
+        self.draft_head_async(n_depth, top_k)
+        return self.draft_head_wait(n_depth, top_k)
+
+    def draft_head_async(self, n_depth: int = 7, top_k: int = 16) -> None:
+        """Send TP2_OP_DRAFT_HEAD RPC without blocking so CPU ring-commit overlaps 2-ANE head_T8."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
+        par = [0] * TP2_MAX_T
+        dep = [0] * TP2_MAX_T
+        cpa = [0] * TP2_MAX_T
+        pkt = _REQ_STRUCT.pack(TP2_OP_DRAFT_HEAD, 0, 0, int(n_depth), int(top_k), *par, *dep, *cpa)
+        self.sock.sendall(pkt)
+
+    def draft_head_wait(self, n_depth: int = 7, top_k: int = 16) -> tuple[np.ndarray, np.ndarray]:
+        """Wait for an in-flight TP2_OP_DRAFT_HEAD response."""
+        assert self.sock is not None, "Tp2Client not connected"
+        raw = _recv_exact(self.sock, _RESP_STRUCT.size)
+        unp = _RESP_STRUCT.unpack(raw)
+        if unp[0] != 0:
+            raise RuntimeError(f"tp2_worker draft_head failed with status={unp[0]}")
         n = int(n_depth) * int(top_k)
         ids = self.xfer[: n * 4].view(np.uint32).reshape(int(n_depth), int(top_k))
         vals = self.xfer[n * 4 : n * 8].view(np.float32).reshape(int(n_depth), int(top_k))
@@ -361,25 +480,53 @@ class Tp2Client:
 
         return unpack(0), unpack(rb)
 
-    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray | None,
-               want_logits: bool = False, want_topk: int = 0, T_override: int | None = None) -> dict:
+    def verify_async(self, p0: int, parent, depth, emb_ht: np.ndarray | None,
+                     want_logits: bool = False, want_topk: int = 0, T_override: int | None = None,
+                     tok_ids=None) -> tuple[int, bool, int, bool]:
+        """Send TP2_OP_VERIFY without blocking so m6 ANE can speculatively pre-draft during 64L GPU verify."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
         T = int(T_override) if T_override is not None else self.T
-        if emb_ht is not None:
+        flags = 0
+        use_ids = bool(tok_ids is not None and self.has_emb_ids)
+        if use_ids:
+            flags |= TP2_VFLAG_EMB_IDS
+        elif emb_ht is not None:
             assert emb_ht.shape == (TP2_HID, T), (emb_ht.shape, T)
             self.emb.ravel()[: TP2_HID * T].reshape(TP2_HID, T)[:] = emb_ht
-        flags = 0
         use_topk = bool(want_topk and 1 <= want_topk <= 1024 and self.has_topk_rdma and not want_logits)
         if want_logits:
             flags |= TP2_VFLAG_LOGITS
         elif use_topk:
             flags |= TP2_VFLAG_TOPK_RDMA | (int(want_topk) << TP2_VFLAG_TOPK_SHIFT)
-        u = self._rpc(TP2_OP_VERIFY, p0=p0, count=T, flags=flags, parent=parent, depth=depth)
+        par = [0] * TP2_MAX_T
+        dep = [0] * TP2_MAX_T
+        cpa = [0] * TP2_MAX_T
+        for i, v in enumerate(parent):
+            par[i] = int(v)
+        for i, v in enumerate(depth):
+            dep[i] = int(v)
+        if use_ids and tok_ids is not None:
+            for i, v in enumerate(tok_ids):
+                cpa[i] = int(v)
+        pkt = _REQ_STRUCT.pack(TP2_OP_VERIFY, 0, int(p0), T, flags, *par, *dep, *cpa)
+        self.sock.sendall(pkt)
+        return T, want_logits, int(want_topk) if use_topk else 0, use_topk
+
+    def verify_wait(self, meta: tuple[int, bool, int, bool]) -> dict:
+        """Complete an in-flight verify_async() RPC."""
+        assert self.sock is not None, "Tp2Client not connected"
+        T, want_logits, k, use_topk = meta
+        raw = _recv_exact(self.sock, _RESP_STRUCT.size)
+        u = _RESP_STRUCT.unpack(raw)
+        if u[0] != 0:
+            raise RuntimeError(f"tp2_worker op={TP2_OP_VERIFY} failed with status={u[0]}")
         argmax = np.array(u[4 : 4 + T], dtype=np.int64)
         maxval = np.array(u[20 : 20 + T], dtype=np.float32)
         ms_layers, ms_head, ms_total = u[36], u[37], u[38]
         topk_ids = topk_vals = None
         if use_topk:
-            k = int(want_topk)
             n_ids_b = T * k * 4
             topk_ids = self.xfer[:n_ids_b].view(np.uint32).reshape(T, k)
             topk_vals = self.xfer[n_ids_b : 2 * n_ids_b].view(np.float32).reshape(T, k)
@@ -394,6 +541,13 @@ class Tp2Client:
             "ms_head": ms_head,
             "ms_total": ms_total,
         }
+
+    def verify(self, p0: int, parent, depth, emb_ht: np.ndarray | None,
+               want_logits: bool = False, want_topk: int = 0, T_override: int | None = None,
+               tok_ids=None) -> dict:
+        meta = self.verify_async(p0, parent, depth, emb_ht, want_logits=want_logits, want_topk=want_topk,
+                                 T_override=T_override, tok_ids=tok_ids)
+        return self.verify_wait(meta)
 
     def commit(self, p0: int, commit_path) -> float:
         u = self._rpc(TP2_OP_COMMIT, p0=p0, count=len(commit_path), commit_path=commit_path)
@@ -749,6 +903,22 @@ class Tp2Verifier:
         self.async_commit = os.environ.get("TP2_ASYNC_COMMIT", "1") == "1"
         self.draft_gap = float(os.environ.get("TP2_DRAFT_GAP_MS", "0")) / 1e3
         self.dyn_min_depth = int(os.environ.get("TP2_DYN_MIN_DEPTH", "5"))
+        self.want_gpu_draft = os.environ.get("TP2_GPU_DRAFTER", "1") == "1"
+        self.gpu_extend16 = os.environ.get("TP2_EXTEND16", "0") == "1"
+        self.gpu_extend_prob = float(os.environ.get("TP2_EXTEND_PROB", "0.85"))
+        self.gpu_extend_max_pos = int(os.environ.get("TP2_EXTEND_MAX_POS", "98304"))
+        self._deferred_commit: tuple[int, list[int]] | None = None
+        self._gpu_draft_pos = -1
+        self._d_ring_gen = 0
+        self._gpu_ring_gen = -1
+        self._gd_prof = os.environ.get("TP2_DRAFT_PROF", "0") == "1"
+        self._gd_prof_cnt = 0
+        self._gd_prof_sum = [0.0] * 5  # gpu, head, cm, tree, tot
+        self.spec_draft = int(os.environ.get("TP2_SPEC_DRAFT", "0"))
+        self.spec_cands = int(os.environ.get("TP2_SPEC_CANDS", "1"))
+        self.spec_prob = float(os.environ.get("TP2_SPEC_PROB", "0.35"))
+        self._spec_pos = -1
+        self._spec_map: dict[int, tuple] = {}
         self.retry_s = float(os.environ.get("TP2_RETRY_S", "30"))
         # Short prompt additions (Pi tool turns, forced </think>): feed straight through TP2 instead of
         # pulling state back to forge, waking build_sa, and pushing back to TP2 (0 = off).
@@ -805,6 +975,8 @@ class Tp2Verifier:
             except Exception as e:  # noqa: BLE001
                 self.log(f"tp2: fast C dispatch unavailable ({type(e).__name__}: {e}); using Python dispatch")
 
+        self._install_gpu_draft_hooks()
+
         self.log(
             f"tp2: BANNER Arch 3A 64L TP2 {'ONLY (prefill+decode)' if self.tp2_only else 'verifier'} "
             f"| sock={self.sock_path} ctrl_shm={self.ctrl_shm} "
@@ -812,17 +984,102 @@ class Tp2Verifier:
             f"pf64={int(self.cli.has_pf64)} pf4096={int(getattr(self.cli, 'has_pf4096', False))} "
             f"emb_ids={int(getattr(self.cli, 'has_emb_ids', False))} "
             f"draft_head={int(getattr(self.cli, 'has_draft_head', False))} "
+            f"gpu_draft={int(self._can_gpu_draft())} "
             f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))} async_cm={int(self.async_commit)} "
             f"draft_gap={1e3 * self.draft_gap:.1f}ms Lmax={self.cli.Lmax} "
             f"| tree={'on' if self.use_tree else 'off'} sampled={'on' if self.allow_sampled else 'off'} "
             f"| fast_c={'on(drafter+samp)' if (self.fast and self.fast.can_drafter) else ('on(samp+emb)' if self.fast else 'off')}"
         )
 
+    def _can_gpu_draft(self) -> bool:
+        d = getattr(self.e, "drafter", None)
+        return bool(
+            self.want_gpu_draft
+            and getattr(self.cli, "has_gpu_draft", False)
+            and self.fast is not None
+            and self.fast.can_drafter
+            and d is not None
+            and getattr(d, "unrot", None) is None
+        )
+
+    def _flush_deferred_commit(self, ingest_taps: bool = True) -> None:
+        if self._deferred_commit is None:
+            return
+        p_prev, path_prev = self._deferred_commit
+        self._deferred_commit = None
+        if not self.connected:
+            return
+        if ingest_taps and self._can_gpu_draft() and self._d_ring_gen == self._gpu_ring_gen:
+            _, _, _, _, pr = self.cli.draft_step(
+                0, int(p_prev) + len(path_prev), commit_p0=p_prev, commit_path=path_prev, ingest_only=True
+            )
+            self.req["commit_ms"] += pr["cm_ms"]
+        else:
+            self.req["commit_ms"] += self.cli.commit(p_prev, path_prev)
+
+    def _install_gpu_draft_hooks(self) -> None:
+        d = getattr(self.e, "drafter", None)
+        if d is not None:
+            if hasattr(d, "reset"):
+                dr0 = d.reset
+                def _d_reset(*a, **k):
+                    self._d_ring_gen += 1
+                    self._gpu_draft_pos = -1
+                    return dr0(*a, **k)
+                d.reset = _d_reset
+            if hasattr(d, "flush"):
+                df0 = d.flush
+                def _d_flush(*a, **k):
+                    had = len(getattr(d, "pending", ()))
+                    res = df0(*a, **k)
+                    if had >= int(getattr(d, "R", 8)):
+                        self._d_ring_gen += 1
+                    return res
+                d.flush = _d_flush
+        if hasattr(self.e, "_ring_restore"):
+            rr0 = self.e._ring_restore
+            def _e_ring_restore(*a, **k):
+                res = rr0(*a, **k)
+                self._d_ring_gen += 1
+                self._gpu_draft_pos = -1
+                return res
+            self.e._ring_restore = _e_ring_restore
+        if self.tp2_only:
+            mb = self.mb
+            if hasattr(mb, "reset"):
+                mr0 = mb.reset
+                def _mb_reset(*a, **k):
+                    self._deferred_commit = None
+                    self._gpu_draft_pos = -1
+                    self._d_ring_gen += 1
+                    return mr0(*a, **k)
+                mb.reset = _mb_reset
+            if hasattr(mb, "restore"):
+                mre0 = mb.restore
+                def _mb_restore(*a, **k):
+                    self._deferred_commit = None
+                    self._gpu_draft_pos = -1
+                    self._d_ring_gen += 1
+                    return mre0(*a, **k)
+                mb.restore = _mb_restore
+            if hasattr(mb, "snapshot"):
+                msn0 = mb.snapshot
+                def _mb_snapshot(*a, **k):
+                    self._flush_deferred_commit(ingest_taps=True)
+                    return msn0(*a, **k)
+                mb.snapshot = _mb_snapshot
+            if hasattr(mb, "feed"):
+                mf0 = mb.feed
+                def _mb_feed(*a, **k):
+                    self._flush_deferred_commit(ingest_taps=True)
+                    return mf0(*a, **k)
+                mb.feed = _mb_feed
+
     @staticmethod
     def _req():
         return {
             "cycles": 0, "tp2": 0, "fallback": 0, "tree": 0, "chain": 0, "lookup": 0, "sampled": 0,
-            "t8": 0, "t16": 0,
+            "t8": 0, "t16": 0, "spec_hit": 0, "spec_try": 0,
             "tok": 0, "verify_ms": 0.0, "commit_ms": 0.0, "push_n": 0, "push_ms": 0.0,
             "pull_n": 0, "pull_ms": 0.0,
         }
@@ -845,6 +1102,9 @@ class Tp2Verifier:
             return False
 
     def _drop(self, why: str) -> None:
+        self._deferred_commit = None
+        self._gpu_draft_pos = -1
+        self._gpu_ring_gen = -1
         self.cli.close()
         self.connected = False
         self.tp2_dirty = not self.tp2_only
@@ -887,6 +1147,7 @@ class Tp2Verifier:
 
     def _ensure_mb_synced(self) -> None:
         """Pull TP2's decoded GDN + KV rows back into mb before anything reads mb."""
+        self._flush_deferred_commit(ingest_taps=True)
         if self.tp2_only or not self.mb_dirty:
             return
         if not self.connected:
@@ -1038,6 +1299,7 @@ class Tp2Verifier:
         on_f = ingest if ingest is not None else (eng.drafter.add_context if eng.drafter is not None else None)
         want_fn = getattr(on_f, "wants", lambda a_, n_: True) if on_f is not None else (lambda a_, n_: False)
         t0 = time.perf_counter()
+        self._flush_deferred_commit(ingest_taps=True)
         self._ensure_tp2_synced()
         out_logits = None
         i = 0
@@ -1101,10 +1363,15 @@ class Tp2Verifier:
 
         source = "dflash"
         dyn_t8 = bool(T == 16 and getattr(self.cli, "has_dyn_t8", False))
+        use_gd = self._can_gpu_draft()
         T_run = T
         if lookup_drafts is not None:
+            self._spec_pos = -1
+            self._spec_map = {}
             source = "lookup"
-            if len(d.pending) >= d.R + d.RP:
+            if use_gd and self._deferred_commit is not None:
+                self._flush_deferred_commit(ingest_taps=True)
+            if (not use_gd) and len(d.pending) >= d.R + d.RP:
                 d.flush()
             if dyn_t8 and len(lookup_drafts) <= 7:
                 T_run = 8
@@ -1116,7 +1383,113 @@ class Tp2Verifier:
             tok = np.array(tok, dtype=np.int64)
             is_tree_cyc = False
             self.req["lookup"] += 1
+        elif use_gd:
+            self._spec_pos = -1
+            self._spec_map = {}
+            try:
+                if self._d_ring_gen != self._gpu_ring_gen or self._gpu_draft_pos != p:
+                    if self._d_ring_gen != self._gpu_ring_gen:
+                        self._flush_deferred_commit(ingest_taps=False)
+                        if lazy:
+                            d.flush()
+                        self.cli.draft_sync_ring(d.ring, d.slot_pos)
+                        self._gpu_ring_gen = self._d_ring_gen
+                    else:
+                        self._flush_deferred_commit(ingest_taps=True)
+                    xfer_rows = list(d.pending) if lazy else []
+                    if lazy:
+                        d.pending = []
+                    while len(xfer_rows) > 8:
+                        self.cli.draft_step(0, p, xfer_rows=xfer_rows[:8], ingest_only=True)
+                        xfer_rows = xfer_rows[8:]
+                    ids_tk, vals_tk, r_out, hp_out, dprof = self.cli.draft_step(
+                        int(anchor), p, anchor_emb=mb.emb[anchor], xfer_rows=xfer_rows, top_k=16
+                    )
+                else:
+                    cm = self._deferred_commit
+                    self._deferred_commit = None
+                    ids_tk, vals_tk, r_out, hp_out, dprof = self.cli.draft_step(
+                        int(anchor),
+                        p,
+                        anchor_emb=mb.emb[anchor],
+                        commit_p0=cm[0] if cm is not None else 0,
+                        commit_path=cm[1] if cm is not None else None,
+                        top_k=16,
+                    )
+                    self.req["commit_ms"] += dprof["cm_ms"]
+            except Exception as e:  # noqa: BLE001
+                self._drop(f"gpu_draft: {type(e).__name__}: {str(e)[:120]}")
+                raise
+            _tt0 = time.perf_counter() if self._gd_prof else 0.0
+            parent, tok, depth, is_tree_cyc = self.fast.build_tree_from_gpu_draft(
+                int(anchor), ids_tk, vals_tk, r_out, hp_out, T - 1, self.topc, self.tau, top_k=16, use_tree=self.use_tree
+            )
+            if self._gd_prof:
+                _tt_ms = 1e3 * (time.perf_counter() - _tt0)
+                self._gd_prof_sum[0] += dprof["gpu_ms"]
+                self._gd_prof_sum[1] += dprof["head_ms"]
+                self._gd_prof_sum[2] += dprof["cm_ms"]
+                self._gd_prof_sum[3] += _tt_ms
+                self._gd_prof_sum[4] += dprof["tot_ms"] + _tt_ms
+                self._gd_prof_cnt += 1
+                if (self._gd_prof_cnt & 15) == 0:
+                    c_ = float(self._gd_prof_cnt)
+                    s_ = self._gd_prof_sum
+                    self.log(
+                        f"GPU_DRAFT_PROF({self._gd_prof_cnt}): gpu={s_[0]/c_:.2f} head={s_[1]/c_:.2f} "
+                        f"cm_wait={s_[2]/c_:.2f} tree={s_[3]/c_:.2f} tot={s_[4]/c_:.2f} ms"
+                    )
+            if (
+                self.gpu_extend16
+                and T >= 16
+                and int(p) < self.gpu_extend_max_pos
+                and len(depth) >= 8
+                and int(depth[7]) == 7
+                and (float(self.fast._out_is_chain[1]) * 1e-4) >= self.gpu_extend_prob
+            ):
+                anc2 = int(tok[7])
+                ids2, vals2, r2, hp2, _ = self.cli.draft_step(
+                    anc2, p + 7, anchor_emb=mb.emb[anc2], top_k=16
+                )
+                p2, t2, d2, is_tr2 = self.fast.build_tree_from_gpu_draft(
+                    anc2, ids2, vals2, r2, hp2, 8, self.topc, self.tau, top_k=16, use_tree=self.use_tree
+                )
+                ext_parent = np.empty(16, dtype=np.int32)
+                ext_tok = np.empty(16, dtype=np.int64)
+                ext_depth = np.empty(16, dtype=np.int32)
+                ext_parent[:8] = parent[:8]
+                ext_tok[:8] = tok[:8]
+                ext_depth[:8] = depth[:8]
+                for j_ in range(8):
+                    sp_ = int(p2[1 + j_])
+                    ext_parent[8 + j_] = 7 if sp_ == 0 else (7 + sp_)
+                    ext_tok[8 + j_] = int(t2[1 + j_])
+                    ext_depth[8 + j_] = 7 + int(d2[1 + j_])
+                parent, tok, depth, is_tree_cyc = ext_parent, ext_tok, ext_depth, is_tr2
+            if dyn_t8:
+                is_ext16 = bool(len(depth) > 8 and int(np.max(depth)) > 7)
+                if (not is_ext16) and ((not self.use_tree) or (len(depth) >= 8 and int(np.max(depth[:8])) >= self.dyn_min_depth)):
+                    T_run = 8
+                    tok = tok[:8]
+                    parent = parent[:8]
+                    depth = depth[:8]
+                    is_tree_cyc = not all(int(parent[r_]) == r_ - 1 for r_ in range(1, 8))
+        elif self.spec_draft > 0 and p == self._spec_pos and int(anchor) in self._spec_map:
+            parent, tok, depth, is_tree_cyc, p7_c = self._spec_map[int(anchor)]
+            if self.fast is not None:
+                self.fast._out_is_chain[1] = p7_c
+            self._spec_pos = -1
+            self._spec_map = {}
+            self.req["spec_hit"] += 1
+            if dyn_t8 and ((not self.use_tree) or (len(depth) >= 8 and int(np.max(depth[:8])) >= self.dyn_min_depth)):
+                T_run = 8
+                tok = tok[:8]
+                parent = parent[:8]
+                depth = depth[:8]
+                is_tree_cyc = not all(int(parent[r_]) == r_ - 1 for r_ in range(1, 8))
         else:
+            self._spec_pos = -1
+            self._spec_map = {}
             if self.draft_gap > 0.0:
                 now = time.perf_counter()
                 if now < eng.verify_end + self.draft_gap:
@@ -1154,7 +1527,8 @@ class Tp2Verifier:
             # depth >= dyn_min_depth (default 7 = pure chain 0->1->...->7, no branch beat token 7!), run fast T=8;
             # otherwise the drafter is uncertain & branching -> run full 16-node tree verify (T=16)!
             if dyn_t8:
-                if (not self.use_tree) or (len(depth) >= 8 and int(np.max(depth[:8])) >= self.dyn_min_depth):
+                is_ext16 = bool(len(depth) > 8 and int(np.max(depth)) > 7)
+                if (not is_ext16) and ((not self.use_tree) or (len(depth) >= 8 and int(np.max(depth[:8])) >= self.dyn_min_depth)):
                     T_run = 8
                     tok = tok[:8]
                     parent = parent[:8]
@@ -1177,8 +1551,32 @@ class Tp2Verifier:
             self._ensure_tp2_synced()
             want_lg = bool(temp > 0 and not use_rdma_topk)
             want_tk = int(top_k) if use_rdma_topk else 0
-            if self.fast is not None and self.cli.emb is not None and self.fast.gather_emb_into(tok, self.cli.emb, T_run):
-                out = self.cli.verify(p, parent, depth, None, want_logits=want_lg, want_topk=want_tk, T_override=T_run)
+            do_spec = bool(
+                self.spec_draft > 0
+                and temp == 0
+                and T_run == 8
+                and len(depth) >= 8
+                and int(depth[7]) == 7
+                and self.fast is not None
+                and self.fast.can_prep
+                and (float(self.fast._out_is_chain[1]) * 1e-4) >= self.spec_prob
+            )
+            if (not do_spec) and getattr(self.cli, "has_emb_ids", False):
+                out = self.cli.verify(
+                    p, parent, depth, None, want_logits=want_lg, want_topk=want_tk, T_override=T_run, tok_ids=tok
+                )
+            elif self.fast is not None and self.cli.emb is not None and self.fast.gather_emb_into(tok, self.cli.emb, T_run):
+                if do_spec:
+                    meta = self.cli.verify_async(p, parent, depth, None, want_logits=want_lg, want_topk=want_tk, T_override=T_run)
+                    self._spec_map = self.fast.spec_predraft_local(
+                        int(tok[7]), p + 7, T - 1, self.topc, self.tau,
+                        top_k=16, use_tree=self.use_tree, mode=self.spec_draft, n_cands=self.spec_cands,
+                    )
+                    self._spec_pos = p + 8 if self._spec_map else -1
+                    self.req["spec_try"] += 1
+                    out = self.cli.verify_wait(meta)
+                else:
+                    out = self.cli.verify(p, parent, depth, None, want_logits=want_lg, want_topk=want_tk, T_override=T_run)
             else:
                 out = self.cli.verify(p, parent, depth, mb.emb[tok].T, want_logits=want_lg, want_topk=want_tk, T_override=T_run)
         except Exception as e:  # noqa: BLE001
@@ -1237,22 +1635,27 @@ class Tp2Verifier:
         k = k1 - 1
         t3 = time.perf_counter()
 
-        # 4. Copy DFlash2 taps, then launch commit (async overlapped with next cycle's ANE drafter!)
-        feats = np.array(out["taps"][path], dtype=np.float16, copy=True)
-        try:
-            if self.async_commit and hasattr(self.cli, "commit_async"):
-                self.cli.commit_async(p, path)
-                cm_ms = 0.0
-            else:
-                cm_ms = self.cli.commit(p, path)
-        except Exception as e:  # noqa: BLE001
-            self._drop(f"commit: {type(e).__name__}: {str(e)[:120]}")
-            raise
-
-        if lazy:
-            d.add_context(feats, np.arange(p, p + k1), flush=False)
+        # 4. Copy DFlash2 taps, then launch commit (or defer into next cycle's fused GPU draft_step!)
+        if use_gd:
+            self._deferred_commit = (p, path)
+            self._gpu_draft_pos = p + k1
+            cm_ms = 0.0
         else:
-            d.add_context(feats, np.arange(p, p + k1))
+            feats = np.array(out["taps"][path], dtype=np.float16, copy=True)
+            try:
+                if self.async_commit and hasattr(self.cli, "commit_async"):
+                    self.cli.commit_async(p, path)
+                    cm_ms = 0.0
+                else:
+                    cm_ms = self.cli.commit(p, path)
+            except Exception as e:  # noqa: BLE001
+                self._drop(f"commit: {type(e).__name__}: {str(e)[:120]}")
+                raise
+
+            if lazy:
+                d.add_context(feats, np.arange(p, p + k1), flush=False)
+            else:
+                d.add_context(feats, np.arange(p, p + k1))
 
         # Advance bridge position bookkeeping; mark mb dirty (side-by-side mode only)
         mb.pos = p + k1
@@ -1297,6 +1700,13 @@ class Tp2Verifier:
         return [int(tok[r_]) for r_ in path[1:]] + [int(nxt)], committed
 
     def request_end(self) -> None:
+        self._spec_pos = -1
+        self._spec_map = {}
+        if self.connected and self._deferred_commit is not None:
+            try:
+                self._flush_deferred_commit(ingest_taps=True)
+            except Exception as e:  # noqa: BLE001
+                self._drop(f"commit(end_gd): {type(e).__name__}: {str(e)[:120]}")
         if self.connected and getattr(self.cli, "_pending_commit", False):
             try:
                 self.req["commit_ms"] += self.cli.wait_commit()
@@ -1307,7 +1717,7 @@ class Tp2Verifier:
             n = max(1, q["tp2"])
             self.log(
                 f"tp2: {q['cycles']} cycles ({q['tp2']} tp2 [tree {q['tree']}, chain {q['chain']}, lookup {q['lookup']}, "
-                f"t8 {q['t8']}, t16 {q['t16']}, sampled {q['sampled']}], {q['fallback']} fallback) | {q['tok'] / n:.2f} tok/verify "
+                f"t8 {q['t8']}, t16 {q['t16']}, spec {q['spec_hit']}/{q['spec_try']}, sampled {q['sampled']}], {q['fallback']} fallback) | {q['tok'] / n:.2f} tok/verify "
                 f"| verify {q['verify_ms'] / n:.1f} ms, commit {q['commit_ms'] / n:.2f} ms "
                 f"| push {q['push_n']}x ({q['push_ms']:.0f} ms), pull {q['pull_n']}x ({q['pull_ms']:.0f} ms)"
             )

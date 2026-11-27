@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdalign.h>
 #include <stdarg.h>
@@ -426,16 +427,19 @@ int main(int argc, char **argv) {
             if (bytes != 2u * msg || bytes > SHM_SLOT_BYTES) {
                 die("RDMA_EXCH16 bytes %u != 2*msg (%u)", bytes, 2u * msg);
             }
+            int s_got[2] = {0, 1};
             if (tcp_only) {
                 if (!peer) {
                     send_exact(tcp_fd, shm->send_buf, bytes);
-                    recv_exact(tcp_fd, shm->recv16_buf, bytes);
+                    recv_exact(tcp_fd, shm->recv_buf[0], msg);
+                    recv_exact(tcp_fd, shm->recv_buf[1], msg);
                 } else {
-                    recv_exact(tcp_fd, shm->recv16_buf, bytes);
+                    recv_exact(tcp_fd, shm->recv_buf[0], msg);
+                    recv_exact(tcp_fd, shm->recv_buf[1], msg);
                     send_exact(tcp_fd, shm->send_buf, bytes);
                 }
             } else {
-                // Stream 2 x msg (e.g. 2 x 80 KB = 160 KB) back-to-back on qp (window=2 out of RDMA_RING=4)
+                // Zero-copy 2 x msg (2 x 80 KB = 160 KB) on qp: expose both RX slots directly without 160 KB memcpy!
                 for (uint32_t c = 0; c < 2u; c++) {
                     struct ibv_sge sge = {.addr = (uintptr_t)(shm->send_buf + (size_t)c * msg), .length = msg, .lkey = smr->lkey};
                     struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
@@ -459,18 +463,20 @@ int main(int argc, char **argv) {
                     }
                     while (pn > 0 && recv_done < 2u) {
                         int slot = pend[ph]; ph = (ph + 1) % RDMA_RING; pn--;
-                        memcpy(shm->recv16_buf + (size_t)recv_done * msg, shm->recv_buf[slot], msg);
-                        post_recv_buf(qp, rmr, shm->recv_buf[slot], slot, msg);
-                        recv_done++;
+                        s_got[recv_done++] = slot;
                     }
                     if (!n && now_us() - t0 > 5e6) die("RDMA16 exchange timeout (5s, sent=%u/2 recv=%u/2)", sent_done, recv_done);
                 }
             }
-            atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
+            atomic_store_explicit(&shm->recv_slot, (uint32_t)(s_got[0] | (s_got[1] << 8)), memory_order_relaxed);
             atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
             double tw = now_us();
             while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
                 if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [exch16]");
+            }
+            if (!tcp_only) {
+                post_recv_buf(qp, rmr, shm->recv_buf[s_got[0]], s_got[0], msg);
+                post_recv_buf(qp, rmr, shm->recv_buf[s_got[1]], s_got[1], msg);
             }
             continue;
         }
