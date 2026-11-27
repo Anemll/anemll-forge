@@ -11,6 +11,7 @@ Eliminates per-cycle Python/NumPy/PyTorch overhead (~4-7 ms/cycle):
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 from pathlib import Path
 
@@ -97,6 +98,16 @@ def load_fast_dispatch_lib(log=print) -> ctypes.CDLL | None:
         C_I32_P, C_I64_P, C_I32_P, C_I32_P,
     ]
 
+    lib.tp2_drafter_tree_from_topk.restype = None
+    lib.tp2_drafter_tree_from_topk.argtypes = [
+        C_VOID_P, C_VOID_P,
+        C_F32_P,
+        C_VOID_P, C_I64, C_I64,
+        C_VOID_P, C_VOID_P, C_I32,
+        C_I32, C_I32, C_I32, C_I32, C_I32, C_F64,
+        C_I32_P, C_I64_P, C_I32_P, C_I32_P,
+    ]
+
     lib.tp2_sample_dist_f16.restype = C_I32
     lib.tp2_sample_dist_f16.argtypes = [
         C_VOID_P, C_I32,
@@ -138,12 +149,13 @@ def _torch_sel_dtype(t) -> int:
 class FastDispatch:
     """Zero-copy C/NEON decode-loop dispatcher attached to Tp2Verifier."""
 
-    def __init__(self, drafter, emb: np.ndarray, log=print):
+    def __init__(self, drafter, emb: np.ndarray, cli=None, log=print):
         self.lib = load_fast_dispatch_lib(log=log)
         if self.lib is None:
             raise RuntimeError("libtp2_fast_dispatch.dylib unavailable")
         self.d = drafter
         self.emb = emb
+        self.cli = cli
         self.log = log
 
         # Pre-allocated scratch buffers (zero per-cycle allocations)
@@ -311,32 +323,62 @@ class FastDispatch:
             d.draft_plan.run()
             d._commit(d.dout, rows)
 
-        # 2. Shared target head (zero-copy hidden/normw -> hx + row RMS factors r[7])
-        r_ptr = None
-        if self._shared:
+        # 2. Shared target head + NEON top-k + selector + exact build_tree()
+        # When TP2 workers expose distributed head_T8 (124K vocab on m6 || 124K on m6b), run head_T8
+        # in parallel on both ANEs (~2.2 ms instead of ~6 ms on m6 alone) with 100% bit-exact drafts!
+        eff_topc = int(topc) if use_tree else 1
+        use_tp2_dh = bool(
+            self._shared
+            and self.cli is not None
+            and getattr(self.cli, "has_draft_head", False)
+            and getattr(self.cli, "emb", None) is not None
+            and T == 8
+            and os.environ.get("TP2_DRAFT_HEAD", "1") == "1"
+        )
+        if use_tp2_dh:
             lib.tp2_drafter_head_prep(
                 self._hid_ptr, self._hid_cs, self._hid_ts,
                 self._normw.ctypes.data_as(C_F32_P),
-                self._hx_ptr, self._hx_cs, self._hx_ts,
+                self.cli.emb.ctypes.data, 8, 1,
                 5120, T,
                 self._out_r.ctypes.data_as(C_F32_P),
             )
-            d.head_plan.run()
-            r_ptr = self._out_r.ctypes.data_as(C_F32_P)
+            ids_tk, vals_tk = self.cli.draft_head(T - 1, int(top_k))
+            lib.tp2_drafter_tree_from_topk(
+                ids_tk.ctypes.data, vals_tk.ctypes.data,
+                self._out_r.ctypes.data_as(C_F32_P),
+                self._hp_ptr, self._hp_cs, self._hp_ts,
+                self._pc_ptr, self._sc_ptr, self._sel_dtype,
+                int(anchor), T - 1, int(top_k), int(n_nodes), eff_topc, float(tau),
+                self._out_parent.ctypes.data_as(C_I32_P),
+                self._out_tok.ctypes.data_as(C_I64_P),
+                self._out_depth.ctypes.data_as(C_I32_P),
+                self._out_is_chain.ctypes.data_as(C_I32_P),
+            )
+        else:
+            r_ptr = None
+            if self._shared:
+                lib.tp2_drafter_head_prep(
+                    self._hid_ptr, self._hid_cs, self._hid_ts,
+                    self._normw.ctypes.data_as(C_F32_P),
+                    self._hx_ptr, self._hx_cs, self._hx_ts,
+                    5120, T,
+                    self._out_r.ctypes.data_as(C_F32_P),
+                )
+                d.head_plan.run()
+                r_ptr = self._out_r.ctypes.data_as(C_F32_P)
 
-        # 3. Zero-copy NEON top-k on 7 x 248,320 fp16 + BF16/FP16 selector + exact build_tree()
-        eff_topc = int(topc) if use_tree else 1
-        lib.tp2_drafter_topk_tree(
-            self._hlog_ptr, self._hlog_rs, self._V,
-            r_ptr,
-            self._hp_ptr, self._hp_cs, self._hp_ts,
-            self._pc_ptr, self._sc_ptr, self._sel_dtype,
-            int(anchor), T - 1, int(top_k), int(n_nodes), eff_topc, float(tau),
-            self._out_parent.ctypes.data_as(C_I32_P),
-            self._out_tok.ctypes.data_as(C_I64_P),
-            self._out_depth.ctypes.data_as(C_I32_P),
-            self._out_is_chain.ctypes.data_as(C_I32_P),
-        )
+            lib.tp2_drafter_topk_tree(
+                self._hlog_ptr, self._hlog_rs, self._V,
+                r_ptr,
+                self._hp_ptr, self._hp_cs, self._hp_ts,
+                self._pc_ptr, self._sc_ptr, self._sel_dtype,
+                int(anchor), T - 1, int(top_k), int(n_nodes), eff_topc, float(tau),
+                self._out_parent.ctypes.data_as(C_I32_P),
+                self._out_tok.ctypes.data_as(C_I64_P),
+                self._out_depth.ctypes.data_as(C_I32_P),
+                self._out_is_chain.ctypes.data_as(C_I32_P),
+            )
         m = n_nodes + 1
         return (
             self._out_parent[:m].copy(),

@@ -10,6 +10,7 @@
 // Build:
 //   xcrun clang -O3 -Wall -Wextra -shared -fPIC -o libtp2_fast_dispatch.dylib tp2_fast_dispatch.c -lm
 #include <arm_neon.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -177,23 +178,24 @@ void tp2_drafter_prep(
     // Anchor embedding (1, 5120, 1, 1) fp16
     const __fp16 *anchor_emb, __fp16 *anchor_dst, int64_t anchor_c_stride
 ) {
-    // 1. Fill feat [25600, R] fp16 (zero unused columns, scale valid columns with NEON)
-    if (feat_t_stride == 1) {
-        // Fast path: row-major channels, contiguous across t = 0..R-1
-        float32x4_t vsc = vdupq_n_f32(feat_scale);
-        (void)vsc;
-        for (int c = 0; c < 25600; c++) {
-            __fp16 *d = feat_dst + (int64_t)c * feat_c_stride;
-            for (int j = 0; j < n_rows; j++) d[j] = (__fp16)((float)row_ptrs[j][c] * feat_scale);
-            for (int j = n_rows; j < R; j++) d[j] = (__fp16)0.0f;
+    // 1. Fill feat [25600, R] fp16 in 4-way GCD parallel (zero unused columns, scale valid columns)
+    dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply(4, par_q, ^(size_t sl) {
+        int c0 = (int)(sl * 6400u), c1 = c0 + 6400;
+        if (feat_t_stride == 1) {
+            for (int c = c0; c < c1; c++) {
+                __fp16 *d = feat_dst + (int64_t)c * feat_c_stride;
+                for (int j = 0; j < n_rows; j++) d[j] = (__fp16)((float)row_ptrs[j][c] * feat_scale);
+                for (int j = n_rows; j < R; j++) d[j] = (__fp16)0.0f;
+            }
+        } else {
+            for (int c = c0; c < c1; c++) {
+                __fp16 *d = feat_dst + (int64_t)c * feat_c_stride;
+                for (int j = 0; j < n_rows; j++) d[(int64_t)j * feat_t_stride] = (__fp16)((float)row_ptrs[j][c] * feat_scale);
+                for (int j = n_rows; j < R; j++) d[(int64_t)j * feat_t_stride] = (__fp16)0.0f;
+            }
         }
-    } else {
-        for (int c = 0; c < 25600; c++) {
-            __fp16 *d = feat_dst + (int64_t)c * feat_c_stride;
-            for (int j = 0; j < n_rows; j++) d[(int64_t)j * feat_t_stride] = (__fp16)((float)row_ptrs[j][c] * feat_scale);
-            for (int j = n_rows; j < R; j++) d[(int64_t)j * feat_t_stride] = (__fp16)0.0f;
-        }
-    }
+    });
 
     // 2. Context RoPE (0 for unused rows j >= n_rows) and Query RoPE (p0 .. p0 + T - 1)
     int64_t cpos[64];
@@ -335,49 +337,18 @@ static inline TreeHeapItem theap_pop(TreeHeapItem *h, int *n) {
     return top;
 }
 
-// Reads hlog (n_depth x V fp16) + dout["hp"] directly, runs NEON top-k (K=16),
-// evaluates selector S[d] @ (pc[pred] * hp[d]) directly from BF16/FP16 tables,
-// and builds the exact best-first tree of size (n_nodes + 1) matching tree_verify.py:build_tree!
-void tp2_drafter_topk_tree(
-    const __fp16 *hlog, int64_t hlog_row_stride, int V,
-    const float *row_r,             // nullable (NULL if not shared head)
-    const __fp16 *hp_buf, int64_t hp_c_stride, int64_t hp_t_stride, // dout["hp"] (1, 256, 1, T)
-    const void *pc_table, const void *sc_table, int sel_dtype,      // 0=f32, 1=f16, 2=bf16
+// Shared selector + best-first tree builder from precomputed cand[n_depth][top_k] & unary[n_depth][top_k]
+static void _drafter_build_tree_core(
+    const int32_t cand[8][32], const float unary[8][32],
+    const float hp[8][256], const float S_tab[8][32][256],
+    const void *pc_table, int sel_dtype,
     int32_t anchor, int n_depth, int top_k, int n_nodes, int topc, double tau,
-    int32_t *out_parent,            // [n_nodes + 1]
-    int64_t *out_tok,               // [n_nodes + 1]
-    int32_t *out_depth,             // [n_nodes + 1]
-    int32_t *out_is_chain           // [1]: 1 if tree == chain else 0
+    int32_t *out_parent, int64_t *out_tok, int32_t *out_depth, int32_t *out_is_chain
 ) {
-    // 1. Extract hp[d][256] (rows 1..n_depth of dout["hp"]) and run NEON top-k per depth
-    float hp[8][256];
-    ValIdx tk[8][32];
-    float unary[8][32];
-    int32_t cand[8][32];
-    float S_tab[8][32][256];
-
-    if (top_k > 32) top_k = 32;
-    if (n_depth > 8) n_depth = 8;
-    if (n_nodes > 31) n_nodes = 31;
-    for (int d = 0; d < n_depth; d++) {
-        for (int c = 0; c < 256; c++) {
-            hp[d][c] = (float)hp_buf[(int64_t)c * hp_c_stride + (int64_t)(d + 1) * hp_t_stride];
-        }
-        neon_topk_f16(hlog + (int64_t)d * hlog_row_stride, V, top_k, tk[d]);
-        float rmul = row_r ? row_r[d] : 1.0f;
-        for (int k = 0; k < top_k; k++) {
-            cand[d][k] = tk[d][k].idx;
-            unary[d][k] = tk[d][k].val * rmul;
-            read_vec256_f32(sc_table, sel_dtype, (int64_t)cand[d][k], S_tab[d][k]);
-        }
-    }
-
-    // Small cache for pc[pred] (at most n_nodes + 8 distinct preds)
     int32_t pc_key[64];
     float pc_val[64][256];
     int pc_n = 0;
 
-    // Helper macro to score children at depth d for predecessor token pred (evaluates args once, no shadowing)
     float s_buf[32];
     float q_vec[256];
     #define SCORE_CHILDREN(D_IDX, PRED_TOK) do { \
@@ -398,7 +369,6 @@ void tp2_drafter_topk_tree(
         } \
     } while (0)
 
-    // 2. Best-first tree expansion (exact match to tree_verify.py:build_tree)
     double prob[32];
     int n_tok = 1;
     out_parent[0] = -1;
@@ -450,7 +420,6 @@ void tp2_drafter_topk_tree(
         }
     }
 
-    // 3. Compare with greedy chain to set out_is_chain
     int is_ch = 1;
     int32_t pred = anchor;
     for (int d = 0; d < n_depth && d + 1 < n_tok; d++) {
@@ -464,6 +433,87 @@ void tp2_drafter_topk_tree(
 
     #undef SCORE_CHILDREN
     #undef PUSH_NODE
+}
+
+// Reads hlog (n_depth x V fp16) + dout["hp"] directly, runs NEON top-k (K=16),
+// evaluates selector S[d] @ (pc[pred] * hp[d]) directly from BF16/FP16 tables,
+// and builds the exact best-first tree of size (n_nodes + 1) matching tree_verify.py:build_tree!
+void tp2_drafter_topk_tree(
+    const __fp16 *hlog, int64_t hlog_row_stride, int V,
+    const float *row_r,             // nullable (NULL if not shared head)
+    const __fp16 *hp_buf, int64_t hp_c_stride, int64_t hp_t_stride, // dout["hp"] (1, 256, 1, T)
+    const void *pc_table, const void *sc_table, int sel_dtype,      // 0=f32, 1=f16, 2=bf16
+    int32_t anchor, int n_depth, int top_k, int n_nodes, int topc, double tau,
+    int32_t *out_parent,            // [n_nodes + 1]
+    int64_t *out_tok,               // [n_nodes + 1]
+    int32_t *out_depth,             // [n_nodes + 1]
+    int32_t *out_is_chain           // [1]: 1 if tree == chain else 0
+) {
+    float hp[8][256];
+    ValIdx tk[8][32];
+    float unary[8][32];
+    int32_t cand[8][32];
+    float S_tab[8][32][256];
+
+    if (top_k > 32) top_k = 32;
+    if (n_depth > 8) n_depth = 8;
+    if (n_nodes > 31) n_nodes = 31;
+    float (*hp_p)[256] = hp;
+    ValIdx (*tk_p)[32] = tk;
+    float (*unary_p)[32] = unary;
+    int32_t (*cand_p)[32] = cand;
+    float (*S_tab_p)[32][256] = S_tab;
+    dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply((size_t)n_depth, par_q, ^(size_t du) {
+        int d = (int)du;
+        for (int c = 0; c < 256; c++) {
+            hp_p[d][c] = (float)hp_buf[(int64_t)c * hp_c_stride + (int64_t)(d + 1) * hp_t_stride];
+        }
+        neon_topk_f16(hlog + (int64_t)d * hlog_row_stride, V, top_k, tk_p[d]);
+        float rmul = row_r ? row_r[d] : 1.0f;
+        for (int k = 0; k < top_k; k++) {
+            cand_p[d][k] = tk_p[d][k].idx;
+            unary_p[d][k] = tk_p[d][k].val * rmul;
+            read_vec256_f32(sc_table, sel_dtype, (int64_t)cand_p[d][k], S_tab_p[d][k]);
+        }
+    });
+    _drafter_build_tree_core(cand, unary, hp, S_tab, pc_table, sel_dtype,
+                             anchor, n_depth, top_k, n_nodes, topc, tau,
+                             out_parent, out_tok, out_depth, out_is_chain);
+}
+
+// Same exact tree builder from pre-merged distributed TP2 draft-head top-K (uint32 ids, float vals)!
+void tp2_drafter_tree_from_topk(
+    const uint32_t *cand_ids, const float *cand_vals,
+    const float *row_r,
+    const __fp16 *hp_buf, int64_t hp_c_stride, int64_t hp_t_stride,
+    const void *pc_table, const void *sc_table, int sel_dtype,
+    int32_t anchor, int n_depth, int top_k, int n_nodes, int topc, double tau,
+    int32_t *out_parent, int64_t *out_tok, int32_t *out_depth, int32_t *out_is_chain
+) {
+    float hp[8][256];
+    float unary[8][32];
+    int32_t cand[8][32];
+    float S_tab[8][32][256];
+
+    if (top_k > 32) top_k = 32;
+    if (n_depth > 8) n_depth = 8;
+    if (n_nodes > 31) n_nodes = 31;
+    for (int d = 0; d < n_depth; d++) {
+        for (int c = 0; c < 256; c++) {
+            hp[d][c] = (float)hp_buf[(int64_t)c * hp_c_stride + (int64_t)(d + 1) * hp_t_stride];
+        }
+        float rmul = row_r ? row_r[d] : 1.0f;
+        for (int k = 0; k < top_k; k++) {
+            int32_t tid = (int32_t)cand_ids[d * top_k + k];
+            cand[d][k] = tid;
+            unary[d][k] = cand_vals[d * top_k + k] * rmul;
+            read_vec256_f32(sc_table, sel_dtype, (int64_t)tid, S_tab[d][k]);
+        }
+    }
+    _drafter_build_tree_core(cand, unary, hp, S_tab, pc_table, sel_dtype,
+                             anchor, n_depth, top_k, n_nodes, topc, tau,
+                             out_parent, out_tok, out_depth, out_is_chain);
 }
 
 // ---- 6. Zero-copy NEON fast sampling distribution on 248,320 fp16 logits (top_k <= 1024) ----------------------------

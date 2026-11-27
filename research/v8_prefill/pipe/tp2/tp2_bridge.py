@@ -99,8 +99,12 @@ class Tp2Bridge:
             self.log(f"tp2_only: loaded shared head {head_file.name} ({hfn}) for nohead drafter in {time.perf_counter() - t0:.2f}s")
 
         self.log(
-            f"tp2_only: bridge ready (T={self.T}, pf64=1, pf128={int(getattr(self.cli, 'has_pf128', False))}, "
-            f"pf256={int(getattr(self.cli, 'has_pf256', False))}, topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, "
+            f"tp2_only: bridge ready (T={self.T}, dyn_t8={int(getattr(self.cli, 'has_dyn_t8', False))}, "
+            f"pf64=1, pf128={int(getattr(self.cli, 'has_pf128', False))}, "
+            f"pf256={int(getattr(self.cli, 'has_pf256', False))}, pf768={int(getattr(self.cli, 'has_pf768', False))}, "
+            f"pf1024={int(getattr(self.cli, 'has_pf1024', False))}, pf2048={int(getattr(self.cli, 'has_pf2048', False))}, "
+            f"pf4096={int(getattr(self.cli, 'has_pf4096', False))}, emb_ids={int(getattr(self.cli, 'has_emb_ids', False))}, "
+            f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, "
             f"Lmax={self.Lmax}, ctx={self.ctx}, short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
         )
 
@@ -189,20 +193,20 @@ class Tp2Bridge:
 
     # ---- Prefill (T=64 blocks + fast T=8/16 chain path for tiny <= T spans) ----
     def _feed_chain_chunk(self, chunk: list[int], on_features=None, want_logits: bool = False):
-        T = self.T
         n = len(chunk)
+        T = 8 if (getattr(self.cli, "has_dyn_t8", False) and n <= 8) else self.T
         assert 1 <= n <= T
         p0 = self.pos
         pad = chunk + [chunk[-1]] * (T - n)
         emb_ht = np.ascontiguousarray(self.emb[np.asarray(pad, dtype=np.int64)].T, dtype=np.float16)
         parent = list(range(-1, T - 1))
         depth = list(range(T))
-        res = self.cli.verify(p0, parent, depth, emb_ht, want_logits=want_logits)
+        res = self.cli.verify(p0, parent, depth, emb_ht, want_logits=want_logits, T_override=T)
         self.cli.commit(p0, list(range(n)))
         self.pos = p0 + n
         self.hi = max(self.hi, self.pos)
         if on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, n):
-            on_features(res["taps"][:n].copy(), np.arange(p0, p0 + n, dtype=np.int64))
+            on_features(res["taps"][:n], np.arange(p0, p0 + n, dtype=np.int64))
         if want_logits:
             return np.asarray(res["logits"][n - 1], dtype=np.float32).copy()
         return None
@@ -240,10 +244,18 @@ class Tp2Bridge:
         out_logits = None
         off = 0
         t_start = time.perf_counter()
+        n_pf2048 = 0
+        n_pf1024 = 0
+        n_pf768 = 0
         n_pf256 = 0
         n_pf128 = 0
         n_pf64 = 0
         n_chain = 0
+        use_pf4096 = bool(getattr(self.cli, "has_pf4096", False)) and os.environ.get("TP2_PF4096", "1") == "1"
+        use_pf2048 = bool(getattr(self.cli, "has_pf2048", False)) and os.environ.get("TP2_PF2048", "1") == "1"
+        use_emb_ids = bool(getattr(self.cli, "has_emb_ids", False)) and os.environ.get("TP2_EMB_IDS", "1") == "1"
+        use_pf1024 = bool(getattr(self.cli, "has_pf1024", False)) and os.environ.get("TP2_PF1024", "1") == "1"
+        use_pf768 = bool(getattr(self.cli, "has_pf768", False)) and os.environ.get("TP2_PF768", "1") == "1"
         use_pf256 = bool(getattr(self.cli, "has_pf256", False)) and os.environ.get("TP2_PF256", "1") == "1"
         use_pf128 = bool(getattr(self.cli, "has_pf128", False)) and os.environ.get("TP2_PF128", "1") == "1"
 
@@ -263,27 +275,132 @@ class Tp2Bridge:
                 continue
 
             p0 = self.pos
-            # 4-stream pipelined T=256 (4 x T=64) prefill when no drafter taps are needed (~98.5% of 32K prompt!)
-            if use_pf256 and rem > 3 * TP2_PF_T and (p0 + 4 * TP2_PF_T <= self.Lmax):
-                nv_tot = min(4 * TP2_PF_T, rem)
-                wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
-                if not wants:
+            # NP8x T_GPU=512 + Ffn8_1io (NP8=2..8 -> 769..4096 tok): 4096 = 1x4096 (D=4!), 0-copy emb via IDs + 0-copy taps!
+            if use_pf2048 and rem > 768:
+                max_span = 4096 if use_pf4096 else 2048
+                if max_span == 4096 and 4096 < rem <= 4608:
+                    nv_tot = 3584
+                elif max_span == 2048 and 2048 < rem <= 2560:
+                    nv_tot = 1536
+                else:
+                    nv_tot = min(max_span, rem)
+                np8 = (nv_tot + 511) // 512
+                if np8 >= 2 and p0 + np8 * 512 <= self.Lmax:
                     is_last = (off + nv_tot == total)
-                    hts = [
-                        self._gather_ht(
-                            np.asarray(ids_list[off + s * TP2_PF_T : min(off + (s + 1) * TP2_PF_T, off + nv_tot)], dtype=np.int64),
-                            TP2_PF_T,
+                    wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                    if use_emb_ids:
+                        res = self.cli.prefill2048(
+                            p0, None, nv_tot=nv_tot,
+                            want_logits=bool(logits and is_last),
+                            want_taps=bool(wants),
+                            token_ids=np.asarray(ids_list[off : off + nv_tot], dtype=np.int32),
                         )
-                        for s in range(4)
-                    ]
-                    res = self.cli.prefill256(p0, hts, nv_tot=nv_tot, want_logits=bool(logits and is_last))
+                    else:
+                        hts = [
+                            self._gather_ht(
+                                np.asarray(ids_list[off + p * 512 : min(off + (p + 1) * 512, off + nv_tot)], dtype=np.int64),
+                                512,
+                            )
+                            for p in range(np8)
+                        ]
+                        res = self.cli.prefill2048(
+                            p0, hts, nv_tot=nv_tot,
+                            want_logits=bool(logits and is_last),
+                            want_taps=bool(wants),
+                        )
                     self.pos = p0 + nv_tot
                     self.hi = max(self.hi, self.pos)
+                    if wants and res["taps"] is not None:
+                        on_features(res["taps"], np.arange(p0, p0 + nv_tot, dtype=np.int64))
                     if logits and is_last:
                         out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
                     off += nv_tot
-                    n_pf256 += 1
+                    n_pf2048 += 1
                     continue
+            # NP4x T_GPU=256 + Ffn4 (NP4=2..4, 385..1024 tok) cross-layer pipelined prefill WITH full tap support!
+            # 4096 = 4x1024 (EXACT! zero remainders!); 1025..1408 -> 768 + rem (avoids slow padded NP4=2 on <385 tok!).
+            if use_pf1024 and rem > 384:
+                nv_tot = 768 if (1024 < rem <= 1408) else min(4 * 256, rem)
+                np4 = (nv_tot + 255) // 256
+                if p0 + np4 * 256 <= self.Lmax:
+                    is_last = (off + nv_tot == total)
+                    wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                    hts = [
+                        self._gather_ht(
+                            np.asarray(ids_list[off + p * 256 : min(off + (p + 1) * 256, off + nv_tot)], dtype=np.int64),
+                            256,
+                        )
+                        for p in range(np4)
+                    ]
+                    res = self.cli.prefill1024(
+                        p0, hts, nv_tot=nv_tot,
+                        want_logits=bool(logits and is_last),
+                        want_taps=bool(wants),
+                    )
+                    self.pos = p0 + nv_tot
+                    self.hi = max(self.hi, self.pos)
+                    if wants and res["taps"] is not None:
+                        on_features(res["taps"].copy(), np.arange(p0, p0 + nv_tot, dtype=np.int64))
+                    if logits and is_last:
+                        out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+                    off += nv_tot
+                    n_pf1024 += 1
+                    continue
+            # NPx T_GPU=128 (NP=2..6, 129..768 tok) cross-layer pipelined prefill WITH full tap support!
+            # Smart remainder split: 769..1024 -> 512 (NP=4, D=2) + rem (NP=3..4) so 4096 = 4x768 + 2x512 (zero T_GPU=64!).
+            if use_pf768 and rem > 128:
+                nv_tot = 512 if (768 < rem <= 1024) else min(6 * 128, rem)
+                np_cnt = (nv_tot + 127) // 128
+                if p0 + np_cnt * 128 <= self.Lmax:
+                    is_last = (off + nv_tot == total)
+                    wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                    hts = [
+                        self._gather_ht(
+                            np.asarray(ids_list[off + p * 128 : min(off + (p + 1) * 128, off + nv_tot)], dtype=np.int64),
+                            128,
+                        )
+                        for p in range(np_cnt)
+                    ]
+                    res = self.cli.prefill768(
+                        p0, hts, nv_tot=nv_tot,
+                        want_logits=bool(logits and is_last),
+                        want_taps=bool(wants),
+                    )
+                    self.pos = p0 + nv_tot
+                    self.hi = max(self.hi, self.pos)
+                    if wants and res["taps"] is not None:
+                        on_features(res["taps"].copy(), np.arange(p0, p0 + nv_tot, dtype=np.int64))
+                    if logits and is_last:
+                        out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+                    off += nv_tot
+                    n_pf768 += 1
+                    continue
+            # 4-stream pipelined T=256 (4 x T=64) prefill WITH full tap support!
+            if use_pf256 and rem > 3 * TP2_PF_T and (p0 + 4 * TP2_PF_T <= self.Lmax):
+                nv_tot = min(4 * TP2_PF_T, rem)
+                wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+                is_last = (off + nv_tot == total)
+                hts = [
+                    self._gather_ht(
+                        np.asarray(ids_list[off + s * TP2_PF_T : min(off + (s + 1) * TP2_PF_T, off + nv_tot)], dtype=np.int64),
+                        TP2_PF_T,
+                    )
+                    for s in range(4)
+                ]
+                res = self.cli.prefill256(
+                    p0, hts, nv_tot=nv_tot,
+                    want_logits=bool(logits and is_last),
+                    want_taps=bool(wants),
+                )
+                self.pos = p0 + nv_tot
+                self.hi = max(self.hi, self.pos)
+                if wants and res["taps"] is not None:
+                    on_features(res["taps"].copy(), np.arange(p0, p0 + nv_tot, dtype=np.int64))
+                if logits and is_last:
+                    out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+                off += nv_tot
+                n_pf256 += 1
+                continue
 
             # 2-stream pipelined T=128 (2 x T=64) prefill (used when taps needed or 65..192 remaining)
             if use_pf128 and rem > TP2_PF_T and (p0 + 2 * TP2_PF_T <= self.Lmax):
@@ -326,9 +443,9 @@ class Tp2Bridge:
             n_pf64 += 1
 
         dt = time.perf_counter() - t_start
-        if total >= 64 or n_pf64 > 0 or n_pf128 > 0 or n_pf256 > 0:
+        if total >= 64 or n_pf64 > 0 or n_pf128 > 0 or n_pf256 > 0 or n_pf768 > 0 or n_pf1024 > 0 or n_pf2048 > 0:
             self.log(
-                f"tp2_pf: {total} tok ({n_pf256}xT256, {n_pf128}xT128, {n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
+                f"tp2_pf: {total} tok ({n_pf2048}xT2048, {n_pf1024}xT1024, {n_pf768}xT768, {n_pf256}xT256, {n_pf128}xT128, {n_pf64}xT64, {n_chain}xT{self.T}) in {1e3 * dt:.0f} ms "
                 f"({total / max(dt, 1e-9):.0f} tok/s)"
             )
         return out_logits
@@ -336,14 +453,14 @@ class Tp2Bridge:
     # ---- Plain / chain decode interface (tree verify overrides draft_cycle via tp2_verify.install) ----
     def call(self, ids_block) -> np.ndarray:
         ids_list = [int(t) for t in ids_block]
-        T = self.T
         n = len(ids_list)
+        T = 8 if (getattr(self.cli, "has_dyn_t8", False) and n <= 8) else self.T
         assert 1 <= n <= T
         pad = ids_list + [ids_list[-1]] * (T - n)
         emb_ht = np.ascontiguousarray(self.emb[np.asarray(pad, dtype=np.int64)].T, dtype=np.float16)
         parent = list(range(-1, T - 1))
         depth = list(range(T))
-        res = self.cli.verify(self.pos, parent, depth, emb_ht, want_logits=True)
+        res = self.cli.verify(self.pos, parent, depth, emb_ht, want_logits=True, T_override=T)
         self._last_taps = res["taps"].copy()
         return np.asarray(res["logits"][:n], dtype=np.float32).copy()
 

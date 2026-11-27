@@ -204,7 +204,7 @@ int main(int argc, char **argv) {
 
         smr = ibv_reg_mr(pd, shm->send_buf, SHM_SLOT_BYTES, IBV_ACCESS_LOCAL_WRITE);
         rmr = ibv_reg_mr(pd, shm->recv_buf, sizeof(shm->recv_buf), IBV_ACCESS_LOCAL_WRITE);
-        smr64 = ibv_reg_mr(pd, shm->pf_send_buf, SHM_PF_BYTES, IBV_ACCESS_LOCAL_WRITE);
+        smr64 = ibv_reg_mr(pd, shm->pf_send_buf, SHM_PF256_BYTES, IBV_ACCESS_LOCAL_WRITE);
         rmr64 = ibv_reg_mr(pd, shm->pf_recv_buf, sizeof(shm->pf_recv_buf), IBV_ACCESS_LOCAL_WRITE);
         if (!smr || !rmr || !smr64 || !rmr64) die("ibv_reg_mr on shm failed: %s", strerror(errno));
 
@@ -269,6 +269,64 @@ int main(int argc, char **argv) {
                 else recv_exact(tcp_fd, shm->bulk_buf, bytes);
             }
             atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+            continue;
+        }
+        if (op == HELPER_OP_RDMA_EXCH256) {
+            uint32_t raw_bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
+            uint32_t buf_idx = raw_bytes & 1u;
+            uint32_t bytes = raw_bytes & ~1u;
+            if (bytes != SHM_PF256_BYTES) die("RDMA_EXCH256 bytes %u != SHM_PF256_BYTES %u", bytes, (uint32_t)SHM_PF256_BYTES);
+            uint8_t *dst_buf = buf_idx ? shm->pf256_recv_buf2 : shm->pf256_recv_buf;
+            if (tcp_only) {
+                if (!peer) {
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                    recv_exact(tcp_fd, dst_buf, bytes);
+                } else {
+                    recv_exact(tcp_fd, dst_buf, bytes);
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                }
+            } else {
+                // Continuous back-to-back pipelined streaming (window=3 out of RDMA_RING=4 -> 1 spare RX WR always posted!)
+                uint32_t n_chunks = SHM_PF256_BYTES / pf_chunk;
+                uint32_t next_send = 0, sent_done = 0, recv_done = 0;
+                uint32_t max_inflight = 3u;
+                double t0 = now_us();
+                while (sent_done < n_chunks || recv_done < n_chunks) {
+                    while (next_send < n_chunks && (next_send - recv_done) < max_inflight) {
+                        uint32_t off = next_send * pf_chunk;
+                        struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
+                        struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                                 .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+                        if (ibv_post_send(qp64, &wr, &bad)) die("ibv_post_send(qp64 256): %s", strerror(errno));
+                        next_send++;
+                    }
+                    struct ibv_wc wc[8];
+                    int n = ibv_poll_cq(cq64, 8, wc);
+                    if (n < 0) die("ibv_poll_cq(cq64 256)");
+                    for (int i = 0; i < n; i++) {
+                        if (wc[i].status != IBV_WC_SUCCESS) {
+                            die("RDMA256 wc err: %s (wr_id=0x%llx opcode=%d byte_len=%u)",
+                                ibv_wc_status_str(wc[i].status), (unsigned long long)wc[i].wr_id,
+                                (int)wc[i].opcode, wc[i].byte_len);
+                        }
+                        if (wc[i].wr_id == RDMA_SEND_ID) { sent_done++; continue; }
+                        pend64[(ph64 + pn64++) % RDMA_RING] = (int)wc[i].wr_id;
+                    }
+                    while (pn64 > 0 && recv_done < n_chunks) {
+                        int slot = pend64[ph64]; ph64 = (ph64 + 1) % RDMA_RING; pn64--;
+                        memcpy(dst_buf + (size_t)recv_done * pf_chunk, shm->pf_recv_buf[slot], pf_chunk);
+                        post_recv_buf(qp64, rmr64, shm->pf_recv_buf[slot], slot, pf_chunk);
+                        recv_done++;
+                    }
+                    if (!n && now_us() - t0 > 5e6) die("RDMA256 exchange timeout (5s, sent=%u/%u recv=%u/%u)", sent_done, n_chunks, recv_done, n_chunks);
+                }
+            }
+            atomic_store_explicit(&shm->recv_slot, buf_idx, memory_order_relaxed);
+            atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+            double tw = now_us();
+            while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf256]");
+            }
             continue;
         }
         if (op == HELPER_OP_RDMA_EXCH64) {
@@ -360,6 +418,59 @@ int main(int argc, char **argv) {
                 while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
                     if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf64 chunk]");
                 }
+            }
+            continue;
+        }
+        if (op == HELPER_OP_RDMA_EXCH16) {
+            uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
+            if (bytes != 2u * msg || bytes > SHM_SLOT_BYTES) {
+                die("RDMA_EXCH16 bytes %u != 2*msg (%u)", bytes, 2u * msg);
+            }
+            if (tcp_only) {
+                if (!peer) {
+                    send_exact(tcp_fd, shm->send_buf, bytes);
+                    recv_exact(tcp_fd, shm->recv16_buf, bytes);
+                } else {
+                    recv_exact(tcp_fd, shm->recv16_buf, bytes);
+                    send_exact(tcp_fd, shm->send_buf, bytes);
+                }
+            } else {
+                // Stream 2 x msg (e.g. 2 x 80 KB = 160 KB) back-to-back on qp (window=2 out of RDMA_RING=4)
+                for (uint32_t c = 0; c < 2u; c++) {
+                    struct ibv_sge sge = {.addr = (uintptr_t)(shm->send_buf + (size_t)c * msg), .length = msg, .lkey = smr->lkey};
+                    struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                             .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+                    if (ibv_post_send(qp, &wr, &bad)) die("ibv_post_send(exch16): %s", strerror(errno));
+                }
+                uint32_t sent_done = 0, recv_done = 0;
+                double t0 = now_us();
+                while (sent_done < 2u || recv_done < 2u) {
+                    struct ibv_wc wc[8];
+                    int n = ibv_poll_cq(cq, 8, wc);
+                    if (n < 0) die("ibv_poll_cq(exch16)");
+                    for (int i = 0; i < n; i++) {
+                        if (wc[i].status != IBV_WC_SUCCESS) {
+                            die("RDMA16 wc err: %s (wr_id=0x%llx opcode=%d byte_len=%u)",
+                                ibv_wc_status_str(wc[i].status), (unsigned long long)wc[i].wr_id,
+                                (int)wc[i].opcode, wc[i].byte_len);
+                        }
+                        if (wc[i].wr_id == RDMA_SEND_ID) { sent_done++; continue; }
+                        pend[(ph + pn++) % RDMA_RING] = (int)wc[i].wr_id;
+                    }
+                    while (pn > 0 && recv_done < 2u) {
+                        int slot = pend[ph]; ph = (ph + 1) % RDMA_RING; pn--;
+                        memcpy(shm->recv16_buf + (size_t)recv_done * msg, shm->recv_buf[slot], msg);
+                        post_recv_buf(qp, rmr, shm->recv_buf[slot], slot, msg);
+                        recv_done++;
+                    }
+                    if (!n && now_us() - t0 > 5e6) die("RDMA16 exchange timeout (5s, sent=%u/2 recv=%u/2)", sent_done, recv_done);
+                }
+            }
+            atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
+            atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+            double tw = now_us();
+            while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [exch16]");
             }
             continue;
         }

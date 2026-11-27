@@ -18,8 +18,9 @@
 #define RDMA_SEND_ID     0xffffffffULL
 #define SHM_SLOT_BYTES   262144                // 256 KB (16 KB aligned; holds up to T=16 160 KB)
 #define SHM_PF_BYTES     655360                // 640 KB (40 x 16 KB pages; exact T=64 hidden exchange)
+#define SHM_PF256_BYTES  (4 * SHM_PF_BYTES)    // 2.56 MB (exact T=256 quad hidden exchange, 4x640KB pipelined!)
 #define SHM_BULK_BYTES   (4 * 1024 * 1024)     // 4 MiB reliable TCP bulk staging buffer
-#define CTRL_XFER_BYTES  (8 * 1024 * 1024)     // 8 MiB host <-> rank0 control SHM transfer buffer
+#define CTRL_XFER_BYTES  (208 * 1024 * 1024)   // 208 MiB host <-> rank0 control SHM transfer buffer (holds up to 4096 taps = 209.7 MB!)
 
 // Helper shm->cmd_op values
 #define HELPER_OP_RDMA_EXCH      1u
@@ -29,13 +30,15 @@
 #define HELPER_OP_TCP_RECV       5u  // active recv (fails fast on peer-dead timeout)
 #define HELPER_OP_RDMA_EXCH64    6u
 #define HELPER_OP_TCP_RECV_IDLE  7u  // idle wait for next RPC command on Rank 1 (loops on EAGAIN)
+#define HELPER_OP_RDMA_EXCH256   8u  // pipelined 2.56 MB (4x640 KB back-to-back) RDMA exchange for PF1024/PF2048/PF4096
+#define HELPER_OP_RDMA_EXCH16    9u  // pipelined 160 KB (2x80 KB back-to-back on qp) for dynamic T=16 verify alongside T=8!
 
 typedef struct {
     _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf / pf_send_buf
     uint8_t pad0[56];
     _Atomic uint64_t ack_seq;       // helper sets = cmd_seq after op completes
     uint8_t pad1[56];
-    _Atomic uint64_t rel_seq;       // compute sets = cmd_seq after reading recv_buf/pf_recv_buf (op=1,6)
+    _Atomic uint64_t rel_seq;       // compute sets = cmd_seq after reading recv_buf/pf_recv_buf/pf256_recv_buf (op=1,6,8)
     uint8_t pad2[56];
     _Atomic uint32_t cmd_op;
     _Atomic uint32_t cmd_bytes;
@@ -45,8 +48,11 @@ typedef struct {
     uint8_t send_buf[SHM_SLOT_BYTES];
     uint8_t recv_buf[RDMA_RING][SHM_SLOT_BYTES];
     uint8_t bulk_buf[SHM_BULK_BYTES];
-    uint8_t pf_send_buf[SHM_PF_BYTES];
+    uint8_t pf_send_buf[SHM_PF256_BYTES];          // first 640 KB used by EXCH64, full 2.56 MB used by EXCH256 (1 single MR!)
     uint8_t pf_recv_buf[RDMA_RING][SHM_PF_BYTES];
+    uint8_t pf256_recv_buf[SHM_PF256_BYTES];       // host-only SHM staging buf 0 (0 pinned RDMA MR bytes!)
+    uint8_t pf256_recv_buf2[SHM_PF256_BYTES];      // host-only SHM staging buf 1 for overlapped _hf=0/_hf=1 EXCH256!
+    uint8_t recv16_buf[SHM_SLOT_BYTES];            // host-only SHM staging for dynamic T=16 EXCH16 (2x80 KB, 0 MR bytes!)
 } Tp2Shm;
 
 // Worker RPC opcodes (Python <-> Rank 0 Unix socket, and Rank 0 <-> Rank 1 via helper bulk TCP)
@@ -62,12 +68,28 @@ typedef struct {
 #define TP2_OP_PREFILL64  10u       // Option B: T=64 TP2 prefill block (p0, count=nv 1..64, flags: bit0=logits, bit1=taps)
 #define TP2_OP_PREFILL128 11u       // 2-stream pipelined 2xT=64 TP2 prefill (p0, count=nv 65..128, supports taps)
 #define TP2_OP_PREFILL256 12u       // 4-stream pipelined 4xT=64 TP2 prefill (p0, count=nv 193..256, max GPU||ANE||RDMA overlap)
+#define TP2_OP_PREFILL384 13u       // 6-stream (3x Ffn2 pair) pipelined 6xT=64 TP2 prefill (p0, count=nv 321..384, 0 bubbles!)
+#define TP2_OP_PREFILL768  14u      // NPx T_GPU=128 cross-layer pipelined TP2 prefill (NP=2..6, 129..768 tok)
+#define TP2_OP_PREFILL1024 15u      // NP4x T_GPU=256 + Ffn4 cross-layer pipelined TP2 prefill (NP4=2..4, 257..1024 tok)
+#define TP2_OP_PREFILL2048 16u      // NP8x T_GPU=512 + Ffn8_1io cross-layer pipelined TP2 prefill (NP8=2..8, 513..4096 tok)
+#define TP2_OP_DRAFT_HEAD  17u      // Distributed 2-ANE shared draft head (head_T8 on R0+R1) + RDMA merged top-K!
 
 // Feature capability bits returned in TP2_OP_PING resp.reserved:
 #define TP2_CAP_PF64       (1u << 0)
 #define TP2_CAP_PF128      (1u << 1)
 #define TP2_CAP_TOPK_RDMA  (1u << 2)
 #define TP2_CAP_PF256      (1u << 3)
+#define TP2_CAP_PF384      (1u << 4)
+#define TP2_CAP_PF768      (1u << 5)
+#define TP2_CAP_PF1024     (1u << 6)
+#define TP2_CAP_PF2048     (1u << 7)
+#define TP2_CAP_DYN_T8     (1u << 8)
+#define TP2_CAP_EMB_IDS    (1u << 9)
+#define TP2_CAP_PF4096     (1u << 10)
+#define TP2_CAP_DRAFT_HEAD (1u << 11)
+
+// Prefill flags:
+#define TP2_PFLAG_IDS      (1u << 3)  // ctrl->xfer holds int32_t token IDs[nv_tot] instead of fp16 embeddings!
 
 // TP2_OP_VERIFY flags:
 //   bit 0: want full [T, VOCAB] fp16 logits in ctrl->logits (fallback when top_k==0 or top_k>1024)
@@ -117,7 +139,7 @@ typedef struct {
 //   emb:    [TP2_HID, TP2_MAX_T] fp16 -> 163,840 B (offset 0)
 //   taps:   [TP2_MAX_T, TP2_NTAPS, TP2_HID] fp16 -> 819,200 B (offset 163,840)
 //   logits: [TP2_MAX_T, TP2_VOCAB] fp16 -> 7,946,240 B (offset 983,040)
-//   xfer:   8,388,608 B (offset 8,929,280)
+//   xfer:   58,720,256 B (offset 8,929,280)
 typedef struct {
     uint16_t emb[TP2_HID * TP2_MAX_T];
     uint16_t taps[TP2_MAX_T * TP2_NTAPS * TP2_HID];
