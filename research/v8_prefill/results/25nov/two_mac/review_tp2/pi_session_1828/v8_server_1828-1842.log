@@ -1,0 +1,158 @@
+[18:30:41] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:30:41] [ctx] 16384 -> 8192 at pos 5888: segments bound, no KV rows copied (134 ms)
+[18:30:41] drafter ring (fix): snapshot slots 2048, kept by position 0 (0 hold another prompt's rows), hidden 2048 -> all written back
+[18:30:41] request: prompt 7319 tok | cache: restore 'system' snapshot, reused 5888 | prefilling 1431 tok ...
+[18:30:41] v8: sync at 5888 in 23 ms
+[18:30:41] v8: 16 ANE KV segments registered (ctx 8192), 128 old wraps dropped
+[18:30:46] v8: snapshot 'turn' at 7296 (cut 7314), taken during the run
+[18:30:46] v8: 1431 tok (105 pad) in 4.0s (362 tok/s) + 291 ms handover / drafter context | setup 35 ms (V fill 0 ms, 0 rows)
+[18:30:46] snapshots dropped (their KV rows were rewritten): dec0, dec1, dec2
+[18:30:46] prefill: 1431 tok in 4.3s (332 tok/s) | decoding ...
+[18:30:56] decode: 256 tok, 10s, 25.4 tok/s, 2.94 tok/verify, accept 28%, ms/cycle 116 (draft 15.0 verify 98.2 sample 0.8 ctx 1.7 host 0.1)
+[18:31:06] decode: 560 tok, 20s, 27.8 tok/s, 3.06 tok/verify, accept 29%, ms/cycle 109 (draft 15.0 verify 91.7 sample 0.8 ctx 1.6 host 0.1)
+[18:31:16] decode: 825 tok, 30s, 27.3 tok/s, 2.94 tok/verify, accept 28%, ms/cycle 107 (draft 14.8 verify 89.5 sample 0.8 ctx 1.5 host 0.1)
+[18:31:17] [ctx] 8192 -> 16384 at pos 8185: segments bound, no KV rows copied (106 ms)
+[18:31:26] decode: 1090 tok, 40s, 27.1 tok/s, 2.88 tok/verify, accept 27%, ms/cycle 105 (draft 14.7 verify 88.0 sample 0.8 ctx 1.5 host 0.1)
+[18:31:36] decode: 1410 tok, 50s, 28.1 tok/s, 2.97 tok/verify, accept 28%, ms/cycle 105 (draft 14.5 verify 88.2 sample 0.8 ctx 1.5 host 0.1)
+[18:31:46] decode: 1793 tok, 60s, 29.7 tok/s, 3.14 tok/verify, accept 31%, ms/cycle 105 (draft 14.4 verify 87.9 sample 0.8 ctx 1.5 host 0.1)
+[18:31:56] decode: 2159 tok, 70s, 30.7 tok/s, 3.23 tok/verify, accept 32%, ms/cycle 104 (draft 14.3 verify 87.6 sample 0.9 ctx 1.5 host 0.1)
+[18:32:06] decode: 2389 tok, 80s, 29.7 tok/s, 3.13 tok/verify, accept 30%, ms/cycle 105 (draft 14.3 verify 87.8 sample 0.8 ctx 1.5 host 0.1)
+[18:32:16] decode: 2643 tok, 91s, 29.2 tok/s, 3.07 tok/verify, accept 30%, ms/cycle 104 (draft 14.2 verify 87.7 sample 0.8 ctx 1.5 host 0.1)
+[18:32:26] decode: 2898 tok, 101s, 28.8 tok/s, 3.03 tok/verify, accept 29%, ms/cycle 104 (draft 14.2 verify 87.6 sample 0.8 ctx 1.5 host 0.1)
+[18:32:36] decode: 3162 tok, 111s, 28.6 tok/s, 3.00 tok/verify, accept 29%, ms/cycle 104 (draft 14.2 verify 87.6 sample 0.8 ctx 1.5 host 0.1)
+[18:32:46] decode: 3410 tok, 121s, 28.3 tok/s, 2.95 tok/verify, accept 28%, ms/cycle 104 (draft 14.2 verify 87.3 sample 0.8 ctx 1.5 host 0.1)
+[18:32:56] decode: 3688 tok, 131s, 28.2 tok/s, 2.94 tok/verify, accept 28%, ms/cycle 104 (draft 14.2 verify 87.0 sample 0.8 ctx 1.5 host 0.1)
+[18:33:07] decode: 4013 tok, 141s, 28.5 tok/s, 2.96 tok/verify, accept 28%, ms/cycle 103 (draft 14.1 verify 86.7 sample 0.8 ctx 1.5 host 0.1)
+[18:33:17] decode: 4269 tok, 151s, 28.3 tok/s, 2.93 tok/verify, accept 28%, ms/cycle 103 (draft 14.1 verify 86.5 sample 0.8 ctx 1.5 host 0.1)
+[18:33:27] decode: 4538 tok, 161s, 28.2 tok/s, 2.92 tok/verify, accept 27%, ms/cycle 103 (draft 14.1 verify 86.3 sample 0.8 ctx 1.5 host 0.1)
+[18:33:37] decode: 4833 tok, 171s, 28.3 tok/s, 2.91 tok/verify, accept 27%, ms/cycle 102 (draft 14.0 verify 86.0 sample 0.8 ctx 1.5 host 0.1)
+[18:33:47] decode: 5087 tok, 181s, 28.1 tok/s, 2.89 tok/verify, accept 27%, ms/cycle 102 (draft 14.0 verify 85.8 sample 0.8 ctx 1.5 host 0.1)
+[18:33:57] decode: 5405 tok, 191s, 28.3 tok/s, 2.90 tok/verify, accept 27%, ms/cycle 102 (draft 14.0 verify 85.6 sample 0.8 ctx 1.5 host 0.1)
+[18:34:07] decode: 5764 tok, 201s, 28.7 tok/s, 2.95 tok/verify, accept 28%, ms/cycle 102 (draft 14.0 verify 85.7 sample 0.8 ctx 1.5 host 0.1)
+[18:34:17] decode: 6055 tok, 211s, 28.7 tok/s, 2.95 tok/verify, accept 28%, ms/cycle 102 (draft 14.0 verify 85.7 sample 0.8 ctx 1.5 host 0.1)
+[18:34:21] tp2: short feed 26 tok directly on TP2 in 359 ms (4 calls, pos -> 13489)
+[18:34:21] [think] reasoning budget 6144 reached at 6145 tokens: thinking closed
+[18:34:27] decode: 6467 tok, 221s, 29.2 tok/s, 3.01 tok/verify, accept 29%, ms/cycle 102 (draft 14.1 verify 85.8 sample 0.8 ctx 1.5 host 0.3)
+[18:34:37] decode: 7100 tok, 231s, 30.7 tok/s, 3.17 tok/verify, accept 31%, ms/cycle 103 (draft 14.1 verify 86.1 sample 0.9 ctx 1.5 host 0.3)
+[18:34:47] decode: 7522 tok, 241s, 31.2 tok/s, 3.22 tok/verify, accept 32%, ms/cycle 103 (draft 14.0 verify 86.1 sample 0.9 ctx 1.5 host 0.3)
+[18:34:57] decode: 8059 tok, 252s, 32.0 tok/s, 3.31 tok/verify, accept 33%, ms/cycle 103 (draft 14.0 verify 86.0 sample 0.9 ctx 1.5 host 0.3)
+[18:35:07] decode: 8537 tok, 262s, 32.6 tok/s, 3.38 tok/verify, accept 34%, ms/cycle 103 (draft 14.0 verify 86.1 sample 0.9 ctx 1.5 host 0.3)
+[18:35:17] decode: 9030 tok, 272s, 33.2 tok/s, 3.45 tok/verify, accept 35%, ms/cycle 103 (draft 14.0 verify 86.3 sample 0.9 ctx 1.6 host 0.3)
+[18:35:18] [ctx] 16384 -> 32768 at pos 16377: segments bound, no KV rows copied (124 ms)
+[18:35:27] decode: 9554 tok, 282s, 33.9 tok/s, 3.52 tok/verify, accept 36%, ms/cycle 103 (draft 14.0 verify 86.4 sample 0.9 ctx 1.6 host 0.3)
+[18:35:37] decode: 10088 tok, 292s, 34.6 tok/s, 3.59 tok/verify, accept 37%, ms/cycle 103 (draft 14.0 verify 86.4 sample 1.0 ctx 1.6 host 0.2)
+[18:35:48] decode: 10573 tok, 302s, 35.0 tok/s, 3.65 tok/verify, accept 38%, ms/cycle 103 (draft 14.0 verify 86.5 sample 1.0 ctx 1.6 host 0.2)
+[18:35:58] decode: 11035 tok, 312s, 35.4 tok/s, 3.69 tok/verify, accept 38%, ms/cycle 104 (draft 14.0 verify 86.7 sample 1.0 ctx 1.6 host 0.2)
+[18:36:08] decode: 11511 tok, 322s, 35.8 tok/s, 3.73 tok/verify, accept 39%, ms/cycle 104 (draft 14.1 verify 86.8 sample 1.0 ctx 1.6 host 0.2)
+[18:36:18] decode: 12040 tok, 332s, 36.3 tok/s, 3.79 tok/verify, accept 40%, ms/cycle 104 (draft 14.1 verify 86.8 sample 1.0 ctx 1.6 host 0.2)
+[18:36:28] decode: 12543 tok, 342s, 36.7 tok/s, 3.83 tok/verify, accept 40%, ms/cycle 104 (draft 14.1 verify 86.8 sample 1.0 ctx 1.6 host 0.2)
+[18:36:31] decode snapshots: 49 taken (2455 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:36:31] tp2: 3301 cycles (3301 tp2 [tree 2526, chain 775, lookup 0, sampled 3301], 0 fallback) | 3.84 tok/verify | verify 86.5 ms, commit 1.52 ms | push 1x (85 ms), pull 49x (2296 ms)
+[18:36:31] prompt 7319 (cached 5888, prefill 1431 in 4.9s) | gen 12702 in 345.3s (36.8 tok/s, 3.85 tok/verify, accept 41% (accepted/7 per cycle: 0:15% 1:21% 2:19% 3:13% 4:9% 5:6% 6:4% 7:14%), ms/cycle 104 (draft 14.1 verify 86.8 sample 1.0 ctx 1.6 host 0.2)) | THINK closed at 6145 (budget) | thinking 6168 + answer 6533 tok | stop | ctx 20021/98304 (32K entry)
+[18:36:33] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:36:33] request: prompt 20034 tok | cache: continue (model state is a prefix of the prompt), reused 20021 | prefilling 13 tok ...
+[18:36:34] tp2: short feed 13 tok directly on TP2 in 309 ms (2 calls, pos -> 20034)
+[18:36:34] prefill: 13 tok in 0.4s (35 tok/s) | decoding ...
+[18:36:44] decode: 251 tok, 10s, 25.0 tok/s, 2.59 tok/verify, accept 23%, ms/cycle 103 (draft 13.8 verify 87.2 sample 0.7 ctx 1.5 host 0.1)
+[18:36:54] decode: 537 tok, 20s, 26.7 tok/s, 2.78 tok/verify, accept 25%, ms/cycle 104 (draft 13.7 verify 87.7 sample 0.7 ctx 1.5 host 0.1)
+[18:37:04] decode: 860 tok, 30s, 28.5 tok/s, 2.98 tok/verify, accept 28%, ms/cycle 104 (draft 13.9 verify 87.5 sample 0.8 ctx 1.5 host 0.1)
+[18:37:14] decode: 1375 tok, 40s, 34.2 tok/s, 3.57 tok/verify, accept 37%, ms/cycle 104 (draft 13.8 verify 87.5 sample 0.9 ctx 1.5 host 0.1)
+[18:37:24] decode: 1877 tok, 50s, 37.3 tok/s, 3.91 tok/verify, accept 42%, ms/cycle 104 (draft 13.7 verify 87.6 sample 1.0 ctx 1.5 host 0.1)
+[18:37:34] decode: 2454 tok, 60s, 40.6 tok/s, 4.27 tok/verify, accept 47%, ms/cycle 104 (draft 13.7 verify 87.7 sample 1.1 ctx 1.5 host 0.1)
+[18:37:44] decode: 3043 tok, 70s, 43.2 tok/s, 4.54 tok/verify, accept 51%, ms/cycle 104 (draft 13.6 verify 87.7 sample 1.2 ctx 1.6 host 0.1)
+[18:37:54] decode: 3570 tok, 80s, 44.4 tok/s, 4.67 tok/verify, accept 52%, ms/cycle 104 (draft 13.6 verify 87.7 sample 1.2 ctx 1.6 host 0.1)
+[18:38:04] decode: 4078 tok, 90s, 45.1 tok/s, 4.74 tok/verify, accept 53%, ms/cycle 104 (draft 13.6 verify 87.8 sample 1.2 ctx 1.6 host 0.2)
+[18:38:14] decode: 4617 tok, 101s, 45.9 tok/s, 4.84 tok/verify, accept 55%, ms/cycle 104 (draft 13.6 verify 87.9 sample 1.2 ctx 1.6 host 0.2)
+[18:38:24] decode: 5165 tok, 111s, 46.7 tok/s, 4.92 tok/verify, accept 56%, ms/cycle 105 (draft 13.6 verify 88.0 sample 1.2 ctx 1.6 host 0.2)
+[18:38:34] decode: 5671 tok, 121s, 47.0 tok/s, 4.97 tok/verify, accept 57%, ms/cycle 105 (draft 13.6 verify 88.1 sample 1.3 ctx 1.6 host 0.2)
+[18:38:44] decode: 6181 tok, 131s, 47.3 tok/s, 5.00 tok/verify, accept 57%, ms/cycle 105 (draft 13.7 verify 88.1 sample 1.3 ctx 1.6 host 0.2)
+[18:38:55] decode: 6756 tok, 141s, 48.0 tok/s, 5.09 tok/verify, accept 58%, ms/cycle 105 (draft 13.7 verify 88.3 sample 1.3 ctx 1.6 host 0.2)
+[18:38:55] decode snapshots: 26 taken (1292 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:38:55] tp2: 1336 cycles (1336 tp2 [tree 646, chain 690, lookup 0, sampled 1336], 0 fallback) | 5.10 tok/verify | verify 88.1 ms, commit 1.55 ms | push 1x (49 ms), pull 27x (1290 ms)
+[18:38:55] prompt 20034 (cached 20021, prefill 13 in 0.4s) | gen 6807 in 141.8s (48.0 tok/s, 5.10 tok/verify, accept 59% (accepted/7 per cycle: 0:7% 1:13% 2:13% 3:12% 4:10% 5:9% 6:8% 7:29%), ms/cycle 105 (draft 13.7 verify 88.3 sample 1.3 ctx 1.6 host 0.2)) | thinking 658 + answer 6148 tok | tool_calls | ctx 26841/98304 (32K entry)
+[18:38:56] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:38:56] request: prompt 26881 tok | cache: continue (model state is a prefix of the prompt), reused 26841 | prefilling 40 tok ...
+[18:38:56] tp2: short feed 40 tok directly on TP2 in 501 ms (5 calls, pos -> 26881)
+[18:38:56] prefill: 40 tok in 0.6s (73 tok/s) | decoding ...
+[18:39:06] decode snapshots: 1 taken (46 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:39:06] tp2: 92 cycles (92 tp2 [tree 74, chain 18, lookup 0, sampled 92], 0 fallback) | 3.09 tok/verify | verify 88.7 ms, commit 1.45 ms | push 1x (42 ms), pull 2x (90 ms)
+[18:39:06] prompt 26881 (cached 26841, prefill 40 in 0.6s) | gen 284 in 9.8s (29.0 tok/s, 3.09 tok/verify, accept 30% (accepted/7 per cycle: 0:26% 1:25% 2:20% 3:9% 4:7% 5:2% 6:2% 7:10%), ms/cycle 106 (draft 14.0 verify 89.5 sample 0.8 ctx 1.5 host 0.1)) | thinking 116 + answer 167 tok | tool_calls | ctx 27165/98304 (32K entry)
+[18:39:06] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:06] request: prompt 27211 tok | cache: continue (model state is a prefix of the prompt), reused 27165 | prefilling 46 tok ...
+[18:39:07] tp2: short feed 46 tok directly on TP2 in 613 ms (6 calls, pos -> 27211)
+[18:39:07] prefill: 46 tok in 0.7s (70 tok/s) | decoding ...
+[18:39:13] tp2: 65 cycles (65 tp2 [tree 55, chain 10, lookup 0, sampled 65], 0 fallback) | 3.35 tok/verify | verify 88.5 ms, commit 1.47 ms | push 1x (43 ms), pull 1x (44 ms)
+[18:39:13] prompt 27211 (cached 27165, prefill 46 in 0.7s) | gen 218 in 6.9s (31.7 tok/s, 3.35 tok/verify, accept 34% (accepted/7 per cycle: 0:14% 1:29% 2:26% 3:8% 4:3% 5:8% 6:6% 7:6%), ms/cycle 106 (draft 14.3 verify 89.0 sample 0.9 ctx 1.5 host 0.1)) | thinking 79 + answer 138 tok | tool_calls | ctx 27429/98304 (32K entry)
+[18:39:14] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:14] request: prompt 27558 tok | cache: continue (model state is a prefix of the prompt), reused 27429 | prefilling 129 tok ...
+[18:39:16] prefill: 129 tok in 1.9s (66 tok/s) | decoding ...
+[18:39:22] slice: verify calls v8_32k 1
+[18:39:22] tp2: 55 cycles (55 tp2 [tree 47, chain 8, lookup 0, sampled 55], 0 fallback) | 3.02 tok/verify | verify 97.8 ms, commit 1.45 ms | push 1x (121 ms), pull 1x (51 ms)
+[18:39:22] prompt 27558 (cached 27429, prefill 129 in 2.2s) | gen 166 in 6.5s (25.7 tok/s, 3.02 tok/verify, accept 29% (accepted/7 per cycle: 0:15% 1:33% 2:29% 3:5% 4:9% 5:2% 6:2% 7:5%), ms/cycle 118 (draft 14.8 verify 100.3 sample 0.8 ctx 1.5 host 0.2)) | thinking 103 + answer 62 tok | tool_calls | ctx 27724/98304 (32K entry)
+[18:39:22] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:22] request: prompt 27754 tok | cache: continue (model state is a prefix of the prompt), reused 27724 | prefilling 30 tok ...
+[18:39:23] tp2: short feed 30 tok directly on TP2 in 414 ms (4 calls, pos -> 27754)
+[18:39:23] prefill: 30 tok in 0.5s (57 tok/s) | decoding ...
+[18:39:26] tp2: 28 cycles (28 tp2 [tree 16, chain 12, lookup 0, sampled 28], 0 fallback) | 4.46 tok/verify | verify 86.2 ms, commit 1.49 ms | push 1x (56 ms), pull 1x (99 ms)
+[18:39:26] prompt 27754 (cached 27724, prefill 30 in 0.5s) | gen 125 in 2.9s (42.8 tok/s, 4.46 tok/verify, accept 49% (accepted/7 per cycle: 0:7% 1:21% 2:18% 3:7% 4:11% 5:7% 6:11% 7:18%), ms/cycle 104 (draft 14.8 verify 86.5 sample 1.1 ctx 1.5 host 0.3)) | thinking 54 + answer 70 tok | tool_calls | ctx 27879/98304 (32K entry)
+[18:39:26] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:26] request: prompt 28047 tok | cache: continue (model state is a prefix of the prompt), reused 27879 | prefilling 168 tok ...
+[18:39:27] prefill: 168 tok in 1.5s (110 tok/s) | decoding ...
+[18:39:36] decode snapshots: 1 taken (118 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:39:36] tp2: 79 cycles (79 tp2 [tree 60, chain 19, lookup 0, sampled 79], 0 fallback) | 3.57 tok/verify | verify 94.1 ms, commit 1.56 ms | push 1x (55 ms), pull 2x (153 ms)
+[18:39:36] prompt 28047 (cached 27879, prefill 168 in 1.5s) | gen 282 in 9.1s (31.2 tok/s, 3.57 tok/verify, accept 37% (accepted/7 per cycle: 0:19% 1:24% 2:16% 3:11% 4:8% 5:5% 6:5% 7:11%), ms/cycle 113 (draft 15.1 verify 95.2 sample 0.9 ctx 1.6 host 0.1)) | thinking 119 + answer 162 tok | tool_calls | ctx 28329/98304 (32K entry)
+[18:39:36] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:36] request: prompt 28356 tok | cache: continue (model state is a prefix of the prompt), reused 28329 | prefilling 27 tok ...
+[18:39:37] tp2: short feed 27 tok directly on TP2 in 401 ms (4 calls, pos -> 28356)
+[18:39:37] prefill: 27 tok in 0.5s (56 tok/s) | decoding ...
+[18:39:44] decode snapshots: 1 taken (59 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:39:44] tp2: 67 cycles (67 tp2 [tree 46, chain 21, lookup 0, sampled 67], 0 fallback) | 4.06 tok/verify | verify 89.0 ms, commit 1.48 ms | push 1x (43 ms), pull 2x (112 ms)
+[18:39:44] prompt 28356 (cached 28329, prefill 27 in 0.5s) | gen 272 in 7.3s (37.5 tok/s, 4.06 tok/verify, accept 44% (accepted/7 per cycle: 0:13% 1:19% 2:18% 3:13% 4:9% 5:3% 6:7% 7:16%), ms/cycle 107 (draft 15.3 verify 89.4 sample 1.0 ctx 1.5 host 0.1)) | thinking 53 + answer 218 tok | tool_calls | ctx 28628/98304 (32K entry)
+[18:39:44] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:39:44] request: prompt 28645 tok | cache: continue (model state is a prefix of the prompt), reused 28628 | prefilling 17 tok ...
+[18:39:45] tp2: short feed 17 tok directly on TP2 in 343 ms (3 calls, pos -> 28645)
+[18:39:45] prefill: 17 tok in 0.4s (42 tok/s) | decoding ...
+[18:39:55] decode: 302 tok, 10s, 30.0 tok/s, 3.21 tok/verify, accept 31%, ms/cycle 106 (draft 15.0 verify 89.1 sample 0.9 ctx 1.5 host 0.1)
+[18:40:05] decode: 575 tok, 20s, 28.5 tok/s, 3.07 tok/verify, accept 30%, ms/cycle 107 (draft 15.1 verify 89.6 sample 0.8 ctx 1.5 host 0.1)
+[18:40:08] decode snapshots: 2 taken (118 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:40:08] tp2: 213 cycles (213 tp2 [tree 198, chain 15, lookup 0, sampled 213], 0 fallback) | 3.10 tok/verify | verify 88.8 ms, commit 1.44 ms | push 1x (43 ms), pull 3x (144 ms)
+[18:40:08] prompt 28645 (cached 28628, prefill 17 in 0.4s) | gen 660 in 22.9s (28.9 tok/s, 3.10 tok/verify, accept 30% (accepted/7 per cycle: 0:10% 1:30% 2:27% 3:17% 4:9% 5:3% 6:3% 7:1%), ms/cycle 107 (draft 15.1 verify 89.3 sample 0.8 ctx 1.5 host 0.1)) | thinking 88 + answer 571 tok | stop | ctx 29305/98304 (32K entry)
+[18:41:32] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:41:32] request: prompt 29388 tok | cache: continue (model state is a prefix of the prompt), reused 29305 | prefilling 83 tok ...
+[18:41:34] tp2: short feed 83 tok directly on TP2 in 1781 ms (11 calls, pos -> 29388)
+[18:41:34] prefill: 83 tok in 1.8s (45 tok/s) | decoding ...
+[18:41:44] decode: 311 tok, 10s, 30.9 tok/s, 3.31 tok/verify, accept 33%, ms/cycle 106 (draft 14.5 verify 89.5 sample 0.9 ctx 1.5 host 0.1)
+[18:41:49] decode snapshots: 2 taken (118 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:41:49] tp2: 143 cycles (143 tp2 [tree 105, chain 38, lookup 0, sampled 143], 0 fallback) | 3.78 tok/verify | verify 88.1 ms, commit 1.47 ms | push 1x (55 ms), pull 3x (148 ms)
+[18:41:49] prompt 29388 (cached 29305, prefill 83 in 1.8s) | gen 541 in 15.2s (35.5 tok/s, 3.78 tok/verify, accept 40% (accepted/7 per cycle: 0:13% 1:24% 2:20% 3:13% 4:6% 5:5% 6:3% 7:15%), ms/cycle 106 (draft 14.6 verify 88.6 sample 1.0 ctx 1.5 host 0.1)) | thinking 265 + answer 275 tok | tool_calls | ctx 29929/98304 (32K entry)
+[18:41:49] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:41:49] request: prompt 30264 tok | cache: continue (model state is a prefix of the prompt), reused 29929 | prefilling 335 tok ...
+[18:41:52] v8: bridge 87 rows to 30016 in 2718 ms
+[18:41:53] v8: sync at 30016 in 510 ms
+[18:41:53] v8: 48 ANE KV segments registered (ctx 32768), 64 old wraps dropped
+[18:41:58] v8: snapshot 'turn' at 30144 (cut 30259), taken during the run
+[18:41:58] v8: 248 tok (8 pad) in 3.5s (71 tok/s) + 166 ms handover / drafter context | setup 1539 ms (V fill 1475 ms, 22720 rows)
+[18:41:58] prefill: 335 tok in 9.0s (37 tok/s) | decoding ...
+[18:42:08] decode: 259 tok, 10s, 25.4 tok/s, 3.24 tok/verify, accept 32%, ms/cycle 123 (draft 15.4 verify 104.5 sample 0.9 ctx 1.6 host 0.9)
+[18:42:10] decode snapshots: 1 taken (332 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:42:10] tp2: 97 cycles (97 tp2 [tree 77, chain 20, lookup 0, sampled 97], 0 fallback) | 3.34 tok/verify | verify 99.4 ms, commit 1.46 ms | push 1x (174 ms), pull 2x (142 ms)
+[18:42:10] prompt 30264 (cached 29929, prefill 335 in 9.0s) | gen 324 in 12.0s (27.1 tok/s, 3.34 tok/verify, accept 33% (accepted/7 per cycle: 0:18% 1:23% 2:23% 3:11% 4:13% 5:2% 6:4% 7:6%), ms/cycle 120 (draft 15.2 verify 101.5 sample 0.9 ctx 1.6 host 0.9)) | thinking 211 + answer 112 tok | tool_calls | ctx 30588/98304 (32K entry)
+[18:42:10] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:42:10] request: prompt 30619 tok | cache: continue (model state is a prefix of the prompt), reused 30588 | prefilling 31 tok ...
+[18:42:11] tp2: short feed 31 tok directly on TP2 in 405 ms (4 calls, pos -> 30619)
+[18:42:11] prefill: 31 tok in 0.7s (44 tok/s) | decoding ...
+[18:42:15] tp2: 34 cycles (34 tp2 [tree 9, chain 25, lookup 0, sampled 34], 0 fallback) | 6.44 tok/verify | verify 95.8 ms, commit 1.63 ms | push 1x (49 ms), pull 1x (68 ms)
+[18:42:15] prompt 30619 (cached 30588, prefill 31 in 1.0s) | gen 219 in 3.9s (56.2 tok/s, 6.44 tok/verify, accept 78% (accepted/7 per cycle: 0:6% 1:0% 2:12% 3:0% 4:9% 5:15% 6:0% 7:59%), ms/cycle 115 (draft 15.1 verify 96.0 sample 1.6 ctx 1.7 host 0.1)) | thinking 87 + answer 131 tok | tool_calls | ctx 30838/98304 (32K entry)
+[18:42:15] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:42:15] request: prompt 30884 tok | cache: continue (model state is a prefix of the prompt), reused 30838 | prefilling 46 tok ...
+[18:42:16] tp2: short feed 46 tok directly on TP2 in 661 ms (6 calls, pos -> 30884)
+[18:42:16] prefill: 46 tok in 0.7s (62 tok/s) | decoding ...
+[18:42:21] tp2: 46 cycles (46 tp2 [tree 28, chain 18, lookup 0, sampled 46], 0 fallback) | 4.37 tok/verify | verify 94.0 ms, commit 1.49 ms | push 1x (42 ms), pull 1x (64 ms)
+[18:42:21] prompt 30884 (cached 30838, prefill 46 in 0.7s) | gen 201 in 5.2s (38.8 tok/s, 4.37 tok/verify, accept 48% (accepted/7 per cycle: 0:11% 1:13% 2:17% 3:15% 4:9% 5:13% 6:9% 7:13%), ms/cycle 112 (draft 15.2 verify 94.3 sample 1.1 ctx 1.5 host 0.2)) | thinking 14 + answer 186 tok | tool_calls | ctx 31085/98304 (32K entry)
+[18:42:21] thinking on (effort medium, budget 6144, max_tokens 32768) | temperature 1.0, top_p 0.95, min_p 0.0, presence 0.0
+[18:42:21] request: prompt 31104 tok | cache: continue (model state is a prefix of the prompt), reused 31085 | prefilling 19 tok ...
+[18:42:22] tp2: short feed 19 tok directly on TP2 in 322 ms (3 calls, pos -> 31104)
+[18:42:22] prefill: 19 tok in 0.4s (50 tok/s) | decoding ...
+[18:42:29] decode snapshots: 1 taken (47 ms); kept: dec0, dec1, dec2, gen, sysk, system, turn
+[18:42:29] tp2: 68 cycles (68 tp2 [tree 48, chain 20, lookup 0, sampled 68], 0 fallback) | 3.87 tok/verify | verify 94.8 ms, commit 1.51 ms | push 1x (43 ms), pull 2x (89 ms)
+[18:42:29] prompt 31104 (cached 31085, prefill 19 in 0.4s) | gen 263 in 7.7s (34.0 tok/s, 3.87 tok/verify, accept 41% (accepted/7 per cycle: 0:16% 1:25% 2:15% 3:10% 4:9% 5:3% 6:3% 7:19%), ms/cycle 113 (draft 14.9 verify 95.2 sample 1.0 ctx 1.6 host 0.1)) | thinking 42 + answer 220 tok | stop | ctx 31367/98304 (32K entry)
