@@ -12,6 +12,7 @@ Two Apple M6 Macs (12-core GPU, 170 GB/s peak DRAM each, 340 GB/s combined) join
 - **Sync cost:** two 80 KB all-reduces per layer over TB4 RDMA cost 3-6 ms of a 58-70 ms T=8 verify (67-80 ms full decode cycle).
 - **Prefill:** cold prefill reaches 1,027-1,166 tok/s from 8K to 32K (1,138-1,154 idle) and 807 tok/s at 96K (866 idle), against 354-575 for one Mac.
 - **Decode:** weighted decode reaches 76.8-81.9 tok/s from 2K to 64K (59.4 weighted / 1.96x per-task geomean at 96K), against 34.9-45.1.
+- **Memory:** we estimate that this two-node build fits on two 24 GB M6 Macs at a 96K context; the 24 GB rank 1 already runs with about 8.6 GiB free (section 4.7).
 
 The path there ran through four two-node designs (dual replica, pipeline-parallel prefill, TP2 verify, and TP2 prefill + decode) across ~30 measured windows, followed by a controlled study of 2x ANE vs 2x GPU vs hybrid vs 4-engine (`ANE || GPU`) vs data-parallel (`DP2`) drafter placements (`f89439b`).
 
@@ -244,6 +245,18 @@ Compared with single-Mac `1x C1 Hybrid` (`v8_dec8ts_c1`: `4.2-4.5 GiB` `phys_foo
 - Each Mac keeps **two quantized copies of its target FFN half** (`VQ2x64` on GPU for decode `3.19 / 3.58 GB` and `WL3A8` on ANE for prefill `3.12 / 3.50 GB`).
 - Each Mac allocates an extra `768 MiB` `Vf` FP8 V-cache buffer alongside INT8 `V8` (`768 MiB`) to accelerate `FP8xFP8` prefill P x V.
 - On `m6`, skipping the unused `--draft` 1x ANE load in `v8_server.py` when `TP2_GPU_DRAFTER=1` immediately frees **`~1.49 GiB`** of wired ANE RAM.
+
+**We estimate that two 24 GB M6 Macs are enough for this two-node build at a 96K context.** Rank 1 already runs on a 24 GB M6 with about 8.6 GiB free. Rank 0 has not been run on 24 GB; its estimate adds the measured server and system memory to its measured worker.
+
+| On a 24 GB M6, 96K context | Worker + helper | Server | macOS wired | Total | Free |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rank 1, measured on m6b | 13.1 GiB | none | ~2.3 GiB | ~15.4 GiB | ~8.6 GiB |
+| Rank 0, estimate, current launch | 12.6 GiB | 2.7-3.3 GiB | ~2.7 GiB | 18.0-18.6 GiB | 5.4-6.0 GiB |
+| Rank 0, estimate, unused one-Mac drafter not loaded | 12.6 GiB | ~1.8 GiB | ~2.7 GiB | ~17.1 GiB | ~6.9 GiB |
+
+- **Rank 0's worker is the smaller one** (8,192 FFN columns against 9,216), so the host's extra load is the server and prompt cache.
+- **Caveat:** heavy desktop apps beside a large prompt cache could push macOS to evict the 6.1 GiB of memory-mapped GPU weights, which then page from disk.
+- **Two 16 GB Macs are too tight at 96K.** A worker alone needs about 15.4 GiB with macOS, unless the context limit drops (16K-32K frees 1.5-1.9 GiB of the 2.26 GiB KV cache).
 
 ## 5. Optimization timeline and key findings
 
