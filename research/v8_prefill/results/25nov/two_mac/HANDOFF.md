@@ -182,6 +182,26 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 28 Nov 05:45 PST Neon: 28 Nov drafter ANE/GPU study, `draft_i8_vec16_2r`, and balanced `8704/8704` drafter (`f89439b`)
+
+Logged all raw measurements, server logs, and scripts from the 28 Nov 00:05-00:35 drafter investigation and live deploy under `anemll-forge-tp2/research/v8_prefill/results/28nov/tp2_drafter/` (commit `f89439b` on branch `RDMA-tp2`; includes `tp2_mix_v2.metal` and `tp2_worker.m`).
+
+- **M6 DRAM bandwidth basis:** **170 GB/s** peak DRAM per Mac (**340 GB/s** combined across two Macs; single-Mac measured concurrent ceiling `164 GB/s`). Note: an earlier draft audit erroneously used `153 GB/s` (`306 GB/s` combined); corrected here and in `results/28nov/tp2_drafter/README.md` (`303 GB/s` on 4-engine `head_T8` = **89%** of 340 GB/s dual-M6 DRAM).
+- **5-layer DFlash2 drafter placement study (5 distinct layers, real weights, `T=8`; raw logs `raw_logs/01..04, 08`):**
+  - `1x ANE` full 5L (`935 MB`, 1 fused `CAI.run`): **`7.477 ms`** (`125.1 GB/s`, `raw_logs/01`).
+  - `2x ANE` pure TP2 (`10x CAI.run`, `F=9216` R1): `5L Attn = 2.451 ms` (`1.779` no-ring), `5L FFN = 3.930 ms` (`3.418` core), `+ ~0.65 ms fc/ctx_kv + ~0.35 ms RDMA = ~7.38 ms` (`1.01x` vs `1x ANE`). Fitting `F=3072/4096/4608/9216` gives ~`0.20-0.27 ms/call` ANE launch floor + ~`170 GB/s` marginal streaming, so 10 sync calls erase the 2x weight split.
+  - `2x Hybrid` (`GPU Attn 1.794 ms + ANE FFN 3.930 ms`): `~6.07 ms` (loses to `2x GPU` due to 5x ANE launch floor).
+  - `4-Engine` (`2x ANE || 2x GPU`): `5L FFN core (4096 ANE || 4608 GPU, 334.2 MB/Mac)` = **`2.670 ms`** (`125.2 GB/s`/Mac = `250.3 GB/s` combined, `raw_logs/03`). On `head_T8` (`124,160 x 5120 = 317.85 MB`/Mac): `2x ANE` = **`2.269 ms`** (`280.2 GB/s`), `2x GPU` = **`2.148 ms`** (`295.9 GB/s`), `4-Engine ANE(62K) || GPU(62K)` = **`2.099 ms`** (`151.4 GB/s`/Mac = **`302.9 GB/s` combined, 89% of 340 GB/s**, `raw_logs/03`). Keeping `head_T8` on `2x ANE` wins end-to-end because GPU stays free to overlap `TP2_PRE_KV=1` behind target head and `commitRank64 + draft_sel_hp` behind drafter head.
+  - `2x ANE DP2` (zero-sync parallel branches, 2 full 935 MB replicas): **`7.477 ms` for 2 blocks** (`3.74 ms/block`, **`250.1 GB/s`** combined) - viable for parallel 2-branch `T=16` tree drafting.
+- **Deployed optimizations (`f89439b`, live since 28 Nov 00:35 PST, served during 04:33 Tetris and 04:42 Pagoda Pi sessions):**
+  1. `draft_i8_vec16_2r`: 160-TG `uint4`-coalesced 2-row/SG FP32 INT8 GEMM for `akp`/`mkp` (`65.5 MB`/Mac): `0.853-0.868 ms` (`75-77 GB/s`) -> **`0.598 ms`** (`110 GB/s`, `max_diff = 5.72e-6`, `raw_logs/08`).
+  2. Balanced `8704 / 8704` drafter FFN (`drafter_tp2_bal`, `F_mlp` auto-detected from `L0/gate.scale`, `478.9 MB` on both ranks; verified bit-exact via `scripts/rebalance_drafter_8704.py`).
+- **Live 2K A/B on port 8765 (`realistic_v1.json`, tasks `0,3,6`, `temp=0`, `max_tokens=256`, `raw_logs/05, 06, 07`):**
+  - `humaneval-t0:0`: draft `8.2 -> 7.8 ms` (`-0.4 ms`), cycle `71 -> 70 ms`, `80.2 -> 80.9 tok/s` client (`78.5 -> 79.3` server), SHA `49879196586c21d7` exact.
+  - `gsm8k-t0:0`: draft `8.2 -> 7.8 ms` (`-0.4 ms`), cycle `68 -> 67 ms`, `101.2 -> 102.4 tok/s` client (`98.5 -> 99.7` server), SHA `67192a7132fa89bc` exact.
+  - `mt-bench-t0:0` (`14 tok`): draft `10.1 -> 9.5 ms`, cycle `69 -> 67 ms`, `68.0 -> 69.2 tok/s` server (`193.0 -> 194.9` client short-response burst), SHA `2d1fb5c121e32ff9` exact.
+  - 3-task weighted: `90.66 -> 91.58 tok/s` (`+1.0%`), combined checksum `825f064856827aba` exact. At 6K-26K in live Pi sessions (`pi_session_0433`, `pi_session_0442`, full `W=2048` ring), draft is `7.9-8.5 ms`.
+
 ### 27 Nov 02:15 PST Neon: Forge C1 + Job B LUT4 GPTQ (primary) & Job D LUT4 QAT (comparison) exported, verified (Window 27), and profiled 1K to 90K
 
 Built and verified **Qwen3.8-27B Forge C1** (`R_LR=64` full-attention, `R_LR=32` MLP, 80 shards / 256 FP16 factor pairs from `factors_C1.tar`) with **Job B LUT4 GPTQ** (primary `NO_HEAD=1` drafter) and **Job D LUT4 QAT** (comparison `NO_HEAD=1` drafter) on our `e558d90` Arch 3A 64L `TP2_ONLY` runtime (`m6:/Users/anemll/tp2deploy/model64_c1/tp0`, `m6b:~/tp2/model64_c1/tp1`, `m6:/Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/{c1_jobB_gptq,c1_jobD_qat}`). Agent conversion runbook committed on `RDMA-tp2` (`CONVERT_C1_TP2.md`).
