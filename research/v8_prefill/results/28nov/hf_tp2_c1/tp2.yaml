@@ -16,6 +16,7 @@ requirements:
   macs: 2 x Apple M6 (12-core GPU, 170 GB/s peak memory bandwidth each)
   memory_gb: {rank0: 32, rank1: 24}   # measured with these sizes; rank 0 also runs the API server
   active_memory_96k_gib: {rank0: "15.3-15.9 (incl. server)", rank1: "13.1"}   # 28 Nov, wired ANE + mapped weights counted; 24 GB per Mac minimum
+  estimate: two 24 GB M6 Macs are enough for this two-node build at 96K (rank 1 measured 8.6 GiB free on 24 GB; rank 0 on 24 GB estimated 5.4-6.9 GiB free, untested)
   os: macOS 27.3 (26C5047e) on both   # 27.2.1 with the RDMA kexts hung Core AI ANE calls
   link: one Thunderbolt 4 cable, IP over Thunderbolt, RDMA (unreliable-connection queue pairs)
   rdma: side-loaded RDMA-over-Thunderbolt kexts loaded on both Macs (see the branch docs)

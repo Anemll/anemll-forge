@@ -140,7 +140,8 @@ The `.aimodel` packages carry no compiled ANE program. Each Mac compiles its own
 - **Memory at a 96K context, counting wired ANE programs and memory-mapped weights.**
   - Host: about 15.3-15.9 GiB, including the server.
   - Second Mac: about 13.1 GiB.
-  - 24 GB per Mac is the practical minimum.
+  - 24 GB per Mac is the practical minimum. We estimate two 24 GB M6 Macs are enough for this two-node build: the 24 GB second node runs with about 8.6 GiB free, and the host on 24 GB would keep an estimated 5.4-6.9 GiB free (not yet tested).
+  - Two 16 GB Macs are too tight at 96K unless the context limit is reduced.
 - **Short prompts.** At 2K, prefill is slower than the authors' pipeline-parallel prototype (880 against 951 tok/s). Short tool-result feeds cost a fixed 155-230 ms each.
 - **Exactness.** The two-Mac path does not reproduce one Mac exactly: 248 of 253 top-1 tokens agree (98.02%).
 - **Energy.** Energy per token has not been measured.
