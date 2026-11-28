@@ -6,7 +6,7 @@ Local copy of the doc at https://claude.ai/artifact/CL9JHBBZvHLgU4TCHKfowJ; figu
 
 ## Abstract
 
-We split a 27-billion-parameter coding model (Qwen3.8-27B, in our quantized Forge C1 build) across two Apple M6 Mac minis joined by one Thunderbolt 4 cable, and compare it with the same model running on one Mac. Each Mac has a 12-core GPU, a dual 16-core Neural Engine (ANE) and 170 GB/s of memory bandwidth. Every layer of the model is cut in half, one half per Mac (tensor parallelism, "TP2"), so each Mac reads only half of the weights on every step. The two halves meet twice per layer; during generation each meeting is an 80 KiB exchange in each direction over RDMA, taking about 20 microseconds.
+We split a 27-billion-parameter coding model (Qwen3.8-27B, in our quantized Forge C1 build) across two Apple M6 Mac minis joined by one Thunderbolt 4 cable, and compare it with the same model running on one Mac. Each Mac has a 12-core GPU, a dual 16-core Neural Engine (ANE) and 170 GB/s of memory bandwidth. Each Mac holds a shard of every layer of the model (tensor parallelism, "TP2"): half of the attention heads and 47% or 53% of the feed-forward channels, so each Mac reads roughly half of the layer weights on every step; the embedding table is copied on both. The two shards meet twice per layer; for an 8-token verify each meeting is an 80 KiB exchange in each direction over RDMA, taking about 20 microseconds.
 
 Inside each Mac the GPU and the ANE share the work. While reading a prompt (prefill), the GPU runs the attention part of each layer as the ANE runs the feed-forward part, in a pipeline. While generating (decode), the GPU runs the layers and a small draft model that proposes several tokens at a time, and the ANE computes the scores over the 248K-token vocabulary.
 
@@ -22,7 +22,7 @@ The goal is to serve a 27B coding model from two consumer Macs faster than one M
 
 **Link.** One Thunderbolt 4 cable joins the Macs. It carries 4.3-4.7 GB/s over TCP and completes a 10 KiB round trip in 73 µs. Over RDMA, an 80 KiB block crosses in each direction in 19-23 µs.
 
-> **Transport caveat.** Apple documents RDMA over Thunderbolt only for Macs with Thunderbolt 5, from macOS 26.2 onward ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)). Our Macs use Thunderbolt 4 with side-loaded RDMA drivers from our public fork of Zhaofeng Li's [tb4-rdma-enabler](https://github.com/Anemll/tb4-rdma-enabler) (pinned commit in Appendix A). With them loaded, Neural Engine calls hung for 100 s on macOS 27.2, 27.2.1 and a 27.3 beta build. All benchmarks reported here ran on macOS 27.3 build 26C5047e, where no hang occurred during the 25-28 Nov tests.
+> **Transport caveat.** Apple documents RDMA over Thunderbolt only for Macs with Thunderbolt 5, from macOS 26.2 onward ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)). Our Macs use Thunderbolt 4 with side-loaded RDMA drivers from our public fork of Zhaofeng Li's tb4-rdma-enabler ([tested revision](https://github.com/Anemll/tb4-rdma-enabler/tree/be00b1a206daf846893e8f00d252b82a99a16baf), Appendix A). Installing them lowers macOS system protections: Reduced Security with user-managed kernel extensions, and System Integrity Protection with kext signing and filesystem protections turned off; the fork's README lists every step. With them loaded, Neural Engine calls hung for 100 s on macOS 27.2, 27.2.1 and a 27.3 beta build. All benchmarks reported here ran on macOS 27.3 build 26C5047e, where no hang occurred during the 25-28 Nov tests.
 
 **Model.** [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) has 64 layers: 48 Gated DeltaNet layers (a linear-attention layer with a recurrent state) and 16 full-attention layers, one in every four. Its hidden size is 5,120, its feed-forward size 17,408 and its vocabulary 248,320 tokens. We serve our Forge C1 build: the base model merged with a coding adapter and quantized, with 3-bit feed-forward layers and an 8-bit attention cache (formats in Appendix A). A 5-layer draft model proposes tokens for speculative decoding. The one-Mac and two-Mac setups use the same weights, draft model and tokenizer. The two-Mac model package is public on [Hugging Face](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1).
 
@@ -125,10 +125,11 @@ We report effective bandwidth: bytes read divided by the measured time of a stag
 | Draft model | GPU | 4-bit lookup table and 8-bit | 197.7 GB/s (58.2%) at 2K, counting weights only |
 | Residual add, normalization, top candidates | CPU | 16-bit | 0.30-0.40 ms per verify |
 
-*Table 5.* Effective decode bandwidth, one Mac against two. The verify row compares the same 8K prompt (mean over that request's 8-token verifies). Draft bytes are weights and scoring at 2K, plus the 42 MB draft cache at 32K (Appendix C).
+*Table 5.* Effective decode bandwidth, one Mac against two. The verify rows compare the same 8K prompt (mean over that request's 8-token verifies). The bandwidth ratio (1.93x) exceeds the time ratio (1.70x) because the two setups store their weights differently and read different totals per verify: 11.81 GB on one Mac, 13.43 GB across two Macs (Appendix C). Draft bytes are weights and scoring at 2K, plus the 42 MB draft cache at 32K.
 
 | Stage | One Mac | Two Macs | Ratio |
 | --- | ---: | ---: | ---: |
+| Verify time at 8K | 101.8 ms | 59.8 ms | 1.70x faster |
 | Full verify (weights, cache, exchanges, scoring) | about 116 GB/s at 8K (101.8 ms) | 224.5 GB/s at 8K, 220.1 GB/s at 32K (59.8 / 64.7 ms) | 1.93x at 8K |
 | Full draft (model, cache, scoring) | about 115 GB/s (13.6 ms) | 201.7 GB/s at 2K, 201.1 GB/s at 32K (7.78 / 8.01 ms) | 1.75x |
 | Vocabulary scoring alone | 140.1 GB/s (one ANE) | 280.2 GB/s (two ANEs); 302.9 GB/s (ANE and GPU on each Mac) | 2.00x / 2.16x |
@@ -198,7 +199,7 @@ With the same weights, draft model and prompts, two Macs prefill 2.00-2.28x fast
 
 ![Figure 2: cold prefill by prompt length](fig2_prefill_by_context.png)
 
-*Figure 2.* Cold prefill speed by prompt length. Solid lines: the matched 27 Nov run on one Mac and on two Macs. Dashed line: the first sweep on these weights with an earlier two-Mac build (27 Nov 02:15). Circles: the pipeline split on older weights (25 Nov). Only the matched run, at 8K-96K, is a like-for-like comparison; the points below 8K come from the earlier runs. Sources in Appendix F.
+*Figure 2.* Cold prefill speed by prompt length. Solid lines: the matched 27 Nov run on one Mac and on two Macs. Dashed line: the first sweep on these weights with an earlier two-Mac build (27 Nov 02:15). Circles: the pipeline split on older weights (25 Nov). Only the matched run, at 8K-96K, is a like-for-like comparison; the points below 8K come from the earlier runs. Data: [CSV files](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2/docs/papers/tp2-two-mac/data); [benchmark runner](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/tree_bench.py) and [prompt set](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/realistic_v1.json).
 
 *Table 8.* Cold prefill, matched run. The last column is an earlier 27 Nov two-Mac build measured with the desktop idle.
 
@@ -220,7 +221,7 @@ Earlier runs, not part of the matched pair: the first sweep on these weights gav
 
 ![Figure 3: decode by context length](fig3_decode_by_rung.png)
 
-*Figure 3.* Token-weighted decode speed in the matched 27 Nov run: 9 tasks with thinking off (320 output tokens) and 3 with thinking on (512). The 2K rung uses short prompts (33-279 tokens); longer rungs reuse a cached shared prefix.
+*Figure 3.* Token-weighted decode speed in the matched 27 Nov run: 9 tasks with thinking off (320 output tokens) and 3 with thinking on (512). The 2K rung uses short prompts (33-279 tokens); longer rungs reuse a cached shared prefix. Data: [per-task CSV files](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2/docs/papers/tp2-two-mac/data); [benchmark runner](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/tree_bench.py) and [prompt set](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/realistic_v1.json).
 
 *Table 9.* Decode, matched run.
 
@@ -237,7 +238,7 @@ Earlier runs, not part of the matched pair: the first sweep on these weights gav
 
 \* At 96K one prose task (MT-Bench 3) stopped after 30 output tokens on one Mac (19.2 tok/s) but ran the full 320 tokens on two Macs (33.0 tok/s), so slow prose carries 10.7x more weight in the two-Mac total. Task by task, two Macs win by 1.72-2.13x at 96K (geometric mean 1.96x). A repeat with a fixed output length would remove this effect.
 
-**What drives the decode speedup.** Two things: a much shorter cycle (224.5 against about 116 GB/s of effective verify bandwidth on the same 8K prompt, GPU kernel work and the draft model split across both GPUs) and, on several rungs, more tokens accepted per verify (4.973 to 6.041 at 64K, and 4.113 to 5.443 at 32K with thinking on). We did not isolate the cause of the acceptance rise. The 28 Nov draft-model improvements (a faster 8-bit kernel and the balanced split) then cut 0.4 ms from each 2K draft (8.2 to 7.8 ms) and raised three-task 2K decode from 90.66 to 91.58 tok/s, with identical outputs.
+**What drives the decode speedup.** Two things: a much shorter cycle (an 8K verify takes 59.8 ms on two Macs against 101.8 ms on one, 1.70x faster, from more effective bandwidth, GPU kernel work and the draft model split across both GPUs) and, on several rungs, more tokens accepted per verify (4.973 to 6.041 at 64K, and 4.113 to 5.443 at 32K with thinking on). We did not isolate the cause of the acceptance rise. The 28 Nov draft-model improvements (a faster 8-bit kernel and the balanced split) then cut 0.4 ms from each 2K draft (8.2 to 7.8 ms) and raised three-task 2K decode from 90.66 to 91.58 tok/s, with identical outputs.
 
 *Table 10.* Decode cycle, ms, for 8-token / 16-token verifies.
 
@@ -473,7 +474,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 | Earlier adapter build | `sa` | Rank-96 super-adapter kept as separate fp16 side paths; used in windows 1-26b on 25-26 Nov. |
 | Draft model | Job B, `c1_jobB_gptq` | LUT4 GPTQ DFlash2 drafter, 5 layers, sliding window `W=2048`; two-Mac split `drafter_tp2_bal` (8,704 / 8,704). |
 | One-Mac hybrid | `v8_dec8ts_c1` | V8 prefill (ANE `WL3A8` FFN + GPU mixers) and `dec8` split verify with `tree8`. |
-| 27 Nov two-Mac build | `r20c`, commit `4dafac8` | The matched benchmark build, with the 8,192 / 9,216 draft-model split (`drafter_tp2`). |
+| 27 Nov two-Mac build | `r20c`, commit `4dafac8` | The matched benchmark build, with the 8,192 / 9,216 draft-model split (`drafter_tp2`). The run (27 Nov 13:01-13:08) predates the commit (14:31): its worker was built from the uncommitted working tree, and the server log shows the features the commit introduced (`gpu_draft=1`, an 8.5 ms draft). That binary was replaced by the 28 Nov rebuild (00:34) and not archived, so no binary hash exists. |
 | Earlier 27 Nov build, desktop idle | `r18_sg1` (decode cycles: `r18`) | Idle-desktop prefill column of Table 8. |
 | Served 28 Nov build | `r20c` + commit `f89439b` | Adds `draft_i8_vec16_2r` and the balanced draft split; served from 28 Nov 00:35. |
 | First sweep on Forge C1 weights | window 27, commit `e558d90` | 27 Nov 02:15. |
@@ -486,7 +487,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 | Network helper | `tp2_rdma_helper` | `IBV_QPT_UC` queue pairs; Mac 1 `rdma_en3` (10.1.12.6), Mac 2 `rdma_en2` (10.1.12.62); Mac 1's firewall blocks inbound connections, so every connection opens from Mac 1. |
 | Two-Mac model package | `anemll/anemll-forge-qwen3.8-27B-TP2-C1` | `rank0/`, `rank1/`, `drafter_tp2/{rank0,rank1}`, `host/`; tokenizer, config and `embed_tokens_fp16.npy` (2.37 GiB) from `anemll/anemll-forge-qwen3.8-27B-192K`. |
 | Mac 1, Mac 2 | m6 (rank 0), m6b (rank 1) | Both macOS 27.3 (`26C5047e`); m6b ran 27.2.1 until 25 Nov. |
-| RDMA drivers | `Anemll/tb4-rdma-enabler` `main` @ `be00b1a206da` | Fork of `zhaofengli/tb4-rdma-enabler`. The kext (`RDMAEnabler.cpp`, bundle `li.zhaofeng.RDMAEnabler`) is unchanged from upstream `6d39f5bc5daf`; the fork adds the installer `rdma-setup.sh`, docs and `bench/`. Loaded with Apple's `AppleThunderboltRDMA` and `IORDMAFamily` from a Kernel Debug Kit. The fork's README reports 5.41 µs at 128 B and 37.4 Gbit/s at 4 MB between these Macs; the 80 KiB exchange time in this paper comes from the two-Mac worker's own logs (Appendix F). |
+| RDMA drivers | [`Anemll/tb4-rdma-enabler` @ `be00b1a206da`](https://github.com/Anemll/tb4-rdma-enabler/tree/be00b1a206daf846893e8f00d252b82a99a16baf) | Fork of `zhaofengli/tb4-rdma-enabler`. The kext (`RDMAEnabler.cpp`, bundle `li.zhaofeng.RDMAEnabler`) is unchanged from upstream `6d39f5bc5daf`; the fork adds the installer `rdma-setup.sh`, docs and `bench/`. Loaded with Apple's `AppleThunderboltRDMA` and `IORDMAFamily` from a Kernel Debug Kit. The fork's README reports 5.41 µs at 128 B and 37.4 Gbit/s at 4 MB between these Macs; the 80 KiB exchange time in this paper comes from the two-Mac worker's own logs (Appendix F). |
 
 *Table A2.* Runtime switches and entries named in the text.
 
@@ -528,7 +529,7 @@ Windows 7 and 8 (26 Nov 03:27 and 04:28) ran the 64-layer verify and the decode-
 
 ## Appendix B. Benchmark set and output checks
 
-**Prompt set:** `anemll-forge-v8/research/v8_prefill/bench_tree/realistic_v1.json` (sha `693e3097d942e5a5`), run with `tree_bench.py`.
+**Prompt set:** [`realistic_v1.json`](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/realistic_v1.json) (sha `693e3097d942e5a5`), run with [`tree_bench.py`](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/tree_bench.py); both on branch `RDMA` of the ANEMLL Forge repository (`research/v8_prefill/bench_tree/`). Per-task results: [`data/`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2/docs/papers/tp2-two-mac/data) next to this article.
 
 *Table B1.* Tasks and the names used in Table 11.
 
@@ -611,8 +612,9 @@ Paths are relative to the `ML_playground` folder.
 **Reproducing a comparison.**
 - **27 Nov matched run** (two Macs 13:01-13:08, one Mac 11:19-11:36): the playbook's launch section (`TP2_BENCHMARK_PLAYBOOK.md` @ `f4c1462`, section 4), run before the balanced draft model existed, so the workers loaded the 8,192 / 9,216 split. Explicitly: `TP2O_T=16 TP2O_M6_MODEL=/Users/anemll/tp2deploy/model64_c1_gpu8k/tp0 TP2O_M6B_MODEL=/Users/anemll/tp2/model64_c1_gpu8k/tp1 TP2O_M6_DRAFTER=/Users/anemll/tp2deploy/drafter_tp2/tp0 TP2O_M6B_DRAFTER=/Users/anemll/tp2/drafter_tp2/tp1 TP2_KA=1 TP2_KA_N=2500 TP2_DRAFT_SG=1 TP2_R20=1 TP2_PRE_KV=1 TP2_PROFILE=0 tp2/start_workers.sh`, then `start_tp2_c1.sh` with `TP2_GPU_DRAFTER=1 TP2_DYN_MIN_DEPTH=6 TP2_TOPC=6 TP2_TAU=1.2 TP2_EXTEND16=0 TP2_DRAFT_PROF=0`. The server banner shows `gpu_draft=1 draft_head=1`, and the logged draft took 8.5 ms. One Mac: model folder `v8_dec8ts_c1` with draft package `c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel` (server log header, `v8_server.20261127-113616.log`); two Macs: `v8_server.20261128-003450.log`.
 - **28 Nov served build:** the same launch with `drafter_tp2_bal/{tp0,tp1}`, the `start_workers.sh` default since 28 Nov 00:36.
-- **Checksums** (`checksums/` next to this file, per-file SHA-256; list digest = SHA-256 of the sorted list): target halves as uploaded to Hugging Face at commit `0db72ffd889f` (LFS SHA-256, git blob IDs for small files; files unchanged since 27 Nov 11:45, before both runs), list digests `04c81aedcc4a626e` (rank 0) and `9d76761fbf1914cf` (rank 1); 27 Nov draft model `8a46e7434e9cfb49` / `5080eba667144c3d`; 28 Nov draft model `34b42eb3cc31c773` / `e64ae71a0348432b`, file for file identical to the Hugging Face copy. The one-Mac model folder is not hashed yet.
+- **Checksums** (`checksums/` next to this file, per-file SHA-256; list digest = SHA-256 of the sorted list): target halves as uploaded to Hugging Face at commit `0db72ffd889f` (LFS SHA-256, git blob IDs for small files; files unchanged since 27 Nov 11:45, before both runs), list digests `04c81aedcc4a626e` (rank 0) and `9d76761fbf1914cf` (rank 1); 27 Nov draft model `8a46e7434e9cfb49` / `5080eba667144c3d`; 28 Nov draft model `34b42eb3cc31c773` / `e64ae71a0348432b`, file for file identical to the Hugging Face copy. One Mac: model folder `v8_dec8ts_c1` (34 files, 10 GB) list digest `6fe4639d3b493200`; draft package `c1_jobB_gptq` (used by both runs) `69e4ec14843ab569`. No hash exists for the 27 Nov two-Mac worker binary (Appendix A).
 - **Bench commands:** `tree_bench.py` on `realistic_v1.json` at 2K-96K, thinking off and on; cold-prefill rates from the server log's `prefill:` lines.
+- **Results data:** [`data/`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2/docs/papers/tp2-two-mac/data) holds the prefill, decode-summary and per-task tables as CSV, parsed from the playbook's reference tables. The raw `tree_bench.py` outputs of the 27 Nov run went to `/tmp` and were not archived; `tree_bench.py` measures decode on the client, so the server logs' per-request rates differ slightly.
 - Every live test window gates on an idle port 8765, takes both locks (`8765`, `m6b-ane`), restores the served build and checks the smoke checksum.
 - Pi session numbers are parsed from `v8_server.log` with `review_tp2/pi_sessions_0051/parse.py`.
 

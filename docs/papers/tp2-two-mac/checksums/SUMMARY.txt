@@ -6,3 +6,5 @@ hf_drafter_rank0_hf.sha256             163 files  list-digest 846569457c98002f
 hf_drafter_rank1_hf.sha256             163 files  list-digest 272a1d00a65e8272
 target_rank0_hf.sha256                2770 files  list-digest 04c81aedcc4a626e
 target_rank1_hf.sha256                2770 files  list-digest 9d76761fbf1914cf
+one_mac_v8_dec8ts_c1.sha256             34 files  list-digest 6fe4639d3b493200
+draft_package_c1_jobB_gptq.sha256        7 files  list-digest 69e4ec14843ab569

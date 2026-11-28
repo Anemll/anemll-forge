@@ -49,7 +49,7 @@ Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_work
 
 - **Parity gate** ([`test_tp2_worker.py`](research/v8_prefill/pipe/tp2/test_tp2_worker.py), [`run_gate_64l_m6b.sh`](research/v8_prefill/pipe/tp2/run_gate_64l_m6b.sh), [`prep_parity_prompts.py`](research/v8_prefill/pipe/tp2/prep_parity_prompts.py)): two-Mac outputs against the live one-Mac server, both teacher-forced top-token agreement and free-running replies. On the earlier adapter build, two Macs matched the one-Mac server at 248 of 253 positions (98.02%), where a second one-Mac build matched at 247 (97.63%).
 - **Smoke test after every server change:** short temperature-0 tasks with a reply checksum, compared with the last known-good value.
-- **Benchmark** ([playbook](docs/TP2_BENCHMARK_PLAYBOOK.md), section 5): pass A runs 9 tasks at 2K-96K with thinking off, pass B runs 3 tasks at 2K-32K with thinking on, and cold-prefill rates come from the server log. The full run takes about 6 minutes; `--rungs 2k` or `--rungs 2k,32k` gives a 35-90 s smoke run. The prompt set (`realistic_v1.json`) and `tree_bench.py` live in the companion research repository (`anemll-forge-v8/research/v8_prefill/bench_tree/`).
+- **Benchmark** ([playbook](docs/TP2_BENCHMARK_PLAYBOOK.md), section 5): pass A runs 9 tasks at 2K-96K with thinking off, pass B runs 3 tasks at 2K-32K with thinking on, and cold-prefill rates come from the server log. The full run takes about 6 minutes; `--rungs 2k` or `--rungs 2k,32k` gives a 35-90 s smoke run. The [benchmark runner](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/tree_bench.py) and [prompt set](https://github.com/Anemll/anemll-forge/blob/RDMA/research/v8_prefill/bench_tree/realistic_v1.json) are on branch `RDMA`; the reference results are in [`docs/papers/tp2-two-mac/data/`](docs/papers/tp2-two-mac/data/) as CSV.
 - **Profiling:** `TP2_PROFILE=2` and `TP2_DRAFT_PROF=1` print per-pass GPU, ANE, RDMA-wait and CPU times. Raw logs and their analysis: [`research/v8_prefill/results/28nov/tp2_bw_mem/`](research/v8_prefill/results/28nov/tp2_bw_mem/) and [`tp2_drafter/`](research/v8_prefill/results/28nov/tp2_drafter/).
 - **Live-system rule:** a test window starts only when port 8765 has no open connection or recent request, takes both locks (`8765`, `m6b-ane`), and restores and smoke-tests the served build when it ends.
 
@@ -57,7 +57,7 @@ Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_work
 
 - The launcher of the served build (`start_workers.sh` and `stop_workers.sh` in the deploy folder) is not committed yet. [`start_tp2_workers.sh`](research/v8_prefill/pipe/tp2/start_tp2_workers.sh) in this branch is the earlier decode-only launcher with older model paths; the playbook gives the served launch settings.
 - No automatic fallback: if a worker dies, requests fail until the build is restarted.
-- The benchmark scripts and prompt set live in a separate research repository.
+- The benchmark runner and prompt set live on branch `RDMA`, not this branch. The raw outputs of the 27 Nov reference run were not archived; the CSVs in `docs/papers/tp2-two-mac/data/` come from the playbook's recorded tables.
 - The Thunderbolt 4 RDMA drivers are outside Apple's supported configuration.
 
 ## Hardware and software
