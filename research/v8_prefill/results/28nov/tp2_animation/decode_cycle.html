@@ -136,6 +136,11 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
       <text class="t" x="500" y="508" text-anchor="middle" font-size="12" font-weight="600">Thunderbolt 4 · RDMA</text>
       <text class="tm" x="500" y="526" text-anchor="middle" font-size="11">80 KB per exchange at T=8</text>
       <!-- centre column -->
+      <rect x="428" y="92" width="144" height="124" rx="10" fill="var(--link)" fill-opacity=".12" stroke="var(--link)" stroke-width="1.5"/>
+      <text x="500" y="122" text-anchor="middle" font-size="19" font-weight="700" letter-spacing="1" fill="var(--link)" style="font-family:var(--display)" id="nowW">SETUP</text>
+      <text class="t" x="500" y="150" text-anchor="middle" font-size="13.5" font-weight="600" id="nowA"></text>
+      <text class="t" x="500" y="170" text-anchor="middle" font-size="13" id="nowB"></text>
+      <text class="tm" x="500" y="192" text-anchor="middle" font-size="12" id="nowC"></text>
       <text class="tm" x="500" y="236" text-anchor="middle" font-size="11" letter-spacing="1">LAYER</text>
       <text class="t mono" x="500" y="270" text-anchor="middle" font-size="28" font-weight="600" id="layer">-</text>
       <text class="tm" x="500" y="290" text-anchor="middle" font-size="11">of 64</text>
@@ -293,6 +298,28 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
     $('tallyV').textContent = show ? show : '';
   }
 
+  // ---- the bright "now" label in the centre column (each line kept under ~20 characters) ----
+  function now(w, a, b, c) { $('nowW').textContent = w; $('nowA').textContent = a || ''; $('nowB').textContent = b || ''; $('nowC').textContent = c || ''; }
+  function nowFor(b, p, t) {
+    if (b.id === 'setup') return now('SETUP', 'one decode cycle', 'about 70 ms', 'replayed in 30 s');
+    if (b.id === 'dbody') return now('DRAFT', 'drafter body', 'on both GPUs', '10 small exchanges');
+    if (b.id === 'dhead') return p < .9 ? now('DRAFT', 'LM head on', 'both ANEs', 'GPU commits behind') : now('DRAFT', '7 tokens out', '+ anchor = 8', 'draft 7.8 ms');
+    if (b.id === 'layer1') {
+      const s = p * 8;
+      if (s < 1.6) return now('LAYER 1', 'mixer, half heads', 'on both GPUs', 'CPU encodes FFN');
+      if (s < 2.8) return now('LAYER 1', 'all-reduce 1', '80 KB each way', 'about 20 us');
+      if (s < 3.4) return now('LAYER 1', 'residual + RMS', 'on the CPU', '');
+      if (s < 5.4) return now('LAYER 1', 'FFN half', 'on both GPUs', 'CPU encodes mixer');
+      if (s < 5.5) return now('LAYER 1', 'FFN half', 'm6 waits for m6b', '9,216 vs 8,192 cols');
+      if (s < 6.7) return now('LAYER 1', 'all-reduce 2', '80 KB each way', 'about 20 us');
+      return now('LAYER 1', 'residual + RMS', 'on the CPU', 'layer done: 0.87 ms');
+    }
+    if (b.id === 'ffwd') return now('VERIFY', 'layers 2-64', 'same 5 steps', '128 exchanges');
+    if (b.id === 'head') return now('VERIFY', 'LM head on', 'both ANEs', 'GPUs prep next draft');
+    if (b.id === 'accept') return p < .72 ? now('ACCEPT', 'm6 checks draft', 'against the target', '') : now('ACCEPT', '6 of 7 accepted', '+ 1 from target', '7 tokens out');
+    return now('REAL SPEED', '14 cycles', 'a second', '');
+  }
+
   // ---- render the frame for screen time t (seconds) ----
   let lastBeat = -1;
   function render(t) {
@@ -389,6 +416,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
       bw(225, 'verify body');
     }
 
+    nowFor(b, p, t);
     // stats, caption, transport
     $('clock').innerHTML = b.id === 'live' ? `${(((t - 28) * 1000) % 67.2).toFixed(2)} <small>ms · ${Math.floor((t - 28) * 1000 / 67.2) + 1} cycles shown</small>` : `${(real || 0).toFixed(2)} <small>ms of ~70</small>`;
     const factor = b.r1 > b.r0 ? Math.round((b.s1 - b.s0) * 1000 / (b.r1 - b.r0)) : 0;
