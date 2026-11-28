@@ -1,0 +1,8 @@
+Warning: `hf repo` is deprecated in favor of `hf repos`.
+repo_id=anemll/anemll-forge-qwen3.8-27B-TP2-C1 url=https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1
+Try 'hf upload --help' for help.
+
+Error: Got unexpected extra arguments (tp2.yaml LICENSE NOTICE QWEN_SOURCE.json host/manifest.json)
+Found 6 files to upload
+Uploading... 6/6 files checked, 0/0 uploaded (0.00B transferred), 0 committed in 0 commit(s)
+url=https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1/commit/1104566b1ea7bfbd5cfbd83e5f955db4436d12bf

@@ -165,21 +165,30 @@ Each rank keeps its own state:
 - a GDN state of 847,872 bytes per layer (24 V heads x 128 x 128 fp16 + conv state);
 - an INT8 KV cache of 1,032 bytes per row (2 KV heads x 256 x 2 bytes + scales).
 
-### 4.3 Placement inside each Mac and logged memory bandwidth
+### 4.3 Placement inside each Mac and measured memory bandwidth
 
-Only rows with direct logged `bytes / measured_ms` measurements in `results/28nov/tp2_drafter/` or `HANDOFF.md` list achieved bandwidth; other rows are marked `-`.
+Every bandwidth figure below is directly computed as `exact_weight_and_kv_bytes / measured_ms` against M6's **170 GB/s** per-Mac (**340 GB/s** dual-Mac combined) peak DRAM bus, logged in `anemll-forge-tp2/research/v8_prefill/results/28nov/tp2_bw_mem/` (`f886673`, `TP2_PROFILE=2` + `TP2_DRAFT_PROF=1`) and `results/28nov/tp2_drafter/` (`f89439b`).
 
-| Work | Unit (served `r20c` + `f89439b`) | Format & Key Kernels | Logged BW (`bytes / ms`, 1x vs 2x combined) |
+| Work | Unit (served `r20c` + `f89439b`) | Format & Key Kernels | Measured BW (`bytes / ms`, per-Mac / **2x combined**, % of 340 GB/s) |
 | --- | --- | --- | --- |
-| Target GDN & attention mixers | **GPU** (Metal 4 `MTL4CommandQueue` + static `MTLResidencySet`) | `VQ2x16` (`vq2x16_mmT_lr_sg1_tl1`, L00-23), `LUT4` (`lut4_mmT_lr_{sg1,2sg,4sg}_c`, L24-63), `INT8` K/V (`i8_mmT_lr_fr` fused split-K LR reduce), `gdn_gatesT_fr`; FP32 recurrence & softmax | - |
-| Decode attention | **GPU** | INT8 KV (`dec_attn_r4_tp2_T`) | ~0.18 ms per 1K ctx @ T=8 (`TP2_BENCHMARK_PLAYBOOK.md`) |
-| Prefill attention P x V | **GPU** | FP8 x FP8 (e4m3), fused with merge, 2,048-key tiles | Scales to 807-866 tok/s at 96K |
-| Target FFN at prefill | **ANE** (whole rank half: 8K / 9K) | `WL3A8`: 3-bit indices expanded to INT8 on chip, INT8 x INT8, Hadamard rotation, 512-tok `Ffn8_1io` zero-copy IOSurfaces | - |
-| Target FFN at decode | **GPU** (`pure_gpu_ffn=1`: whole 8K / 9K rank half; `e558d90` split ANE+GPU 3K+5K / 4K+5K) | `VQ2x64` (`vq2x64_mmT_lr_sg1_tl1` & `2sg_tl`), zero-copy write into `shm->send_buf` | - |
-| Target LM head (`head_T8` / `head_T16`) | **ANE** (124,160 rows/Mac) | `LUT4` bonded single-copy (`head_tp{0,1}_half.aimodel`, compile mode 2); overlaps GPU `TP2_PRE_KV=1` | **280.2 GB/s** combined (`2x ANE`, `2.269 ms` raw, `results/28nov/tp2_drafter/raw_logs/03`) |
-| DFlash2 5L drafter body (`T=8`) | **GPU** (Metal 4, balanced `8704/8704`) | `LUT4` (`lut4_mmT_lr_{sg1,2sg,4sg}_c`), `INT8` `akp/mkp` (`draft_i8_vec16_2r`: 110 GB/s/Mac), `draft_gconv1_ss + rms_apply`, `draft_attn_ring` | 125.1 GB/s (1x ANE `7.477 ms`, `raw_logs/01`) vs 110 GB/s/Mac `akp/mkp` & 130 GB/s/Mac `gate+up` (`raw_logs/08`) |
-| DFlash2 draft LM head (`head_T8`) | **ANE** (shared `head_tp{0,1}_half.aimodel`) | `LUT4` bonded single-copy; overlaps Metal 4 `commitRank64` + `draft_sel_hp` on GPU | **280.2 GB/s** combined (`2.269 ms` raw ANE, `raw_logs/03`) |
-| Residual add, RMS inv, top-K, sampling | **CPU (NEON)** | fp16 (`add3InPlaceInv`, `neonHalfTopK`, `neonRowArgmax`) | - |
+| Target GDN & attention mixers (`64L`, `T=8`) | **GPU** (Metal 4 `MTL4CommandQueue` + static `MTLResidencySet`) | `VQ2x16` (`vq2x16_mmT_lr_sg1_tl1`, L00-23), `LUT4` (`lut4_mmT_lr_{sg1,2sg,4sg}_c`, L24-63), `INT8` K/V (`i8_mmT_lr_fr`), `gdn_gatesT_fr`; FP32 recurrence & softmax | 2K: 140.4 / 144.6 GB/s (**280.8 GB/s**, **82.6%**); 8K: **281.0 GB/s** (**82.7%**); 32K (+1.06 GB KV): **265.1 GB/s** (**78.0%**) (`tp2_bw_mem/raw_logs/03,04,07`) |
+| Decode attention (`16L`, INT8 KV) | **GPU** | INT8 KV (`dec_attn_r4_tp2_T`, `1,032 B/tok/layer/Mac`) | ~0.18 ms per 1K ctx @ T=8; 2K -> 32K delta (`+501 MB`/Mac): 139.2 GB/s on idle `m6b` (`tp2_bw_mem/raw_logs/04,07`) |
+| Prefill attention P x V & mixers (`PF4096`) | **GPU** | FP8 x FP8 (e4m3), fused with merge, 2,048-key tiles (`8x512` tiles) | Compute-bound at `T=512` (weight-read 29.7 -> 23.6 GB/s); crosses over ANE at `p0 ~ 12K` (`gpu_mix` 2,639 -> 4,189 ms), scaling to 807-866 tok/s at 96K (`raw_logs/03,04`) |
+| Target FFN at prefill (`64L`, `WL3A8`) | **ANE** (whole rank half: 8K / 9K) | `WL3A8`: 3-bit indices expanded to INT8 on chip, INT8 x INT8, Hadamard rotation, 512-tok `Ffn8_1io` zero-copy IOSurfaces | Compute-bound (`ane_busy` = 3,091-3,159 ms R0 / 3,330-3,488 ms R1 per 4,096 tok; R1 9K is 99.4% busy at 0..8K, `raw_logs/03,04`) |
+| Target FFN at decode (`64L`, `T=8`) | **GPU** (`pure_gpu_ffn=1`: whole 8K / 9K rank half) | `VQ2x64` (`vq2x64_mmT_lr_sg1_tl1` & `2sg_tl`), online 1,024-wide FWHT, zero-copy write into `shm->send_buf` | R0 (8K): 107.3 GB/s (`29.70 ms`), R1 (9K): 115.0 GB/s (`31.10 ms`); **217.5 GB/s** combined (**64.0%**; `T=16`: **210.7 GB/s**, `raw_logs/03,04,07`) |
+| Target LM head (`head_T8` / `head_T16`) | **ANE** (124,160 rows/Mac, `317.85 MB`/Mac) | `LUT4` bonded single-copy (`head_tp{0,1}_half.aimodel`, compile mode 2); overlaps GPU `TP2_PRE_KV=1` | Raw 2x ANE: **280.2 GB/s** (`2.269 ms`, **82.4%**); raw 4-engine `ANE \|\| GPU`: **302.9 GB/s** (`2.099 ms`, **89.1%**); live overlapped: **211.2 GB/s** head-only (`3.01 ms`, `tp2_drafter/03`, `tp2_bw_mem/04b`) |
+| DFlash2 5L drafter body (`T=8`, `8704/8704`) | **GPU** (Metal 4, `466.7 MB`/Mac + `21.1 MB` ring) | `LUT4` (`lut4_mmT_lr_{sg1,2sg,4sg}_c`), `INT8` `akp/mkp` (`draft_i8_vec16_2r`: 110 GB/s/Mac), `draft_gconv1_ss + rms_apply`, `draft_attn_ring` | Live 2x GPU incl. 10x RDMA: **197.7 GB/s** @ 2K (`4.72 ms`, **58.2%**), **197.1 GB/s** @ 8K-32K (`4.95 ms` w/ full ring); vs 1x ANE 125.1 GB/s (`7.477 ms`) (`tp2_bw_mem/04b`, `tp2_drafter/01,08`) |
+| DFlash2 draft LM head (`head_T8`) | **ANE** (shared `head_tp{0,1}_half.aimodel`) | `LUT4` bonded single-copy; overlaps Metal 4 `commitRank64` + `draft_sel_hp` on GPU | Raw **280.2 GB/s** (`2.269 ms`); live overlapped **211.2 GB/s** head-only (`3.01 ms`, `tp2_bw_mem/04b`) |
+| Residual add, RMS inv, top-K, sampling | **CPU (NEON)** | fp16 (`add3InPlaceInv`, `neonHalfTopK`, `neonRowArgmax`) | `0.30-0.40 ms` @ `T=8` (`0.70 ms` @ `T=16`) across all 64 layers (`tp2_bw_mem/03,04`) |
+
+#### End-to-end DRAM bandwidth scaling: 1x C1 Hybrid vs 2x TP2 Combined
+
+| End-to-End Decode Stage (`T=8`) | 1x C1 Hybrid (`170 GB/s` peak) | 2x TP2 `r20c` + `f89439b` (`340 GB/s` peak) | Effective BW Scaling |
+| --- | ---: | ---: | ---: |
+| **Target 64L body (GPU compute only, 2K)** | - | **245.5 GB/s** (`72.2%`, `51.1 ms` for `12.55 GB`) | - |
+| **Target end-to-end verify (8K -> 32K, incl. head, KV, 128x RDMA)** | **~113 GB/s** (`66.5%`, `~11.56 GB` in `102.2 ms`) | **224.5 -> 220.1 GB/s** (`66.0 -> 64.7%`, `13.43 -> 14.24 GB` in `59.8 -> 64.7 ms`) | **1.98x** |
+| **DFlash2 total draft (2K -> 32K, body + ring + `head_T8`)** | **~115 GB/s** (`67.6%`, `1.57 GB` in `13.6 ms`) | **201.7 -> 201.1 GB/s** (`59.3 -> 59.2%`, `1.57 -> 1.61 GB` in `7.78 -> 8.01 ms`) | **1.75x** |
+| **Isolated 248K `head_T8` (2x ANE / 4-Engine `ANE \|\| GPU`)** | **140.1 GB/s** (`82.4%`, 1x ANE) | **280.2 GB/s** (`82.4%`, 2x ANE) / **302.9 GB/s** (`89.1%`, 4-Engine) | **2.00x / 2.16x** |
 
 Two runtime mechanisms in `r20c` are essential for holding peak throughput on M6:
 1. **Idle-gated GPU clock keepalive (`TP2_KA=1`, `ka_spin`, `TP2_KA_N=2500`):** holds peak M6 GPU P-state across the 128 inter-layer RDMA bubbles during active decode, while dropping to 0% GPU when idle >2 s.
@@ -211,6 +220,30 @@ Prefill feeds up to 4,096 tokens per call (`PF4096`: 8 groups of 512 with a ring
 In `TP2_ONLY` the model state lives only in the two workers.
 - `forge` snapshots it for prompt reuse by pulling the 48 GDN states, about 25-38 ms per snapshot in the Pi logs.
 - The earlier `TP2_VERIFY` mode also kept a single-node copy. It paid a bridge and V fill of 50-488 ms whenever the two had to be reconciled.
+
+### 4.7 Memory requirements per Mac (`TP2_ONLY` at 96K)
+
+Measured live via `footprint -p`, `vmmap --summary`, `vm_stat`, and worker load logs immediately after 32K prefill + decode (`anemll-forge-tp2/research/v8_prefill/results/28nov/tp2_bw_mem/raw_logs/05_hot_footprint_m6_m6b.log`, commit `f886673`).
+
+On macOS, `ps rss` and `phys_footprint` hide two large memory pools that `TP2_ONLY` requires in unified RAM during active inference:
+1. **ANE bonded neural memory** (`Owned physical footprint (unmapped) (neural) (nofootprint)`): **wired physical RAM** (`vm_stat` wired pages jump by `+3.41 GiB` on `m6` and `+3.79 GiB` on `m6b` on worker load) holding the compiled `.aimodel` bundles (`WL3A8` prefill FFN + `head_tp{0,1}_half`).
+2. **Clean file-backed `mmap` GPU weights** (`mmap(PROT_READ, MAP_PRIVATE)` + `newBufferWithBytesNoCopy`): zero anonymous `phys_footprint`, but the `6.12 / 6.49 GiB` of target + drafter GPU weights must remain hot in the page cache during decode to avoid SSD paging.
+
+| Memory Component (`Lmax=98,304` / 96K ctx) | `m6` (Rank 0, 32 GB Mac) | `m6b` (Rank 1, 24 GB Mac) | Breakdown & Source |
+| --- | ---: | ---: | --- |
+| **`tp2_worker` `phys_footprint`** (dirty Metal + SHM + IOSurface) | **3,167 MB** (`3.09 GiB`, peak `3,257 MB`) | **2,948 MB** (`2.88 GiB`, peak `3,038 MB`) | `IOAccelerator` `2,683 MB` on both ranks (**2,316 MiB / 2.26 GiB 96K KV cache**: `K8` 768 + `V8` 768 + `Vf` FP8 prefill 768 + scales 12 MiB = `24 KiB/tok/Mac`; `~55 MiB` 48L GDN; `20.1 MiB` 5L drafter ring; `~290 MiB` scratch) + `168 MB` IOSurface + SHM (`231 MB` R0 w/ 208 MiB ctrl vs `15 MB` R1) + `45-142 MB` Malloc |
+| **`tp2_worker` ANE `neural` (wired, `nofootprint`)** | **3,443 MB** (`3.36 GiB`, peak `3,447 MB`) | **3,818 MB** (`3.73 GiB`, peak `3,822 MB`) | `8x` `WL3A8` prefill FFN (`3,118` / `3,502 MB`) + `head_tp{0,1}_half` (`318 MB`); R1 is `+375 MB` larger (`9K` vs `8K`) |
+| **`tp2_worker` Hot `mmap` GPU weights** (clean file-backed) | **6,576 MB** (`6.12 GiB`) | **6,967 MB** (`6.49 GiB`) | Target `gpu/` (`6,074` / `6,465 MB`: mixers `2,888 MB` + decode `VQ2x64` FFN `3,186` / `3,577 MB`) + balanced drafter (`502 MB`). Virtual `mapped file` is `7.6 / 7.9 GiB` (incl. demand-paged `2.37 GiB` `embed_tokens_fp16.npy`) |
+| **`tp2_rdma_helper` `phys_footprint`** | **18 MB** | **18 MB** | Isolated RDMA queue-pair process |
+| **Subtotal: Worker + Helper (Active Hot Set)** | **~13.2 GB (`12.6 GiB`)** | **~13.8 GB (`13.1 GiB`)** | Fits cleanly on a **24 GB** worker node (`~15.5 GiB` incl. ~2.3 GiB macOS baseline wired) |
+| **`v8_server.py` (Python API + prompt cache, `m6` only)** | **1,562 MB** `phys_footprint` + **920-1,525 MB** `neural` + **246 MB** mapped (**~2.7-3.3 GiB**) | **0 MB** | `phys_footprint` grows by `~234 MB` per 7.4K KV snapshot. **Reclaimable:** `920-1,525 MB` `neural` is an unused 1x ANE `dflash2` + `head_T8` still loaded via `--draft` even with `TP2_GPU_DRAFTER=1` |
+| **Total Active RAM Required (96K `TP2_ONLY`)** | **~15.9-16.5 GB (`15.3-15.9 GiB`)** (`~14.1 GiB` w/o unused Py ANE) | **~13.8 GB (`13.1 GiB`)** | **24 GB/node minimum for 96K** (zero paging); `16 GB` node is too tight at 96K without cutting `Lmax` |
+| **On-Disk Package Size (per box)** | **12.56 GB (`11.70 GiB`)** | **13.33 GB (`12.41 GiB`)** | Target `gpu/` + `emb` (`8.62 / 9.01 GB`) + ANE (`3.44 / 3.82 GB`) + Drafter (`0.50 GB`) |
+
+Compared with single-Mac `1x C1 Hybrid` (`v8_dec8ts_c1`: `4.2-4.5 GiB` `phys_footprint` holding all 4 KV heads + `10.92 GB` target `.aimodel` chunks + `1.1 GB` drafter = `~15-17 GiB` on one Mac), each `TP2_ONLY` worker still holds `~12.6-13.1 GiB` rather than half of `1x` for two deliberate speed-vs-RAM trade-offs:
+- Each Mac keeps **two quantized copies of its target FFN half** (`VQ2x64` on GPU for decode `3.19 / 3.58 GB` and `WL3A8` on ANE for prefill `3.12 / 3.50 GB`).
+- Each Mac allocates an extra `768 MiB` `Vf` FP8 V-cache buffer alongside INT8 `V8` (`768 MiB`) to accelerate `FP8xFP8` prefill P x V.
+- On `m6`, skipping the unused `--draft` 1x ANE load in `v8_server.py` when `TP2_GPU_DRAFTER=1` immediately frees **`~1.49 GiB`** of wired ANE RAM.
 
 ## 5. Optimization timeline and key findings
 
@@ -471,13 +504,14 @@ All numbers come from logs, code and benchmarks on the two Macs; none are estima
   - `DIAGNOSIS.md` (socket effect);
   - `run_window{1..27}.out` and `window*/` (raw server and profiler logs);
   - `pi_session*` (live Pi session analyses, incl. `pi_session_0433` and `pi_session_0442`).
-- `anemll-forge-tp2/research/v8_prefill/results/25nov/tp2/`, `.../26nov/tp2/`, and `.../28nov/tp2_drafter/`: Neon's prototype, RDMA/shared-memory, 64-layer gate, tuning results, and 28 Nov drafter ANE/GPU study (`f89439b`).
+- `anemll-forge-tp2/research/v8_prefill/results/25nov/tp2/`, `.../26nov/tp2/`, `.../28nov/tp2_drafter/` (`f89439b`), and `.../28nov/tp2_bw_mem/` (`f886673`): Neon's prototype, RDMA/shared-memory, 64-layer gate, tuning results, 28 Nov drafter ANE/GPU study, and 28 Nov per-stage memory bandwidth (GB/s) + per-box RAM footprint study.
 - `anemll-forge/docs/TP2_BENCHMARK_PLAYBOOK.md` (commit `f4c1462`): the 1x C1 hybrid vs 2x `r20c` reference tables used in section 6. The older `sa` / `r18` tables are in commit `09c0f84`.
 
 **Code.** Branch `RDMA-tp2` in `anemll-forge-tp2`, sources in `research/v8_prefill/pipe/tp2/`: `tp2_worker.m`, `tp2_rdma_helper.c`, `tp2_mix_v2.metal`, `tp2_bridge.py`, `tp2_verify.py`, `tp2_fast_dispatch.c`, `export_tp2_64l.py`, `CONVERT_C1_TP2.md`.
 
 | Commit | Date (PST) | Content |
 | --- | --- | --- |
+| `f886673` | 28 Nov 06:01 | Archived 28 Nov `TP2_PROFILE=2` + `TP2_DRAFT_PROF=1` memory bandwidth (GB/s) and post-32K per-box RAM footprint study (`results/28nov/tp2_bw_mem/`) |
 | `f89439b` | 28 Nov 05:45 (deployed 00:35) | `draft_i8_vec16_2r` (`akp/mkp` -0.27 ms) + balanced `8704/8704` drafter FFN (`F_mlp` auto-detect) + logged 28 Nov ANE/GPU drafter study (`results/28nov/tp2_drafter/`); live 2K draft 8.2 -> 7.8 ms |
 | `4dafac8` | 27 Nov 14:31 | `r20c`: Metal 4 decode and drafter pipeline, `TP2_PRE_KV=1` KV prep overlap behind 2x ANE head, R20c high-occupancy kernels, `pure_gpu_ffn=1` |
 | `0dcae93` | 27 Nov 02:16 | `start_tp2_c1.sh` launcher for Forge C1 + Job B / D drafters |

@@ -1,0 +1,101 @@
+# Two-node TP2 deployment of anemll/anemll-forge-qwen3.8-27B-TP2-C1 (research preview).
+# This is the configuration that served the measurements in README.md (28 Nov 2026, "r20c" + 28 Nov drafter build).
+# Paths are relative to this repository unless marked otherwise.
+
+code:
+  repo: https://github.com/Anemll/anemll-forge
+  branch: RDMA-tp2            # not pushed yet at upload time
+  commit: f89439b             # r20c (4dafac8) + draft_i8_vec16_2r + balanced 8704/8704 drafter
+  sources: research/v8_prefill/pipe/tp2/   # tp2_worker.m, tp2_rdma_helper.c, tp2_mix_v2.metal, tp2_bridge.py, tp2_verify.py
+  server: research/v8_prefill/pipe/v8_server.py
+  server_launcher: research/v8_prefill/pipe/tp2/start_tp2_c1.sh
+  runbook: research/v8_prefill/pipe/tp2/CONVERT_C1_TP2.md
+  benchmark: research/v8_prefill/bench_tree/tree_bench.py + research/v8_prefill/bench_tree/realistic_v1.json
+
+requirements:
+  macs: 2 x Apple M6 (12-core GPU, 170 GB/s peak memory bandwidth each)
+  memory_gb: {rank0: 32, rank1: 24}   # measured with these sizes; rank 0 also runs the API server
+  active_memory_96k_gib: {rank0: "15.3-15.9 (incl. server)", rank1: "13.1"}   # 28 Nov, wired ANE + mapped weights counted; 24 GB per Mac minimum
+  os: macOS 27.3 (26C5047e) on both   # 27.2.1 with the RDMA kexts hung Core AI ANE calls
+  link: one Thunderbolt 4 cable, IP over Thunderbolt, RDMA (unreliable-connection queue pairs)
+  rdma: side-loaded RDMA-over-Thunderbolt kexts loaded on both Macs (see the branch docs)
+  disk: rank 0 model on an internal APFS disk (memory-mapped; do not map from exFAT)
+  first_start: each Mac compiles its ANE programs on first load (about 135 s), cached afterwards
+
+shared_checkpoint:            # not duplicated here
+  repo: anemll/anemll-forge-qwen3.8-27B-192K
+  path: model/               # tokenizer, config, embed_tokens_fp16.npy (2.4 GB)
+  link_embedding_into: [rank0/embed_tokens_fp16.npy, rank1/embed_tokens_fp16.npy]
+
+nodes:
+  - name: m6
+    rank: 0
+    role: OpenAI API server (127.0.0.1:8765) + TP2 worker
+    model: rank0/                  # heads [0:124160], target FFN columns [0:8192]
+    drafter: drafter_tp2/rank0/    # 5-layer DFlash2 GPU half, FFN 8704
+    host_files: host/              # head_T8.aimodel, drafter_c1_jobB_gptq/, manifest.json
+    helper: "tp2_rdma_helper /tp2o_rdma_r0 <rdma_dev, e.g. rdma_en3> <rank1 IP> 19620 81920"
+    worker: "tp2_worker --rank 0 --metal tp2_mix_v2.metal --model rank0 --shm /tp2o_rdma_r0 --T 16 --Lmax 98304 --sock /tmp/tp2o_r0.sock --ctrl-shm /tp2o_ctrl_r0 --drafter drafter_tp2/rank0"
+  - name: m6b
+    rank: 1
+    role: TP2 worker only
+    model: rank1/                  # heads [124160:248320], target FFN columns [8192:17408]
+    drafter: drafter_tp2/rank1/    # 5-layer DFlash2 GPU half, FFN 8704
+    helper: "tp2_rdma_helper /tp2o_rdma_r1 <rdma_dev, e.g. rdma_en2> listen 19620 81920"
+    worker: "tp2_worker --rank 1 --metal tp2_mix_v2.metal --model rank1 --shm /tp2o_rdma_r1 --T 16 --Lmax 98304 --drafter drafter_tp2/rank1"
+  connection: opened from rank 0 to rank 1 (rank 1 listens)
+
+worker_env:                   # both ranks
+  MPSGRAPH_ANE_BONDED_COMPILE_MODE: "2"
+  TP2_HELPER_TIMEOUT_S: "0"
+  TP2_KA: "1"                 # idle-gated GPU clock keep-alive
+  TP2_KA_N: "2500"
+  TP2_DRAFT_SG: "1"
+  TP2_R20: "1"
+  TP2_PRE_KV: "1"             # drafter fc + K/V on the GPU behind the ANE LM head
+  TP2_PROFILE: "0"
+
+server:
+  launcher: start_tp2_c1.sh   # starts v8_server.py in TP2_ONLY mode
+  args: >-
+    --hf <shared_checkpoint>/model --model-dir host --ctx 98304 --host 127.0.0.1 --port 8765
+    --runtime coreai --kv-cache-dtype auto
+    --draft host/drafter_c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel --drafter host/drafter_c1_jobB_gptq
+  env:
+    TP2_ONLY: "1"
+    TP2_VERIFY: "1"
+    TP2_GPU_DRAFTER: "1"
+    TP2_DYN_MIN_DEPTH: "6"
+    TP2_TOPC: "6"
+    TP2_TAU: "1.2"
+    TP2_EXTEND16: "0"
+    TP2_DRAFT_PROF: "0"
+    TP2_SOCK: /tmp/tp2o_r0.sock
+    TP2_CTRL_SHM: /tp2o_ctrl_r0
+    RUNTIME: coreai
+    COREAI_DRAFTER_COMPUTE: ane
+    MPSGRAPH_ANE_BONDED_COMPILE_MODE: "2"
+    SILU: tanh
+    MLP_SILU: tanh
+    GDN_SQ: "16"
+    GDN_SV: "64"
+    MLP_DS: "1"
+    MLP_DS_DYN: "0"
+    V3_KV_IN: "1"
+    V3_PREFILL: "0"
+    F8: x
+    QKE: tg
+    TREE: "1"
+    TREE_SAMPLED: "1"
+    NGRAM_DRAFT: "0"
+    DRAFT_RING_SNAP: fix
+    RUNG_SLICE: 24,40,48,56
+  order: [rank1 helper + worker, rank0 helper + worker, server]   # rank 1 must listen first
+
+expected:                     # measured on the authors' pair, 28 Nov 2026
+  live_2k_ab:
+    command: "tree_bench.py --prompts realistic_v1.json --rungs 2k --tasks 0,3,6 (temperature 0, max_tokens 256)"
+    combined_checksum: 825f064856827aba
+    weighted_decode_tok_s: 91.58
+    draft_ms: 7.8
+  cold_prefill_tok_s: {8k: 1166, 32k: 1027, 64k: 880, 96k: 807}   # 27 Nov reference run, r20c

@@ -182,6 +182,22 @@ split contexts (96K entry, 64K beyond MID) run the served cycle.
 
 ## Reviewer findings
 
+### 28 Nov 06:01 PST Neon: `TP2_ONLY` memory bandwidth (GB/s) & per-box RAM footprint study (`f886673`)
+
+Ran a gated `TP2_PROFILE=2` + `TP2_DRAFT_PROF=1` window on live `r20c` + `f89439b` (2K, 8K, 32K; both locks acquired/released; production restored and smoke-verified `sha 49879196586c21d7`) and archived all verbatim logs + script under `anemll-forge-tp2/research/v8_prefill/results/28nov/tp2_bw_mem/` (commit `f886673` on `RDMA-tp2`, no push).
+
+- **Measured decode DRAM bandwidth (exact `bytes / measured_ms`, vs 170 GB/s 1x / 340 GB/s 2x peak):**
+  - Target 64L Mixers (`2,888 MB`/Mac + KV): **`280.8 GB/s`** combined (`82.6%`) @ 2K `T=8` (`140.4` R0 / `144.6` R1), **`281.0 GB/s`** (`82.7%`) @ 8K, **`265.1 GB/s`** (`78.0%`) @ 32K (`+1.06 GB` INT8 KV; idle `m6b` KV delta `139.2 GB/s`).
+  - Target 64L Decode FFN (`VQ2x64`, `3,186` R0 / `3,577 MB` R1): **`217.5 GB/s`** combined (`64.0%`, `107.3` R0 / `115.0` R1; `R1` takes `31.10 ms` vs `29.70 ms` R0 due to `8K/9K` split).
+  - Target 64L Body GPU-only (`T=8`, 2K): **`245.5 GB/s`** (`72.2%`); 64L Body wall incl. 128x RDMA + CPU: **`224.9 GB/s`** (`66.1%`, `55.8 ms`; `T=16`: `202.0 GB/s`, `62.1 ms`).
+  - Target end-to-end verify (`T=8`, body+head+KV): **`224.5 GB/s`** (`66.0%`, `59.8 ms`) @ 8K -> **`220.1 GB/s`** (`64.7%`, `64.7 ms`) @ 32K (**`1.98x`** vs 1x C1 Hybrid `~113 GB/s`).
+  - DFlash2 5L drafter (`drafter_tp2_bal`, `466.7 MB`/Mac + `21.1 MB` ring): 5L body **`197.7 GB/s`** (`4.72 ms`) @ 2K / **`197.1 GB/s`** (`4.95 ms`) @ 8K-32K; total draft incl. live overlapped `head_T8` (`3.01 ms`, `211.2 GB/s` head-only): **`201.7 -> 201.1 GB/s`** (`7.78 -> 8.01 ms`, **`1.75x`** vs 1x C1 Hybrid `~115 GB/s`).
+  - Prefill `PF4096` (`8x512` tiles): compute-bound (`29.7 -> 23.6 GB/s` weight-read); R1 9K ANE (`3,330-3,411 ms`, `99.4%` busy) limits `0..8K` (`1,226 -> 1,197 tok/s`), crossing over to R0 GPU attention (`3,584 -> 4,189 ms`, `99.7%` busy) above `12K`.
+- **`TP2_ONLY` per-box memory requirements (`Lmax=98,304` / 96K, post-32K `footprint -p` + `vmmap` + `vm_stat`, `raw_logs/05`):**
+  - **`m6` (Rank 0, 32 GB Mac):** `tp2_worker` = `3,167 MB` `phys_footprint` (`2,683 MB` Metal incl. **`2,316 MiB` 96K KV cache** [`K8` 768 + `V8` 768 + `Vf` FP8 prefill 768 + scales 12 MiB = `24 KiB/tok/Mac`], `231 MB` SHM, `168 MB` IOSurface) + **`3,443 MB` ANE `neural` (wired, hidden from `ps`/`phys_footprint`)** + **`6,576 MB` hot `mmap` GPU weights** (`6,074` target + `502` drafter) + `18 MB` helper = **`~13.2 GB` (`12.6 GiB`) worker active set**. Plus `v8_server.py`: `1,562 MB` `phys_footprint` + `920-1,525 MB` `neural` + `246 MB` mapped = **`~15.9-16.5 GB` (`15.3-15.9 GiB`) total** (`~14.1 GiB` if unused `--draft` 1x ANE drafter/head in Python is omitted when `TP2_GPU_DRAFTER=1`). Disk: `12.56 GB`.
+  - **`m6b` (Rank 1, 24 GB Mac):** `tp2_worker` = `2,948 MB` `phys_footprint` (`2,683 MB` Metal, `15 MB` SHM, `168 MB` IOSurface) + **`3,818 MB` ANE `neural` (wired)** + **`6,967 MB` hot `mmap` GPU weights** (`6,465` target + `502` drafter) + `18 MB` helper = **`~13.8 GB` (`13.1 GiB`) active set** (~`15.5 GiB` incl. ~`2.3 GiB` macOS baseline wired). Disk: `13.33 GB`.
+  - **Sizing takeaway:** **24 GB/node minimum** is needed for zero-paging 96K `TP2_ONLY` (16 GB is too tight at `Lmax=98,304` because each Mac keeps both `VQ2x64` GPU decode FFN and `WL3A8` ANE prefill FFN plus `Vf` FP8 V-cache).
+
 ### 28 Nov 05:45 PST Neon: 28 Nov drafter ANE/GPU study, `draft_i8_vec16_2r`, and balanced `8704/8704` drafter (`f89439b`)
 
 Logged all raw measurements, server logs, and scripts from the 28 Nov 00:05-00:35 drafter investigation and live deploy under `anemll-forge-tp2/research/v8_prefill/results/28nov/tp2_drafter/` (commit `f89439b` on branch `RDMA-tp2`; includes `tp2_mix_v2.metal` and `tp2_worker.m`).
