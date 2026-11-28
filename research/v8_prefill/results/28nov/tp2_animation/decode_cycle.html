@@ -2,7 +2,8 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
-/* Layout: a single "bench" stage (two Mac panels joined by the cable) over a caption and a transport bar, like a logic-analyzer replay. */
+/* Layout: one screen. The stage (two Mac panels joined by the cable) fills the left; a side panel holds the
+   live readouts, the step list and the caption; a slim transport bar runs along the bottom. */
 :root {
   --bg: #eef2f6; --panel: #ffffff; --ink: #16202c; --muted: #5d6877; --line: #cfd7e1; --track: #e4e9ef;
   --r0: #2f6fdf; --r1: #e27a22; --link: #0e9a87; --ok: #1f9d55; --bad: #d64545;
@@ -16,41 +17,54 @@
 :root[data-theme="dark"] {
   --bg: #0d1218; --panel: #151c25; --ink: #e5eaf1; --muted: #95a1b2; --line: #2a3441; --track: #1f2833;
   --r0: #5f92ff; --r1: #f39a4f; --link: #36c6b1; --ok: #3cc077; --bad: #ef6a6a; color-scheme: dark }
-body { background: var(--bg); color: var(--ink); font-family: var(--body); line-height: 1.5; }
-.wrap { max-width: 1060px; margin: 0 auto; padding-block: 24px 40px;
-  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
-  display: grid; gap: 16px; }
-h1 { font-family: var(--display); font-weight: 600; font-size: clamp(1.5rem, 3vw, 2rem); margin: 0; text-wrap: balance; }
-.sub { color: var(--muted); margin: 4px 0 0; max-width: 70ch; }
-.stats { display: flex; flex-wrap: wrap; gap: 12px; }
-.stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; min-width: 0; flex: 1 1 200px; }
-.stat .k { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-.stat .v { font-family: var(--mono); font-size: 1.25rem; font-variant-numeric: tabular-nums; font-weight: 600; }
-.stat .v small { font-size: .8rem; color: var(--muted); font-weight: 400; }
-.meter { height: 6px; background: var(--track); border-radius: 3px; margin-top: 6px; overflow: hidden; }
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--ink); font-family: var(--body); line-height: 1.45; }
+.app { box-sizing: border-box; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 10px;
+  padding-block: 12px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+h1 { font-family: var(--display); font-weight: 600; font-size: 1.25rem; margin: 0; }
+.sub { color: var(--muted); margin: 0; font-size: 13px; }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 12px; min-height: 0; }
+.stage { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; min-height: 0; min-width: 0;
+  display: flex; align-items: center; justify-content: center; padding: 6px; }
+.stage svg { display: block; width: 100%; height: 100%; }
+.side { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow-y: auto; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+.readouts { display: grid; gap: 8px; }
+.ro { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 2px 8px; }
+.ro .k { font-size: 11px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.ro .v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 600; font-size: 15px; text-align: right; }
+.ro .v small { font-size: 11px; color: var(--muted); font-weight: 400; }
+.meter { grid-column: 1 / -1; height: 5px; background: var(--track); border-radius: 3px; overflow: hidden; }
 .meter i { display: block; height: 100%; width: 0; background: var(--link); transition: width .2s; }
-.stage { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
-.stage svg { display: block; width: 100%; min-width: 720px; height: auto; }
-.caption { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; display: grid; gap: 6px; min-height: 150px; }
-.caption .step { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--link); font-weight: 600; }
-.caption h2 { font-family: var(--display); font-weight: 600; font-size: 1.2rem; margin: 0; }
-.caption p { margin: 0; max-width: 78ch; }
-.caption .nums { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
-.transport { display: grid; gap: 10px; }
-.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-button, select { font: 500 14px var(--body); color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; cursor: pointer; }
-button:hover, select:hover { border-color: var(--muted); }
+.steps { display: grid; gap: 2px; }
+.steps button { text-align: left; font: 500 13px var(--body); color: var(--muted); background: none; border: 0; border-radius: 6px; padding: 4px 8px; cursor: pointer; }
+.steps button:hover { color: var(--ink); background: var(--track); }
+.steps button.on { color: var(--ink); background: var(--track); box-shadow: inset 3px 0 0 var(--link); }
+.caption { display: grid; gap: 6px; }
+.caption h2 { font-family: var(--display); font-weight: 600; font-size: 1.05rem; margin: 0; }
+.caption p { margin: 0; font-size: 13.5px; }
+.caption .nums { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+details { color: var(--muted); font-size: 12px; }
+details summary { cursor: pointer; color: var(--ink); font-weight: 500; font-size: 13px; }
+details ul { margin: 8px 0 0; padding-left: 16px; display: grid; gap: 4px; }
+code { font-family: var(--mono); font-size: 11px; }
+.transport { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; }
+.transport input[type=range] { flex: 1 1 240px; min-width: 0; accent-color: var(--link); }
+button.ctl, select { font: 500 14px var(--body); color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+button.ctl.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); min-width: 84px; }
 button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
-button.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); min-width: 92px; }
-.time { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); margin-left: auto; }
-input[type=range] { width: 100%; accent-color: var(--link); }
-.beats { display: flex; flex-wrap: wrap; gap: 6px; }
-.beats button { font-size: 12.5px; padding: 4px 10px; border-radius: 999px; }
-.beats button.on { border-color: var(--link); color: var(--link); }
-details { color: var(--muted); font-size: 13px; }
-details summary { cursor: pointer; color: var(--ink); font-weight: 500; }
-details ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 4px; }
-code { font-family: var(--mono); font-size: 12px; }
+.time { font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
+/* narrow or short screens: one column, normal page scroll */
+@media (max-width: 960px), (max-height: 600px) {
+  .app { height: auto; grid-template-rows: auto auto auto; }
+  main { grid-template-columns: 1fr; }
+  .stage { overflow-x: auto; display: block; }
+  .stage svg { height: auto; min-width: 680px; }
+  .side { overflow: visible; }
+  .transport { position: sticky; bottom: 0; }
+}
 /* SVG */
 .t { fill: var(--ink); font-family: var(--body); }
 .tm { fill: var(--muted); font-family: var(--body); }
@@ -71,24 +85,18 @@ code { font-family: var(--mono); font-size: 12px; }
 .chip.ok rect { fill: var(--ok); stroke: var(--ok); } .chip.ok text { fill: #fff; }
 .chip.bad rect { fill: none; stroke: var(--bad); stroke-dasharray: 3 3; } .chip.bad text { fill: var(--bad); text-decoration: line-through; }
 .chip.bonus rect { fill: none; stroke: var(--ok); stroke-width: 1.6; }
-.hl { stroke: var(--link); stroke-width: 2; fill: none; }
 @media (prefers-reduced-motion: reduce) { .meter i { transition: none; } }
 </style>
 
-<div class="wrap">
+<div class="app">
   <header>
     <h1>One decode cycle across two M6 Macs</h1>
-    <p class="sub">Every layer of Qwen3.8-27B is split in half between m6 and m6b. This replay stretches one 70 ms cycle of the served build (r20c, commit f89439b) to 30 seconds. All timings are measured; sources are listed at the end.</p>
+    <p class="sub">One 70 ms cycle of the served build (r20c, f89439b), slowed to 30 s. All timings measured.</p>
   </header>
 
-  <div class="stats" aria-live="off">
-    <div class="stat"><div class="k">Time inside the cycle</div><div class="v" id="clock">0.00 <small>ms of ~70</small></div></div>
-    <div class="stat"><div class="k">Replay speed</div><div class="v" id="slow">paused</div></div>
-    <div class="stat"><div class="k">Weight streaming, both Macs</div><div class="v" id="bw">- <small>of 340 GB/s peak</small></div><div class="meter"><i id="bwbar"></i></div></div>
-  </div>
-
-  <div class="stage">
-    <svg id="svg" viewBox="0 0 1000 560" role="img" aria-label="Animated diagram of one decode cycle across two Macs">
+  <main>
+    <div class="stage">
+      <svg id="svg" viewBox="0 0 1000 560" role="img" aria-label="Animated diagram of one decode cycle across two Macs">
       <defs>
         <pattern id="hatch0" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r0)" fill-opacity=".45"/></pattern>
         <pattern id="hatch1" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r1)" fill-opacity=".45"/></pattern>
@@ -137,40 +145,43 @@ code { font-family: var(--mono); font-size: 12px; }
       <text class="tm mono" x="500" y="370" text-anchor="middle" font-size="11" id="tallyV"></text>
       <g id="pills"></g>
     </svg>
-  </div>
+    </div>
 
-  <section class="caption" aria-live="polite">
-    <div class="step" id="cstep">Step 1 of 8</div>
-    <h2 id="ctitle">Setup</h2>
-    <p id="ctext"></p>
-    <div class="nums" id="cnums"></div>
-  </section>
+    <aside class="side">
+      <div class="card readouts">
+        <div class="ro"><span class="k">Time in cycle</span><span class="v" id="clock">0.00 <small>ms of ~70</small></span></div>
+        <div class="ro"><span class="k">Replay speed</span><span class="v" id="slow">paused</span></div>
+        <div class="ro"><span class="k">Weight streaming</span><span class="v" id="bw">- <small>of 340 GB/s</small></span><div class="meter"><i id="bwbar"></i></div></div>
+      </div>
+      <div class="card caption" aria-live="polite">
+        <h2 id="ctitle">Setup</h2>
+        <p id="ctext"></p>
+        <div class="nums" id="cnums"></div>
+      </div>
+      <div class="card"><div class="steps" id="beats"></div></div>
+      <details class="card">
+        <summary>Sources</summary>
+        <ul>
+          <li>Draft, live log 28 Nov 05:56 (<code>GPU_DRAFT_PROF</code>): body 4.72-4.87 ms, head 3.00-3.02 ms, commit wait 0.00 ms, total 7.78-7.93 ms (<code>tp2_bw_mem</code>, commit <code>f886673</code>).</li>
+          <li>Verify body at T=8 (<code>PROF R0 VERIFY</code>): 55.9 ms = mixers 20.8 + FFN 30.0 + exchanges 4.5 + CPU 0.4 ms.</li>
+          <li>64-layer totals at 2K: mixers 20.6 ms; FFN 29.7 ms (m6, 8,192 columns), 31.1 ms (m6b, 9,216). Per-layer values are these divided by 64.</li>
+          <li>Bandwidth, both Macs: drafter body 198, draft head 211, mixers 281, decode FFN 218, verify body 225, LM head alone 280 GB/s. Peak 170 GB/s per Mac.</li>
+          <li>Exchange: 80 KB each way at T=8, 19-23 us through the helper process (25 Nov).</li>
+          <li>Cycle 67-71 ms at 2K (28 Nov A/B); full verify 59.8 ms at 8K; 5.24 accepted per verify weighted at 2K, 7.62 on code.</li>
+          <li>Speedup 1.81-2.21x, 2K-64K: 27 Nov reference run, same weights, drafter and prompts.</li>
+          <li>Command slots: <code>tp2_worker.m</code>; deferred commit: <code>tp2_verify.py</code>; branch <code>RDMA-tp2</code> at <code>f89439b</code>. Tokens are an example.</li>
+        </ul>
+      </details>
+    </aside>
+  </main>
 
   <div class="transport">
-    <div class="row">
-      <button class="primary" id="play" type="button">Play</button>
-      <button id="restart" type="button">Restart</button>
-      <label for="speed" class="tm" style="color:var(--muted);font-size:13px">Speed</label>
-      <select id="speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
-      <span class="time" id="stime">0.0 / 30.0 s</span>
-    </div>
+    <button class="ctl primary" id="play" type="button">Play</button>
+    <button class="ctl" id="restart" type="button">Restart</button>
+    <select id="speed" aria-label="Playback speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
     <input type="range" id="scrub" min="0" max="30" step="0.01" value="0" aria-label="Replay position in seconds">
-    <div class="beats" id="beats"></div>
+    <span class="time" id="stime">0.0 / 30.0 s</span>
   </div>
-
-  <details>
-    <summary>Sources for every number</summary>
-    <ul>
-      <li>Draft timing, live server log 28 Nov 05:56 (<code>GPU_DRAFT_PROF</code>): body 4.72-4.87 ms, LM head 3.00-3.02 ms, commit wait 0.00 ms, total 7.78-7.93 ms. Archived in <code>anemll-forge-tp2/.../results/28nov/tp2_bw_mem/</code> (commit <code>f886673</code>).</li>
-      <li>Verify body at T=8, rank 0 stage profile (<code>PROF R0 VERIFY</code>): wall 55.9 ms = mixers 20.8 + FFN 30.0 + exchanges 4.5 + CPU 0.4 ms.</li>
-      <li>64-layer totals at 2K: mixers 20.6 ms; FFN 29.7 ms on m6 (8,192 columns) and 31.1 ms on m6b (9,216 columns). Per-layer values on screen are these totals divided by 64.</li>
-      <li>Bandwidth (weight bytes / measured time, both Macs): drafter body 198 GB/s, live draft head 211 GB/s, mixers 281 GB/s, decode FFN 218 GB/s, verify body 225 GB/s, LM head alone 280 GB/s (2.27 ms). Peak is 170 GB/s per Mac.</li>
-      <li>Exchange: 80 KB fp16 partial sums each way at T=8, 19-23 us through the helper process (25 Nov RDMA benchmark).</li>
-      <li>Cycle 67-71 ms at 2K (28 Nov live A/B); full verify 59.8 ms at 8K. Accepted tokens per verify: 5.24 weighted at 2K, 7.62 on code.</li>
-      <li>Decode speedup 1.81-2.21x from 2K to 64K: 27 Nov reference run, same Forge C1 weights, drafter and prompts (<code>TP2_BENCHMARK_PLAYBOOK.md</code>).</li>
-      <li>Behaviour: command-buffer slots 0/1 in <code>tp2_worker.m</code>; deferred commit behind the draft head in <code>tp2_verify.py</code>; branch <code>RDMA-tp2</code> at <code>f89439b</code>. Tokens shown are an example.</li>
-    </ul>
-  </details>
 </div>
 
 <script>
@@ -384,7 +395,6 @@ code { font-family: var(--mono); font-size: 12px; }
     $('slow').innerHTML = b.id === 'live' ? 'real time' : factor ? `${factor.toLocaleString('en-US')}x <small>slower</small>` : '<small>not running</small>';
     if (idx !== lastBeat) {
       lastBeat = idx;
-      $('cstep').textContent = `Step ${idx + 1} of ${B.length}`;
       $('ctitle').textContent = b.name; $('ctext').textContent = b.text; $('cnums').textContent = b.nums;
       beatBtns.forEach((bt, i) => bt.classList.toggle('on', i === idx));
     }
@@ -394,7 +404,7 @@ code { font-family: var(--mono); font-size: 12px; }
 
   // ---- transport ----
   const beatBtns = B.map((b, i) => {
-    const bt = document.createElement('button'); bt.type = 'button'; bt.textContent = b.name;
+    const bt = document.createElement('button'); bt.type = 'button'; bt.textContent = `${i + 1}. ${b.name}`;
     bt.addEventListener('click', () => { t = b.s0 + 0.001; render(t); });
     $('beats').appendChild(bt); return bt;
   });
