@@ -1,0 +1,99 @@
+[05:56:37] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-28 05:56:37  pid 75461  listen 127.0.0.1:8765
+[qwen38-27b-ane] model dir     /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+drafter: body-only package built beside release_vq3pA_c1, drafting for release_vq3pA_mixh_s600_k1_mat with its head
+[05:56:37] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.02s
+[05:56:37] tp2_only: bridge ready (T=16, dyn_t8=1, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=0, pf2048=1, pf4096=1, emb_ids=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=16, head=shared)
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[05:56:38] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, shared head)
+[qwen38-27b-ane] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables) + DFlash2 dflash2_lut4_gptq_nohead.aimodel (ctx 98240) in 1.5s
+[05:56:39] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[05:56:39] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=16 dyn_t8=1 pf64=1 pf4096=1 emb_ids=1 draft_head=1 gpu_draft=1 topk_rdma=1 async_cm=1 draft_gap=0.0ms Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8765/v1 (TP2-ONLY prefill+decode, speculative ON, ctx 98304)
+[05:56:40] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[05:56:40] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[05:56:42] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 25 ms)
+[05:56:42] prefill: 15 tok in 1.6s (9 tok/s) | decoding ...
+[05:56:42] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, spec 0/0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 62.6 ms, commit 0.91 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:56:42] prompt 15 (cached 0, prefill 15 in 1.6s) | gen 1 in 0.1s (11.7 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 85 (draft 22.3 verify 62.7 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[05:56:43] thinking off (max_tokens 192) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 142 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[05:56:43] request: prompt 142 tok | cache: cold (no reusable state), reused 0 | prefilling 142 tok ...
+[05:56:43] tp2_only: snapshot at pos=11 (48 GDN layers pulled in 24 ms)
+[05:56:43] tp2_pf: 131 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 240 ms (546 tok/s)
+[05:56:43] tp2_only: snapshot at pos=142 (48 GDN layers pulled in 26 ms)
+[05:56:43] prefill: 142 tok in 0.4s (394 tok/s) | decoding ...
+[05:56:44] GPU_DRAFT_PROF(16): gpu=4.77 head=3.00 cm_wait=0.00 tree=0.05 tot=7.82 ms
+[05:56:45] GPU_DRAFT_PROF(32): gpu=4.72 head=3.01 cm_wait=0.00 tree=0.05 tot=7.78 ms
+[05:56:46] tp2: 34 cycles (34 tp2 [tree 28, chain 6, lookup 0, t8 11, t16 23, spec 0/0, sampled 0], 0 fallback) | 5.71 tok/verify | verify 63.5 ms, commit 0.03 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:56:46] prompt 142 (cached 0, prefill 142 in 0.4s) | gen 192 in 2.4s (78.8 tok/s, 5.65 tok/verify, accept 67% (accepted/7 per cycle: 0:3% 1:6% 2:6% 3:12% 4:18% 5:12% 6:21% 7:24%), ms/cycle 72 (draft 8.0 verify 63.6 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 336/98240 (96K entry)
+[05:56:46] thinking off (max_tokens 192) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 336 tok, prompt 53 tok, first difference at 16:
+   state : ' are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef special_factorial(n):'
+   prompt: ' are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory details such as smells, sounds, and visual elements to create an immersive experience'
+[05:56:46] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 28 ms)
+[05:56:46] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[05:56:46] request: prompt 53 tok | cache: restore 'system' snapshot, reused 11 | prefilling 42 tok ...
+[05:56:46] tp2_pf: 42 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 1xT64, 0xT16) in 148 ms (284 tok/s)
+[05:56:46] tp2_only: snapshot at pos=53 (48 GDN layers pulled in 23 ms)
+[05:56:46] prefill: 42 tok in 0.2s (245 tok/s) | decoding ...
+[05:56:47] GPU_DRAFT_PROF(48): gpu=4.80 head=3.01 cm_wait=0.00 tree=0.05 tot=7.85 ms
+[05:56:48] GPU_DRAFT_PROF(64): gpu=4.87 head=3.02 cm_wait=0.00 tree=0.05 tot=7.93 ms
+[05:56:49] GPU_DRAFT_PROF(80): gpu=4.95 head=3.03 cm_wait=0.00 tree=0.05 tot=8.03 ms
+[05:56:50] tp2: 57 cycles (57 tp2 [tree 56, chain 1, lookup 0, t8 5, t16 52, spec 0/0, sampled 0], 0 fallback) | 3.35 tok/verify | verify 63.9 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:56:50] prompt 53 (cached 11, prefill 42 in 0.2s) | gen 192 in 4.2s (45.7 tok/s, 3.37 tok/verify, accept 34% (accepted/7 per cycle: 0:11% 1:19% 2:28% 3:19% 4:14% 5:7% 6:2% 7:0%), ms/cycle 74 (draft 8.4 verify 65.3 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 244/98240 (96K entry)
+[05:56:52] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 244 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[05:56:52] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 8 ms): this prompt rewrites them
+[05:56:52] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[05:56:52] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 24 ms)
+[05:56:52] snapshots dropped (their KV rows were rewritten): system
+[05:56:52] prefill: 15 tok in 0.1s (155 tok/s) | decoding ...
+[05:56:52] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, spec 0/0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 69.0 ms, commit 0.97 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:56:52] prompt 15 (cached 0, prefill 15 in 0.1s) | gen 1 in 0.1s (12.0 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 83 (draft 14.0 verify 69.0 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[05:56:53] thinking off (max_tokens 192) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 7562 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n'
+[05:56:53] request: prompt 7562 tok | cache: cold (no reusable state), reused 0 | prefilling 7562 tok ...
+[05:57:00] tp2_pf: 7431 tok (2xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 6479 ms (1147 tok/s)
+[05:57:00] tp2_only: snapshot at pos=7431 (48 GDN layers pulled in 25 ms)
+[05:57:00] tp2_pf: 131 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 313 ms (419 tok/s)
+[05:57:00] tp2_only: snapshot at pos=7562 (48 GDN layers pulled in 26 ms)
+[05:57:00] prefill: 7562 tok in 6.8s (1104 tok/s) | decoding ...
+[05:57:00] GPU_DRAFT_PROF(96): gpu=4.97 head=3.02 cm_wait=0.00 tree=0.05 tot=8.04 ms
+[05:57:01] GPU_DRAFT_PROF(112): gpu=4.95 head=3.02 cm_wait=0.00 tree=0.05 tot=8.01 ms
+[05:57:01] tp2: 21 cycles (21 tp2 [tree 3, chain 18, lookup 0, t8 21, t16 0, spec 0/0, sampled 0], 0 fallback) | 7.71 tok/verify | verify 59.8 ms, commit 0.05 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:57:01] prompt 7562 (cached 0, prefill 7562 in 6.9s) | gen 162 in 1.4s (113.2 tok/s, 7.71 tok/verify, accept 96% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:0% 5:10% 6:10% 7:81%), ms/cycle 68 (draft 8.2 verify 59.9 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 7724/98240 (96K entry)
+[05:57:02] thinking off (max_tokens 192) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 7724 tok, prompt 32138 tok, first difference at 7429:
+   state : '5e-8 is fp16-subnormal, and<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python'
+   prompt: "5e-8 is fp16-subnormal, and Core AI's ANE lowering mis-normalizes\n   (qkv 0.70x, per-token scalar"
+[05:57:02] snapshot 'system' (7431 tok) kept as 'sysk' with its KV rows (234 MB, 71 ms): this prompt rewrites them
+[05:57:02] request: prompt 32138 tok | cache: cold (no reusable state), reused 0 | prefilling 32138 tok ...
+[05:57:05] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3357 ms (1220 tok/s)
+[05:57:09] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3390 ms (1208 tok/s)
+[05:57:12] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3433 ms (1193 tok/s)
+[05:57:16] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3621 ms (1131 tok/s)
+[05:57:19] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3890 ms (1053 tok/s)
+[05:57:24] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4037 ms (1015 tok/s)
+[05:57:28] tp2_pf: 4096 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 4212 ms (972 tok/s)
+[05:57:32] tp2_pf: 3335 tok (1xT2048, 0xT1024, 0xT768, 0xT256, 0xT128, 0xT64, 0xT16) in 3996 ms (835 tok/s)
+[05:57:32] tp2_only: snapshot at pos=32007 (48 GDN layers pulled in 28 ms)
+[05:57:32] tp2_pf: 131 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 348 ms (376 tok/s)
+[05:57:32] tp2_only: snapshot at pos=32138 (48 GDN layers pulled in 26 ms)
+[05:57:32] prefill: 32138 tok in 30.3s (1059 tok/s) | decoding ...
+[05:57:33] GPU_DRAFT_PROF(128): gpu=4.95 head=3.02 cm_wait=0.00 tree=0.04 tot=8.01 ms
+[05:57:34] tp2: 21 cycles (21 tp2 [tree 1, chain 20, lookup 0, t8 21, t16 0, spec 0/0, sampled 0], 0 fallback) | 7.71 tok/verify | verify 64.7 ms, commit 0.05 ms | push 0x (0 ms), pull 0x (0 ms)
+[05:57:34] prompt 32138 (cached 0, prefill 32138 in 30.4s) | gen 162 in 1.5s (105.4 tok/s, 7.71 tok/verify, accept 96% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:0% 5:10% 6:10% 7:81%), ms/cycle 73 (draft 8.4 verify 64.7 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 32300/98240 (96K entry)

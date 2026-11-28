@@ -1,0 +1,419 @@
+=== m6 PROCESSES ===
+75426     1  18928 488797984 /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/bin/tp2_rdma_helper /tp2o_rdma_r0 rdma_en3 10.1.12.62 19620 81920
+75427     1 3033344 503497680 /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/bin/tp2_worker --rank 0 --metal /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/tp2/bin/tp2_mix_v2.metal --model /Users/anemll/tp2deploy/model64_c1_gpu8k/tp0 --shm /tp2o_rdma_r0 --T 16 --Lmax 98304 --sock /tmp/tp2o_r0.sock --ctrl-shm /tp2o_ctrl_r0 --drafter /Users/anemll/tp2deploy/drafter_tp2_bal/tp0
+75461 75454 1734080 494527984 /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python /Users/anemll/Documents/Codex/ios-prefill-20261030/tp2osrv/v8_server.py --hf /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/model --model-dir /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_sa --ctx 98304 --host 127.0.0.1 --port 8765 --runtime coreai --kv-cache-dtype auto --draft /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel --drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-192K/drafter/c1_jobB_gptq
+75462 75454   2160 488781840 bash /Volumes/SSD4TB/anemll-forge-research/tools/forge_watchdog.sh 75461 12288 /Volumes/SSD4TB/anemll-forge-research/coreai_seg_logs/watchdog_v8_server.log
+=== m6 footprint PID 75426 ===
+======================================================================
+tp2_rdma_helper [75426]: 64-bit    Footprint: 18 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B          0 B          8    Untagged
+ 464 KB        0 B          0 B          9    Malloc Metadata
+ 384 KB        0 B          0 B          4    Malloc Small
+ 303 KB        0 B          0 B        309    __DATA_DIRTY
+ 272 KB        0 B          0 B          1    page table
+ 107 KB        0 B          0 B        281    __DATA
+  64 KB        0 B          0 B          1    Malloc Tiny
+  64 KB        0 B          0 B          8    IOKit
+  64 KB        0 B          0 B          2    Stack
+  48 KB        0 B          0 B          4    __TPRO_CONST
+  44 KB        0 B          0 B       1080    unused dyld shared cache area
+  36 KB        0 B          0 B          1    __OBJC_RW
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    OS Alloc Once
+  16 KB        0 B          0 B          1    Activity Tracing
+ 4376 B        0 B          0 B        130    __AUTH
+    0 B      80 KB          0 B          2    mapped file
+    0 B      16 KB          0 B        378    __TEXT
+    0 B      16 KB          0 B        309    __DATA_CONST
+    0 B      16 KB          0 B          2    __LINKEDIT
+    0 B        0 B          0 B        311    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B          1    __OBJC_RO
+    ---        ---          ---        ---    ---
+  18 MB     128 KB          0 B       2848    TOTAL
+
+Auxiliary data:
+    phys_footprint: 18 MB
+    phys_footprint_peak: 18 MB
+
+=== m6 footprint PID 75427 ===
+======================================================================
+tp2_worker [75427]: 64-bit    Footprint: 3167 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+2683 MB        0 B      5472 KB        900    IOAccelerator (graphics)
+ 231 MB        0 B          0 B         20    Untagged
+ 168 MB        0 B          0 B        287    IOSurface
+  45 MB        0 B          0 B         17    Malloc Small
+  32 MB        0 B          0 B         16    Owned physical footprint (unmapped) (graphics)
+4054 KB        0 B          0 B          1    page table
+ 736 KB        0 B          0 B         16    IOAccelerator
+ 688 KB        0 B          0 B          9    Malloc Metadata
+ 593 KB        0 B          0 B        320    __DATA_DIRTY
+ 502 KB        0 B          0 B        296    __DATA
+ 432 KB        0 B       336 KB         42    Stack
+ 335 KB        0 B          0 B       1116    unused dyld shared cache area
+ 288 KB        0 B          0 B          1    Malloc Tiny
+ 118 KB        0 B          0 B        139    __AUTH
+  96 KB        0 B          0 B          6    IOKit
+  48 KB        0 B          0 B          2    Malloc Nano
+  48 KB        0 B          0 B          4    __TPRO_CONST
+  36 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    Activity Tracing
+  16 KB      16 KB          0 B        323    __DATA_CONST
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    3443 MB        11 MB         18    Owned physical footprint (unmapped) (neural) (nofootprint)
+    0 B      90 MB          0 B       1843    mapped file
+    0 B     368 KB          0 B        390    __TEXT
+    0 B      32 KB          0 B          3    __LINKEDIT
+    0 B        0 B          0 B        322    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B         35    Neural Engine
+    0 B        0 B          0 B          1    __OBJC_RO
+    ---        ---          ---        ---    ---
+3167 MB    3533 MB        16 MB       6134    TOTAL
+
+Auxiliary data:
+    neural: 3443 MB
+    neural_peak: 3447 MB
+    phys_footprint: 3167 MB
+    phys_footprint_peak: 3175 MB
+
+=== m6 footprint PID 75461 ===
+======================================================================
+python [75461]: 64-bit    Footprint: 1562 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 736 MB        0 B          0 B        192    Malloc Small
+ 386 MB        0 B          0 B         34    Malloc Large
+ 372 MB        0 B          0 B        243    Untagged
+  51 MB        0 B          0 B         60    IOSurface
+5248 KB        0 B          0 B        386    __DATA_CONST
+4872 KB      32 KB          0 B        363    __DATA
+4032 KB        0 B          0 B         16    Malloc Metadata
+1779 KB        0 B          0 B          1    page table
+ 548 KB        0 B          0 B        326    __DATA_DIRTY
+ 464 KB        0 B          0 B         32    Stack
+ 348 KB        0 B          0 B       1142    unused dyld shared cache area
+ 192 KB        0 B          0 B          1    Malloc Tiny
+ 112 KB        0 B          0 B          4    __TPRO_CONST
+ 100 KB        0 B          0 B        141    __AUTH
+  36 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    Malloc Nano
+  32 KB        0 B          0 B          1    Activity Tracing
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    IOKit
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B     920 MB       607 MB          4    Owned physical footprint (unmapped) (neural) (nofootprint)
+    0 B     246 MB          0 B          9    mapped file
+    0 B      51 MB          0 B        456    __TEXT
+    0 B    3920 KB          0 B         60    __LINKEDIT
+    0 B        0 B          0 B        330    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B          1    __OBJC_RO
+    0 B        0 B          0 B         13    Neural Engine
+    ---        ---          ---        ---    ---
+1562 MB    1220 MB       607 MB       3823    TOTAL
+
+Auxiliary data:
+    neural: 920 MB
+    neural_peak: 1527 MB
+    phys_footprint: 1562 MB
+    phys_footprint_peak: 1562 MB
+
+=== m6 footprint PID 75462 ===
+======================================================================
+bash [75462]: 64-bit    Footprint: 1632 KB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+ 464 KB        0 B          0 B          9    Malloc Metadata
+ 368 KB        0 B          0 B          4    Malloc Small
+ 240 KB        0 B          0 B          1    page table
+ 117 KB        0 B          0 B         72    __DATA_DIRTY
+ 106 KB        0 B          0 B        215    unused dyld shared cache area
+  80 KB        0 B          0 B          6    Untagged
+  76 KB        0 B          0 B         34    __DATA
+  64 KB        0 B          0 B          1    Malloc Tiny
+  32 KB        0 B          0 B          2    Stack
+  20 KB        0 B          0 B          1    __OBJC_RW
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    OS Alloc Once
+  16 KB        0 B          0 B          4    __TPRO_CONST
+  328 B        0 B          0 B         12    __AUTH
+    0 B     416 KB          0 B         84    __TEXT
+    0 B      16 KB          0 B         40    __DATA_CONST
+    0 B      16 KB          0 B          2    __LINKEDIT
+    0 B      16 KB          0 B          2    mapped file
+    0 B        0 B          0 B         41    __AUTH_CONST
+    0 B        0 B          0 B          1    __OBJC_RO
+    ---        ---          ---        ---    ---
+1632 KB     464 KB          0 B        536    TOTAL
+
+Auxiliary data:
+    phys_footprint: 1632 KB
+    phys_footprint_peak: 1632 KB
+
+=== m6 vmmap --summary worker ===
+Guard                            385.0G       0K       0K       0K       0K       0K       0K        1 
+IOAccelerator                      736K     736K     736K       0K       0K       0K       0K       16 
+IOAccelerator (graphics)           2.6G     2.6G     2.5G    77.1M       0K     2.6G    1792K      900 
+IOKit                               96K      96K      96K       0K       0K      16K       0K        6 
+IOSurface                        167.7M   167.6M    88.1M    79.5M       0K   167.6M       0K      287 
+Malloc Guard Page                 3824K       0K       0K       0K       0K       0K       0K        4         see MALLOC ZONE table below
+Malloc Metadata                    192K      48K      48K     144K       0K       0K       0K        3         see MALLOC ZONE table below
+Malloc Metadata metadata          1216K     400K     400K      96K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Nano metadata                64K      48K      48K       0K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Small                      68.0M    23.0M    23.0M    22.0M       0K       0K       0K       19         see MALLOC ZONE table below
+Malloc Tiny                       4096K     256K     256K      32K       0K       0K       0K        1         see MALLOC ZONE table below
+Neural Engine (reserved)           3.4G       0K       0K       0K       0K       0K       0K        4         reserved VM address space (unallocated)
+OS Alloc Once                       32K      16K      16K       0K       0K       0K       0K        1 
+Stack                             18.1M     640K     592K     128K       0K       0K       0K       20 
+Stack (reserved)                   544K       0K       0K       0K       0K       0K       0K        1         reserved VM address space (unallocated)
+Stack Guard                       56.3M       0K       0K       0K       0K       0K       0K       21 
+__AUTH                            1317K     786K      68K      50K       0K       0K       0K      139 
+__AUTH_CONST                      18.0M    11.0M       0K       0K       0K       0K       0K      322 
+__DATA                            6418K    2323K     276K     226K       0K       0K       0K      296 
+__DATA_CONST                      18.4M    9175K      16K       0K       0K       0K       0K      323 
+__DATA_DIRTY                      1293K     912K     432K     161K       0K       0K       0K      320 
+__FONT_DATA                        2352     2352       0K       0K       0K       0K       0K        1 
+__LINKEDIT                         1.5G    41.8M       0K       0K       0K       0K       0K        3 
+__OBJC_RO                        119.0M    67.9M       0K       0K       0K       0K       0K        1 
+__OBJC_RW                         2756K    2052K      36K       0K       0K       0K       0K        1 
+__TEXT                           370.8M   193.8M       0K       0K       0K       0K       0K      390 
+__TPRO_CONST                       132K      36K      32K      16K       0K       0K       0K        4 
+mapped file                        7.6G    89.9M       0K       0K       0K       0K       0K     1842 
+owned unmapped (graphics)         30.0M    30.0M    30.0M       0K       0K       0K       0K       15 
+owned unmapped (neural)           38.6M     3.4G       0K       0K       0K       0K       0K       18 
+page table in kernel              4054K    4054K    4054K       0K       0K       0K       0K        1 
+shared memory                    232.8M   186.7M   186.7M    44.6M       0K       0K       0K       16 
+unused but dirty shlib __DATA      351K     147K     147K     204K       0K       0K       0K      179 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+TOTAL                            401.4G     6.8G     2.9G   224.2M       0K     2.8G    1792K     5161 
+TOTAL, minus reserved VM space   398.0G     6.8G     2.9G   224.2M       0K     2.8G    1792K     5161 
+
+                                 VIRTUAL   RESIDENT      DIRTY    SWAPPED ALLOCATION      BYTES DIRTY+SWAP          REGION
+MALLOC ZONE                         SIZE       SIZE       SIZE       SIZE      COUNT  ALLOCATED  FRAG SIZE  % FRAG   COUNT
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+DefaultMallocZone_0x1051b4000      73.2M      23.6M      23.6M      22.1M     158716      43.1M      2723K      6%      22
+objc-class_rw_t_0x105268000          32K        32K        32K         0K       1004        24K         8K     27%       2
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+TOTAL                              73.2M      23.7M      23.7M      22.1M     159720      43.1M      2731K      6%      24
+
+=== m6 vm_stat ===
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    26031.
+Pages active:                                 506477.
+Pages inactive:                               505501.
+Pages speculative:                                48.
+Pages throttled:                                   0.
+Pages wired down:                             959076.
+Pages purgeable:                                2909.
+"Translation faults":                     1044814481.
+Pages copy-on-write:                       124221283.
+Pages zero filled:                         484309354.
+Pages reactivated:                          66566172.
+Pages purged:                                4201586.
+File-backed pages:                            593840.
+Anonymous pages:                              418186.
+Pages stored in compressor:                   135658.
+Pages occupied by compressor:                  49626.
+Decompressions:                            102891782.
+Compressions:                              148744371.
+Pageins:                                   146329320.
+Pageouts:                                      15702.
+Swapins:                                     1581240.
+Swapouts:                                    2403252.
+Pages tagged:                                 128437.
+Pages tagged resident:                        111827.
+Pages tagged compressed:                       16610.
+Pages tag-storage:                             65536.
+Pages tag-storage holding tags:                 6456.
+Pages tag-storage free:                         3779.
+Pages tag-storage non-tag pageable:            55165.
+Pages tag-storage non-tag wired:                   2.
+Bytes of compressed tags:                    2334656.
+Tagged compressions:                         2077447.
+Tagged decompressions:                       1934684.
+hw.memsize: 34359738368
+=== m6b PROCESSES & FOOTPRINT ===
+39928     1  20288 488798304 /Users/anemll/tp2/deploy_pf64/tp2_rdma_helper /tp2o_rdma_r1 rdma_en2 listen 19620 81920
+39929     1 2803616 503996800 /Users/anemll/tp2/deploy_pf64/tp2_worker --rank 1 --metal /Users/anemll/tp2/deploy_pf64/tp2_mix_v2.metal --model /Users/anemll/tp2/model64_c1_gpu8k/tp1 --shm /tp2o_rdma_r1 --T 16 --Lmax 98304 --drafter /Users/anemll/tp2/drafter_tp2_bal/tp1
+=== m6b footprint PID 39928 ===
+======================================================================
+tp2_rdma_helper [39928]: 64-bit    Footprint: 18 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+  16 MB        0 B          0 B          8    Untagged
+ 480 KB        0 B          0 B          9    Malloc Metadata
+ 400 KB        0 B          0 B          5    Malloc Small
+ 303 KB        0 B          0 B        309    __DATA_DIRTY
+ 256 KB        0 B          0 B          1    page table
+ 107 KB        0 B          0 B        281    __DATA
+  80 KB        0 B          0 B          1    Malloc Tiny
+  64 KB        0 B          0 B          8    IOKit
+  64 KB        0 B          0 B          2    Stack
+  48 KB        0 B          0 B          4    __TPRO_CONST
+  44 KB        0 B          0 B       1080    unused dyld shared cache area
+  36 KB        0 B          0 B          1    __OBJC_RW
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    Malloc Nano
+  16 KB        0 B          0 B          1    Activity Tracing
+  16 KB        0 B          0 B          1    OS Alloc Once
+ 4376 B        0 B          0 B        130    __AUTH
+    0 B      80 KB          0 B          2    mapped file
+    0 B      16 KB          0 B        378    __TEXT
+    0 B      16 KB          0 B        309    __DATA_CONST
+    0 B      16 KB          0 B          2    __LINKEDIT
+    0 B        0 B          0 B        311    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B          1    __OBJC_RO
+    ---        ---          ---        ---    ---
+  18 MB     128 KB          0 B       2849    TOTAL
+
+Auxiliary data:
+    phys_footprint: 18 MB
+    phys_footprint_peak: 18 MB
+
+=== m6b footprint PID 39929 ===
+======================================================================
+tp2_worker [39929]: 64-bit    Footprint: 2948 MB (16384 bytes per page)
+======================================================================
+
+  Dirty      Clean  Reclaimable    Regions    Category
+    ---        ---          ---        ---    ---
+2683 MB        0 B      6016 KB        900    IOAccelerator (graphics)
+ 168 MB        0 B          0 B        286    IOSurface
+  45 MB        0 B          0 B         20    Malloc Small
+  30 MB        0 B          0 B         15    Owned physical footprint (unmapped) (graphics)
+  15 MB        0 B          0 B         19    Untagged
+3846 KB        0 B          0 B          1    page table
+ 736 KB        0 B          0 B         16    IOAccelerator
+ 736 KB        0 B          0 B          9    Malloc Metadata
+ 593 KB        0 B          0 B        320    __DATA_DIRTY
+ 502 KB        0 B          0 B        297    __DATA
+ 368 KB        0 B       384 KB         42    Stack
+ 335 KB        0 B          0 B       1115    unused dyld shared cache area
+ 304 KB        0 B          0 B          1    Malloc Tiny
+ 118 KB        0 B          0 B        139    __AUTH
+  96 KB        0 B          0 B          6    IOKit
+  48 KB        0 B          0 B          2    Malloc Nano
+  48 KB        0 B          0 B          4    __TPRO_CONST
+  36 KB        0 B          0 B          1    __OBJC_RW
+  32 KB        0 B          0 B          1    Activity Tracing
+  16 KB      16 KB          0 B        323    __DATA_CONST
+  16 KB        0 B          0 B          1    Deferred Reclaim
+  16 KB        0 B          0 B          1    OS Alloc Once
+    0 B    3818 MB        11 MB         18    Owned physical footprint (unmapped) (neural) (nofootprint)
+    0 B      90 MB          0 B       1843    mapped file
+    0 B     368 KB          0 B        390    __TEXT
+    0 B      32 KB          0 B          3    __LINKEDIT
+    0 B        0 B          0 B        322    __AUTH_CONST
+    0 B        0 B          0 B          1    __FONT_DATA
+    0 B        0 B          0 B         35    Neural Engine
+    0 B        0 B          0 B          1    __OBJC_RO
+    ---        ---          ---        ---    ---
+2948 MB    3908 MB        17 MB       6134    TOTAL
+
+Auxiliary data:
+    neural: 3818 MB
+    neural_peak: 3822 MB
+    phys_footprint: 2948 MB
+    phys_footprint_peak: 2958 MB
+
+=== m6b vmmap --summary worker ===
+Guard                            385.0G       0K       0K       0K       0K       0K       0K        1 
+IOAccelerator                      736K     736K     736K       0K       0K       0K       0K       16 
+IOAccelerator (graphics)           2.6G     2.6G     2.5G    76.8M       0K     2.6G    1664K      900 
+IOKit                               96K      96K      96K       0K       0K      16K       0K        6 
+IOSurface                        167.7M   167.6M    90.6M    77.0M       0K   167.6M       0K      286 
+Malloc Guard Page                 3808K       0K       0K       0K       0K       0K       0K        4         see MALLOC ZONE table below
+Malloc Metadata                    192K     192K     192K       0K       0K       0K       0K        3         see MALLOC ZONE table below
+Malloc Metadata metadata          1216K     512K     512K      32K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Nano metadata                64K      48K      48K       0K       0K       0K       0K        2         see MALLOC ZONE table below
+Malloc Small                      80.0M    27.0M    27.0M    17.8M       0K       0K       0K       22         see MALLOC ZONE table below
+Malloc Tiny                       4096K     304K     304K       0K       0K       0K       0K        1         see MALLOC ZONE table below
+Neural Engine (reserved)           3.7G       0K       0K       0K       0K       0K       0K        4         reserved VM address space (unallocated)
+OS Alloc Once                       32K      16K      16K       0K       0K       0K       0K        1 
+Stack                             18.1M     752K     656K       0K       0K       0K       0K       20 
+Stack (reserved)                   544K       0K       0K       0K       0K       0K       0K        1         reserved VM address space (unallocated)
+Stack Guard                       56.3M       0K       0K       0K       0K       0K       0K       21 
+__AUTH                            1317K     492K      57K      61K       0K       0K       0K      139 
+__AUTH_CONST                      18.0M    7062K       0K       0K       0K       0K       0K      322 
+__DATA                            6418K    2177K     416K      87K       0K       0K       0K      296 
+__DATA_CONST                      18.4M    7513K      16K       0K       0K       0K       0K      323 
+__DATA_DIRTY                      1293K     800K     574K      19K       0K       0K       0K      320 
+__FONT_DATA                        2352     2352       0K       0K       0K       0K       0K        1 
+__LINKEDIT                         1.5G    40.1M       0K       0K       0K       0K       0K        3 
+__OBJC_RO                        119.0M    48.0M       0K       0K       0K       0K       0K        1 
+__OBJC_RW                         2756K    1204K      36K       0K       0K       0K       0K        1 
+__TEXT                           370.8M   181.7M       0K       0K       0K       0K       0K      390 
+__TPRO_CONST                       132K      84K      48K       0K       0K       0K       0K        4 
+mapped file                        7.9G    90.0M       0K       0K       0K       0K       0K     1842 
+owned unmapped (graphics)         26.0M    26.0M    26.0M       0K       0K       0K       0K       13 
+owned unmapped (neural)           33.6M     3.7G       0K       0K       0K       0K       0K       18 
+page table in kernel              3846K    3846K    3846K       0K       0K       0K       0K        1 
+shared memory                     16.3M    14.7M    14.7M       0K       0K       0K       0K       15 
+unused but dirty shlib __DATA      351K     261K     261K      90K       0K       0K       0K      179 
+===========                     ======= ========    =====  ======= ========   ======    =====  ======= 
+TOTAL                            401.8G     7.0G     2.7G   171.9M       0K     2.8G    1664K     5160 
+TOTAL, minus reserved VM space   398.1G     7.0G     2.7G   171.9M       0K     2.8G    1664K     5160 
+
+                                 VIRTUAL   RESIDENT      DIRTY    SWAPPED ALLOCATION      BYTES DIRTY+SWAP          REGION
+MALLOC ZONE                         SIZE       SIZE       SIZE       SIZE      COUNT  ALLOCATED  FRAG SIZE  % FRAG   COUNT
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+DefaultMallocZone_0x104dc8000      85.2M      27.8M      27.8M      17.9M     158222      43.2M      2510K      6%      25
+objc-class_rw_t_0x104e7c000          32K        32K        32K         0K       1004        24K         8K     27%       2
+===========                      =======  =========  =========  =========  =========  =========  =========  ======  ======
+TOTAL                              85.2M      27.8M      27.8M      17.9M     159226      43.2M      2519K      6%      27
+
+=== m6b vm_stat ===
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    18149.
+Pages active:                                 281724.
+Pages inactive:                               280842.
+Pages speculative:                                82.
+Pages throttled:                                   0.
+Pages wired down:                             919844.
+Pages purgeable:                                 655.
+"Translation faults":                      447580768.
+Pages copy-on-write:                        47319336.
+Pages zero filled:                         253511971.
+Pages reactivated:                           9680692.
+Pages purged:                                 751738.
+File-backed pages:                            397104.
+Anonymous pages:                              165544.
+Pages stored in compressor:                   106762.
+Pages occupied by compressor:                  34633.
+Decompressions:                             10367895.
+Compressions:                               19256620.
+Pageins:                                    77796025.
+Pageouts:                                       1925.
+Swapins:                                      132993.
+Swapouts:                                     319365.
+Pages tagged:                                 112453.
+Pages tagged resident:                         90130.
+Pages tagged compressed:                       22323.
+Pages tag-storage:                             49152.
+Pages tag-storage holding tags:                 3786.
+Pages tag-storage free:                         7740.
+Pages tag-storage non-tag pageable:            37464.
+Pages tag-storage non-tag wired:                   0.
+Bytes of compressed tags:                    3600320.
+Tagged compressions:                          429301.
+Tagged decompressions:                        385191.
+hw.memsize: 25769803776

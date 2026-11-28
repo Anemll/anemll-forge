@@ -1,0 +1,7 @@
+BANNER [prof_8k_32k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 192 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[prof_8k_32k] warmup ttft 0.19s
+[prof_8k_32k] idle nan W
+[prof_8k_32k] 8k code humaneval-t0:0 prompt 7562 ttft 6.9s | gen 162 118.4 tok/s | 7.71 tok/verify, cycle 68 ms (verify 59.9) | nan W | sha 978ea733a8465c73
+[prof_8k_32k] 8k SUMMARY tok/s 118.36 (token-weighted), tok/verify 7.710, output checksum ac77d478f819e666
+[prof_8k_32k] 32k code humaneval-t0:0 prompt 32138 ttft 30.5s | gen 162 110.2 tok/s | 7.71 tok/verify, cycle 73 ms (verify 64.7) | nan W | sha bd0aa220c109aa8b
+[prof_8k_32k] 32k SUMMARY tok/s 110.24 (token-weighted), tok/verify 7.710, output checksum 9d5773eec9a61b4b

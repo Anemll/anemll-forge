@@ -1,0 +1,6 @@
+BANNER [prof_2k] prompts realistic_v1.json sha 693e3097d942e5a5 gen 192 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[prof_2k] warmup ttft 1.73s
+[prof_2k] idle nan W
+[prof_2k] 2k code humaneval-t0:0 prompt 142 ttft 0.4s | gen 192 80.9 tok/s | 5.65 tok/verify, cycle 72 ms (verify 63.6) | nan W | sha b1c4d7b1cc616099
+[prof_2k] 2k chat mt-bench-t0:1 prompt 53 ttft 0.3s | gen 192 46.3 tok/s | 3.37 tok/verify, cycle 74 ms (verify 65.3) | nan W | sha 6cc0a1cbfa48d607
+[prof_2k] 2k SUMMARY tok/s 58.90 (token-weighted), tok/verify 4.222, output checksum 0dddb8a8ad223248

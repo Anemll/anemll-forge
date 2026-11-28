@@ -1,0 +1,46 @@
+=== 1. DECODE VERIFY BANDWIDTH (MB / ms = GB/s) ===
+
+[2K T=8] n=17, pos~250, KV/Mac=4.1 MB
+  Mixers 64L: R0=20.60ms (140.4 GB/s) | R1=20.00ms (144.6 GB/s) | 2x sync=280.8 GB/s (82.6%)
+  FFN    64L: R0=29.70ms (107.3 GB/s) | R1=31.10ms (115.0 GB/s) | 2x sync=217.5 GB/s (64.0%)
+  Body   64L: wall=55.80ms | RDMA R0/R1=4.80/3.40ms | CPU=0.30/0.40ms
+              GPU-only BW=245.5 GB/s (72.2%) | Body wall BW=224.9 GB/s (66.1%)
+
+[2K T=16] n=75, pos~200, KV/Mac=3.3 MB
+  Mixers 64L: R0=22.30ms (129.7 GB/s) | R1=20.80ms (139.0 GB/s) | 2x sync=259.3 GB/s (76.3%)
+  FFN    64L: R0=32.00ms (99.6 GB/s) | R1=32.10ms (111.4 GB/s) | 2x sync=210.7 GB/s (62.0%)
+  Body   64L: wall=62.10ms | RDMA R0/R1=6.50/7.90ms | CPU=0.70/0.70ms
+              GPU-only BW=231.0 GB/s (68.0%) | Body wall BW=202.0 GB/s (59.4%)
+
+[8K T=8] n=22, pos~7640, KV/Mac=126.2 MB
+  Mixers 64L: R0=21.45ms (140.5 GB/s) | R1=21.20ms (142.2 GB/s) | 2x sync=281.0 GB/s (82.7%)
+  FFN    64L: R0=29.35ms (108.6 GB/s) | R1=31.20ms (114.6 GB/s) | 2x sync=216.8 GB/s (63.8%)
+  Body   64L: wall=56.65ms | RDMA R0/R1=5.20/3.05ms | CPU=0.30/0.40ms
+              GPU-only BW=244.1 GB/s (71.8%) | Body wall BW=225.8 GB/s (66.4%)
+
+[32K T=8] n=22, pos~32220, KV/Mac=532.0 MB
+  Mixers 64L: R0=25.80ms (132.6 GB/s) | R1=23.60ms (144.9 GB/s) | 2x sync=265.1 GB/s (78.0%)
+  FFN    64L: R0=31.25ms (102.0 GB/s) | R1=31.10ms (115.0 GB/s) | 2x sync=216.4 GB/s (63.7%)
+  Body   64L: wall=61.90ms | RDMA R0/R1=4.20/5.95ms | CPU=0.30/0.40ms
+              GPU-only BW=238.4 GB/s (70.1%) | Body wall BW=219.8 GB/s (64.6%)
+
+=== 2. END-TO-END VERIFY & DRAFTER BANDWIDTH (from 04b_server_prof.log) ===
+  8K T=8 e2e verify     : 13427.1 MB /  59.8 ms = 224.5 GB/s (66.0% of 340 GB/s)
+  32K T=8 e2e verify    : 14238.8 MB /  64.7 ms = 220.1 GB/s (64.7% of 340 GB/s)
+  2K Draft 5L body (gpu=4.72ms)               :  933.3 MB /  4.72 ms = 197.7 GB/s (58.2% of 340 GB/s)
+  8K-32K Draft 5L body+ring (gpu=4.95ms)      :  975.4 MB /  4.95 ms = 197.1 GB/s (58.0% of 340 GB/s)
+  Live Draft head_T8 (3.01ms, w/ overlap)     :  635.7 MB /  3.01 ms = 211.2 GB/s (62.1% of 340 GB/s)
+  Raw 2x ANE head_T8 (2.269ms)                :  635.7 MB /  2.27 ms = 280.2 GB/s (82.4% of 340 GB/s)
+  Raw 4-Engine head_T8 (2.099ms)              :  635.7 MB /  2.10 ms = 302.9 GB/s (89.1% of 340 GB/s)
+  2K Draft total (7.78ms, body+head)          : 1569.0 MB /  7.78 ms = 201.7 GB/s (59.3% of 340 GB/s)
+  8K-32K Draft total (8.01ms, body+ring+head) : 1611.1 MB /  8.01 ms = 201.1 GB/s (59.2% of 340 GB/s)
+
+=== 3. PREFILL PF4096 STAGE PROFILE (8x512 tiles, compute-bound) ===
+  p0=    0: wall=3340.6ms (1226 tok/s) | R0 gmix=2638.9 ane=3091.0 | R1 gmix=2540.7 ane=3330.2 | weight-stream=29.7 GB/s
+  p0=    0: wall=3350.3ms (1223 tok/s) | R0 gmix=2733.8 ane=3100.8 | R1 gmix=2558.7 ane=3341.6 | weight-stream=29.6 GB/s
+  p0= 4096: wall=3378.4ms (1212 tok/s) | R0 gmix=3048.3 ane=3154.9 | R1 gmix=2750.6 ane=3370.8 | weight-stream=29.4 GB/s
+  p0= 8192: wall=3422.4ms (1197 tok/s) | R0 gmix=3264.8 ane=3159.4 | R1 gmix=2984.2 ane=3410.7 | weight-stream=29.0 GB/s
+  p0=12288: wall=3609.2ms (1135 tok/s) | R0 gmix=3584.1 ane=3144.3 | R1 gmix=3140.5 ane=3446.3 | weight-stream=27.5 GB/s
+  p0=16384: wall=3882.1ms (1055 tok/s) | R0 gmix=3866.0 ane=3125.4 | R1 gmix=3299.6 ane=3471.6 | weight-stream=25.5 GB/s
+  p0=20480: wall=4028.8ms (1017 tok/s) | R0 gmix=4016.1 ane=3134.1 | R1 gmix=3496.3 ane=3488.3 | weight-stream=24.6 GB/s
+  p0=24576: wall=4200.6ms ( 975 tok/s) | R0 gmix=4188.9 ane=3139.7 | R1 gmix=3624.0 ane=3465.0 | weight-stream=23.6 GB/s

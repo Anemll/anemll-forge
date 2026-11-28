@@ -1,0 +1,5 @@
+BANNER [prod_restore_smoke] prompts realistic_v1.json sha 693e3097d942e5a5 gen 256 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[prod_restore_smoke] warmup ttft 1.24s
+[prod_restore_smoke] idle nan W
+[prod_restore_smoke] 2k code humaneval-t0:0 prompt 142 ttft 0.5s | gen 256 77.3 tok/s | 5.57 tok/verify, cycle 74 ms (verify 65.1) | nan W | sha 49879196586c21d7
+[prod_restore_smoke] 2k SUMMARY tok/s 77.29 (token-weighted), tok/verify 5.570, output checksum 175d39a95897881b
