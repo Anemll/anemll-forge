@@ -1,0 +1,205 @@
+<title>Two-Mac Prefill</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: same one-screen bench as the decode replay; the top strip races two progress bars instead of draft tokens. */
+/*%%CSS%%*/
+.bar2 { fill: var(--link); } .bar1 { fill: var(--muted); fill-opacity: .55; }
+</style>
+
+<div class="app">
+  <header>
+    <h1>A 32K-token prefill across two M6 Macs</h1>
+    <p class="sub">The served build (r20c, f89439b), to scale: one layer step zoomed to 500x, then the whole prompt at 2x real time from the measured per-call timings.</p>
+  </header>
+  <main>
+    <div class="stage">
+      <svg id="svg" viewBox="0 0 1000 560" role="img" aria-label="Animated diagram of a 32K-token prefill across two Macs">
+        <defs>
+          <pattern id="hatch0" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r0)" fill-opacity=".45"/></pattern>
+          <pattern id="hatch1" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r1)" fill-opacity=".45"/></pattern>
+        </defs>
+        <text class="t" x="20" y="27" font-size="12.5" font-weight="600">Two Macs</text>
+        <rect class="trk" x="160" y="15" width="820" height="16" rx="5"/>
+        <rect class="bar2" id="bar2" x="160" y="15" width="0" height="16" rx="5"/>
+        <text class="t mono" x="168" y="27.5" font-size="11.5" font-weight="600" id="bar2t"></text>
+        <text class="tm" x="20" y="51" font-size="12.5">One M6 (C1 hybrid)</text>
+        <rect class="trk" x="160" y="39" width="820" height="16" rx="5"/>
+        <rect class="bar1" id="bar1" x="160" y="39" width="0" height="16" rx="5"/>
+        <text class="t mono" x="168" y="51.5" font-size="11.5" id="bar1t"></text>
+        <rect class="pn" x="20" y="64" width="400" height="476" rx="12"/>
+        <rect class="pn" x="580" y="64" width="400" height="476" rx="12"/>
+        <text class="t" x="40" y="92" font-size="15" font-weight="600">m6 · rank 0 · 32 GB</text>
+        <text class="t" x="600" y="92" font-size="15" font-weight="600">m6b · rank 1 · 24 GB</text>
+        <rect class="bx" x="40" y="108" width="360" height="76" rx="8"/>
+        <text class="t" x="54" y="128" font-size="13" font-weight="600">forge: API server, prompt cache</text>
+        <text class="tm mono" x="54" y="150" font-size="12" id="chat1"></text>
+        <text class="tm mono" x="54" y="168" font-size="12" id="chat2"></text>
+        <text class="tm" x="600" y="146" font-size="13">Worker only, no server</text>
+        <line x1="220" y1="184" x2="220" y2="204" stroke="var(--line)" stroke-width="1.5"/>
+        <text class="tm" x="230" y="198" font-size="11">socket + shared memory</text>
+        <rect class="bx" x="40" y="204" width="360" height="206" rx="8"/>
+        <rect class="bx" x="600" y="204" width="360" height="206" rx="8"/>
+        <text class="t" x="54" y="226" font-size="13" font-weight="600">tp2_worker</text>
+        <text class="t" x="614" y="226" font-size="13" font-weight="600">tp2_worker</text>
+        <g id="lanes"></g>
+        <line x1="220" y1="410" x2="220" y2="430" stroke="var(--line)" stroke-width="1.5"/>
+        <line x1="780" y1="410" x2="780" y2="430" stroke="var(--line)" stroke-width="1.5"/>
+        <rect class="bx" x="40" y="430" width="360" height="54" rx="8"/>
+        <rect class="bx" x="600" y="430" width="360" height="54" rx="8"/>
+        <text class="t" x="54" y="452" font-size="13" font-weight="600">tp2_rdma_helper</text>
+        <text class="tm" x="54" y="472" font-size="11.5">separate process: owns the RDMA link</text>
+        <text class="t" x="614" y="452" font-size="13" font-weight="600">tp2_rdma_helper</text>
+        <text class="tm" x="614" y="472" font-size="11.5">separate process: owns the RDMA link</text>
+        <line class="cable" id="cable" x1="400" y1="457" x2="600" y2="457"/>
+        <text class="t" x="500" y="508" text-anchor="middle" font-size="12" font-weight="600">Thunderbolt 4 · RDMA</text>
+        <text class="tm" x="500" y="526" text-anchor="middle" font-size="11">2.62 MB halves, own queue pair</text>
+        <text id="paused" x="500" y="82" text-anchor="middle" font-size="12" font-weight="700" letter-spacing="1" fill="var(--r1)" visibility="hidden">PAUSED · CLOCK STOPPED</text>
+        <rect x="428" y="92" width="144" height="124" rx="10" fill="var(--link)" fill-opacity=".12" stroke="var(--link)" stroke-width="1.5"/>
+        <text x="500" y="122" text-anchor="middle" font-size="19" font-weight="700" letter-spacing="1" fill="var(--link)" style="font-family:var(--display)" id="nowW">PREFILL</text>
+        <text class="t" x="500" y="150" text-anchor="middle" font-size="13.5" font-weight="600" id="nowA"></text>
+        <text class="t" x="500" y="170" text-anchor="middle" font-size="13" id="nowB"></text>
+        <text class="tm" x="500" y="192" text-anchor="middle" font-size="12" id="nowC"></text>
+        <text class="tm" x="500" y="236" text-anchor="middle" font-size="11" letter-spacing="1">TOKENS DONE</text>
+        <text class="t mono" x="500" y="266" text-anchor="middle" font-size="24" font-weight="600" id="tok">0</text>
+        <text class="tm" x="500" y="286" text-anchor="middle" font-size="11">of 32,138</text>
+        <text class="t" x="500" y="336" text-anchor="middle" font-size="12.5" font-weight="600" id="callT"></text>
+        <text class="tm mono" x="500" y="356" text-anchor="middle" font-size="11.5" id="callV"></text>
+        <text class="tm" x="500" y="376" text-anchor="middle" font-size="11.5" id="callB"></text>
+        <g id="pills"></g>
+      </svg>
+    </div>
+    <aside class="side">
+      <div class="card readouts">
+        <div class="ro"><span class="k">Time into prefill</span><span class="v" id="clock">0 <small>ms</small></span></div>
+        <div class="ro"><span class="k">Replay speed</span><span class="v" id="slow">-</span></div>
+        <div class="ro"><span class="k">Prefill rate</span><span class="v" id="bw">- <small>tok/s</small></span><div class="meter"><i id="bwbar"></i></div></div>
+      </div>
+      <div class="card caption" aria-live="polite">
+        <h2 id="ctitle">Prompt arrives</h2>
+        <p id="ctext"></p>
+        <div class="nums" id="cnums"></div>
+      </div>
+      <div class="card"><div class="steps" id="beats"></div></div>
+      <details class="card">
+        <summary>Sources and scale</summary>
+        <ul>
+          <li>Scale: the layer step is shown 500x slower than real; the whole prompt runs at 2x real time. Pauses stop the clock and are marked.</li>
+          <li>Per-call times and busy shares: <code>TP2_PROFILE=2</code> stage profile of a 32K prefill on both ranks, 28 Nov (<code>tp2_bw_mem</code>, commit <code>f886673</code>, raw logs 03 and 04). The eight 4,096-token calls (32,007 of 32,138 tokens) took 29.7 s.</li>
+          <li>One layer step = one 4,096-token call divided by 64 layers and 8 groups: 3,350 ms / 512 = 6.5 ms at the start of the prompt.</li>
+          <li>Exchange sizes from <code>tp2_worker.m</code>: each 512-token group sends 2 x 2.62 MB (2,560 channels x 512 tokens x 2 bytes) per all-reduce. The 0.65 ms crossing time per half is an estimate at the link's measured ~4 GB/s; it is not separately profiled.</li>
+          <li>One M6: 513 tok/s on the same 32,138-token prompt (Forge C1 hybrid, 62.7 s). Official two-Mac run on that prompt: 1,027 tok/s, 31.3 s (2.00x); desktop idle: 1,138 tok/s (2.22x).</li>
+          <li>Snapshot: each rank holds 48 recurrent states of 847,872 bytes (about 39 MiB); pulled in 24-38 ms in the Pi logs.</li>
+        </ul>
+      </details>
+    </aside>
+  </main>
+  <div class="transport">
+    <button class="ctl primary" id="play" type="button">Play</button>
+    <button class="ctl" id="restart" type="button">Restart</button>
+    <select id="speed" aria-label="Playback speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
+    <input type="range" id="scrub" min="0" max="40" step="0.01" value="0" aria-label="Replay position in seconds">
+    <span class="time" id="stime">0.0 s</span>
+  </div>
+</div>
+
+<script>
+(() => {
+//%%ENGINE%%
+
+  const STEPS = [
+    { name: 'Prompt arrives', text: 'A coding agent sends a 32,138-token prompt to m6. Both Macs prefill it together, each running half of every layer: half the heads and half the FFN columns.', nums: 'Same prompt as the one-Mac baseline (Forge C1, 27 Nov)' },
+    { name: 'Only token IDs cross', text: 'Each Mac looks up its own embeddings, so only token IDs cross the cable. About 330 MB of embeddings never travel.', nums: '32,138 x 5,120 x 2 bytes = 329 MB not sent' },
+    { name: 'One layer step, zoomed 500x', text: 'Prompts go in 4,096-token calls, split into 8 groups of 512 tokens. While the ANE runs the FFN of one group, the GPU runs the mixers of the next, and partial sums cross the cable in 2.62 MB halves. One step is one layer for one group: 6.5 ms.', nums: 'Busy at the start: m6b ANE 99.7%, m6 ANE 93%, GPUs 82% / 76%, CPUs 12% · crossing times are estimates' },
+    { name: 'The whole prompt, 2x real time', text: 'Eight calls at twice real speed, each with its measured time and busy shares. Up to 8K, m6b’s ANE (the larger FFN half) is the bottleneck at 99.5% busy. Past 12K, attention grows and m6’s GPU takes over at 99-100%. One M6 alone is still near the halfway mark.', nums: 'Calls: 1,223 to 876 tok/s · 29.7 s for 32,007 tokens · one M6: 513 tok/s' },
+    { name: 'State snapshot for the cache', text: 'For the prompt cache, forge snapshots the 48 recurrent states. Each Mac holds half; m6b’s half crosses the cable to m6, and both go to forge through shared memory.', nums: 'About 39 MiB per Mac · 24-38 ms' },
+    { name: 'Result', text: 'On the same prompt and weights, two Macs prefill 2.00x faster than one M6 in the official run (1,027 against 513 tok/s), and 2.22x with the desktop idle.', nums: '27 Nov reference run, 32,138 tokens · this profiled run: 29.7 s for the eight big calls' },
+  ];
+  // measured per call (rank 0 / rank 1 stage profiles): ms, tokens, busy % of GPU, ANE, CPU on each rank
+  const CALLS = [
+    { p0: 0,     n: 4096, ms: 3350.3, g0: 82,  a0: 92.6, c0: 11.8, g1: 76.3, a1: 99.7, c1: 11.6, rate: 1223 },
+    { p0: 4096,  n: 4096, ms: 3378.4, g0: 90,  a0: 93.4, c0: 13.3, g1: 81.3, a1: 99.6, c1: 12.0, rate: 1212 },
+    { p0: 8192,  n: 4096, ms: 3422.4, g0: 95,  a0: 92.3, c0: 13.9, g1: 87.1, a1: 99.5, c1: 12.9, rate: 1197 },
+    { p0: 12288, n: 4096, ms: 3609.2, g0: 99,  a0: 87.1, c0: 13.4, g1: 86.9, a1: 95.3, c1: 12.6, rate: 1135 },
+    { p0: 16384, n: 4096, ms: 3882.1, g0: 100, a0: 80.5, c0: 11.9, g1: 84.9, a1: 89.4, c1: 11.8, rate: 1055 },
+    { p0: 20480, n: 4096, ms: 4028.8, g0: 100, a0: 77.8, c0: 11.5, g1: 86.7, a1: 86.5, c1: 11.5, rate: 1017 },
+    { p0: 24576, n: 4096, ms: 4200.6, g0: 100, a0: 74.7, c0: 11.1, g1: 86.2, a1: 82.4, c1: 10.8, rate: 975 },
+    { p0: 28672, n: 3335, ms: 3806.8, g0: 100, a0: 73.1, c0: 11.1, g1: 85.5, a1: 79.0, c1: 10.3, rate: 876 },
+  ];
+  const STEP = CALLS[0].ms / 512, ZOOM = 0.5, FAST = 0.0005;    // screen s per real ms: 500x slower, 2x faster
+  const TOTAL = 32138, ONE = 513;
+  const segs = [[0, 'intro', 2.5, 0], [1, 'ids', 1.8, 0], [2, 'zoom', 2 * STEP * ZOOM, 2 * STEP]];
+  CALLS.forEach((c, i) => { const ms = i === 0 ? c.ms - 2 * STEP : c.ms; segs.push([3, 'call' + i, ms * FAST, ms]); });
+  segs.push([4, 'snap', 2.4, 0], [5, 'end', 2.8, 0]);
+
+  function bars(tok2, realMs) {
+    const one = Math.min(TOTAL, ONE * realMs / 1000);
+    $('bar2').setAttribute('width', (820 * tok2 / TOTAL).toFixed(1)); $('bar1').setAttribute('width', (820 * one / TOTAL).toFixed(1));
+    $('bar2t').textContent = `${Math.round(tok2).toLocaleString('en-US')} tokens`;
+    $('bar1t').textContent = `${Math.round(one).toLocaleString('en-US')} tokens`;
+    $('tok').textContent = Math.round(tok2).toLocaleString('en-US');
+  }
+  function rate(v, label) { $('bw').innerHTML = v ? `${v.toLocaleString('en-US')} <small>tok/s${label ? ' · ' + label : ''}</small>` : `- <small>${label || 'tok/s'}</small>`; $('bwbar').style.width = v ? (v / 1300 * 100).toFixed(1) + '%' : '0'; }
+  function call(txt, v, b) { $('callT').textContent = txt || ''; $('callV').textContent = v || ''; $('callB').textContent = b || ''; }
+  function chat(a, b) { $('chat1').textContent = a || ''; $('chat2').textContent = b || ''; }
+  // a unit that is busy for share `busy` of each step: the bar fills while it works, then shows idle
+  function work(A, r, l, q, busy, txt) {
+    if (q < busy) A.lane(r, l, q / busy, txt); else A.lane(r, l, 1, 'idle, waiting', 'wait');
+  }
+
+  function draw(s, p, t, real, A) {
+    const k = s.kind;
+    chat('Pi: 32,138-token prompt', 'prefill in progress'); call(''); bars(0, 0); rate(0, 'tok/s');
+    if (k === 'intro') { chat('Pi: 32,138-token prompt', 'arrived at m6'); A.now('PREFILL', '32,138 tokens', 'split across', 'both Macs'); }
+    if (k === 'ids') {
+      A.pill(0, 0, seg(p, .1, .8), 'token IDs');
+      A.now('IDS ONLY', 'token IDs cross', '330 MB of', 'embeddings stay home');
+    }
+    if (k === 'zoom') {
+      const sp = p * 2, step = Math.min(1, Math.floor(sp)), q = sp - step, g = step + 1, c = CALLS[0];
+      work(A, 0, 'GPU', q, c.g0 / 100, `mixers, group ${g + 1}`); work(A, 1, 'GPU', q, c.g1 / 100, `mixers, group ${g + 1}`);
+      work(A, 0, 'ANE', q, c.a0 / 100, `FFN, group ${g}`); work(A, 1, 'ANE', q, c.a1 / 100, `FFN, group ${g}`);
+      // four 2.62 MB halves each way per step: two for the mixer sums, two for the FFN sums (crossing times estimated)
+      const W = [[.12, .22], [.22, .32], [.62, .72], [.72, .82]];
+      W.forEach(([a, b], i) => { if (q > a && q < b) A.exchange(0, (q - a) / (b - a), '2.62 MB'); });
+      const cpuOn = W.some(([a, b]) => q > b && q < b + .03);
+      for (const r of [0, 1]) A.lane(r, 'CPU', cpuOn ? 1 : 0, cpuOn ? 'adding received sums' : 'idle');
+      A.now('ONE STEP', `group ${g + 1}: mixers`, `group ${g}: FFN`, 'sums: 2.62 MB halves');
+      call('call 1 of 8 · 4,096 tokens', `layer 1 · step ${step + 1} of 512`, '6.5 ms per step');
+      bars(0, real); rate(c.rate, 'call 1');
+    }
+    if (k.startsWith('call')) {
+      const i = +k.slice(4), c = CALLS[i], tok = c.p0 + c.n * p;
+      const f = x => `busy ${x.toFixed(x >= 99.5 ? 1 : 0)}%`;
+      const bott0 = c.g0 >= 99, bott1 = c.a1 >= 99;
+      A.lane(0, 'GPU', c.g0 / 100, f(c.g0) + (bott0 ? ' · bottleneck' : '')); A.lane(1, 'GPU', c.g1 / 100, f(c.g1));
+      A.lane(0, 'ANE', c.a0 / 100, f(c.a0)); A.lane(1, 'ANE', c.a1 / 100, f(c.a1) + (bott1 ? ' · bottleneck' : ''));
+      A.lane(0, 'CPU', c.c0 / 100, f(c.c0)); A.lane(1, 'CPU', c.c1 / 100, f(c.c1));
+      for (let j = 0; j < 6; j++) { const x = (t * 3 + j / 6) % 1; A.dot(j, 0, x); A.dot(8 + j, 1, x); }
+      bars(tok, real); rate(c.rate, `call ${i + 1}`);
+      call(`call ${i + 1} of 8 · ${c.n.toLocaleString('en-US')} tokens`, `${(c.ms / 1000).toFixed(2)} s measured`, bott1 ? 'm6b ANE sets the pace' : bott0 ? 'm6 GPU sets the pace' : 'balanced');
+      A.now('PREFILL', `tokens ${c.p0.toLocaleString('en-US')}+`, bott1 ? 'ANE-bound (m6b)' : 'GPU-bound (m6)', bott1 ? 'FFN half is larger' : 'attention grows');
+    }
+    if (k === 'snap') {
+      bars(32007, real); rate(0, 'done');
+      A.pill(0, 1, seg(p, .1, .7), '39 MiB state');
+      chat('Pi: 32,138-token prompt', p > .7 ? 'snapshot saved to cache' : 'saving snapshot');
+      A.now('SNAPSHOT', '48 states', 'm6b half → m6', '24-38 ms');
+    }
+    if (k === 'end') {
+      bars(32007, real); rate(1027, 'official run');
+      chat('Pi: 32,138-token prompt', 'ready to decode');
+      A.now('RESULT', '2.00x faster', 'than one M6', '1,027 vs 513 tok/s');
+    }
+  }
+  makePlayer({
+    steps: STEPS, segs, draw, free: new Set(['intro', 'end']), restT: 6.5,
+    clock: (s, p, t, real) => real < 1000 ? `${real.toFixed(real < 100 ? 2 : 0)} <small>ms</small>` : `${(real / 1000).toFixed(2)} <small>s of 29.7</small>`,
+    speed: s => {
+      if (s.kind === 'intro' || s.kind === 'end') return '<small>not running</small>';
+      const f = s.sdur * 1000 / s.rdur;
+      return f >= 1 ? `${Math.round(f).toLocaleString('en-US')}x <small>slower</small>` : `${Math.round(1 / f)}x <small>faster than real</small>`;
+    },
+  });
+})();
+</script>

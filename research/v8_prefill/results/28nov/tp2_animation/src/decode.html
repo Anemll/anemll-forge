@@ -1,0 +1,249 @@
+<title>Two-Mac Decode Cycle</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one screen. The stage (two Mac panels joined by the cable) fills the left; a side panel holds the
+   live readouts, the caption and the step list; a slim transport bar runs along the bottom. */
+/*%%CSS%%*/
+</style>
+
+<div class="app">
+  <header>
+    <h1>One decode cycle across two M6 Macs</h1>
+    <p class="sub">The served build (r20c, f89439b), to scale: 250x slower, layer 1 zoomed to 8,000x. The clock stops only during marked pauses.</p>
+  </header>
+  <main>
+    <div class="stage">
+      <svg id="svg" viewBox="0 0 1000 560" role="img" aria-label="Animated diagram of one decode cycle across two Macs">
+        <defs>
+          <pattern id="hatch0" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r0)" fill-opacity=".45"/></pattern>
+          <pattern id="hatch1" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--track)"/><rect width="3" height="8" fill="var(--r1)" fill-opacity=".45"/></pattern>
+        </defs>
+        <text class="tm" x="20" y="38" font-size="12">Draft block (T=8)</text>
+        <g id="chips"></g>
+        <rect class="pn" x="20" y="64" width="400" height="476" rx="12"/>
+        <rect class="pn" x="580" y="64" width="400" height="476" rx="12"/>
+        <text class="t" x="40" y="92" font-size="15" font-weight="600">m6 · rank 0 · 32 GB</text>
+        <text class="t" x="600" y="92" font-size="15" font-weight="600">m6b · rank 1 · 24 GB</text>
+        <rect class="bx" x="40" y="108" width="360" height="76" rx="8"/>
+        <text class="t" x="54" y="128" font-size="13" font-weight="600">forge: API server, sampling</text>
+        <text class="tm mono" x="54" y="150" font-size="12" id="chat1"></text>
+        <text class="tm mono" x="54" y="168" font-size="12" id="chat2"></text>
+        <text class="tm" x="600" y="146" font-size="13">Worker only, no server</text>
+        <line x1="220" y1="184" x2="220" y2="204" stroke="var(--line)" stroke-width="1.5"/>
+        <text class="tm" x="230" y="198" font-size="11">socket + shared memory</text>
+        <rect class="bx" x="40" y="204" width="360" height="206" rx="8"/>
+        <rect class="bx" x="600" y="204" width="360" height="206" rx="8"/>
+        <text class="t" x="54" y="226" font-size="13" font-weight="600">tp2_worker</text>
+        <text class="t" x="614" y="226" font-size="13" font-weight="600">tp2_worker</text>
+        <g id="lanes"></g>
+        <line x1="220" y1="410" x2="220" y2="430" stroke="var(--line)" stroke-width="1.5"/>
+        <line x1="780" y1="410" x2="780" y2="430" stroke="var(--line)" stroke-width="1.5"/>
+        <rect class="bx" x="40" y="430" width="360" height="54" rx="8"/>
+        <rect class="bx" x="600" y="430" width="360" height="54" rx="8"/>
+        <text class="t" x="54" y="452" font-size="13" font-weight="600">tp2_rdma_helper</text>
+        <text class="tm" x="54" y="472" font-size="11.5">separate process: owns the RDMA link</text>
+        <text class="t" x="614" y="452" font-size="13" font-weight="600">tp2_rdma_helper</text>
+        <text class="tm" x="614" y="472" font-size="11.5">separate process: owns the RDMA link</text>
+        <line class="cable" id="cable" x1="400" y1="457" x2="600" y2="457"/>
+        <text class="t" x="500" y="508" text-anchor="middle" font-size="12" font-weight="600">Thunderbolt 4 · RDMA</text>
+        <text class="tm" x="500" y="526" text-anchor="middle" font-size="11">80 KB per exchange at T=8</text>
+        <text id="paused" x="500" y="82" text-anchor="middle" font-size="12" font-weight="700" letter-spacing="1" fill="var(--r1)" visibility="hidden">PAUSED · CLOCK STOPPED</text>
+        <rect x="428" y="92" width="144" height="124" rx="10" fill="var(--link)" fill-opacity=".12" stroke="var(--link)" stroke-width="1.5"/>
+        <text x="500" y="122" text-anchor="middle" font-size="19" font-weight="700" letter-spacing="1" fill="var(--link)" style="font-family:var(--display)" id="nowW">SETUP</text>
+        <text class="t" x="500" y="150" text-anchor="middle" font-size="13.5" font-weight="600" id="nowA"></text>
+        <text class="t" x="500" y="170" text-anchor="middle" font-size="13" id="nowB"></text>
+        <text class="tm" x="500" y="192" text-anchor="middle" font-size="12" id="nowC"></text>
+        <text class="tm" x="500" y="236" text-anchor="middle" font-size="11" letter-spacing="1">LAYER</text>
+        <text class="t mono" x="500" y="270" text-anchor="middle" font-size="28" font-weight="600" id="layer">-</text>
+        <text class="tm" x="500" y="290" text-anchor="middle" font-size="11">of 64</text>
+        <text class="tm" x="500" y="336" text-anchor="middle" font-size="11">exchanges done</text>
+        <rect class="trk" x="440" y="344" width="120" height="8" rx="4"/>
+        <rect id="tallyB" x="440" y="344" width="0" height="8" rx="4" fill="var(--link)"/>
+        <text class="tm mono" x="500" y="370" text-anchor="middle" font-size="11" id="tallyV"></text>
+        <g id="pills"></g>
+      </svg>
+    </div>
+    <aside class="side">
+      <div class="card readouts">
+        <div class="ro"><span class="k">Time in cycle</span><span class="v" id="clock">0.00 <small>ms</small></span></div>
+        <div class="ro"><span class="k">Replay speed</span><span class="v" id="slow">-</span></div>
+        <div class="ro"><span class="k">Weight streaming</span><span class="v" id="bw">- <small>of 340 GB/s</small></span><div class="meter"><i id="bwbar"></i></div></div>
+      </div>
+      <div class="card caption" aria-live="polite">
+        <h2 id="ctitle">Setup</h2>
+        <p id="ctext"></p>
+        <div class="nums" id="cnums"></div>
+      </div>
+      <div class="card"><div class="steps" id="beats"></div></div>
+      <details class="card">
+        <summary>Sources and scale</summary>
+        <ul>
+          <li>Scale: one speed, 250x slower than real time, for the whole cycle. Layer 1 alone is zoomed to 8,000x. Pauses stop the clock and are marked.</li>
+          <li>Draft, live log 28 Nov 05:56 (<code>GPU_DRAFT_PROF</code>): body 4.72-4.87 ms, head 3.00-3.02 ms, commit wait 0.00 ms, total 7.78-7.93 ms (<code>tp2_bw_mem</code>, commit <code>f886673</code>).</li>
+          <li>Verify body at T=8 (<code>PROF R0 VERIFY</code>): 55.9 ms = mixers 20.8 + FFN 30.0 + exchanges 4.5 + CPU 0.4 ms.</li>
+          <li>64-layer totals at 2K: mixers 20.6 ms; FFN 29.7 ms (m6, 8,192 columns), 31.1 ms (m6b, 9,216). Per-layer times are these divided by 64; each CPU step is about 3 us (0.4 ms over 128 steps).</li>
+          <li>Exchange: 80 KB each way at T=8, 19-23 us through the helper process (25 Nov).</li>
+          <li>LM head: 2.27 ms measured alone; shown as 3.0 ms, the live time of the draft head beside GPU work. Accept is drawn as 0.5 ms, the unmeasured rest of the measured 67-71 ms cycle.</li>
+          <li>Bandwidth, both Macs: drafter body 198, draft head 211, mixers 281, decode FFN 218, verify body 225, LM head alone 280 GB/s. Peak 170 GB/s per Mac.</li>
+          <li>Speedup 1.81-2.21x, 2K-64K: 27 Nov reference run, same weights, drafter and prompts. Tokens shown are an example.</li>
+        </ul>
+      </details>
+    </aside>
+  </main>
+  <div class="transport">
+    <button class="ctl primary" id="play" type="button">Play</button>
+    <button class="ctl" id="restart" type="button">Restart</button>
+    <select id="speed" aria-label="Playback speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select>
+    <input type="range" id="scrub" min="0" max="40" step="0.01" value="0" aria-label="Replay position in seconds">
+    <span class="time" id="stime">0.0 s</span>
+  </div>
+</div>
+
+<script>
+(() => {
+//%%ENGINE%%
+
+  const STEPS = [
+    { name: 'Setup', text: 'Two M6 Macs hold one model between them: every layer is split in half. m6 also runs forge, the API server the coding agent talks to. One decode cycle takes 67-71 ms. Everything runs at one speed, 250x slower than real; only layer 1 is zoomed further.', nums: 'Cycle 67-71 ms at 2K (measured) · about 14 cycles a second' },
+    { name: 'Draft: drafter on both GPUs', text: 'forge sends only the last accepted token ID. Both GPUs run their half of the 5-layer DFlash2 drafter, joined by 10 small all-reduces. Its input projection and K/V already ran behind the previous cycle’s LM head.', nums: 'Drafter body 4.72-4.87 ms · 198 GB/s across both Macs' },
+    { name: 'Draft: LM head on both ANEs', text: 'Both Neural Engines score the drafter’s candidates with the shared 248K-row LM head, half the vocabulary each, and swap their top 16. Behind it, the GPUs commit the previous cycle’s state at no cost. Seven draft tokens come out; with the anchor they form the 8-token block to verify.', nums: 'Draft head 3.00-3.02 ms live · commit wait 0.00 ms · whole draft 7.78-7.93 ms' },
+    { name: 'Verify: layer 1, zoomed 8,000x', text: 'Layer 1 is zoomed so its steps are visible. Mixer half on the GPU, all-reduce 1, residual on the CPU, FFN half on the GPU, all-reduce 2. The exchanges and CPU steps take microseconds, so the replay pauses on them. m6 finishes its smaller FFN half first and waits for m6b.', nums: 'Mixer 0.32 ms · FFN 0.46 ms (m6) / 0.49 ms (m6b) · each exchange ~20 us · each CPU step ~3 us' },
+    { name: 'Verify: layers 2-64, to scale', text: 'Back at 250x: 63 more layers. At this speed the exchanges are a few milliseconds of screen time, so the cable flashes as each pair passes. All 128 exchanges take about 4.5 ms of the 55.8 ms body; the rest is the GPUs streaming weights at 225 GB/s combined.', nums: 'Body 55.9 ms = mixers 20.8 + FFN 30.0 + exchanges 4.5 + CPU 0.4 (rank 0 profile)' },
+    { name: 'Verify: LM head on both ANEs', text: 'After layer 64, both Neural Engines run the target LM head on their half of the vocabulary, and only the top candidates cross the cable. Meanwhile the GPUs prepare the next draft: its input projection and K/V.', nums: 'LM head 2.27 ms alone (280 GB/s), shown as 3.0 ms beside GPU work · full verify 59.8 ms at 8K' },
+    { name: 'Accept tokens', text: 'm6 checks the draft against the target. Here 6 of 7 draft tokens match and the target adds one of its own, so 7 tokens reach the chat this cycle. The state commit waits for the next draft, where it hides behind the LM head.', nums: 'Example tokens · accepted per verify: 5.24 weighted at 2K, 7.62 on code' },
+    { name: 'At real speed', text: 'At real speed the cycle repeats about 14 times a second. Against one Mac running the same weights and drafter, decode is 1.81-2.21x faster from 2K to 64K.', nums: '27 Nov reference run: same Forge C1 weights, Job B drafter and prompts' },
+  ];
+  const M = 0.25, Z = 8;          // screen seconds per real millisecond: 250x and 8,000x
+  const MIX = 0.32, FFN0 = 0.46, FFN1 = 0.486, EX = 0.02, CPU = 0.003, BODY_END = 63.6;
+  const segs = [
+    [0, 'setup', 2.5, 0],
+    [1, 'dbody', 4.8 * M, 4.8], [1, 'dbodyHold', 1.2, 0],
+    [2, 'dhead', 3.0 * M, 3.0], [2, 'dheadHold', 1.6, 0],
+    [3, 'mix', MIX * Z, MIX],
+    [3, 'ar1a', EX / 2 * Z, EX / 2], [3, 'ar1hold', 1.3, 0], [3, 'ar1b', EX / 2 * Z, EX / 2],
+    [3, 'cpu1', CPU * Z, CPU], [3, 'cpu1hold', 0.9, 0],
+    [3, 'ffn', FFN1 * Z, FFN1],
+    [3, 'ar2a', EX / 2 * Z, EX / 2], [3, 'ar2hold', 1.3, 0], [3, 'ar2b', EX / 2 * Z, EX / 2],
+    [3, 'cpu2', CPU * Z, CPU], [3, 'cpu2hold', 0.9, 0],
+  ];
+  const L1END = 7.8 + MIX + EX + CPU + FFN1 + EX + CPU;          // 8.652 ms
+  segs.push([4, 'ffwd', (BODY_END - L1END) * M, BODY_END - L1END]);
+  segs.push([5, 'head', 3.0 * M, 3.0], [5, 'headHold', 1.2, 0]);
+  segs.push([6, 'accept', 0.5 * M, 0.5], [6, 'acceptHold', 2.6, 0]);
+  segs.push([7, 'live', 2.0, 0]);
+  const CYC = BODY_END + 3.0 + 0.5;                                  // 67.1 ms
+  const LAYER = (BODY_END - L1END) / 63, LF = { mixEnd: MIX / 0.852, ar1End: (MIX + EX) / 0.852, ffnStart: (MIX + EX + CPU) / 0.852,
+    ffn0End: (MIX + EX + CPU + FFN0) / 0.852, ffnEnd: (MIX + EX + CPU + FFN1) / 0.852, ar2End: (MIX + EX + CPU + FFN1 + EX) / 0.852 };
+
+  // chips and chat
+  const tokens = ['if', ' n', ' <', ' 2', ':', '↵', 'return', ' x', ' n'];
+  const chipG = $('chips'), chips = tokens.map((tok, i) => {
+    const g = mk('g', { class: 'chip' }, chipG), x = 150 + i * 92;
+    mk('rect', { x, y: 18, width: 84, height: 30, rx: 7 }, g);
+    mk('text', { x: x + 42, y: 38, 'text-anchor': 'middle' }, g).textContent = tok; return g;
+  });
+  function showChips(n, cls) { chips.forEach((c, i) => { c.setAttribute('visibility', i < n ? 'visible' : 'hidden'); c.setAttribute('class', 'chip ' + (cls[i] || '')); }); }
+  const CHAT0 = 'def fib(n):\n    if', ADD = [' n', ' <', ' 2', ':', '\n        ', 'return', ' n'];
+  function chat(k) { const lines = (CHAT0 + ADD.slice(0, k).join('')).split('\n'); $('chat1').textContent = lines.length > 1 ? lines[lines.length - 2] : ''; $('chat2').textContent = lines[lines.length - 1] + '▁'; }
+  function bw(v, label) { $('bw').innerHTML = v ? `${v} <small>GB/s · ${label}</small>` : `- <small>${label}</small>`; $('bwbar').style.width = v ? (v / 340 * 100).toFixed(1) + '%' : '0'; }
+  function tally(n) { $('tallyB').setAttribute('width', (120 * n / 128).toFixed(1)); $('tallyV').textContent = n ? `${n} of 128` : ''; }
+  const both = (A, l, f, txt, mode) => { A.lane(0, l, f, txt, mode); A.lane(1, l, f, txt, mode); };
+
+  function draw(s, p, t, real, A, prevT) {
+    showChips(1, { 0: 'anchor' }); chat(0); tally(0); $('layer').textContent = '-'; bw(0, 'idle');
+    const k = s.kind;
+    if (k === 'setup') A.now('SETUP', 'one decode cycle', '67-71 ms', 'shown 250x slower');
+    if (k === 'dbody') {
+      A.pill(0, 0, seg(p, 0, .12), 'token ID');
+      both(A, 'GPU', p, 'drafter body, 5 layers'); both(A, 'CPU', 1, 'adds sums after each exchange', 'ghost');
+      for (let i = 0; i < 10; i++) { const f = p * 10 - i; if (f > 0 && f < 1) { A.dot(i % 8, 0, f); A.dot(8 + i % 8, 1, f); } }
+      A.now('DRAFT', 'drafter body', 'on both GPUs', '10 small exchanges'); bw(198, 'drafter body');
+    }
+    if (k === 'dbodyHold') { both(A, 'GPU', 1, 'drafter body done'); A.now('DRAFT', 'body done', '4.8 ms', '10 exchanges'); bw(198, 'drafter body'); }
+    if (k === 'dhead' || k === 'dheadHold') {
+      const h = k === 'dhead' ? seg(p, 0, .85) : 1, c = k === 'dhead' ? seg(p, 0, .5) : 1;
+      A.lane(0, 'ANE', h, 'draft LM head, rows 0-124,159'); A.lane(1, 'ANE', h, 'draft LM head, rows 124,160-248,319');
+      both(A, 'GPU', c, 'commit last cycle’s state (hidden)', 'ghost');
+      if (k === 'dhead') { A.exchange(0, seg(p, .85, 1), 'top-16'); A.now('DRAFT', 'LM head on', 'both ANEs', 'GPU commits behind'); }
+      else { showChips(1 + Math.min(7, Math.floor(seg(p, 0, .6) * 8)), { 0: 'anchor' }); A.now('DRAFT', '7 tokens out', '+ anchor = 8', 'draft 7.8 ms'); }
+      bw(211, 'draft head, live');
+    }
+    const L1 = ['mix', 'ar1a', 'ar1hold', 'ar1b', 'cpu1', 'cpu1hold', 'ffn', 'ar2a', 'ar2hold', 'ar2b', 'cpu2', 'cpu2hold'];
+    if (L1.includes(k)) {
+      showChips(8, { 0: 'anchor' }); $('layer').textContent = '1';
+      const after = L1.indexOf(k);
+      both(A, 'GPU', after === 0 ? p : 1, after === 0 ? 'mixer half' : 'mixer half done');
+      if (after === 0) { both(A, 'CPU', 1, 'encoding FFN commands (slot 1)', 'ghost'); A.now('LAYER 1', 'mixer, half heads', 'on both GPUs', 'CPU encodes FFN'); bw(281, 'mixers'); }
+      if (after >= 1 && after <= 3) {
+        const q = k === 'ar1a' ? p / 2 : k === 'ar1hold' ? .5 : .5 + p / 2;
+        A.exchange(0, q, '80 KB'); both(A, 'CPU', 1, 'polling the exchange', 'ghost');
+        A.now('LAYER 1', 'all-reduce 1', '80 KB each way', 'about 20 us'); bw(0, 'exchange on the cable'); tally(after === 3 && p > .5 ? 1 : 0);
+      }
+      if (after === 4 || after === 5) { both(A, 'CPU', after === 4 ? p : 1, 'residual + RMS, ~3 us'); A.now('LAYER 1', 'residual + RMS', 'on the CPU', 'about 3 us'); tally(1); }
+      if (after === 6) {
+        const f0 = clamp(p * FFN1 / FFN0);
+        A.lane(0, 'GPU', f0, f0 < 1 ? 'FFN half, 8,192 columns' : 'done: waiting for rank 1', f0 < 1 ? '' : 'wait');
+        A.lane(1, 'GPU', p, 'FFN half, 9,216 columns');
+        both(A, 'CPU', 1, 'encoding next mixer (slot 0)', 'ghost'); tally(1);
+        f0 < 1 ? A.now('LAYER 1', 'FFN half', 'on both GPUs', 'CPU encodes mixer') : A.now('LAYER 1', 'FFN half', 'm6 waits for m6b', '9,216 vs 8,192 cols');
+        bw(218, 'decode FFN');
+      }
+      if (after >= 7 && after <= 9) {
+        both(A, 'GPU', 1, 'FFN half done');
+        const q = k === 'ar2a' ? p / 2 : k === 'ar2hold' ? .5 : .5 + p / 2;
+        A.exchange(0, q, '80 KB'); both(A, 'CPU', 1, 'polling the exchange', 'ghost');
+        A.now('LAYER 1', 'all-reduce 2', '80 KB each way', 'about 20 us'); bw(0, 'exchange on the cable'); tally(after === 9 && p > .5 ? 2 : 1);
+      }
+      if (after >= 10) { both(A, 'GPU', 1, 'layer 1 done'); both(A, 'CPU', after === 10 ? p : 1, 'residual + RMS, ~3 us'); A.now('LAYER 1', 'residual + RMS', 'on the CPU', 'layer: 0.85 ms'); tally(2); }
+    }
+    if (k === 'ffwd') {
+      showChips(8, { 0: 'anchor' });
+      const lf = p * 63, fr = lf % 1, n = Math.min(62, Math.floor(lf));
+      $('layer').textContent = String(2 + n);
+      if (fr < LF.mixEnd) both(A, 'GPU', fr / LF.mixEnd, 'mixer half');
+      else if (fr < LF.ffnStart) both(A, 'GPU', 1, 'exchange');
+      else { const g = (fr - LF.ffnStart) / (LF.ffnEnd - LF.ffnStart); A.lane(0, 'GPU', clamp(g * FFN1 / FFN0), g * FFN1 / FFN0 < 1 ? 'FFN half' : 'waiting for rank 1', g * FFN1 / FFN0 < 1 ? '' : 'wait'); A.lane(1, 'GPU', clamp(g), 'FFN half'); }
+      both(A, 'CPU', 1, 'encode, add, normalize', 'ghost');
+      // flash the cable whenever an exchange window passed since the last frame
+      const plf = clamp((prevT - s.s0) / s.sdur) * 63;
+      if (t >= prevT) for (let L = Math.floor(plf); L <= Math.floor(lf); L++) for (const [a, b] of [[LF.mixEnd, LF.ar1End], [LF.ffnEnd, LF.ar2End]])
+        if (L + b > plf && L + a <= lf) { A.flashUntil = t + 0.07; }
+      if (t < A.flashUntil) { A.dot(0, 0, .5); A.dot(8, 1, .5); }
+      tally(Math.min(128, 2 + 2 * n + (fr > LF.ar1End ? 1 : 0) + (fr > LF.ar2End ? 1 : 0)));
+      A.now('VERIFY', 'layers 2-64', 'to scale, 250x', 'cable flashes = exchanges'); bw(225, 'verify body');
+    }
+    if (k === 'head' || k === 'headHold') {
+      showChips(8, { 0: 'anchor' }); $('layer').textContent = '64'; tally(128);
+      const h = k === 'head' ? seg(p, 0, .8) : 1;
+      A.lane(0, 'ANE', h, 'LM head, rows 0-124,159'); A.lane(1, 'ANE', h, 'LM head, rows 124,160-248,319');
+      both(A, 'GPU', k === 'head' ? seg(p, 0, .7) : 1, 'next draft prep: projection + K/V', 'ghost');
+      if (k === 'head') A.exchange(0, seg(p, .8, 1), 'top-K');
+      A.now('VERIFY', 'LM head on', 'both ANEs', 'GPUs prep next draft'); bw(280, 'LM head, measured alone');
+    }
+    if (k === 'accept' || k === 'acceptHold') {
+      $('layer').textContent = '64'; tally(128);
+      const q = k === 'accept' ? 0 : p, n = Math.floor(seg(q, 0, .55) * 6.999), cls = { 0: 'anchor' };
+      for (let i = 1; i <= n; i++) cls[i] = 'ok';
+      if (q >= .6) cls[7] = 'bad';
+      let shown = 8; if (q >= .7) { cls[8] = 'bonus'; shown = 9; }
+      showChips(shown, cls); chat(n + (q >= .7 ? 1 : 0));
+      q < .7 ? A.now('ACCEPT', 'm6 checks draft', 'against the target', '') : A.now('ACCEPT', '6 of 7 accepted', '+ 1 from target', '7 tokens out');
+      bw(0, 'accept on m6');
+    }
+    if (k === 'live') {
+      const r = ((t - s.s0) * 1000) % CYC; showChips(8, { 0: 'anchor' }); chat(7);
+      if (r < 4.8) both(A, 'GPU', 1, 'drafter body'); else if (r < 7.8) both(A, 'ANE', 1, 'draft LM head');
+      else if (r < BODY_END) { both(A, 'GPU', 1, '64 layers'); $('layer').textContent = String(1 + Math.floor((r - 7.8) / (BODY_END - 7.8) * 64)); }
+      else both(A, 'ANE', 1, 'LM head');
+      for (let i = 0; i < 8; i++) { const f = (t * 9 + i / 8) % 1; A.dot(i, 0, f); A.dot(8 + i, 1, f); }
+      A.now('REAL SPEED', '14 cycles', 'a second', ''); bw(225, 'verify body');
+    }
+  }
+  makePlayer({
+    steps: STEPS, segs, draw, free: new Set(['setup', 'live']), restT: 9.5,
+    clock: (s, p, t, real) => s.kind === 'live' ? `${(((t - s.s0) * 1000) % CYC).toFixed(1)} <small>ms, real time</small>` : `${real.toFixed(real < 10 ? 3 : 2)} <small>ms of ~${CYC.toFixed(0)}</small>`,
+    speed: s => s.kind === 'setup' ? '<small>not running</small>' : s.kind === 'live' ? 'real time' : `${Math.round(s.sdur * 1000 / s.rdur).toLocaleString('en-US')}x <small>slower</small>`,
+  });
+})();
+</script>
