@@ -10,7 +10,7 @@ We split a 27-billion-parameter coding model (Qwen3.8-27B, in our quantized Forg
 
 Inside each Mac the GPU and the ANE share the work. While reading a prompt (prefill), the GPU runs the attention part of each layer as the ANE runs the feed-forward part, in a pipeline. While generating (decode), the GPU runs the layers and a small draft model that proposes several tokens at a time, and the ANE computes the scores over the 248K-token vocabulary.
 
-With the same weights, draft model and prompts, two Macs read prompts 2.0-2.3x faster than one (807-1,166 against 354-575 tokens per second, from 8K to 96K tokens of context) and generate 1.8-2.2x faster from 2K to 64K (77-82 against 35-45 tokens per second). Code generation reaches up to 118 tokens per second. Each Mac uses 13-16 GiB of memory at 96K of context, and we estimate that two 24 GB Macs are enough.
+With the same weights, draft model and prompts, two Macs read prompts 2.0-2.3x faster than one (807-1,166 against 354-575 tokens per second, from 8K to 96K tokens of context) and generate 1.8-2.2x faster from 2K to 64K (77-82 against 35-45 tokens per second). At 96K the decode gain is 1.69x token-weighted and 1.96x per task; the two differ because one prose task stopped after 30 tokens on one Mac. The fastest task, HumanEval 1 at 8K, generates 117.6 tokens per second on two Macs against 55.8 on one. Each Mac uses 13-16 GiB of memory at 96K of context, and we estimate that two 24 GB Macs are enough.
 
 Two platform findings shaped the design. An idle network connection over Thunderbolt, held by the process that runs the model, slowed every ANE call by about 1.7x; moving all networking into a separate helper process removed the slowdown. And because the GPU and the ANE share one memory bus, running both at once does not double the bandwidth, so each task goes to the unit that finishes it soonest. In live coding-agent sessions, turns that write files reach 70-86 tokens per second, while sampled reasoning, at about 40 tokens per second, is now the main gap.
 
@@ -22,7 +22,7 @@ The goal is to serve a 27B coding model from two consumer Macs faster than one M
 
 **Link.** One Thunderbolt 4 cable joins the Macs. It carries 4.3-4.7 GB/s over TCP and completes a 10 KiB round trip in 73 µs. Over RDMA, an 80 KiB block crosses in each direction in 19-23 µs.
 
-> **Transport caveat.** Apple documents RDMA over Thunderbolt only for Macs with Thunderbolt 5, from macOS 26.2 onward ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)). Our Macs use Thunderbolt 4 with side-loaded RDMA drivers. Under macOS 27.2.1 those drivers made Neural Engine calls hang for 100 s; under 27.3 they are stable.
+> **Transport caveat.** Apple documents RDMA over Thunderbolt only for Macs with Thunderbolt 5, from macOS 26.2 onward ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)). Our Macs use Thunderbolt 4 with side-loaded RDMA drivers from our public fork of Zhaofeng Li's [tb4-rdma-enabler](https://github.com/Anemll/tb4-rdma-enabler) (pinned commit in Appendix A). With them loaded, Neural Engine calls hung for 100 s on macOS 27.2, 27.2.1 and a 27.3 beta build. All benchmarks reported here ran on macOS 27.3 build 26C5047e, where no hang occurred during the 25-28 Nov tests.
 
 **Model.** [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) has 64 layers: 48 Gated DeltaNet layers (a linear-attention layer with a recurrent state) and 16 full-attention layers, one in every four. Its hidden size is 5,120, its feed-forward size 17,408 and its vocabulary 248,320 tokens. We serve our Forge C1 build: the base model merged with a coding adapter and quantized, with 3-bit feed-forward layers and an 8-bit attention cache (formats in Appendix A). A 5-layer draft model proposes tokens for speculative decoding. The one-Mac and two-Mac setups use the same weights, draft model and tokenizer.
 
@@ -75,7 +75,7 @@ We built and measured four ways to use the second Mac on 25-26 Nov. Tensor paral
 
 **Why not the replica.** It doubles the useful draft width rather than shortening the cycle, its gains appeared only on code edits, and it needs a full copy of the model on the smaller Mac.
 
-**The cost of the tensor split.** Every verify needs 128 synchronizations (two per layer), each an 80 KiB exchange in each direction taking 19-23 µs. In the served build they add 3.05-5.95 ms of waiting per Mac to each verify. That is affordable only if no exchange stalls the compute units; sections 6 and 7 show how far that held.
+**The cost of the tensor split.** Every verify needs 128 synchronizations (two per layer), each an 80 KiB exchange in each direction taking 19-23 µs. In the served build, each Mac spends 3.05-5.95 ms per verify waiting on them in total (Appendix C defines the timer). That is affordable only if no exchange stalls the compute units; sections 6 and 7 show how far that held.
 
 ## 4. Architecture
 
@@ -104,7 +104,7 @@ The helper exists because of a measured platform effect: any Thunderbolt socket 
 | Feed-forward (17,408 channels) | 8,192 channels | 9,216 channels | all-reduce 2 |
 | Vocabulary scoring (248,320 rows) | 124,160 rows | 124,160 rows | exchange of top candidates |
 | Embedding | full table | full table | only token IDs cross |
-| Draft model (5 layers) | 16 query / 4 key-value heads; 8,704 channels | the same | 10 all-reduces; scoring on both ANEs |
+| Draft model (5 layers) | 16 query / 4 key-value heads; 8,704 channels on each Mac (8,192 / 9,216 before 28 Nov) | the same | 10 all-reduces; scoring on both ANEs |
 
 The target feed-forward split is uneven because its online Hadamard rotation works on 1,024-wide blocks. The draft model has no rotation, so on 28 Nov its feed-forward was rebalanced to 8,704 channels on each Mac. Each Mac keeps its own state: 847,872 bytes of DeltaNet state per layer and 1,032 bytes of 8-bit attention cache per token per attention layer.
 
@@ -122,14 +122,14 @@ We report effective bandwidth: bytes read divided by the measured time of a stag
 | Feed-forward, prefill | ANE | 3-bit weights expanded to 8-bit on chip | compute-bound; Mac 2 is 99.4% busy up to 8K |
 | Feed-forward, decode | GPU | 3-bit vector-quantized | 217.5 GB/s (64.0%) |
 | Vocabulary scoring | ANE | 4-bit lookup table | 280.2 GB/s alone (82.4%), 211.2 GB/s live |
-| Draft model | GPU | 4-bit lookup table and 8-bit | 197.7 GB/s (58.2%) |
+| Draft model | GPU | 4-bit lookup table and 8-bit | 197.7 GB/s (58.2%) at 2K, counting weights only |
 | Residual add, normalization, top candidates | CPU | 16-bit | 0.30-0.40 ms per verify |
 
-*Table 5.* Effective decode bandwidth, one Mac against two.
+*Table 5.* Effective decode bandwidth, one Mac against two. The verify row compares the same 8K prompt (mean over that request's 8-token verifies). Draft bytes are weights and scoring at 2K, plus the 42 MB draft cache at 32K (Appendix C).
 
 | Stage | One Mac | Two Macs | Ratio |
 | --- | ---: | ---: | ---: |
-| Full verify (weights, cache, exchanges, scoring) | about 113 GB/s (102.2 ms at 2K) | 224.5 GB/s at 8K, 220.1 GB/s at 32K (59.8 / 64.7 ms) | 1.98x |
+| Full verify (weights, cache, exchanges, scoring) | about 116 GB/s at 8K (101.8 ms) | 224.5 GB/s at 8K, 220.1 GB/s at 32K (59.8 / 64.7 ms) | 1.93x at 8K |
 | Full draft (model, cache, scoring) | about 115 GB/s (13.6 ms) | 201.7 GB/s at 2K, 201.1 GB/s at 32K (7.78 / 8.01 ms) | 1.75x |
 | Vocabulary scoring alone | 140.1 GB/s (one ANE) | 280.2 GB/s (two ANEs); 302.9 GB/s (ANE and GPU on each Mac) | 2.00x / 2.16x |
 | 64-layer pass, 2K | - | 245.5 GB/s counting GPU time only; 224.9 GB/s including exchanges (51.1 / 55.8 ms) | - |
@@ -192,13 +192,13 @@ Heavy desktop apps next to a large prompt cache could still push macOS to evict 
 
 ## 5. Results against one Mac
 
-With the same weights, draft model and prompts, two Macs prefill 2.00-2.28x faster from 8K to 96K and decode 1.69-2.21x faster token-weighted from 2K to 96K (1.81-2.21x at 2K-64K; at 96K 1.69x token-weighted and 1.96x per-task geometric mean). The comparison below is the 27 Nov reference run: one m6 running the one-Mac hybrid against both Macs on the 27 Nov two-Mac build, on the 32 GB + 24 GB pair (build identifiers in Appendix A).
+With the same weights, draft model and prompts, two Macs prefill 2.00-2.28x faster from 8K to 96K and decode 1.69-2.21x faster token-weighted from 2K to 96K (1.81-2.21x at 2K-64K; at 96K 1.69x token-weighted and 1.96x per-task geometric mean). The comparison below is the 27 Nov reference run: one m6 running the one-Mac hybrid against both Macs on the 27 Nov two-Mac build, on the 32 GB + 24 GB pair (build identifiers in Appendix A). That run used the earlier 8,192 / 9,216 split of the draft model; the served 28 Nov build balances it. Appendix F gives both launches and checksums.
 
 ### 5.1 Cold prefill
 
 ![Figure 2: cold prefill by prompt length](fig2_prefill_by_context.png)
 
-*Figure 2.* Cold prefill speed by prompt length. Solid lines: the matched 27 Nov run on one Mac and on two Macs. Dashed line: the first sweep on these weights with an earlier two-Mac build (27 Nov 02:15). Circles: the pipeline split on older weights (25 Nov). Sources in Appendix F.
+*Figure 2.* Cold prefill speed by prompt length. Solid lines: the matched 27 Nov run on one Mac and on two Macs. Dashed line: the first sweep on these weights with an earlier two-Mac build (27 Nov 02:15). Circles: the pipeline split on older weights (25 Nov). Only the matched run, at 8K-96K, is a like-for-like comparison; the points below 8K come from the earlier runs. Sources in Appendix F.
 
 *Table 8.* Cold prefill, matched run. The last column is an earlier 27 Nov two-Mac build measured with the desktop idle.
 
@@ -209,10 +209,10 @@ With the same weights, draft model and prompts, two Macs prefill 2.00-2.28x fast
 | 64,906 | 429 tok/s (151.3 s) | 880 tok/s (73.7 s) | 921 tok/s (70.5 s) | **2.05x** (2.15x) |
 | 97,674 | 354 tok/s (276.0 s) | 807 tok/s (121.1 s) | 866 tok/s (112.7 s) | **2.28x** (2.45x) |
 
-- **Against one Mac,** the gap widens with context, from 2.03x at 8K to 2.28x (2.45x with the desktop idle) at 96K.
+- **Against one Mac,** the gap widens with context, from 2.03x at 8K to 2.28x at 96K (2.45x for the earlier build measured with the desktop idle).
 - **Against the pipeline split** (older weights), the tensor split is faster at 8K (1,166 against 1,106 tok/s) and 32K (1,027-1,138 against 1,010), while the pipeline split was faster at 2K (951 against 880 in the first sweep), where the tensor split pays a synchronization per layer on a short prompt.
-- **Bottleneck:** up to 8K, Mac 2's ANE feed-forward (99.4% busy) sets the pace. Above about 12K, GPU attention (99.7% busy) takes over, and prefill falls from 1,162 tok/s at 16K to 807-866 tok/s at 96K.
-- **Noise:** desktop activity on Mac 1 costs about 5% (1,138 to 1,080 tok/s at 32K), which explains most of the gap between the idle run and the matched run.
+- **Bottleneck:** up to 8K, Mac 2's ANE feed-forward (99.4% busy) sets the pace. Above about 12K, GPU attention (99.7% busy) takes over and prefill slows with context: 31% from 8K to 96K in the matched run (1,166 to 807 tok/s), and 25% from 16K to 90K in the first sweep (1,162 to 876 tok/s).
+- **Noise:** in an A/B on one build, desktop activity on Mac 1 cost about 5% (1,138 to 1,080 tok/s at 32K). The idle column of Table 8 is also a different build, so its gap to the matched run has more than one possible cause.
 
 Earlier runs, not part of the matched pair: the first sweep on these weights gave 701 / 880 / 1,039 / 1,145 / 1,162 / 1,057 / 916 / 876 tok/s at 1K / 2K / 4K / 8K / 16K / 32K / 64K / 90K.
 
@@ -237,7 +237,7 @@ Earlier runs, not part of the matched pair: the first sweep on these weights gav
 
 \* At 96K one prose task (MT-Bench 3) stopped after 30 output tokens on one Mac (19.2 tok/s) but ran the full 320 tokens on two Macs (33.0 tok/s), so slow prose carries 10.7x more weight in the two-Mac total. Task by task, two Macs win by 1.72-2.13x at 96K (geometric mean 1.96x). A repeat with a fixed output length would remove this effect.
 
-**What drives the decode speedup.** Two things: a much shorter cycle (from 224.5 against about 113 GB/s of effective verify bandwidth, GPU kernel work and the draft model split across both GPUs) and, on several rungs, more tokens accepted per verify (4.973 to 6.041 at 64K, and 4.113 to 5.443 at 32K with thinking on). We did not isolate the cause of the acceptance rise. The 28 Nov draft-model improvements (a faster 8-bit kernel and the balanced split) then cut 0.4 ms from each 2K draft (8.2 to 7.8 ms) and raised three-task 2K decode from 90.66 to 91.58 tok/s, with identical outputs.
+**What drives the decode speedup.** Two things: a much shorter cycle (224.5 against about 116 GB/s of effective verify bandwidth on the same 8K prompt, GPU kernel work and the draft model split across both GPUs) and, on several rungs, more tokens accepted per verify (4.973 to 6.041 at 64K, and 4.113 to 5.443 at 32K with thinking on). We did not isolate the cause of the acceptance rise. The 28 Nov draft-model improvements (a faster 8-bit kernel and the balanced split) then cut 0.4 ms from each 2K draft (8.2 to 7.8 ms) and raised three-task 2K decode from 90.66 to 91.58 tok/s, with identical outputs.
 
 *Table 10.* Decode cycle, ms, for 8-token / 16-token verifies.
 
@@ -357,7 +357,7 @@ Prefill rates before 27 Nov were measured on the earlier adapter build with the 
 ### 7.2 Key findings
 
 1. **Keep the network out of the compute process** (section 6). A separate helper removed the 1.7x ANE slowdown.
-2. **Synchronization is cheap once it is off the critical path.** 128 exchanges of 80 KiB per verify add 3.05-5.95 ms of waiting per Mac to a 55.8-61.9 ms 64-layer pass (67-78 ms full cycle).
+2. **Synchronization costs 3.05-5.95 ms per verify.** Each Mac waits that long in total on the 128 exchanges of 80 KiB in a 55.8-61.9 ms 64-layer pass (67-78 ms full cycle). The timer runs from posting each exchange until the other Mac's half arrives, so it also counts waiting for the slower Mac.
 3. **Prefill is a balance of GPU, ANE and link.** Giving the ANE each Mac's whole feed-forward half in 512-token calls without copies, across a 4-stage pipeline, keeps both units 75-99% busy; prefill is ANE-limited up to 8K and GPU-attention-limited above 12K.
 4. **Bigger is not automatically better on the ANE.** A 2-block 128-token feed-forward cost 47.6 ms per 1K rows against 41.1 ms at 64 tokens. The gain came from fusing the feed-forward into one 512-token program.
 5. **Moving bytes off the link matters at prefill.** Sending token IDs instead of embeddings removed 330 MB of traffic per 32K prompt.
@@ -404,7 +404,7 @@ Most lost time came from the platform around the model, not the kernels. Each it
 | The Core AI cache is split per program name | The worker and the Python server each own a separate cache, and a delete reaches only the caller's own entries. | Delete through the program that compiled. Journal every load so cleanup has a baseline. |
 | Caches fill the internal disk | Experimental two-Mac packages and old one-Mac builds grew to tens of GB. On 26 Nov, cleanups removed 38.4 GB of dangling entries and 21.4 GB of old builds (free space 37 to 68 GiB). | Clean up test models after each test; never clear another project's cache (about 29 GB left in place). |
 | The program name is part of the signature | Linking the worker under a temporary name and renaming it made Core AI loads fail. | Link binaries straight to their final names. |
-| Side-loaded RDMA drivers can hang the ANE | On macOS 27.2.1, Core AI ANE programs hung for 100 s with the drivers loaded. On 27.3 the same drivers are stable. | Probe the ANE after every reboot or OS change before serving. |
+| Side-loaded RDMA drivers can hang the ANE | With the drivers loaded, Core AI ANE programs hung for 100 s on macOS 27.2, 27.2.1 and a 27.3 beta build. No hang occurred on 27.3 build 26C5047e, where all reported benchmarks ran. | Probe the ANE after every reboot or OS change before serving. |
 | External exFAT disk and memory mapping | Mapping weights from the exFAT SSD risks crashes. | Mac 1's model and embedding live on its internal APFS disk. |
 | Test harness kills child processes | A server started from a test script died when the script's process group was cleaned up. | Start the server in its own session and check it still listens 30 s later. |
 | Live agent traffic | A test window killed an active Pi request on 25 Nov. | Test windows start only with no open connections and no recent request, take both locks, restore the served build and run the smoke test. |
@@ -420,14 +420,14 @@ The served two-Mac build is faster on every measured axis except 2K prefill agai
 
 **Performance gaps.**
 - **Short feeds.** A tool result under 64 tokens costs a fixed 155-230 ms (about 100-150 tok/s). The first feed after 1.5-2 minutes of idle took about twice as long; we did not measure why.
-- **Long-context prefill** falls from 1,162 tok/s at 16K to 807-866 tok/s at 96K as GPU attention grows.
+- **Long-context prefill** slows as GPU attention grows: 31% from 8K to 96K in the matched run, and 25% from 16K to 90K in the first sweep.
 - **Uneven feed-forward split.** Mac 2 holds 9,216 feed-forward channels against Mac 1's 8,192, so Mac 1 waits at every second exchange: 36-51 µs per layer in the 26-27 Nov profiles, and 1.40 ms per verify (31.10 against 29.70 ms) in the 28 Nov profile.
 - **Sampled reasoning** accepts about 3 tokens per verify in Pi, so it runs at about 40 tok/s against 70-86 tok/s for file writes.
 - **Shared memory bus.** The ANE and GPU on each Mac share one 170 GB/s bus (164 GB/s measured), so running both at once reaches only about 151-164 GB/s per Mac, which bounds what splitting one layer across both units can gain.
 
 **Understanding and transport.**
 - The cause of the socket slowdown (section 6) is unknown; the helper process works around it.
-- The Thunderbolt 4 RDMA path depends on side-loaded drivers outside Apple's documented Thunderbolt 5 support, and those drivers hung the ANE on macOS 27.2.1.
+- The Thunderbolt 4 RDMA path depends on side-loaded drivers outside Apple's documented Thunderbolt 5 support, and those drivers hung the ANE on earlier macOS builds (section 1).
 
 **Measurement.**
 - Most comparisons are single runs. Desktop activity on Mac 1 moves results by about 5%.
@@ -444,7 +444,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 2. **Fold short feeds into the next verify.** A 16-64-token tool result costs 155-230 ms as its own prefill call. Appending it to the next 16-token verify, or adding a 32-token entry, would remove most of that fixed cost on every agent turn. The doubled cost of the first feed after idle (clock or ANE wake-up) also needs a fix.
 3. **Two independent draft models for two-branch drafting.** While a verify saturates the GPU, extra ANE work competes for the same memory bus (150-164 GB/s measured per Mac). During drafting, though, one full draft model per Mac's ANE drafts two blocks in 7.477 ms together (3.74 ms per block, 250.1 GB/s combined, no exchanges). On low-confidence reasoning turns, two diverging branches could feed one 16-token verify without doubling draft time.
 4. **Balance the feed-forward split.** Mac 2 takes 1.40 ms longer per verify (31.10 against 29.70 ms). An even 8,704 / 8,704 split needs a different Hadamard block layout on each Mac (for example 512-wide blocks).
-5. **Long-context prefill.** Prefill loses about 25% between 16K and 96K. Options: split long prompts by sequence for the attention layers only (context parallelism), larger key tiles, or 8-bit query-key products at prefill.
+5. **Long-context prefill.** Prefill slows 31% from 8K to 96K in the matched run (25% from 16K to 90K in the first sweep). Options: split long prompts by sequence for the attention layers only (context parallelism), larger key tiles, or 8-bit query-key products at prefill.
 6. **Scale out, carefully.** A verify waits 3.05-5.95 ms per Mac on its 128 exchanges, inside a 55.8-61.9 ms pass. Four Macs would halve compute per Mac again, but each all-reduce would span three peers. The measured 19-23 µs per exchange suggests a four-way split stays bound by compute and memory bandwidth; test it on one 8-layer slice first.
 7. **Explain the socket effect.** Finding why a Thunderbolt socket slows ANE calls in the same process would remove the helper hop and may expose a scheduling effect that also affects one Mac.
 8. **Measure energy.** Report joules per token across both Macs against one Mac, at equal prompts, so the speedup can be weighed against the second machine's power.
@@ -457,6 +457,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 - **Two-Mac model package** (private preview): [https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1)
 - **Apple Mac mini specifications** (M6: 12-core GPU, Dual 16-core Neural Engine, 170 GB/s memory bandwidth with 24 GB or 32 GB, 153 GB/s with 16 GB): [https://www.apple.com/mac-mini/specs/](https://www.apple.com/mac-mini/specs/)
 - **Apple Technical Note TN3205**, *Low-latency communication with RDMA over Thunderbolt* (macOS 26.2 or later, Apple silicon Macs with Thunderbolt 5): [https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)
+- **TB4 RDMA enabler** (our fork of Zhaofeng Li's tb4-rdma-enabler, which enables RDMA on Thunderbolt 4 Macs; adds an installer, tested configurations and RDMA benchmarks on M6): [https://github.com/Anemll/tb4-rdma-enabler](https://github.com/Anemll/tb4-rdma-enabler); upstream [https://github.com/zhaofengli/tb4-rdma-enabler](https://github.com/zhaofengli/tb4-rdma-enabler)
 - **Qwen3.8-27B** (48 Gated DeltaNet + 16 full-attention layers): [https://huggingface.co/Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
 - **Megatron-LM** (Shoeybi et al., 2019; tensor parallelism within a layer): [https://arxiv.org/abs/1909.08053](https://arxiv.org/abs/1909.08053)
 - **DFlash 2** (Inco AI, Aug 2026; *DFlash 2: Keep drafting parallel*): [https://inco.ai/blog/dflash2/](https://inco.ai/blog/dflash2/)
@@ -472,7 +473,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 | Earlier adapter build | `sa` | Rank-96 super-adapter kept as separate fp16 side paths; used in windows 1-26b on 25-26 Nov. |
 | Draft model | Job B, `c1_jobB_gptq` | LUT4 GPTQ DFlash2 drafter, 5 layers, sliding window `W=2048`; two-Mac split `drafter_tp2_bal` (8,704 / 8,704). |
 | One-Mac hybrid | `v8_dec8ts_c1` | V8 prefill (ANE `WL3A8` FFN + GPU mixers) and `dec8` split verify with `tree8`. |
-| 27 Nov two-Mac build | `r20c`, commit `4dafac8` | The matched benchmark build. |
+| 27 Nov two-Mac build | `r20c`, commit `4dafac8` | The matched benchmark build, with the 8,192 / 9,216 draft-model split (`drafter_tp2`). |
 | Earlier 27 Nov build, desktop idle | `r18_sg1` (decode cycles: `r18`) | Idle-desktop prefill column of Table 8. |
 | Served 28 Nov build | `r20c` + commit `f89439b` | Adds `draft_i8_vec16_2r` and the balanced draft split; served from 28 Nov 00:35. |
 | First sweep on Forge C1 weights | window 27, commit `e558d90` | 27 Nov 02:15. |
@@ -485,6 +486,7 @@ The next gains are in what the agent does most: sampled thinking, short tool-res
 | Network helper | `tp2_rdma_helper` | `IBV_QPT_UC` queue pairs; Mac 1 `rdma_en3` (10.1.12.6), Mac 2 `rdma_en2` (10.1.12.62); Mac 1's firewall blocks inbound connections, so every connection opens from Mac 1. |
 | Two-Mac model package | `anemll/anemll-forge-qwen3.8-27B-TP2-C1` | `rank0/`, `rank1/`, `drafter_tp2/{rank0,rank1}`, `host/`; tokenizer, config and `embed_tokens_fp16.npy` (2.37 GiB) from `anemll/anemll-forge-qwen3.8-27B-192K`. |
 | Mac 1, Mac 2 | m6 (rank 0), m6b (rank 1) | Both macOS 27.3 (`26C5047e`); m6b ran 27.2.1 until 25 Nov. |
+| RDMA drivers | `Anemll/tb4-rdma-enabler` `main` @ `be00b1a206da` | Fork of `zhaofengli/tb4-rdma-enabler`. The kext (`RDMAEnabler.cpp`, bundle `li.zhaofeng.RDMAEnabler`) is unchanged from upstream `6d39f5bc5daf`; the fork adds the installer `rdma-setup.sh`, docs and `bench/`. Loaded with Apple's `AppleThunderboltRDMA` and `IORDMAFamily` from a Kernel Debug Kit. The fork's README reports 5.41 µs at 128 B and 37.4 Gbit/s at 4 MB between these Macs; the 80 KiB exchange time in this paper comes from the two-Mac worker's own logs (Appendix F). |
 
 *Table A2.* Runtime switches and entries named in the text.
 
@@ -555,12 +557,13 @@ Thinking-on runs use tasks 0, 3 and 7 with `--think 1` and `max_tokens=512`; thi
 - Target 64-layer weights for both Macs: mixers 5,776.2 MB (2,888.0 + 2,888.2) and decode FFN `VQ2x64` 6,762.9 MB (3,186.3 on Mac 1, 3,576.6 on Mac 2), for 12,539.1 MB, plus the vocabulary scoring `head_T8` 635.7 MB (317.85 per Mac): 13,174.8 MB.
 - 8-bit attention cache reads (16 layers x position x 1,032 B per Mac): 252.4 MB combined at 8K and 1,064.0 MB at 32K, included.
 - DeltaNet recurrent state (38.8 MiB per Mac, 81.4 MB combined, about 0.6% of verify bytes) and small activation buffers, excluded, so the reported rates are slightly conservative.
+- Draft model: 933.3 MB of weights for both Macs (466.7 per Mac). The 2K figures count weights only (933.3 MB; 1,569.0 MB with scoring); the 8K-32K figures add the full draft cache, 21.1 MB per Mac (975.4 MB; 1,611.1 MB with scoring).
 
 **Timing boundaries:**
 - GPU-only stage time: worker `PROF` `gpu_mix` and `gpu_ffn` kernel waits over 64 layers, taking the slower Mac.
-- 64-layer pass: worker `PROF` `wall` over layers 0-63, including all 128 exchanges and the CPU work (0.30-0.40 ms). RDMA wait per Mac at 8 tokens: 4.80 / 3.40 ms at 2K, 5.20 / 3.05 ms at 8K, 4.20 / 5.95 ms at 32K; at 16 tokens 6.50 / 7.90 ms at 2K.
+- 64-layer pass: worker `PROF` `wall` over layers 0-63, including all 128 exchanges and the CPU work (0.30-0.40 ms). RDMA wait per Mac (the worker's `rdma` timer: from posting each exchange until the other Mac's data arrives, summed over the 128 exchanges; it includes waiting for the slower Mac and the next layer's command encoding, which runs inside that window) at 8 tokens: 4.80 / 3.40 ms at 2K, 5.20 / 3.05 ms at 8K, 4.20 / 5.95 ms at 32K; at 16 tokens 6.50 / 7.90 ms at 2K.
 - Full verify: the server log's `verify` time (64-layer pass, vocabulary scoring, overlapped draft prep and host IPC).
-- One-Mac reference: `v8_server.20261127-113616.log`, 2K 8-token verify of 102.2 ms (median, code) over 10.92 GB of model chunks plus 0.64 GB of vocabulary scoring, 11.56 GB in all.
+- One-Mac reference: `v8_server.20261127-113616.log`, weights read per verify are 10.92 GB of model chunks plus 0.64 GB of vocabulary scoring (11.56 GB); at 8K add 0.25 GB of 8-bit cache (16 layers x 7,640 positions x 2,064 B), 11.81 GB. On the same 7,562-token prompt as the two-Mac 8K figure (HumanEval 1, 27 Nov 11:21), one Mac's 8-token verifies averaged 101.8 ms (23 verifies), about 116 GB/s. The earlier 2K figure, 102.2 ms median, gives about 113 GB/s.
 
 *Table C1.* Placement detail with kernel names (served build, `T=8`).
 
@@ -606,7 +609,10 @@ Paths are relative to the `ML_playground` folder.
 **Code.** Branch `RDMA-tp2` in `anemll-forge-tp2`, `research/v8_prefill/pipe/tp2/`: `tp2_worker.m`, `tp2_rdma_helper.c`, `tp2_mix_v2.metal`, `tp2_bridge.py`, `tp2_verify.py`, `tp2_fast_dispatch.c`, `export_tp2_64l.py`, `CONVERT_C1_TP2.md`.
 
 **Reproducing a comparison.**
-- The playbook gives the launch (`r20c` workers with `model64_c1_gpu8k` and `drafter_tp2_bal`, `start_tp2_c1.sh`) and the bench commands (`tree_bench.py` on `realistic_v1.json` at 2K-96K, thinking off and on; cold-prefill rates read from `v8_server.log`).
+- **27 Nov matched run** (two Macs 13:01-13:08, one Mac 11:19-11:36): the playbook's launch section (`TP2_BENCHMARK_PLAYBOOK.md` @ `f4c1462`, section 4), run before the balanced draft model existed, so the workers loaded the 8,192 / 9,216 split. Explicitly: `TP2O_T=16 TP2O_M6_MODEL=/Users/anemll/tp2deploy/model64_c1_gpu8k/tp0 TP2O_M6B_MODEL=/Users/anemll/tp2/model64_c1_gpu8k/tp1 TP2O_M6_DRAFTER=/Users/anemll/tp2deploy/drafter_tp2/tp0 TP2O_M6B_DRAFTER=/Users/anemll/tp2/drafter_tp2/tp1 TP2_KA=1 TP2_KA_N=2500 TP2_DRAFT_SG=1 TP2_R20=1 TP2_PRE_KV=1 TP2_PROFILE=0 tp2/start_workers.sh`, then `start_tp2_c1.sh` with `TP2_GPU_DRAFTER=1 TP2_DYN_MIN_DEPTH=6 TP2_TOPC=6 TP2_TAU=1.2 TP2_EXTEND16=0 TP2_DRAFT_PROF=0`. The server banner shows `gpu_draft=1 draft_head=1`, and the logged draft took 8.5 ms. One Mac: model folder `v8_dec8ts_c1` with draft package `c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel` (server log header, `v8_server.20261127-113616.log`); two Macs: `v8_server.20261128-003450.log`.
+- **28 Nov served build:** the same launch with `drafter_tp2_bal/{tp0,tp1}`, the `start_workers.sh` default since 28 Nov 00:36.
+- **Checksums** (`two_mac_tp2_paper/checksums/`, per-file SHA-256; list digest = SHA-256 of the sorted list): target halves as uploaded to Hugging Face at commit `0db72ffd889f` (LFS SHA-256, git blob IDs for small files; files unchanged since 27 Nov 11:45, before both runs), list digests `04c81aedcc4a626e` (rank 0) and `9d76761fbf1914cf` (rank 1); 27 Nov draft model `8a46e7434e9cfb49` / `5080eba667144c3d`; 28 Nov draft model `34b42eb3cc31c773` / `e64ae71a0348432b`, file for file identical to the Hugging Face copy. The one-Mac model folder is not hashed yet.
+- **Bench commands:** `tree_bench.py` on `realistic_v1.json` at 2K-96K, thinking off and on; cold-prefill rates from the server log's `prefill:` lines.
 - Every live test window gates on an idle port 8765, takes both locks (`8765`, `m6b-ane`), restores the served build and checks the smoke checksum.
 - Pi session numbers are parsed from `v8_server.log` with `review_tp2/pi_sessions_0051/parse.py`.
 
