@@ -1,0 +1,189 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by draft_4eng_89318
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1128 00:15:00.983000 89342 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 5 program(s) to Core AI
+  Entries       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5/5   100% 0:00:00  
+  Converting c0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+   saved ffn_core_5l_F4096.aimodel: 157 MB
+Exported ffn_core_5l_F4096.aimodel (157.4 MB in 3.5s)
+2026-11-28 00:15:04.699 python[89342:3839717] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+  5L ANE FFN core F=4096 (157.3 MB): sep_5x=2.008 ms (78.3 GB/s), strides_in=[163840, 32, 32, 1], strides_out=[163840, 32, 32, 1]
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 5 program(s) to Core AI
+  Entries       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5/5   100% 0:00:00  
+  Converting c0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+  Converting c4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 43/43 100% 0:00:00  
+
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+   saved ffn_core_5l_F4608.aimodel: 177 MB
+Exported ffn_core_5l_F4608.aimodel (177.1 MB in 3.5s)
+2026-11-28 00:15:08.687 python[89342:3839854] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+  5L ANE FFN core F=4608 (176.9 MB): sep_5x=2.335 ms (75.8 GB/s), strides_in=[163840, 32, 32, 1], strides_out=[163840, 32, 32, 1]
+
+2026-11-28 00:15:16.545 bench_concurrent_ane_gpu[89411:3840044] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+=== 4-ENGINE HETEROGENEOUS 5L FFN CORE (Balanced 8704 ch/Mac = 334.2 MB/Mac, 668.5 MB 2-Mac) ===
+  Split: ANE=4096 ch (157.3 MB) || GPU=4608 ch (176.9 MB)  [xst1=32, yst1=32]
+  5L GPU-only (full 8704 ch, 1sg):       4.340 ms  (77.0 GB/s 1-Mac | 154.0 GB/s 2-Mac)
+  5L GPU-only (part 4608 ch, 1sg/2sg):   2.847 / 2.839 ms
+  5L ANE-only (part 4096 ch):            2.385 ms
+  5L CONCURRENT ANE || GPU (1sg + sum):  3.313 ms  (100.9 GB/s 1-Mac | 201.8 GB/s 2-Mac) -> 1.31x vs GPU-only!
+  5L CONCURRENT ANE || GPU (2sg + sum):  3.513 ms  (95.1 GB/s 1-Mac | 190.3 GB/s 2-Mac) -> 1.24x vs GPU-only!
+
+2026-11-28 00:15:27.718 bench_concurrent_ane_gpu[89454:3840308] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+=== 4-ENGINE HETEROGENEOUS 5L FFN CORE (Balanced 8704 ch/Mac = 334.2 MB/Mac, 668.5 MB 2-Mac) ===
+  Split: ANE=4608 ch (176.9 MB) || GPU=4096 ch (157.3 MB)  [xst1=32, yst1=32]
+  5L GPU-only (full 8704 ch, 1sg):       6.479 ms  (51.6 GB/s 1-Mac | 103.2 GB/s 2-Mac)
+  5L GPU-only (part 4096 ch, 1sg/2sg):   3.431 / 3.852 ms
+  5L ANE-only (part 4608 ch):            2.587 ms
+  5L CONCURRENT ANE || GPU (1sg + sum):  3.828 ms  (87.3 GB/s 1-Mac | 174.6 GB/s 2-Mac) -> 1.69x vs GPU-only!
+  5L CONCURRENT ANE || GPU (2sg + sum):  4.088 ms  (81.8 GB/s 1-Mac | 163.5 GB/s 2-Mac) -> 1.58x vs GPU-only!

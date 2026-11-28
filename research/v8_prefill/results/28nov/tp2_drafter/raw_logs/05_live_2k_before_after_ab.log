@@ -1,0 +1,43 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by draft_opt_deploy_94414
+m6b-ane: acquired by draft_opt_deploy_94414
+=== 1. BEFORE BASELINE (live 8765: 2k 3-task 0,3,6) ===
+BANNER [before] prompts realistic_v1.json sha 693e3097d942e5a5 gen 256 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[before] warmup ttft 0.34s
+[before] idle nan W
+[before] 2k code humaneval-t0:0 prompt 142 ttft 0.7s | gen 256 80.2 tok/s | 5.57 tok/verify, cycle 71 ms (verify 62.6) | nan W | sha 49879196586c21d7
+[before] 2k math gsm8k-t0:0 prompt 76 ttft 0.3s | gen 256 101.2 tok/s | 6.74 tok/verify, cycle 68 ms (verify 59.5) | nan W | sha 67192a7132fa89bc
+[before] 2k chat mt-bench-t0:0 prompt 199 ttft 0.5s | gen 14 193.0 tok/s | 4.67 tok/verify, cycle 69 ms (verify 58.5) | nan W | sha 2d1fb5c121e32ff9
+[before] 2k SUMMARY tok/s 90.66 (token-weighted), tok/verify 6.050, output checksum 825f064856827aba
+=== 2. STOP LIVE SERVER & WORKERS ===
+workers: QUIT acknowledged
+workers: m6b clear
+workers: m6 clear
+=== 3. DEPLOY & COMPILE TP2_WORKER DIRECTLY TO FINAL PATHS (M6 + M6B) ===
+tp2_worker.m                                    0%    0     0.0KB/s   --:-- ETAtp2_worker.m                                  100%  394KB 168.6MB/s   00:00    
+tp2_mix_v2.metal                                0%    0     0.0KB/s   --:-- ETAtp2_mix_v2.metal                              100%  238KB 212.3MB/s   00:00    
+tp2_ipc.h                                       0%    0     0.0KB/s   --:-- ETAtp2_ipc.h                                     100% 8049    19.2MB/s   00:00    
+=== 4. START WORKERS WITH BALANCED 8704/8704 DRAFTER ===
+00:35:00 workers: journal attempts m6 9 m6b 9
+m6b helper 30042 worker 30043
+m6 helper 94521 worker 94522
+00:35:04 workers: rank 0: ok after 3 s
+MEM [worker_after_load       ]: phys_footprint=2.82 GiB  rss=2.83 GiB | host wired=6.07 GiB  free=8.71 GiB
+WORKER R0: Metal 4 MTL4CommandQueue + static MTLResidencySet READY for runVerify64!
+WORKER R0: READY sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 (T=16 dyn_t8=1 emb_ids=1 pf64=1 pf4096=1 topk_rdma=1 prof=0 Lmax=98304)
+MEM [worker_after_load       ]: phys_footprint=2.82 GiB  rss=2.83 GiB | host wired=6.10 GiB  free=5.69 GiB
+WORKER R1: Metal 4 MTL4CommandQueue + static MTLResidencySet READY for runVerify64!
+WORKER R1: ready (T=16 dyn_t8=1 emb_ids=1 pf64=1 pf128=1 pf256=1 pf384=0 pf768=0 pf1024=0 pf2048=1 pf4096=1 tgpu=512 topk_rdma=1 prof=0), waiting for commands from R0 via helper...
+{"status": "ok", "model": "qwen38-27b-ane", "context": 98240, "position": 0, "kv_cache_dtype": "fp16", "kv_cache_formats": ["fp16"], "model_release": null, "mod
+=== 5. AFTER BENCHMARK + PARITY CHECK (2k 3-task 0,3,6) ===
+BANNER [after] prompts realistic_v1.json sha 693e3097d942e5a5 gen 256 | tree: mode=chain (no tree banner: the served chain path) | slice: off (no slice banner) | lookup: off (no prompt-lookup line)
+[after] warmup ttft 2.03s
+[after] idle nan W
+[after] 2k code humaneval-t0:0 prompt 142 ttft 0.4s | gen 256 80.9 tok/s | 5.57 tok/verify, cycle 70 ms (verify 62.3) | nan W | sha 49879196586c21d7
+[after] 2k math gsm8k-t0:0 prompt 76 ttft 0.3s | gen 256 102.4 tok/s | 6.74 tok/verify, cycle 67 ms (verify 59.1) | nan W | sha 67192a7132fa89bc
+[after] 2k chat mt-bench-t0:0 prompt 199 ttft 0.5s | gen 14 194.9 tok/s | 4.67 tok/verify, cycle 67 ms (verify 57.8) | nan W | sha 2d1fb5c121e32ff9
+[after] 2k SUMMARY tok/s 91.58 (token-weighted), tok/verify 6.050, output checksum 825f064856827aba
+=== 6. COMPARE BEFORE vs AFTER ===
+Traceback (most recent call last):
+  File "<string>", line 3, in <module>
+IndexError: list index out of range

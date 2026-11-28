@@ -1,0 +1,10 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by diag_conc_90764
+2026-11-28 00:20:26.713 diag_conc[90788:3846030] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+2026-11-28 00:20:27.641 diag_conc[90788:3846095] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+2026-11-28 00:20:38.131 diag_conc[90788:3846302] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+GPU h62k SOLO:                        1.824 ms
+TEST 1 [Known-ANE head124K || GPU h62K]: solo(ANE=2.238, GPU=1.824) -> CONC wall=3.175 ms (inside: ANE=3.175, GPU=2.385)
+TEST 2 [Export head62K     || GPU h62K]: solo(ANE=1.222, GPU=1.824) -> CONC wall=2.247 ms (inside: ANE=1.973, GPU=2.247)
+TEST 3 [5L ANE F4096       || GPU F4608]: solo(ANE=2.143, GPU=2.753) -> CONC wall=3.132 ms (inside: ANE=2.781, GPU=3.109)

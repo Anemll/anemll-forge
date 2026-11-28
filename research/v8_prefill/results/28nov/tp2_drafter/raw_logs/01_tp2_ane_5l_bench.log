@@ -1,0 +1,569 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by draft_ane_bench_88514
+Torch version 2.11.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+W1128 00:11:46.023000 88535 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+Loaded TP2 rank 1 weights in 1.2s
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 10 program(s) to Core AI
+  Entries       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 10/10 100% 0:00:00  
+  Converting f0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 98/98 100% 0:00:00  
+  Converting c0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 63/63 100% 0:00:00  
+  Converting f1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 98/98 100% 0:00:00  
+  Converting c1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 63/63 100% 0:00:00  
+  Converting f2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 98/98 100% 0:00:00  
+  Converting c2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 63/63 100% 0:00:00  
+  Converting f3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 98/98 100% 0:00:00  
+  Converting c3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 63/63 100% 0:00:00  
+  Converting f4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 98/98 100% 0:00:00  
+  Converting c4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 63/63 100% 0:00:00  
+
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+   saved tp1_5l_ffn.aimodel: 387 MB
+Exported /tmp/tp2_draft_ane_bench/tp1_5l_ffn.aimodel (387.1 MB, 12.3s)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+/Users/anemll/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/lib/python3.13/copyreg.py:99: FutureWarning: `isinstance(treespec, LeafSpec)` is deprecated, use `isinstance(treespec, TreeSpec) and treespec.is_leaf()` instead.
+  return cls.__new__(cls, *args)
+coreai-torch 0.4.2: converting 10 program(s) to Core AI
+  Entries       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 10/10   100% 0:00:00  
+  Converting a0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 230/230 100% 0:00:00  
+  Converting p0 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 122/122 100% 0:00:00  
+  Converting a1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 229/229 100% 0:00:00  
+  Converting p1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 121/121 100% 0:00:00  
+  Converting a2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 229/229 100% 0:00:00  
+  Converting p2 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 121/121 100% 0:00:00  
+  Converting a3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 229/229 100% 0:00:00  
+  Converting p3 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 121/121 100% 0:00:00  
+  Converting a4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 229/229 100% 0:00:00  
+  Converting p4 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 121/121 100% 0:00:00  
+
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Can't perform palettization: Unique values in weight cannot be represented by 8 bits palettization.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+The `cluster_dim` is invalid for coreai.constant. Skipped this op.
+Cannot perform palettization on coreai.constant. Skipped this op.
+   saved tp1_5l_attn.aimodel: 99 MB
+Exported /tmp/tp2_draft_ane_bench/tp1_5l_attn.aimodel (98.7 MB, 3.8s)
+
+=== Compiling & Benchmarking TP2 Rank-1 ANE Drafter (5 distinct layers) ===
+2026-11-28 00:12:02.459 python[88535:3836646] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+Loaded m_ffn in 1.5s
+  5L FFN full (ln+mkp+gc0+mlp): sep_5x= 3.930 ms (min  3.811) | chained= 3.726 ms | per-L=[0.779, 0.771, 0.781, 0.77, 0.77]
+  5L FFN core (gate+up+down)  : sep_5x= 3.418 ms (min  3.241) | chained= 3.291 ms | per-L=[0.68, 0.68, 0.682, 0.682, 0.679]
+2026-11-28 00:12:04.386 python[88535:3836756] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+Loaded m_attn in 10.1s
+  5L Attn full (incl W=2048 ring): sep_5x= 2.451 ms (min  2.419) | chained= 2.419 ms | per-L=[0.491, 0.487, 0.492, 0.489, 0.485]
+  5L Attn proj-only (no ring) : sep_5x= 1.779 ms (min  1.742) | chained= 1.728 ms | per-L=[0.362, 0.355, 0.354, 0.351, 0.351]
+  1x ANE full 5L ref (935MB)  :  7.477 ms (min  7.451)
+
+=== SUMMARY (Rank 1, F_mlp=9216) ===
+  5L ANE FFN full   = 3.930 ms  (386 MB -> 98.2 GB/s single-Mac)
+  5L ANE FFN core   = 3.418 ms  (353 MB -> 103.3 GB/s single-Mac)
+  5L ANE Attn full  = 2.451 ms  (136 MB -> 55.5 GB/s single-Mac)
+  5L ANE Attn proj  = 1.779 ms  (136 MB -> 76.4 GB/s single-Mac)
+  Full 2x ANE est (5L Attn + 5L FFN + 10x RDMA 0.35ms, excl fc/ctx_kv/gconv1): 6.731 ms

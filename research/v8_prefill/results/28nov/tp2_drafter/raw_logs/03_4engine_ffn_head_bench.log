@@ -1,0 +1,19 @@
+gate ok (idle >= 0 min, no request in flight, no connections)
+8765: acquired by draft_4eng_run_90394
+2026-11-28 00:19:03.623 bench_4engine_all[90425:3844357] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.
+2026-11-28 00:19:03.948 bench_4engine_all[90425:3844396] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+=== PART A: 5L DRAFTER FFN CORE (Balanced 8704 ch/Mac = 334.2 MB/Mac, 668.5 MB 2-Mac) ===
+  GPU-only 8704 ch (1sg/2sg):           6.818 ms  (49 GB/s 1-Mac | 98 GB/s 2-Mac)
+  Split 3072 ANE / 5632 GPU alone:      ANE=1.617 ms | GPU=4.665 ms
+  CONCURRENT ANE(3072) || GPU(5632):    2.781 ms  (120 GB/s 1-Mac | 240 GB/s 2-Mac) -> 2.45x vs GPU-only!
+  Split 4096 ANE / 4608 GPU alone:      ANE=1.841 ms | GPU=4.213 ms
+  CONCURRENT ANE(4096) || GPU(4608):    2.670 ms  (125 GB/s 1-Mac | 250 GB/s 2-Mac) -> 2.55x vs GPU-only!
+
+=== PART B: TP2 LM_HEAD T=8 (124,160 rows/Mac = 317.8 MB/Mac, 635.7 MB 2-Mac) ===
+  2x ANE-only (124K rows, live):        2.269 ms  (140 GB/s 1-Mac | 280 GB/s 2-Mac)
+  2x GPU-only (124K rows, 1/2/4sg):     2.169 / 2.149 / 2.148 ms  (best 147 GB/s 1-Mac | 293 GB/s 2-Mac)
+  Split 62K ANE / 62K GPU alone:        ANE=1.187 ms | GPU=1.167 ms
+  CONCURRENT ANE(62K) || GPU(62K):      2.099 ms  (151 GB/s 1-Mac | 303 GB/s 2-Mac) -> 1.08x vs ANE-only!
+  Split 52K ANE / 72K GPU alone:        ANE=1.062 ms | GPU=1.326 ms
+  CONCURRENT ANE(52K) || GPU(72K):      2.107 ms  (151 GB/s 1-Mac | 302 GB/s 2-Mac) -> 1.08x vs ANE-only!

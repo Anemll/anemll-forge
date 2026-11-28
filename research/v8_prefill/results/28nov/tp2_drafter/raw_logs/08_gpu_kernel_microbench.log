@@ -1,0 +1,28 @@
+=== WARM-CLOCK GPU PROFILE (bench_gpu_draft_prof 1, 2026-11-28 00:11 PST) ===
+=== Metal 4 GPU Drafter Profile: TP2 Rank 1 (F_mlp=9216, 521.8 MB weights) ===
+  fc (5120x12800, 32.8 MB):      1sg=0.412 ms | 2sg=0.412 ms | 4sg=0.380 ms
+  5L ctx_kv (k+v+ckv, 13.1 MB):  0.314 ms
+  5L akp+mkp (10x i8, 65.5 MB):  4sg=0.867 ms (76 GB/s) | 1sg=0.924 ms
+  5L q+k+v (39.3 MB):            4sg=0.492 ms (80 GB/s) | q2sg=0.496 ms
+  5L d_qkv+ring(W=2048)+amg:     0.350 ms
+  5L o_proj (26.2 MB):           1sg=0.359 ms | 2sg=0.358 ms | 4sg=0.412 ms
+  5L gate+up (235.9 MB):         1sg=1.820 ms (130 GB/s) | 2sg=1.888 ms | 4sg=1.811 ms
+  5L down (118.0 MB):            1sg=1.115 ms (106 GB/s) | 2sg=1.058 ms | 4sg=1.221 ms
+  5L glue (rms+gc0+gc1+sw+fin):  0.260 ms
+  5L GPU Attn (5 CBs, W=2048):   1.794 ms
+  5L GPU FFN  (5 CBs, 1sg):      3.653 ms  (386.7 MB -> 106 GB/s)
+  5L GPU Body (fc+ctxkv+A+F):    6.173 ms  (+11x RDMA 0.38ms = 6.553 ms)
+
+=== VECTORIZED INT8 + DIRECT LUT4 BENCHMARK (bench_vec_kernels, 2026-11-28 00:27 PST) ===
+Parity check: i8 max_diff=5.72e-06 | lut4_direct max_diff=3.13e-05
+5L akp+mkp (65.5 MB): base=0.853 (77) | vec16_1r=0.626 (105) | vec16_2r=0.598 (110 GB/s)
+fc (32.8 MB):         base1=0.402 | dir1=0.496 | dir4=0.442 (74 GB/s)
+5L q+k+v (39.3 MB):   base4=0.509 | dir1=0.697 | dir4=0.569 (69 GB/s)
+5L o_proj (26.2 MB):  base1=0.344 | dir1=0.346 | dir4=0.415 (76 GB/s)
+5L gate+up (236 MB):  base1=1.822 | dir1=2.375 | dir4=2.176 (99 GB/s)
+5L down (118 MB):     base1=1.114 | dir1=1.418 | dir4=1.219 (97 GB/s)
+
+=== HALF4 INT8 + RING ATTN CHECK (bench_final_draft_checks, 2026-11-28 00:28 PST) ===
+5L akp+mkp (65.5 MB, h4 max_diff=3.40e-03):
+  base=0.868 ms (75 GB/s) | 4r_f32=0.649 (101) | 2r_h4=0.571 (115) | 4r_h4=0.726 (90 GB/s)
+5L ring attn (W=2048): nc=8 (ck=256)=0.335 ms | nc=16 (ck=128)=0.335 ms

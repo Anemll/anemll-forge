@@ -1395,7 +1395,7 @@ typedef struct {
     id<MTLComputePipelineState> g_conv, g_conv_c, g_qkv, g_gates, g_rec, g_rec_qkh, g_rec_c, g_norm;
     id<MTLComputePipelineState> a_prep, a_attn, a_comb, a_comp, ka_spin;
     // T=8 TP2 GPU DFlash2 drafter pipelines
-    id<MTLComputePipelineState> d_rms, d_gc0, d_gc1, d_gc1_ss, d_rms_app, d_qkv, d_ckv, d_ckv_idx, d_attn, d_amg, d_sw, d_fin, d_hp;
+    id<MTLComputePipelineState> d_rms, d_gc0, d_gc1, d_gc1_ss, d_rms_app, d_qkv, d_ckv, d_ckv_idx, d_attn, d_amg, d_sw, d_fin, d_hp, d_i8;
     // T=64 prefill-only fused glue & FlashAttention pipelines
     id<MTLComputePipelineState> pf_rp3, pf_rfw4, pf_rfw8, pf_gnf4, pf_swf4, pf_fw4;
     id<MTLComputePipelineState> pf_gc, pf_gg, pf_gr, pf_aqk, pf_asm, pf_apv, pf_asm_f8, pf_apv_f8, pf_apv_f8_m, pf_amg;
@@ -1495,6 +1495,7 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
             P->d_sw   = mkP(dev, lib, @"draft_swiglu_f16");
             P->d_fin  = mkP(dev, lib, @"draft_final_rms_hx");
             P->d_hp   = mkP(dev, lib, @"draft_sel_hp");
+            P->d_i8   = mkP(dev, lib, @"draft_i8_vec16_2r");
         }
     } else {
         P->lut4_t32 = mkP(dev, lib, @"lut4_mmT_lr_t32");
@@ -1947,7 +1948,11 @@ static inline void waitPreKvCPU(PipeT *Pd) {
 static void loadGpuDrafter(id<MTLDevice> dev, NSString *dir, int rank, GpuDrafter *gd) {
     memset((void *)gd, 0, sizeof *gd);
     gd->rank = rank;
-    gd->F_mlp = (rank == 0) ? 8192u : 9216u;
+    // Auto-detect F_mlp from L0/gate.scale (supports both 8192/9216 and balanced 8704/8704!)
+    NSString *gs0 = [dir stringByAppendingPathComponent:@"L0/gate.scale"];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:gs0 error:nil];
+    unsigned long long gsz = attrs ? [attrs fileSize] : 0ULL;
+    gd->F_mlp = (gsz >= 1024ULL && (gsz % 2ULL) == 0ULL) ? (uint32_t)(gsz / 2ULL) : ((rank == 0) ? 8192u : 9216u);
     size_t tot = 0, b = 0;
     gd->hidden_norm = loadBuf(dev, [dir stringByAppendingPathComponent:@"hidden_norm.f32"], &b); tot += b;
     gd->final_norm  = loadBuf(dev, [dir stringByAppendingPathComponent:@"final_norm.f32"], &b); tot += b;
@@ -4494,6 +4499,13 @@ static API_AVAILABLE(macos(26.0)) inline void m4DLut4(M4Enc *m, PipeT *Pd, const
     m4DLut4Off(m, Pd, w, x, y32, 0, y16, wf16);
 }
 static API_AVAILABLE(macos(26.0)) inline void m4DI8(M4Enc *m, PipeT *Pd, const DI8 *w, id<MTLBuffer> x, id<MTLBuffer> y32) {
+    if (Pd->d_i8 && (w->O % 8u) == 0u && (w->K % 16u) == 0u) {
+        [m->e setComputePipelineState:Pd->d_i8];
+        m4Buf(m, w->w8, 0, 0); m4Buf(m, w->sc, 0, 1); m4Buf(m, x, 0, 2); m4Buf(m, y32, 0, 3);
+        m4Bytes(m, &w->O, 4, 4); m4Bytes(m, &w->K, 4, 5);
+        [m->e dispatchThreadgroups:MTLSizeMake(w->O / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
     uint32_t zero = 0u;
     [m->e setComputePipelineState:Pd->i8];
     m4Buf(m, w->w8, 0, 0); m4Buf(m, w->sc, 0, 1); m4Buf(m, x, 0, 2);

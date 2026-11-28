@@ -1,0 +1,35 @@
+[00:34:42] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:34:42] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[00:34:42] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 21 ms)
+[00:34:42] prefill: 15 tok in 0.3s (60 tok/s) | decoding ...
+[00:34:42] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, spec 0/0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 64.2 ms, commit 0.99 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:34:42] prompt 15 (cached 0, prefill 15 in 0.3s) | gen 1 in 0.1s (12.7 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 79 (draft 14.3 verify 64.2 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[00:34:42] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:34:42] request: prompt 142 tok | cache: cold (no reusable state), reused 0 | prefilling 142 tok ...
+[00:34:42] tp2_only: snapshot at pos=11 (48 GDN layers pulled in 20 ms)
+[00:34:43] tp2_pf: 131 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 520 ms (252 tok/s)
+[00:34:43] tp2_only: snapshot at pos=142 (48 GDN layers pulled in 25 ms)
+[00:34:43] prefill: 142 tok in 0.6s (224 tok/s) | decoding ...
+[00:34:46] tp2: 46 cycles (46 tp2 [tree 34, chain 12, lookup 0, t8 17, t16 29, spec 0/0, sampled 0], 0 fallback) | 5.54 tok/verify | verify 62.5 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:34:46] prompt 142 (cached 0, prefill 142 in 0.6s) | gen 256 in 3.3s (78.5 tok/s, 5.57 tok/verify, accept 65% (accepted/7 per cycle: 0:4% 1:4% 2:7% 3:17% 4:15% 5:13% 6:15% 7:24%), ms/cycle 71 (draft 8.2 verify 62.6 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 397/98240 (96K entry)
+[00:34:46] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:34:46] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 25 ms)
+[00:34:46] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[00:34:46] request: prompt 76 tok | cache: restore 'system' snapshot, reused 11 | prefilling 65 tok ...
+[00:34:46] tp2_pf: 65 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 0xT16) in 159 ms (408 tok/s)
+[00:34:46] tp2_only: snapshot at pos=76 (48 GDN layers pulled in 21 ms)
+[00:34:46] prefill: 65 tok in 0.2s (360 tok/s) | decoding ...
+[00:34:49] tp2_only: snapshot at pos=335 (48 GDN layers pulled in 22 ms)
+[00:34:49] decode snapshots: 1 taken (23 ms); kept: dec1, gen, sysk, system
+[00:34:49] tp2: 38 cycles (38 tp2 [tree 5, chain 33, lookup 0, t8 33, t16 5, spec 0/0, sampled 0], 0 fallback) | 6.82 tok/verify | verify 59.5 ms, commit 0.03 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:34:49] prompt 76 (cached 11, prefill 65 in 0.2s) | gen 256 in 2.6s (98.5 tok/s, 6.74 tok/verify, accept 83% (accepted/7 per cycle: 0:3% 1:5% 2:0% 3:11% 4:0% 5:13% 6:0% 7:68%), ms/cycle 68 (draft 8.2 verify 59.5 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 335/98240 (96K entry)
+[00:34:49] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:34:49] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 25 ms)
+[00:34:49] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[00:34:49] request: prompt 199 tok | cache: restore 'system' snapshot, reused 11 | prefilling 188 tok ...
+[00:34:50] tp2_pf: 188 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 1xT64, 0xT16) in 312 ms (603 tok/s)
+[00:34:50] tp2_only: snapshot at pos=199 (48 GDN layers pulled in 23 ms)
+[00:34:50] snapshots dropped (their KV rows were rewritten): dec1
+[00:34:50] prefill: 188 tok in 0.3s (561 tok/s) | decoding ...
+[00:34:50] tp2: 3 cycles (3 tp2 [tree 1, chain 2, lookup 0, t8 3, t16 0, spec 0/0, sampled 0], 0 fallback) | 4.67 tok/verify | verify 58.4 ms, commit 0.32 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:34:50] prompt 199 (cached 11, prefill 188 in 0.4s) | gen 14 in 0.2s (68.0 tok/s, 4.67 tok/verify, accept 52% (accepted/7 per cycle: 0:0% 1:0% 2:33% 3:33% 4:0% 5:0% 6:33% 7:0%), ms/cycle 69 (draft 10.1 verify 58.5 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 213/98240 (96K entry)

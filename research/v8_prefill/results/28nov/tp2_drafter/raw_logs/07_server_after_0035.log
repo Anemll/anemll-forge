@@ -1,0 +1,42 @@
+[00:35:04] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-28 00:35:04  pid 94559  listen 127.0.0.1:8765
+[00:35:05] tp2_only: loaded shared head head_T8.aimodel (h8) for nohead drafter in 0.11s
+[00:35:05] tp2_only: bridge ready (T=16, dyn_t8=1, pf64=1, pf128=1, pf256=1, pf768=0, pf1024=0, pf2048=1, pf4096=1, emb_ids=1, topk_rdma=1, Lmax=98304, ctx=98304, short_max=16, head=shared)
+[00:35:06] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, shared head)
+[00:35:06] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[00:35:06] tp2: BANNER Arch 3A 64L TP2 ONLY (prefill+decode) | sock=/tmp/tp2o_r0.sock ctrl_shm=/tp2o_ctrl_r0 | connected=True T=16 dyn_t8=1 pf64=1 pf4096=1 emb_ids=1 draft_head=1 gpu_draft=1 topk_rdma=1 async_cm=1 draft_gap=0.0ms Lmax=98304 | tree=on sampled=on | fast_c=on(drafter+samp)
+[00:35:07] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:35:07] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[00:35:09] tp2_only: snapshot at pos=15 (48 GDN layers pulled in 24 ms)
+[00:35:09] prefill: 15 tok in 1.9s (8 tok/s) | decoding ...
+[00:35:09] tp2: 1 cycles (1 tp2 [tree 1, chain 0, lookup 0, t8 0, t16 1, spec 0/0, sampled 0], 0 fallback) | 1.00 tok/verify | verify 62.1 ms, commit 0.89 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:35:09] prompt 15 (cached 0, prefill 15 in 1.9s) | gen 1 in 0.1s (12.5 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 80 (draft 17.9 verify 62.2 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 16/98240 (96K entry)
+[00:35:09] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:35:09] request: prompt 142 tok | cache: cold (no reusable state), reused 0 | prefilling 142 tok ...
+[00:35:09] tp2_only: snapshot at pos=11 (48 GDN layers pulled in 24 ms)
+[00:35:10] tp2_pf: 131 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 1xT16) in 233 ms (563 tok/s)
+[00:35:10] tp2_only: snapshot at pos=142 (48 GDN layers pulled in 23 ms)
+[00:35:10] prefill: 142 tok in 0.3s (409 tok/s) | decoding ...
+[00:35:13] tp2: 46 cycles (46 tp2 [tree 34, chain 12, lookup 0, t8 17, t16 29, spec 0/0, sampled 0], 0 fallback) | 5.54 tok/verify | verify 62.3 ms, commit 0.02 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:35:13] prompt 142 (cached 0, prefill 142 in 0.3s) | gen 256 in 3.2s (79.3 tok/s, 5.57 tok/verify, accept 65% (accepted/7 per cycle: 0:4% 1:4% 2:7% 3:17% 4:15% 5:13% 6:15% 7:24%), ms/cycle 70 (draft 7.8 verify 62.3 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 397/98240 (96K entry)
+[00:35:13] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:35:13] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 24 ms)
+[00:35:13] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[00:35:13] request: prompt 76 tok | cache: restore 'system' snapshot, reused 11 | prefilling 65 tok ...
+[00:35:13] tp2_pf: 65 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 0xT64, 0xT16) in 158 ms (411 tok/s)
+[00:35:13] tp2_only: snapshot at pos=76 (48 GDN layers pulled in 19 ms)
+[00:35:13] prefill: 65 tok in 0.2s (367 tok/s) | decoding ...
+[00:35:16] tp2_only: snapshot at pos=335 (48 GDN layers pulled in 22 ms)
+[00:35:16] decode snapshots: 1 taken (24 ms); kept: dec0, gen, system
+[00:35:16] tp2: 38 cycles (38 tp2 [tree 5, chain 33, lookup 0, t8 33, t16 5, spec 0/0, sampled 0], 0 fallback) | 6.82 tok/verify | verify 59.0 ms, commit 0.03 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:35:16] prompt 76 (cached 11, prefill 65 in 0.2s) | gen 256 in 2.6s (99.7 tok/s, 6.74 tok/verify, accept 83% (accepted/7 per cycle: 0:3% 1:5% 2:0% 3:11% 4:0% 5:13% 6:0% 7:68%), ms/cycle 67 (draft 7.8 verify 59.1 sample 0.0 ctx 0.0 host 0.1)) | length | ctx 335/98240 (96K entry)
+[00:35:16] thinking off (max_tokens 256) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[00:35:16] tp2_only: restored snapshot pos=11 (48 GDN layers pushed in 22 ms)
+[00:35:16] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[00:35:16] request: prompt 199 tok | cache: restore 'system' snapshot, reused 11 | prefilling 188 tok ...
+[00:35:17] tp2_pf: 188 tok (0xT2048, 0xT1024, 0xT768, 0xT256, 1xT128, 1xT64, 0xT16) in 311 ms (604 tok/s)
+[00:35:17] tp2_only: snapshot at pos=199 (48 GDN layers pulled in 26 ms)
+[00:35:17] snapshots dropped (their KV rows were rewritten): dec0
+[00:35:17] prefill: 188 tok in 0.3s (557 tok/s) | decoding ...
+[00:35:17] tp2: 3 cycles (3 tp2 [tree 1, chain 2, lookup 0, t8 3, t16 0, spec 0/0, sampled 0], 0 fallback) | 4.67 tok/verify | verify 57.8 ms, commit 0.33 ms | push 0x (0 ms), pull 0x (0 ms)
+[00:35:17] prompt 199 (cached 11, prefill 188 in 0.4s) | gen 14 in 0.2s (69.2 tok/s, 4.67 tok/verify, accept 52% (accepted/7 per cycle: 0:0% 1:0% 2:33% 3:33% 4:0% 5:0% 6:33% 7:0%), ms/cycle 67 (draft 9.5 verify 57.8 sample 0.0 ctx 0.0 host 0.1)) | stop | ctx 213/98240 (96K entry)
