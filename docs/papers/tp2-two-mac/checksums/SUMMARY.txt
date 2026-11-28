@@ -1,0 +1,8 @@
+drafter_tp2_27nov_rank0.sha256         163 files  list-digest 8a46e7434e9cfb49
+drafter_tp2_27nov_rank1.sha256         163 files  list-digest 5080eba667144c3d
+drafter_tp2_bal_28nov_rank0.sha256     163 files  list-digest 34b42eb3cc31c773
+drafter_tp2_bal_28nov_rank1.sha256     163 files  list-digest e64ae71a0348432b
+hf_drafter_rank0_hf.sha256             163 files  list-digest 846569457c98002f
+hf_drafter_rank1_hf.sha256             163 files  list-digest 272a1d00a65e8272
+target_rank0_hf.sha256                2770 files  list-digest 04c81aedcc4a626e
+target_rank1_hf.sha256                2770 files  list-digest 9d76761fbf1914cf

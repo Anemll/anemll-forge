@@ -12,6 +12,54 @@ The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the incl
 
 **Paper:** [Three Bit MLP Vector Quantization in Apple Neural Engine (PDF)](docs/papers/anemll-forge-v02.pdf) — release 0.2 methods, diagrams, evaluations and references.
 
+## Two-Mac tensor parallel (TP2), branch `RDMA-tp2`
+
+This branch splits every layer of Qwen3.8-27B (Forge C1 build) across two M6 Mac minis joined by one Thunderbolt 4 cable. Each Mac runs half of every layer on its GPU and Neural Engine, and the two halves meet twice per layer over RDMA: during decode each exchange is 80 KiB in each direction and takes 19-23 µs. Against one Mac running the GPU+ANE hybrid with the same weights, draft model and prompts:
+
+| Measure | One M6 | Two M6 | Speedup |
+| --- | ---: | ---: | ---: |
+| Cold prefill, 8K / 96K prompt | 575 / 354 tok/s | 1,166 / 807 tok/s | 2.03x / 2.28x |
+| Decode, token-weighted, 2K-64K | 34.9-45.1 tok/s | 76.8-81.9 tok/s | 1.81-2.21x |
+| Decode at 96K | 35.2 tok/s | 59.4 tok/s | 1.69x token-weighted, 1.96x per task |
+| Fastest task (HumanEval 1 at 8K) | 55.8 tok/s | 117.6 tok/s | 2.11x |
+| Memory at 96K | about 15-17 GiB on one Mac | 15.3-15.9 GiB + 13.1 GiB | |
+
+**Research article:** [Two-Mac TP2 Inference on M6](docs/papers/tp2-two-mac/paper.md) covers the architecture, every optimization step with its measured effect, the Thunderbolt socket finding, the draft-model placement study, memory, limitations and next steps. Its appendices hold the build identifiers, the exact launch commands of the benchmarked runs and per-file checksums.
+
+**Model:** [anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1) holds `rank0/` for Mac 1, `rank1/` for Mac 2, the split draft model `drafter_tp2/`, `host/` files and the deployment manifest `tp2.yaml`. Tokenizer, config and embedding come from [anemll/anemll-forge-qwen3.8-27B-192K](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-192K).
+
+### Requirements
+
+- Two Apple M6 Macs and one Thunderbolt 4 cable. Tested on 32 GB + 24 GB; two 24 GB Macs are estimated to be enough at 96K of context (untested).
+- macOS 27.3 build 26C5047e on both Macs. With the side-loaded RDMA drivers, Neural Engine calls hung on macOS 27.2, 27.2.1 and a 27.3 beta; run something on the ANE after every OS update.
+- RDMA on Thunderbolt 4 through [Anemll/tb4-rdma-enabler](https://github.com/Anemll/tb4-rdma-enabler), our fork of [zhaofengli/tb4-rdma-enabler](https://github.com/zhaofengli/tb4-rdma-enabler) with an installer (`rdma-setup.sh`) and tested configurations. It needs SIP and kext-signing changes that weaken system security; read its warnings first. Apple supports RDMA over Thunderbolt only on Thunderbolt 5 Macs ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)).
+- Mac 1 runs the API server and opens every connection (its firewall blocks inbound); Mac 2 runs a worker only.
+
+### Workflow
+
+1. **Enable RDMA** on both Macs with the fork's `rdma-setup.sh`, then check the link with `ibv_uc_pingpong` (the fork reports 5.41 µs at 128 B and 37.4 Gbit/s at 4 MB on these Macs).
+2. **Get the model:** download the Hugging Face package above, or build it from the quantized weights with [`CONVERT_C1_TP2.md`](research/v8_prefill/pipe/tp2/CONVERT_C1_TP2.md) (export each Mac's ANE and GPU halves in parallel, build the draft model, verify the manifests).
+3. **Build the binaries** `tp2_worker`, `tp2_rdma_helper` and `libtp2_fast_dispatch.dylib` straight to their final names (`CONVERT_C1_TP2.md`, step 4). Core AI keys its cache by program name, so a renamed binary fails to load.
+4. **Launch:** [`docs/TP2_BENCHMARK_PLAYBOOK.md`](docs/TP2_BENCHMARK_PLAYBOOK.md), section 4, starts the workers on both Macs and then the API server with [`start_tp2_c1.sh`](research/v8_prefill/pipe/tp2/start_tp2_c1.sh) (`TP2_ONLY=1`, draft model on both GPUs). The first start compiles the ANE packages on each Mac.
+5. **Use it:** the OpenAI-compatible API on `127.0.0.1:8765`, as with the one-Mac server.
+
+Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_worker` per Mac, which runs the Metal 4 GPU kernels and Core AI ANE programs and holds the model state; and one `tp2_rdma_helper` per Mac, which owns every socket and RDMA queue pair and talks to its worker only through shared memory. Keep networking in the helper: an idle Thunderbolt socket inside the worker process slowed its ANE calls by about 1.7x.
+
+### Testing
+
+- **Parity gate** ([`test_tp2_worker.py`](research/v8_prefill/pipe/tp2/test_tp2_worker.py), [`run_gate_64l_m6b.sh`](research/v8_prefill/pipe/tp2/run_gate_64l_m6b.sh), [`prep_parity_prompts.py`](research/v8_prefill/pipe/tp2/prep_parity_prompts.py)): two-Mac outputs against the live one-Mac server, both teacher-forced top-token agreement and free-running replies. On the earlier adapter build, two Macs matched the one-Mac server at 248 of 253 positions (98.02%), where a second one-Mac build matched at 247 (97.63%).
+- **Smoke test after every server change:** short temperature-0 tasks with a reply checksum, compared with the last known-good value.
+- **Benchmark** ([playbook](docs/TP2_BENCHMARK_PLAYBOOK.md), section 5): pass A runs 9 tasks at 2K-96K with thinking off, pass B runs 3 tasks at 2K-32K with thinking on, and cold-prefill rates come from the server log. The full run takes about 6 minutes; `--rungs 2k` or `--rungs 2k,32k` gives a 35-90 s smoke run. The prompt set (`realistic_v1.json`) and `tree_bench.py` live in the companion research repository (`anemll-forge-v8/research/v8_prefill/bench_tree/`).
+- **Profiling:** `TP2_PROFILE=2` and `TP2_DRAFT_PROF=1` print per-pass GPU, ANE, RDMA-wait and CPU times. Raw logs and their analysis: [`research/v8_prefill/results/28nov/tp2_bw_mem/`](research/v8_prefill/results/28nov/tp2_bw_mem/) and [`tp2_drafter/`](research/v8_prefill/results/28nov/tp2_drafter/).
+- **Live-system rule:** a test window starts only when port 8765 has no open connection or recent request, takes both locks (`8765`, `m6b-ane`), and restores and smoke-tests the served build when it ends.
+
+### Known gaps
+
+- The launcher of the served build (`start_workers.sh` and `stop_workers.sh` in the deploy folder) is not committed yet. [`start_tp2_workers.sh`](research/v8_prefill/pipe/tp2/start_tp2_workers.sh) in this branch is the earlier decode-only launcher with older model paths; the playbook gives the served launch settings.
+- No automatic fallback: if a worker dies, requests fail until the build is restarted.
+- The benchmark scripts and prompt set live in a separate research repository.
+- The Thunderbolt 4 RDMA drivers are outside Apple's supported configuration.
+
 ## Hardware and software
 
 - **M6 is the main development and performance target.** M5, M5 Pro, and M5 Max are also supported; expect roughly half the M6 throughput (about 2× slower) for comparable ANE workloads. This is approximate guidance, not a matched benchmark across every chip and context size. The release 0.2.1 long-context packages (192K) are M6 only for now.
