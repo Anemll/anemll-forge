@@ -1,0 +1,5 @@
+rung,prompt_tokens,one_mac_s,one_mac_tok_s,two_mac_earlier_build_idle_s,two_mac_earlier_build_idle_tok_s,two_mac_s,two_mac_tok_s,speedup
+8K,7562,13.2,575.0,6.6,1154.0,6.5,1166.0,2.03
+32K,32138,62.7,513.0,28.2,1138.0,31.3,1027.0,2.0
+64K,64906,151.3,429.0,70.5,921.0,73.7,880.0,2.05
+96K,97674,276.0,354.0,112.7,866.0,121.1,807.0,2.28
