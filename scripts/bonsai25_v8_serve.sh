@@ -11,9 +11,15 @@ BASE=${BASE:-/Volumes/SSD4TB/anemll-forge-research/bonsai25}
 MODEL_DIR=${MODEL_DIR:-$BASE/model}
 BUILD=${BUILD:-$BASE/v8_dec8ts}
 GM=${GM:-$BASE/v8_dec8ts_w/manifest.json}
-DRAFTER_VARIANT=${DRAFTER_VARIANT:-m6_lut4_gptq}
+DRAFTER_VARIANT=${DRAFTER_VARIANT:-m6_all3_gptq_fused}
 DRAFTER_DIR=${DRAFTER_DIR:-$BASE/drafter_${DRAFTER_VARIANT}}
-DRAFT_PKG=${DRAFT_PKG:-$DRAFTER_DIR/dflash2_lut4_gptq_nohead.aimodel}
+if [ -z "${DRAFT_PKG:-}" ]; then
+  if [ -d "$DRAFTER_DIR/dflash2_lut4_gptq.aimodel" ]; then
+    DRAFT_PKG="$DRAFTER_DIR/dflash2_lut4_gptq.aimodel"
+  else
+    DRAFT_PKG="$DRAFTER_DIR/dflash2_lut4_gptq_nohead.aimodel"
+  fi
+fi
 LOG_DIR=${LOG_DIR:-$BASE/logs}
 PORT=${PORT:-8766}
 PY=${PY:-/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python}
