@@ -6,12 +6,12 @@ import json, os, re, struct, subprocess, sys
 from pathlib import Path
 import numpy as np
 
-V02 = os.environ.get("V8_V02", "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02")   # the release tree (22 Nov: env, as v8_server.py)
+V02 = os.environ.get("V8_V02", str(Path(__file__).resolve().parents[3]))   # the release tree (22 Nov: env, as v8_server.py)
 sys.path[:0] = [V02 + "/coreai", V02 + "/scripts"]
 import qwen38_coreai_build as B  # noqa: E402
 import qwen38_ane_model as M  # noqa: E402
 S = Path(__file__).resolve().parents[1]
-PARSER = str(S / "hwx/src/hwx_dump/hwx_parsing")
+PARSER = os.environ.get("HWX_PARSING", str(S / "hwx/src/hwx_dump/hwx_parsing"))
 
 
 def kern(p):
@@ -119,7 +119,7 @@ def main():
         r_in, r_mid = [int(v) for v in W.get(f"{i}/mlp.rotation", [-1, -1])]
         for key, seed, n in (("mix_in", m_in, 5120), ("mix_out", m_out, 6144), ("mlp_in", r_in, 5120), ("mlp_mid", r_mid, 17408)):
             if seed >= 0:
-                L["rot"][key] = w32(f"{i}_rot_{key}.f32", np.random.default_rng(seed).choice([-1.0, 1.0], n))
+                L["rot"][key] = w32(f"{i}_rot_{key}.f32", M.rotation_signs(seed, n))
         # PREP_NO_FFN=1: mixer matrices only (V8 runs every FFN on the ANE; a shared-weight build stores the FFN chunked)
         mats = {} if os.environ.get("PREP_NO_FFN") == "1" else {"gate": "mlp.gate_proj", "up": "mlp.up_proj", "down": "mlp.down_proj"}
         mats.update({"qkv": "linear_attn.in_proj_qkv", "z": "linear_attn.in_proj_z", "out": "linear_attn.out_proj"} if kind == "gdn"
@@ -148,8 +148,17 @@ def main():
             p = f"{i}/self_attn."
             for n in ("k", "v"):
                 q = p + f"{n}_proj.weight"
-                wd = W[q + "/int8"].astype(np.float32) * W[q + "/scale"].astype(np.float32)[:, None]
-                L["dense"][n] = {"w": w16(f"{i}_{n}.f16", wd), "cout": 1024, "cin": 5120,
+                if q + "/int8" in W:
+                    wd = W[q + "/int8"].astype(np.float32) * W[q + "/scale"].astype(np.float32)[:, None]
+                elif q + "/lut" in W:
+                    lut, idx = W[q + "/lut"].astype(np.float32), W[q + "/idx"]
+                    cd = lut.shape[1]
+                    wd = lut[idx].transpose(0, 2, 1).reshape(idx.shape[0] * cd, idx.shape[1])
+                    if q + "/scale" in W:
+                        wd = wd * W[q + "/scale"].astype(np.float32).reshape(-1)[:, None]
+                else:
+                    wd = W[q + "/dense"].astype(np.float32)
+                L["dense"][n] = {"w": w16(f"{i}_{n}.f16", wd), "cout": int(wd.shape[0]), "cin": int(wd.shape[1]),
                                  "lr_a": w16(f"{i}_{n}.lra", W[q + "/lr_a"]) if q + "/lr_a" in W else None,
                                  "lr_b": w16(f"{i}_{n}.lrb", W[q + "/lr_b"]) if q + "/lr_a" in W else None}
             L["qn"] = w32(f"{i}_qn.f32", 1 + W[p + "q_norm.weight"])

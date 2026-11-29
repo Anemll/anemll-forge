@@ -14,7 +14,8 @@ logits of rows 1..7, selector projection hp, final hidden) and ctx64 (64 context
     .venv/bin/python dflash2_coreai_build.py            # -> $OUT/dflash2_lut4_gptq.aimodel + .json
 env: DRAFTER (checkpoint dir), DRAFT_EXPORT (dflash2_quant.py export), HEAD_EXPORT (lm_head LUT), MODEL (target, for
 the mask-token embedding), OUT, NO_HEAD=1 (body only), SPLIT=1 (one package per layer + fc / head packages: fallback
-if MPSGraph rejects several attention layers in one program)."""
+if MPSGraph rejects several attention layers in one program), EXPORT_DIR (the head's export, when its head has an
+online input rotation: Bonsai)."""
 from __future__ import annotations
 
 import json
@@ -100,6 +101,29 @@ def load_weights(cfg):
     return w
 
 
+def draft_head(path: Path = HEAD_EXPORT, parts: int = HEAD_PARTS):
+    """The target's LM head as qwen38_coreai_build.Head builds it, without the final norm: (rotation or None, parts).
+    Scalar LUT4, or a vector LUT along the vocabulary in row parts cut on whole vector groups; an online input rotation
+    in the export's metadata (basis=online, seed_in: Bonsai's head) comes back as a module for the normed hidden state.
+    Its explicit signs are read from EXPORT_DIR's rotation_signs.safetensors, so EXPORT_DIR must be the head's export."""
+    with safe_open(path, "np") as f:
+        lut, idx, sc = f.get_tensor("lm_head.lut"), f.get_tensor("lm_head.idx"), f.get_tensor("lm_head.scale")
+        meta = f.metadata() or {}
+    seed = B._seed(meta.get("seed_in")) if meta.get("basis") == "online" else None
+    rin = None
+    if seed is not None:
+        if B.M.EXPORT_DIR.resolve() != path.parent.resolve():
+            raise SystemExit(f"{path} has an online input rotation: set EXPORT_DIR to its export ({path.parent})")
+        rin = B.Hadamard(idx.shape[1], seed)
+    cd = lut.shape[1] if lut.ndim == 2 else 1   # vector LUT: idx rows are groups of cd vocabulary rows
+    v = idx.shape[0] * cd
+    step = -(-v // parts)
+    step += -step % cd
+    return rin, nn.ModuleList(B.QConv({"h/lut": lut.astype(np.float16), "h/idx": idx[a // cd:min(a + step, v) // cd],
+                                       "h/scale": sc.reshape(-1)[a:min(a + step, v)].astype(np.float16)}, "h")
+                              for a in range(0, v, step))
+
+
 MASK_ROW = "dflash.mask_token_embedding"  # the target embedding row of the mask token (a small checkpoint's copy)
 
 
@@ -110,6 +134,9 @@ def mask_embedding(cfg) -> np.ndarray:
     if name not in wmap and MASK_ROW in wmap:
         with safe_open(MODEL / wmap[MASK_ROW], "pt") as f:
             return f.get_tensor(MASK_ROW)[0].float().numpy()
+    if name not in wmap and (MODEL / "embed_tokens_fp16.npy").exists():
+        emb = np.load(MODEL / "embed_tokens_fp16.npy", mmap_mode="r")
+        return np.asarray(emb[tok], np.float32)
     with safe_open(MODEL / wmap[name], "pt") as f:
         return f.get_slice(name)[tok:tok + 1][0].float().numpy()
 
@@ -230,15 +257,7 @@ class Core(nn.Module):
         self.register_buffer("norm", torch.from_numpy(w["norm.weight"].astype(np.float16)).view(1, -1, 1, 1))
         self.sel = qconv(w, None, dense=w["candidate_selector.hidden_projection.weight"])
         self.register_buffer("mask_emb", torch.from_numpy(mask_emb.astype(np.float16)).view(1, -1, 1, 1))
-        self.head = None
-        if not NO_HEAD:
-            with safe_open(HEAD_EXPORT, "np") as f:
-                lut, idx, sc = f.get_tensor("lm_head.lut"), f.get_tensor("lm_head.idx"), f.get_tensor("lm_head.scale")
-            v = idx.shape[0]
-            step = -(-v // HEAD_PARTS)
-            self.head = nn.ModuleList(B.QConv({"h/lut": lut.astype(np.float16), "h/idx": idx[a:min(a + step, v)],
-                                               "h/scale": sc[a:min(a + step, v)].astype(np.float16)}, "h")
-                                      for a in range(0, v, step))
+        self.rin, self.head = draft_head() if not NO_HEAD else (None, None)
 
     def context(self, feat, cos, sin, rows):
         fused = rms_robust(self.fc(feat), self.hidden_norm, 1)
@@ -281,6 +300,7 @@ class DraftEntry(nn.Module):
         outs = [t for k, v in kv for t in (k, v)]
         if c.head is not None:
             h7 = h[..., 1:]
+            h7 = c.rin(h7) if c.rin is not None else h7
             outs.append(torch.cat([p(h7).reshape(-1, T - 1).transpose(0, 1) for p in c.head], 1))
         return (*outs, hp, h, *TAPS)
 

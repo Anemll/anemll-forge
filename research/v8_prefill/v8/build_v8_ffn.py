@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-V02 = "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02"
+V02 = os.environ.get("V8_V02", str(Path(__file__).resolve().parents[3]))
 sys.path[:0] = [V02 + "/coreai", V02 + "/scripts"]
 import qwen38_coreai_build as B  # noqa: E402
 import qwen38_ane_model as M  # noqa: E402

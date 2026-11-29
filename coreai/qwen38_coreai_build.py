@@ -290,13 +290,14 @@ class QConv(nn.Module):
 
 
 class Hadamard(nn.Module):
-    """x (1, n, 1, T) -> x M, M = blockdiag(diag(signs) H_1024) / 32 (the export's online rotation, same seeds)."""
+    """x (1, n, 1, T) -> x M, M = blockdiag(diag(signs) H_1024) / 32 (the export's online rotation: seeded signs, or
+    the export's explicit ones, M.rotation_signs)."""
 
     def __init__(self, n: int, seed: int, block: int = 1024) -> None:
         super().__init__()
         from scipy.linalg import hadamard
         h = hadamard(block)
-        signs = np.random.default_rng(seed).choice([-1.0, 1.0], n)
+        signs = M.rotation_signs(seed, n)
         wt = np.concatenate([(signs[b * block:(b + 1) * block, None] * h).T for b in range(n // block)])
         self.conv = nn.Conv2d(n, n, 1, groups=n // block, bias=False)
         self.conv.weight = nn.Parameter(torch.from_numpy((wt / np.sqrt(block)).astype(np.float16)).view(n, block, 1, 1),
@@ -1022,22 +1023,33 @@ class Entry(nn.Module):
 
 
 class Head(nn.Module):
-    """Final RMSNorm + LUT4 lm_head in HEAD_PARTS row parts: x (1, hid, 1, T) -> logits (T, vocab)."""
+    """Final RMSNorm + LUT lm_head (scalar LUT4, or a vector LUT along the vocabulary) in HEAD_PARTS row parts:
+    x (1, hid, 1, T) -> logits (T, vocab). An online input rotation in the export's metadata (basis=online, seed_in:
+    Bonsai's head) is applied after the norm."""
 
     def __init__(self, ck, T: int = 8, parts: int = 8) -> None:
         super().__init__()
+        from safetensors import safe_open
         from safetensors.torch import load_file
         self.T = T
         self.register_buffer("normw", (1 + ck.get("model.language_model.norm.weight").float()).to(torch.float16).view(1, -1, 1, 1))
-        t = load_file(M.EXPORT_DIR / "lm_head.safetensors")
+        path = M.EXPORT_DIR / "lm_head.safetensors"
+        t = load_file(path)
+        with safe_open(path, framework="pt") as f:
+            meta = f.metadata() or {}
+        seed = _seed(meta.get("seed_in")) if meta.get("basis") == "online" else None
+        self.rin = Hadamard(hid, seed) if seed is not None else None
         q = M.as_quant(t, "lm_head")
         lut, idx, s = np.asarray(q[0], np.float16), np.asarray(q[1], np.uint8), q[2]
+        cd = lut.shape[1] if lut.ndim == 2 else 1   # vector LUT: idx rows are groups of cd vocabulary rows
         v = CFG["vocab_size"]
+        assert idx.shape[0] * cd == v, (idx.shape, cd, v)
         step = -(-v // parts)
+        step += -step % cd
         mods = []
         for a in range(0, v, step):
             b = min(a + step, v)
-            W = {"h/lut": lut, "h/idx": idx[a:b]}
+            W = {"h/lut": lut, "h/idx": idx[a // cd:b // cd]}
             if s is not None:
                 W["h/scale"] = np.asarray(s, np.float16).reshape(-1)[a:b]
             mods.append(QConv(W, "h"))
@@ -1045,6 +1057,8 @@ class Head(nn.Module):
 
     def forward(self, x):
         h = rms_hidden(x, self.normw)
+        rin = getattr(self, "rin", None)
+        h = rin(h) if rin is not None else h
         return torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)
 
 

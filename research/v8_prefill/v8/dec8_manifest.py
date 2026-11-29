@@ -3,7 +3,7 @@ per 8-layer package (layers, entries, gdn_j / att_j / taps over the 8 layers, nu
 target groups: layers, gdn_j, att_j, taps, canonical -> physical entry names) and "split" (dva / dvba / dvb io).
 Only the packages exported so far are listed (the compile runs while the rest export).
     python dec8_manifest.py BUILD_DIR [BASE_BUILD_DIR]"""
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
@@ -25,7 +25,15 @@ for p in sorted(out.glob("chunk_L*.aimodel.info.json")):
                    "y_prev_tap": i["y_prev_tap"]})
 m = dict(base)
 m["chunks"] = chunks
+if os.environ.get("EXPORT_DIR"):
+    m["export"] = os.environ["EXPORT_DIR"]
+if os.environ.get("HEAD_FILE"):
+    hf = Path(os.environ["HEAD_FILE"])
+    m["head"] = {"file": str(hf), "mb": round(hf.stat().st_size / 1e6) if hf.exists() else 0}
+elif (out / "head_T8.aimodel").exists():
+    hf = out / "head_T8.aimodel"
+    m["head"] = {"file": "head_T8.aimodel", "mb": round(hf.stat().st_size / 1e6)}
 m["dec8"] = {"from": str(base_dir), "note": "8-layer packages: two target groups each (g0_ / g1_ entries) + the V8 "
              "entries + the decode-verify split dva / dvba / dvb (no KV inputs: one program for every context)"}
 (out / "manifest.json").write_text(json.dumps(m, indent=1))
-print(f"manifest: {len(chunks)} packages ({sum(c['layers'][1] - c['layers'][0] + 1 for c in chunks)} layers)")
+print(f"manifest: {len(chunks)} packages ({sum(c['layers'][1] - c['layers'][0] + 1 for c in chunks)} layers), head={m['head']['file']}")

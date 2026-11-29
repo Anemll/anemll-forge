@@ -101,6 +101,25 @@ class Checkpoint:
         return {k[len(pre):]: self.get(k).float() for k in self.wmap if k.startswith(pre)}
 
 
+_SIGNS = None
+
+
+def rotation_signs(seed, n):
+    """The +-1 signs D of an online rotation (x -> (x D) H / 32 per 1024 block). An export can carry them explicitly
+    (rotation_signs.safetensors, tensor seed_<seed>: Prism's Bonsai signs, scripts/bonsai_coreai_prep.py); otherwise
+    they are the seeded draw of the release's rotations (qwen38_kl.rotation)."""
+    global _SIGNS
+    if _SIGNS is None:
+        f = EXPORT_DIR / "rotation_signs.safetensors"
+        _SIGNS = {k: v.double().numpy() for k, v in load_file(f).items()} if f.exists() else {}
+    s = _SIGNS.get(f"seed_{seed}")
+    if s is None:
+        return np.random.default_rng(seed).choice([-1.0, 1.0], n)
+    if s.shape != (n,):
+        raise ValueError(f"{EXPORT_DIR}/rotation_signs.safetensors seed_{seed}: shape {s.shape}, expected ({n},)")
+    return s
+
+
 def as_quant(t, key, rot_seed=None):
     """Export tensors of one matrix -> the chunk builder's weight tuple. Trained low-rank factors ({key}.lr_a / lr_b,
     qwen38_blockrecon.py, original basis) ride along as the last element; with rot_seed (online MLP basis: the
@@ -112,7 +131,7 @@ def as_quant(t, key, rot_seed=None):
             from scipy.linalg import hadamard
             n, blk = b.shape[1], 1024
             h = hadamard(blk) / np.sqrt(blk)
-            sgn = np.random.default_rng(rot_seed).choice([-1.0, 1.0], n)
+            sgn = rotation_signs(rot_seed, n)
             b = ((b * sgn).reshape(b.shape[0], n // blk, blk) @ h).reshape(b.shape)
         lr = (a, b)
     if f"{key}.int8" in t:

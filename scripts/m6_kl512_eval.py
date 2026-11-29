@@ -61,14 +61,19 @@ def eval_build(build: Path, out: Path, fmt: str, ctx: int) -> Path:
         if "entries_by_kv" in ch:  # selectable: keep both layouts (the runtime checks), only this entry mapped
             ch["entries_by_kv"] = {m: {entry: a[entry]} for m, a in ch["entries_by_kv"].items()}
             ch["entries"] = sorted({a[entry] for a in ch["entries_by_kv"].values()})
+        elif "alias" in ch:
+            ch["alias"] = {entry: ch["alias"][entry]}
+            ch["entries"] = [entry]
         else:
             ch["entries"] = [entry]
     view = out / "eval-build"
     view.mkdir(parents=True, exist_ok=True)
-    for f in [c["file"] for c in man["chunks"]] + [man["head"]["file"]]:
-        link = view / f
+    for f in dict.fromkeys([c["file"] for c in man["chunks"]] + [man["head"]["file"]]):
+        src = Path(f) if Path(f).is_absolute() else build / f
+        link = view / src.name
         if not link.exists():
-            link.symlink_to(build / f, target_is_directory=True)
+            link.symlink_to(src, target_is_directory=True)
+    man["head"]["file"] = Path(man["head"]["file"]).name
     (view / "manifest.json").write_text(json.dumps(man, indent=1))
     return view
 
