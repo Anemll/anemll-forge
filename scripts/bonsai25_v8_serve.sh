@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Launch single-Mac V8 ANE+GPU hybrid server for Ternary-Bonsai-2.5-27B (G4-1 manifest_B_5.14GiB + G4-2 QAT + G4-3 DFlash2).
+# Launch single-Mac V8 ANE+GPU hybrid server for Ternary-Bonsai-2.5-27B (default: G4-4 all_2x16 + fused G4-3 DFlash2).
 # Defaults to PORT=8766 so any live server on port 8765 is untouched.
 #
 # Usage:
@@ -8,10 +8,10 @@ set -euo pipefail
 
 ROOT=${ROOT:-${0:a:h:h}}
 BASE=${BASE:-/Volumes/SSD4TB/anemll-forge-research/bonsai25}
-MODEL_DIR=${MODEL_DIR:-$BASE/model}
-BUILD=${BUILD:-$BASE/v8_dec8ts}
-GM=${GM:-$BASE/v8_dec8ts_w/manifest.json}
-DRAFTER_VARIANT=${DRAFTER_VARIANT:-m6_all3_gptq_fused}
+MODEL_DIR=${MODEL_DIR:-$BASE/model_g44_all2x16}
+BUILD=${BUILD:-$BASE/v8_dec8ts_all2x16}
+GM=${GM:-$BASE/v8_dec8ts_all2x16_w/manifest.json}
+DRAFTER_VARIANT=${DRAFTER_VARIANT:-all2x16_all3_fused}
 DRAFTER_DIR=${DRAFTER_DIR:-$BASE/drafter_${DRAFTER_VARIANT}}
 if [ -z "${DRAFT_PKG:-}" ]; then
   if [ -d "$DRAFTER_DIR/dflash2_lut4_gptq.aimodel" ]; then
@@ -20,7 +20,7 @@ if [ -z "${DRAFT_PKG:-}" ]; then
     DRAFT_PKG="$DRAFTER_DIR/dflash2_lut4_gptq_nohead.aimodel"
   fi
 fi
-LOG_DIR=${LOG_DIR:-$BASE/logs}
+LOG_DIR=${LOG_DIR:-$BASE/logs_all2x16}
 PORT=${PORT:-8766}
 PY=${PY:-/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python}
 P=$ROOT/research/v8_prefill/pipe

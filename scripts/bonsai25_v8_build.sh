@@ -13,9 +13,11 @@ MODEL_DIR=${MODEL_DIR:-$BASE/model}
 EXP_DIR=${EXP_DIR:-$BASE/export/bonsai25_mB_s600}
 OUT=${OUT:-$BASE/v8_dec8ts}
 GW=${GW:-$BASE/v8_dec8ts_w}
-DRAFTER_VARIANT=${DRAFTER_VARIANT:-m6_lut4_gptq}
+DRAFTER_VARIANT=${DRAFTER_VARIANT:-m6_all3_gptq}
+DRAFTER_NO_HEAD=${DRAFTER_NO_HEAD:-0}
 DRAFTER_SRC_BF16=${DRAFTER_SRC_BF16:-$BASE/g4_3/drafter_bf16_best}
 DRAFTER_SRC_Q=${DRAFTER_SRC_Q:-$BASE/g4_3/drafter_${DRAFTER_VARIANT}}
+HEAD_NORMW_SRC=${HEAD_NORMW_SRC:-$DRAFTER_SRC_Q/head_normw_fp16.npy}
 DRAFTER_OUT=${DRAFTER_OUT:-$BASE/drafter_${DRAFTER_VARIANT}}
 LOG_DIR=${LOG_DIR:-$BASE/logs}
 GUARD=${GUARD:-15}
@@ -129,10 +131,15 @@ PY
 # 4. Write server manifest (16 logical 4-layer chunks over 8 packages)
 "$PY" "$ROOT/research/v8_prefill/v8/dec8_srv_manifest.py" "$OUT" | tee -a "$GL"
 
-# 5. Build & compile G4-3 DFlash2 drafter (body-only NO_HEAD=1, MASK_SCALE=1.0, shared Bonsai 2.5 head_T8)
-glog "building G4-3 DFlash2 drafter ($DRAFTER_VARIANT, NO_HEAD=1, MASK_SCALE=1.0) -> $DRAFTER_OUT ..."
+# 5. Build & compile G4-3 DFlash2 drafter (MASK_SCALE=1.0, DRAFTER_NO_HEAD=0 fused or 1 shared head_T8)
+if [ "$DRAFTER_NO_HEAD" = 1 ]; then
+  DRAFTER_PKG_NAME="dflash2_lut4_gptq_nohead.aimodel"
+else
+  DRAFTER_PKG_NAME="dflash2_lut4_gptq.aimodel"
+fi
+glog "building G4-3 DFlash2 drafter ($DRAFTER_VARIANT, NO_HEAD=$DRAFTER_NO_HEAD, MASK_SCALE=1.0) -> $DRAFTER_OUT ..."
 cp -f "$DRAFTER_SRC_Q/config.json" "$DRAFTER_OUT/config.json"
-cp -f "$DRAFTER_SRC_Q/head_normw_fp16.npy" "$DRAFTER_OUT/head_normw_fp16.npy"
+cp -f "$HEAD_NORMW_SRC" "$DRAFTER_OUT/head_normw_fp16.npy"
 # Compact 2-key selector.safetensors (required by hf_release.check_selector)
 "$PY" - "$DRAFTER_SRC_Q/selector_bf16.safetensors" "$DRAFTER_OUT/selector.safetensors" <<'PY'
 import sys
@@ -148,10 +155,11 @@ save_file(keep, dst)
 print(f"wrote compact 2-key {dst} ({ {k: (tuple(v.shape), str(v.dtype)) for k, v in keep.items()} })")
 PY
 
-if [ ! -f "$DRAFTER_OUT/dflash2_lut4_gptq_nohead.aimodel/main.hash" ]; then
+if [ ! -f "$DRAFTER_OUT/$DRAFTER_PKG_NAME/main.hash" ]; then
   env DRAFTER="$DRAFTER_SRC_BF16" DRAFT_EXPORT="$DRAFTER_SRC_Q" \
-    TARGET_EXPORT="$EXP_DIR" EXPORT_DIR="$EXP_DIR" MODEL="$MODEL_DIR" \
-    OUT="$DRAFTER_OUT" NO_HEAD=1 MASK_SCALE=1.0 \
+    TARGET_EXPORT="$EXP_DIR" HEAD_EXPORT="$EXP_DIR/lm_head.safetensors" \
+    EXPORT_DIR="$EXP_DIR" MODEL="$MODEL_DIR" \
+    OUT="$DRAFTER_OUT" NO_HEAD="$DRAFTER_NO_HEAD" MASK_SCALE=1.0 \
     nice -n 10 "$BPY" -u "$ROOT/coreai/dflash2_coreai_build.py" \
     > "$LOG_DIR/build_drafter_${DRAFTER_VARIANT}.log" 2>&1
   glog "drafter exported: $(tail -1 "$LOG_DIR/build_drafter_${DRAFTER_VARIANT}.log")"
@@ -161,9 +169,9 @@ if ! check_guard "$NEED"; then
   glog "PAUSED before drafter compile: free $(free_gib) GiB < ${NEED} GiB guard"
   exit 3
 fi
-glog "compiling drafter $DRAFTER_OUT/dflash2_lut4_gptq_nohead.aimodel ..."
+glog "compiling drafter $DRAFTER_OUT/$DRAFTER_PKG_NAME ..."
 env MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 \
   nice -n 10 "$PY" "$ROOT/forge.py" compile --build "$OUT" \
-  --draft "$DRAFTER_OUT/dflash2_lut4_gptq_nohead.aimodel" \
+  --draft "$DRAFTER_OUT/$DRAFTER_PKG_NAME" \
   > "$LOG_DIR/compile_drafter_${DRAFTER_VARIANT}.log" 2>&1
 glog "Bonsai 2.5 single-Mac V8 build COMPLETE! build=$(du -sh "$OUT" | cut -f1) gw=$(du -sh "$GW" | cut -f1) drafter=$(du -sh "$DRAFTER_OUT" | cut -f1)"
