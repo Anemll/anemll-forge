@@ -35,6 +35,20 @@ class SocVariantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             soc_variant.derived_manifest(manifest(), "m7")
 
+    def test_require_chip_refuses_fp8_builds_without_an_m5_set(self):
+        m6_only = manifest()
+        for c in m6_only["chunks"]:
+            c.pop("entries_by_soc"); c["numerics"].pop("ATT_INT8MM_M5")
+        for soc in ("m5", "m5_pro_max"):
+            with self.subTest(soc=soc), self.assertRaisesRegex(RuntimeError, "needs an M6"):
+                soc_variant.require_chip(m6_only, soc, "/b")
+        soc_variant.require_chip(m6_only, "m6")            # the M6 runs it
+        soc_variant.require_chip(manifest(), "m5")         # the release 0.2 bundle carries an M5 set
+        no_fp8 = manifest()
+        for c in no_fp8["chunks"]:
+            c.pop("entries_by_soc"); c["numerics"]["ATT_INT8MM"] = "s8,s8b"
+        soc_variant.require_chip(no_fp8, "m5")             # no FP8: nothing to refuse
+
     def test_prepare_derives_once_and_passes_other_chips_through(self):
         calls = []
 

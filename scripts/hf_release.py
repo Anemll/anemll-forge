@@ -16,6 +16,9 @@ COMMANDS = {"release-manifest", "download", "quick-test"}
 MANIFEST = "release.json"
 DEFAULT_REPO = "anemll/anemll-forge-qwen3.8-27B"
 DEFAULT_DRAFTER = "dflash2_lut4_gptq.aimodel"
+# a body-only package (no head; it drafts through the target's head, head_normw_fp16.npy beside its config)
+BODY_DRAFTER = "dflash2_lut4_gptq_nohead.aimodel"
+DRAFTER_MODELS = (DEFAULT_DRAFTER, BODY_DRAFTER)
 SELECTOR_FILE = "selector.safetensors"
 SELECTOR_KEYS = ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook")
 ROOT_DOCUMENTS = {"README.md", "LICENSE", "NOTICE", "MODIFICATIONS.md", "QWEN_SOURCE.json"}
@@ -39,6 +42,10 @@ def add_commands(sub):
     p.add_argument("--model-id", required=True, help="canonical upstream checkpoint ID")
     p.add_argument("--model-revision", required=True, help="upstream checkpoint revision used")
     p.add_argument("--plain", action="store_true", help="diagnostic target-only bundle; release requires DFlash2")
+    p.add_argument("--coreai-path", default="coreai", help="Core AI build directory in the bundle (default: %(default)s)")
+    p.add_argument("--drafter-path", default="drafter", help="drafter directory in the bundle (default: %(default)s)")
+    p.add_argument("--drafter-model", default=DEFAULT_DRAFTER, choices=DRAFTER_MODELS,
+                   help="drafter package in --drafter-path (default: %(default)s)")
     p = sub.add_parser("download", help="download and verify one runtime from Hugging Face")
     p.add_argument("--repo", default=DEFAULT_REPO, help="HF owner/repository (default: %(default)s)")
     p.add_argument("--revision", default="main", help="tag/commit/branch, resolved to a commit before download")
@@ -108,11 +115,14 @@ def validate_manifest(m):
         roots["drafter"] = str(relative(d.get("path")))
         for key in ("model", "metadata", "config", "codebooks"):
             relative(d.get(key))
-        if d["model"] != DEFAULT_DRAFTER or d["metadata"] != Path(DEFAULT_DRAFTER).with_suffix(".json").as_posix():
-            raise ValueError("Release must use the tested dflash2_lut4_gptq.aimodel and matching sidecar")
+        if d["model"] not in DRAFTER_MODELS or d["metadata"] != Path(d["model"]).with_suffix(".json").as_posix():
+            raise ValueError("Release must use a tested DFlash2 package (dflash2_lut4_gptq.aimodel, or the body-only "
+                             "dflash2_lut4_gptq_nohead.aimodel) and its matching sidecar")
         if d["config"] != "config.json" or d["codebooks"] != SELECTOR_FILE:
             raise ValueError("Drafter requires config.json and compact selector.safetensors")
         for key in ("target_export", "head_export"):
+            if key == "head_export" and d["model"] == BODY_DRAFTER and d.get(key) is None:
+                continue  # body-only: the target's own head
             if len(relative(d.get(key)).parts) != 1:
                 raise ValueError("Drafter target/head identities must be export names")
         taps = d.get("taps")
@@ -398,7 +408,7 @@ def check_drafter(root, m):
     cfg, meta = check_drafter_pair(pkg, directory, target, model_config(root, m))
     if (d["taps"] != cfg["dflash_config"]["target_layer_ids"]
             or d["target_export"] != Path(meta["target_export"]).name
-            or d["head_export"] != Path(meta["head_export"]).parent.name):
+            or d["head_export"] != (Path(meta["head_export"]).parent.name if meta.get("head_export") else None)):
         raise ValueError("Release drafter association disagrees with its runtime metadata")
     return cfg, meta
 
@@ -440,31 +450,32 @@ def make_manifest(a):
     # notices into any modified source files or package metadata they distribute.
     groups = {"model": root / "model"}
     for runtime in ("coreai", "coreml"):
-        build = root / runtime
+        rel = getattr(a, "coreai_path", "coreai") if runtime == "coreai" else runtime
+        build = root / rel
         if not build.is_dir():
             continue
         if runtime == "coreai":
             contexts = json.loads((build / "manifest.json").read_text())["ctxs"]
         else:
             contexts = [int(p.name.split("_")[1][3:]) for p in build.glob("manifest_ctx*_v4.json")]
-        m["runtimes"][runtime] = dict(path=runtime, contexts=sorted(contexts))
+        m["runtimes"][runtime] = dict(path=rel, contexts=sorted(contexts))
         groups[runtime] = build
     if (root / "export").is_dir():
         m["export_path"] = "export"
         groups["export"] = root / "export"
-    if (root / "drafter").is_dir():
+    dpath, dmodel = getattr(a, "drafter_path", "drafter"), getattr(a, "drafter_model", DEFAULT_DRAFTER)
+    if (root / dpath).is_dir():
         if "coreai" not in m["runtimes"]:
             raise ValueError("A release drafter requires a Core AI target")
-        target = json.loads((root / "coreai/manifest.json").read_text())
-        cfg, meta = check_drafter_pair(root / "drafter" / DEFAULT_DRAFTER, root / "drafter", target,
-                                       model_config(root, m))
-        m["drafter"] = dict(path="drafter", runtime="coreai", model=DEFAULT_DRAFTER,
-                            metadata=Path(DEFAULT_DRAFTER).with_suffix(".json").as_posix(),
+        target = json.loads((root / m["runtimes"]["coreai"]["path"] / "manifest.json").read_text())
+        cfg, meta = check_drafter_pair(root / dpath / dmodel, root / dpath, target, model_config(root, m))
+        m["drafter"] = dict(path=dpath, runtime="coreai", model=dmodel,
+                            metadata=Path(dmodel).with_suffix(".json").as_posix(),
                             config="config.json", codebooks=SELECTOR_FILE,
                             target_export=Path(meta["target_export"]).name,
-                            head_export=Path(meta["head_export"]).parent.name,
+                            head_export=Path(meta["head_export"]).parent.name if meta.get("head_export") else None,
                             taps=cfg["dflash_config"]["target_layer_ids"])
-        groups["drafter"] = root / "drafter"
+        groups["drafter"] = root / dpath
     if "coreai" in m["runtimes"]:
         require_drafter(m, "coreai", getattr(a, "plain", False))
     for group, directory in groups.items():
@@ -676,7 +687,11 @@ def smoke(root, m, runtime, ctx, prompt, tokens, plain=False):
     if not plain:
         from dflash2_ane_drafter import load_codebooks
         from dflash2_coreai_drafter import CoreAIDrafter
-        drafter = CoreAIDrafter(dpkg, dcfg, load_codebooks(ddir), model.emb)
+        # a body-only package drafts with the target's head (head_normw_fp16.npy: the head's norm gain), as the server
+        nw = ddir / "head_normw_fp16.npy"
+        import numpy as np
+        shared = dict(head=getattr(model, "head", None), normw=np.load(nw) if nw.is_file() else None)
+        drafter = CoreAIDrafter(dpkg, dcfg, load_codebooks(ddir), model.emb, **shared)
     load_seconds = time.perf_counter() - start
     output, start = [], time.perf_counter()
     stops = {i for i in (tok.token_to_id("<|im_end|>"), tok.token_to_id("<|endoftext|>")) if i is not None}

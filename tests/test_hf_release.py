@@ -75,6 +75,44 @@ class ReleaseTests(unittest.TestCase):
                 bundle=self.root, model_id="example/model", model_revision="f" * 40, plain=True)), 0)
         return hf.load_manifest(self.root)
 
+    def test_build_in_a_subfolder(self):
+        (self.root / "coreai").rename(self.base / "build")
+        (self.root / "coreai").mkdir()
+        (self.base / "build").rename(self.root / "coreai/m6-test")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hf.make_manifest(argparse.Namespace(
+                bundle=self.root, model_id="example/model", model_revision="f" * 40, plain=True,
+                coreai_path="coreai/m6-test")), 0)
+        m = hf.load_manifest(self.root)
+        self.assertEqual(m["runtimes"]["coreai"]["path"], "coreai/m6-test")
+        self.assertIn("coreai/m6-test/manifest.json", {f["path"] for f in m["files"]})
+        self.assertEqual(hf.verify(self.root, m, "coreai", plain=True)["verified_files"],
+                         sum(f["component"] in ("documentation", "model", "coreai") for f in m["files"]) + 1)
+
+    def test_body_only_drafter_metadata(self):
+        m = self.manifest()
+        body = dict(path="drafter/c1", runtime="coreai", model=hf.BODY_DRAFTER,
+                    metadata="dflash2_lut4_gptq_nohead.json", config="config.json", codebooks=hf.SELECTOR_FILE,
+                    target_export="release_c1", head_export=None, taps=[5, 19, 33, 47, 61])
+        def entry(n):
+            e = dict(path=f"drafter/c1/{n}", component="drafter", bytes=1, sha256="0" * 64)
+            if hf.requires_modification_notice(e["path"], "drafter"):
+                e["modification_notice"] = hf.MODIFICATION_NOTICE
+            return e
+        files = m["files"] + [entry(n)
+                              for n in ("dflash2_lut4_gptq_nohead.json", "config.json", hf.SELECTOR_FILE,
+                                        "dflash2_lut4_gptq_nohead.aimodel/main.mlirb", "dflash2_lut4_gptq.json",
+                                        "dflash2_lut4_gptq.aimodel/main.mlirb")]
+        m = dict(m, files=files)
+        hf.validate_manifest(dict(m, drafter=body))
+        for key, value, msg in (("head_export", None, None), ("model", "other.aimodel", "tested DFlash2"),
+                                ("metadata", "dflash2_lut4_gptq.json", "tested DFlash2")):
+            bad = dict(body, **{key: value})
+            if key == "head_export":
+                bad["model"], bad["metadata"] = hf.DEFAULT_DRAFTER, "dflash2_lut4_gptq.json"  # a full drafter needs its head
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                hf.validate_manifest(dict(m, drafter=bad))
+
     def test_default_repository(self):
         parser = argparse.ArgumentParser()
         hf.add_commands(parser.add_subparsers(dest="command", required=True))

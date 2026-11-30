@@ -46,11 +46,29 @@ def derived_manifest(man: dict, soc: str, source: Path | None = None) -> dict:
     return m
 
 
+def fp8_forms(man: dict) -> list[str]:
+    """The FP8 attention forms (M6 only) the build's default functions use."""
+    return sorted({f for c in man.get("chunks", []) for f in (c.get("numerics") or {}).get("ATT_INT8MM", "").split(",")
+                   if f in FP8_FORMS})
+
+
+def require_chip(man: dict, soc: str, root: Path | str = "") -> None:
+    """Refuse, before any compile, a build the M5 ANE compiler cannot take: FP8 attention and no per-chip function set
+    (the 192K packages of release 0.2.1 and release 0.3, Forge C1). The release 0.2 bundle carries an M5 set."""
+    forms = fp8_forms(man)
+    if soc.startswith("m5") and forms and not soc_sets(man):
+        raise RuntimeError(f"{root or 'this build'} needs an M6: its attention uses FP8 ({', '.join(forms)}), which the "
+                           f"M5 Neural Engine compiler rejects, and it has no M5 function set. Release 0.3 (Forge C1) and "
+                           f"the 192K packages of release 0.2.1 are M6 only for now (M5 support for C1 is planned); on "
+                           f"the M5 family use the release 0.2 bundle (anemll/anemll-forge-qwen3.8-27B).")
+
+
 def prepare(root: Path, soc: str, log=print, state: Path | None = None) -> Path:
     """root itself, or soc's derived build (created on first use) when the build has a set for soc."""
     root = Path(root)
     raw = (root / "manifest.json").read_bytes()
     man = json.loads(raw)
+    require_chip(man, soc, root)
     if soc not in soc_sets(man):
         return root
     state = Path(state or os.environ.get("ANEMLL_FORGE_STATE") or Path.home() / ".anemll-forge")

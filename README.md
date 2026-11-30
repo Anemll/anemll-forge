@@ -83,12 +83,14 @@ Start with release 0.3, the Super Adapter (Forge C1). The release 0.2 bundle bel
 
 Model files: **[anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main)**: [Core AI packages](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/coreai/m6-96k-dec8ts-c1), [DFlash2 drafter](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/drafter/c1_jobB_gptq), and [tokenizer/config/embeddings](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/model).
 
-Release 0.2's 3-bit weights, unchanged, with the harness-hub [Super Adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter) fused into the fp16 low-rank correction factors (attention rank 64, MLP rank 32), and a drafter re-distilled on the adapted model. The same Core AI packages serve two runtimes: this branch runs them on the Neural Engine alone, and the research branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) runs them as the Neural Engine + GPU hybrid ([release 0.3](#release-03-three-ways-to-run-it)). Each package holds two 4-layer chunks; `--ctx` keeps only the ANE-only entries up to the cap (none of the hybrid entries), so a 16K cap compiles in about 5 minutes. **M6 only for now:** the packages use the M6's FP8 attention and carry no M5 function set (the release 0.2 bundle below does); M5 support for C1 is planned after this release.
+Release 0.2's 3-bit weights, unchanged, with the harness-hub [Super Adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter) fused into the fp16 low-rank correction factors (attention rank 64, MLP rank 32), and a drafter re-distilled on the adapted model. The same Core AI packages serve two runtimes: this branch runs them on the Neural Engine alone, and the research branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) runs them as the Neural Engine + GPU hybrid ([release 0.3](#release-03-three-ways-to-run-it)). Each package holds two 4-layer chunks; `--ctx` keeps only the ANE-only entries up to the cap (none of the hybrid entries), so a 16K cap compiles in about 5 minutes. `forge.py download` fetches only what the ANE-only runtime needs (Core AI packages, drafter, tokenizer/config/embeddings, licence documents; not the hybrid's GPU tables and code) and checks every file against the repository's `release.json`. **M6 only for now:** the packages use the M6's FP8 attention and carry no M5 function set (the release 0.2 bundle below does); M5 support for C1 is planned after this release; on an M5, `forge.py compile` and the server stop with that message before compiling anything.
 
 ```sh
 export FORGE_C1="$HOME/Models/anemll-forge-qwen3.8-27B-96K-C1"
-hf download anemll/anemll-forge-qwen3.8-27B-96K-C1 --local-dir "$FORGE_C1" \
-  --include "coreai/*" "drafter/*" "model/*" "*.md" "*.json" LICENSE NOTICE
+
+python forge.py download \
+  --repo anemll/anemll-forge-qwen3.8-27B-96K-C1 \
+  --revision main --runtime coreai --output "$FORGE_C1"
 
 python forge.py compile --ctx 16K --build "$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
   --draft "$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel"
