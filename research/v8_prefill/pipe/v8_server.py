@@ -762,19 +762,23 @@ def main():
     S.startup_banner(a)
     sys.path.insert(0, "/Users/anemll/Documents/Codex/ios-prefill-20261030/claude_full96_prep/freeze_eight_row_v4")
     import hashlib, json
-    import deploy_journal as DJ   # every Core AI load is journaled (target build + drafter)
+    try:
+        import deploy_journal as DJ   # every Core AI load is journaled (target build + drafter) when present
+    except ImportError:
+        DJ = None
     man = json.loads((Path(a.model_dir) / "manifest.json").read_text())
-    J = DJ.Journal({"driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "plan_sha256": "n/a",
-                    "out": "server", "mode": "v8_server"}, "v8srv-%d-%d" % (os.getpid(), int(time.time())))
-    dev = DJ.m6_device()
     tp2_only = os.environ.get("TP2_ONLY") == "1"
-    pkg_files = ([man["head"]["file"]] if tp2_only else [c["file"] for c in man["chunks"]] + [man["head"]["file"]]) + (
-        [a.draft] if a.draft else []
-    )
-    pkg = {"path": str(a.model_dir),
-           "label": f"{'TP2-ONLY' if tp2_only else 'V8'} server (port {a.port}): {'head+drafter' if tp2_only else 'target build + drafter'}",
-           "files": pkg_files}
-    aid = J.attempt(dev, pkg, functions=["all"], request={"compute": "ane"})
+    if DJ is not None:
+        J = DJ.Journal({"driver_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "plan_sha256": "n/a",
+                        "out": "server", "mode": "v8_server"}, "v8srv-%d-%d" % (os.getpid(), int(time.time())))
+        dev = DJ.m6_device()
+        pkg_files = ([man["head"]["file"]] if tp2_only else [c["file"] for c in man["chunks"]] + [man["head"]["file"]]) + (
+            [a.draft] if a.draft else []
+        )
+        pkg = {"path": str(a.model_dir),
+               "label": f"{'TP2-ONLY' if tp2_only else 'V8'} server (port {a.port}): {'head+drafter' if tp2_only else 'target build + drafter'}",
+               "files": pkg_files}
+        aid = J.attempt(dev, pkg, functions=["all"], request={"compute": "ane"})
     t0 = time.time()
     ane_only = v.ane_only or os.environ.get("ANE_ONLY") == "1"
     if (v.v8_dec8 or ane_only) and not tp2_only:
@@ -783,8 +787,11 @@ def main():
     try:
         engine = V8Engine(a, v)
     except Exception as e:  # noqa: BLE001
-        J.result(dev, aid, pkg, "failed", error=f"{type(e).__name__}: {e}"); raise
-    J.result(dev, aid, pkg, "ok", model_load_s=time.time() - t0)
+        if DJ is not None:
+            J.result(dev, aid, pkg, "failed", error=f"{type(e).__name__}: {e}")
+        raise
+    if DJ is not None:
+        J.result(dev, aid, pkg, "ok", model_load_s=time.time() - t0)
     if os.environ.get("TREE") == "1" and not tp2_only:   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
         import tree_verify
         tree_verify.install(engine, S.log)
