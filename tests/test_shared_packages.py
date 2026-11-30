@@ -72,3 +72,18 @@ def test_capped_plain_build_unchanged():
     m = ctx_variant.capped_manifest(man, 32768)
     assert not ctx_variant.shared(m) and "dec8" in m
     assert m["chunks"][0]["entries"] == ["v8_8k", "v8_16k", "v8_32k", "p64_8k", "p64_16k", "p64_32k"]
+
+
+def test_shared_build_is_capped_even_at_its_largest_context(tmp_path):
+    man = manifest()
+    (tmp_path / "manifest.json").write_text(__import__("json").dumps(man))
+    assert ctx_variant.capped_for(tmp_path, 98304) == 98304          # shared: a target-only 96K copy
+    assert ctx_variant.capped_for(tmp_path, 20000) == 16384
+    m = ctx_variant.capped_manifest(man, 98304)
+    assert m["ctxs"] == CTXS and m["derived_ctx"]["target_only"]
+    assert all(sorted(c["alias"]) == sorted(TARGET) for c in m["chunks"])
+    for ch in man["chunks"]:                                          # a plain build at its largest context: full build
+        ch.pop("alias"); ch["entries"] = TARGET
+    (tmp_path / "manifest.json").write_text(__import__("json").dumps(man))
+    assert ctx_variant.capped_for(tmp_path, 98304) is None
+    assert ctx_variant.capped_for(tmp_path, 20000) == 16384

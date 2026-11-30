@@ -100,9 +100,11 @@ def capped_for(root: Path, ctx: int | None) -> int | None:
     """The cap to use for a server context `ctx`: the build's largest entry at or below it, None for the full build."""
     if ctx is None:
         return None
-    ctxs = json.loads((Path(root) / "manifest.json").read_text())["ctxs"]
+    man = json.loads((Path(root) / "manifest.json").read_text())
+    ctxs = man["ctxs"]
     fit = [c for c in ctxs if c <= ctx]
-    return fit[-1] if fit and fit[-1] < max(ctxs) else None
+    # a shared-package build is capped even at its largest context: the copy keeps only the ANE-only entries
+    return fit[-1] if fit and (fit[-1] < max(ctxs) or shared(man)) else None
 
 
 def find(root: Path, ctx: int | None, state: Path | None = None) -> Path | None:
@@ -110,9 +112,10 @@ def find(root: Path, ctx: int | None, state: Path | None = None) -> Path | None:
     cap = capped_for(root, ctx)
     if cap is None:
         return None
-    ctxs = json.loads((Path(root) / "manifest.json").read_text())["ctxs"]
+    man = json.loads((Path(root) / "manifest.json").read_text())
+    ctxs = man["ctxs"]
     for c in ctxs:
-        if c >= cap and c < max(ctxs) and (path(root, c, state) / "manifest.json").exists():
+        if c >= cap and (c < max(ctxs) or shared(man)) and (path(root, c, state) / "manifest.json").exists():
             return path(root, c, state)
     return None
 
