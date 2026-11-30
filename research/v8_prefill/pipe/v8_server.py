@@ -168,6 +168,10 @@ class V8Engine(S.Engine):
     def __init__(self, a, v):
         if os.environ.get("TP2_ONLY") == "1":
             self._init_tp2_only(a, v)
+        elif v.ane_only or os.environ.get("ANE_ONLY") == "1":
+            super().__init__(a)
+            self.v8, self.dec8, self.v8min, self.v8err = None, None, 10 ** 9, 0
+            S.log("ane-only: pure ANE prefill (p64) + decode (t8/v8); GPU V8 prefill & DecSplit disabled")
         else:
             super().__init__(a)
             from v8_engine import V8Prefill
@@ -745,6 +749,8 @@ def main():
     p.add_argument("--v8-gpu-manifest", type=Path, default=PIPE / "w_shared2r/manifest_best.json")
     p.add_argument("--v8-dec8", type=int, default=0, help="1: decode verify split (an 8-layer dec8 build, "
                    "v8/build_dec8_chunk.py): ANE parts around a GPU attention where it is faster (env V8_DEC8)")
+    p.add_argument("--ane-only", action="store_true", help="Pure ANE execution (no GPU V8 prefill or GPU DecSplit; "
+                   "uses the same compiled ANE packages via p64 prefill + t8/v8 verify; env ANE_ONLY=1)")
     v, rest = p.parse_known_args()
     sys.argv = [sys.argv[0]] + rest
     print(f"[{time.strftime('%H:%M:%S')}] drafter ring snapshot: {RING_SNAP} (DRAFT_RING_SNAP; 'system' keys {RING_KEYS})"
@@ -770,7 +776,8 @@ def main():
            "files": pkg_files}
     aid = J.attempt(dev, pkg, functions=["all"], request={"compute": "ane"})
     t0 = time.time()
-    if v.v8_dec8 and not tp2_only:
+    ane_only = v.ane_only or os.environ.get("ANE_ONLY") == "1"
+    if (v.v8_dec8 or ane_only) and not tp2_only:
         from dec_split import patch_runtime
         patch_runtime()   # one Model per 8-layer package, the entries through the manifest's aliases
     try:
@@ -793,7 +800,8 @@ def main():
         import stream_pace
         stream_pace.install(engine, S.log)
     server = S.ThreadingHTTPServer((a.host, a.port), S.make_handler(engine))
-    print(f"[{S.MODEL_ID}] serving OpenAI API on http://{a.host}:{a.port}/v1 ({'TP2-ONLY prefill+decode' if tp2_only else 'V8 prefill'}, "
+    mode_label = "TP2-ONLY prefill+decode" if tp2_only else ("ANE-ONLY prefill+decode" if ane_only else "V8 prefill")
+    print(f"[{S.MODEL_ID}] serving OpenAI API on http://{a.host}:{a.port}/v1 ({mode_label}, "
           f"{'speculative ON' if a.draft else 'speculative OFF'}, ctx {a.ctx})", flush=True)
     server.serve_forever()
 
