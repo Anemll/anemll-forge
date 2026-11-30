@@ -1,0 +1,11 @@
+ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+starting (log /Users/anemll/c1test/state/server.log)
+loading target chunks: 0/16 (0%), 0s elapsed
+[10:56:27] [ANE compile] all 10 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+loading target chunks: 4/16 (25%), 2s elapsed
+[10:56:27] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Users/anemll/c1test/state/builds/m6-96k-dec8ts-c1-ctx16k-43454efa7594
+[10:56:27] KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+[10:56:28] loaded chunk_L56-63.aimodel (4 entries, 0s, bridge)
+[qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from m6-96k-dec8ts-c1 (ctx 16384) in 1s
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8767/v1 (speculative ON, ctx 16384)
+stopped

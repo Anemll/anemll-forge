@@ -1,0 +1,28 @@
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+loaded m6-96k-dec8ts-c1-ctx16k-43454efa7594 (kv8) in 2s
+{"sequence_index": 39, "positions": 710, "mean_kl": 0.049718841997176084, "top1_agree": 0.9309859154929577, "ppl": 1.7349445660048588, "seconds": 9.699520083027892}
+{"sequence_index": 40, "positions": 791, "mean_kl": 0.05812635131902746, "top1_agree": 0.9380530973451328, "ppl": 1.6822622587920588, "seconds": 10.574446333979722}
+{"sequence_index": 41, "positions": 418, "mean_kl": 0.0917650481735131, "top1_agree": 0.9186602870813397, "ppl": 2.0243127344323755, "seconds": 5.678217957960442}
+{"sequence_index": 42, "positions": 201, "mean_kl": 0.06579091353739913, "top1_agree": 0.9104477611940298, "ppl": 3.3876495197253513, "seconds": 2.7879028750467114}
+{"sequence_index": 43, "positions": 832, "mean_kl": 0.07963289787235227, "top1_agree": 0.8942307692307693, "ppl": 2.000868422699792, "seconds": 11.151786792033818}
+{"sequence_index": 44, "positions": 477, "mean_kl": 0.06744123125129639, "top1_agree": 0.9433962264150944, "ppl": 1.8605798386631252, "seconds": 6.383842125011142}
+{"sequence_index": 45, "positions": 189, "mean_kl": 0.08705592477482173, "top1_agree": 0.8888888888888888, "ppl": 3.54259543700877, "seconds": 2.576420917001087}
+{"sequence_index": 46, "positions": 449, "mean_kl": 0.0848183467504681, "top1_agree": 0.8930957683741648, "ppl": 2.488417821414733, "seconds": 6.121226791990921}
+{"sequence_index": 47, "positions": 837, "mean_kl": 0.05285795427614709, "top1_agree": 0.931899641577061, "ppl": 1.636955408141968, "seconds": 11.189230707997922}
+{"sequence_index": 48, "positions": 162, "mean_kl": 0.07216611217264962, "top1_agree": 0.9320987654320988, "ppl": 4.8627594283757505, "seconds": 2.226340541965328}
+{"sequence_index": 49, "positions": 196, "mean_kl": 0.06834472657840285, "top1_agree": 0.9540816326530612, "ppl": 3.5884492712941856, "seconds": 2.6770061250426807}
+{"sequence_index": 50, "positions": 488, "mean_kl": 0.06077223155043346, "top1_agree": 0.9200819672131147, "ppl": 2.586180177900522, "seconds": 6.528922541998327}
+{"sequence_index": 51, "positions": 800, "mean_kl": 0.07180375906215627, "top1_agree": 0.87625, "ppl": 2.1725786873808106, "seconds": 10.762735041964334}
+{"sequence_index": 52, "positions": 836, "mean_kl": 0.05559240028810938, "top1_agree": 0.930622009569378, "ppl": 1.7229354622210091, "seconds": 11.27574595803162}
+{"sequence_index": 53, "positions": 244, "mean_kl": 0.08273527154819582, "top1_agree": 0.9057377049180327, "ppl": 3.0810030785979627, "seconds": 3.3107837089919485}
+{"sequence_index": 54, "positions": 432, "mean_kl": 0.06013071741538747, "top1_agree": 0.9398148148148148, "ppl": 1.915325665243786, "seconds": 5.801205083029345}
+{"sequence_index": 55, "positions": 839, "mean_kl": 0.11107487844469585, "top1_agree": 0.8486293206197855, "ppl": 2.5453587590343543, "seconds": 11.30652620800538}
+{"sequence_index": 56, "positions": 260, "mean_kl": 0.10961973056025116, "top1_agree": 0.8423076923076923, "ppl": 3.595781186859682, "seconds": 3.5594672500155866}
+{"sequence_index": 57, "positions": 220, "mean_kl": 0.07582206967038309, "top1_agree": 0.9181818181818182, "ppl": 3.266202219228283, "seconds": 3.0114197920192964}
+{"sequence_index": 58, "positions": 833, "mean_kl": 0.0849784340115761, "top1_agree": 0.8967587034813925, "ppl": 1.874160496536297, "seconds": 11.315773415961303}
+{"sequence_index": 59, "positions": 802, "mean_kl": 0.06181691895839349, "top1_agree": 0.940149625935162, "ppl": 1.631093659311597, "seconds": 10.874805415980518}
+{"sequence_index": 60, "positions": 848, "mean_kl": 0.09598554495859253, "top1_agree": 0.8820754716981132, "ppl": 2.5194529401982098, "seconds": 11.34008699998958}
+{"sequence_index": 61, "positions": 832, "mean_kl": 0.12582588697873948, "top1_agree": 0.8545673076923077, "ppl": 2.988599979879542, "seconds": 11.200104875024408}
+{"sequence_index": 62, "positions": 433, "mean_kl": 0.055594825846034535, "top1_agree": 0.9376443418013857, "ppl": 2.2801016989943776, "seconds": 5.873992957989685}
+{"sequence_index": 63, "positions": 837, "mean_kl": 0.09717003966664148, "top1_agree": 0.8649940262843488, "ppl": 2.3336678080541313, "seconds": 11.284247957984917}
+{"build": "/Users/anemll/c1test/state/builds/m6-96k-dec8ts-c1-ctx16k-43454efa7594", "format": "kv8", "ctx_entry": 8192, "sequences": 64, "positions": 40023, "mean_kl": 0.07610829430836853, "median_kl": 0.014038111004433472, "p99_kl": 0.6328758567404745, "top1_agree": 0.9033555705469355, "ppl": 2.1140608325047574, "ref_ppl": 2.135539428201275, "load_s": 2.17124080657959, "eval_s": 188.57346892356873, "numerics": {"SILU": "tanh", "MLP_SILU": "tanh", "GDN_SQ": 16.0, "GDN_SV": 64.0, "MLP_DS_TABLE": null, "MLP_DS": 1.0, "GDN_FAST": true, "ATT_BLOCK": 2048, "ATT_BLOCK_PREFILL": 4096, "ATT_BLOCK_LONG": 4096, "ATT_LONG_FROM": 131072, "TPS": [64], "TPS_LONG": [32], "PREFILL_LONG_FROM": 98304, "ATT_BLOCK_PREFILL_LONG": 8192, "ATT_INT8MM": "s8,s8b,sm8,pvf8", "ATT_S8_UNIT": 0.25, "ATT_S8B_UNIT": 0.25, "ATT_PF8_UNIT": 0.015625, "QCONV_INT8": false, "KV_KEYS_T": true, "KV_SEG": [8192, 8192, 16384, 32768, 32768], "V8_SPLIT": [8192, 9216]}, "reference_sha256": "84d25d998decd99d1841326c6811ae5dd7e63b34044853b33a7d51ac39164570"}

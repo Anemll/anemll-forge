@@ -1,0 +1,99 @@
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[10:56:40] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1
+[10:56:40] [ANE compile] 8 of 18 packages are not compiled yet for this Mac (macOS 26C5047e, Python 'python'): compiling them once now; later starts load from the cache in seconds
+[10:56:40] [ANE compile] estimated ~18m16s in total for GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096, 1 KV format, 5 contexts; progress and time left are printed below
+[10:56:40] [ANE compile] safe to stop at any time (Ctrl-C or qwen38_server.sh stop): each package is cached as soon as it finishes, and the next start resumes with the rest
+[10:56:40] [ANE compile] quick test: convert with fewer contexts, e.g. --ctx 8192,16384 --pctx 8192,16384
+[10:56:40] [ANE compile] compiling chunk_L00-07.aimodel (1/8): expected ~2m17s, ~18m16s left in total
+2026-11-30 10:56:54.090 python[38460:3875040] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[10:57:10] [ANE compile] chunk_L00-07.aimodel (1/8): 30s so far (expected ~2m17s); ~17m46s left in total
+[10:57:40] [ANE compile] chunk_L00-07.aimodel (1/8): 1m00s so far (expected ~2m17s); ~17m16s left in total
+[10:58:10] [ANE compile] chunk_L00-07.aimodel (1/8): 1m30s so far (expected ~2m17s); ~16m45s left in total
+[10:58:40] [ANE compile] chunk_L00-07.aimodel (1/8): 2m01s so far (expected ~2m17s); ~16m15s left in total
+[10:59:11] [ANE compile] chunk_L00-07.aimodel (1/8): 2m31s so far (expected ~2m17s); ~15m59s left in total
+[10:59:41] [ANE compile] chunk_L00-07.aimodel (1/8): 3m01s so far (expected ~2m17s); ~15m59s left in total
+[11:00:06] [ANE compile] compiled chunk_L00-07.aimodel in 3m26s (1/8 done); ~24m00s left in total
+[11:00:06] [ANE compile] compiling chunk_L00-07.aimodel (2/8): expected ~3m26s, ~24m00s left in total
+[11:00:06] [ANE compile] loaded chunk_L00-07.aimodel in 0s (2/8 done); ~15m59s left in total
+[11:00:06] [ANE compile] compiling chunk_L08-15.aimodel (2/8): expected ~2m17s, ~15m59s left in total
+2026-11-30 11:00:19.900 python[38460:3878013] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:00:36] [ANE compile] chunk_L08-15.aimodel (2/8): 30s so far (expected ~2m17s); ~15m29s left in total
+[11:01:06] [ANE compile] chunk_L08-15.aimodel (2/8): 1m00s so far (expected ~2m17s); ~14m59s left in total
+[11:01:36] [ANE compile] chunk_L08-15.aimodel (2/8): 1m30s so far (expected ~2m17s); ~14m28s left in total
+[11:02:06] [ANE compile] chunk_L08-15.aimodel (2/8): 2m01s so far (expected ~2m17s); ~13m58s left in total
+[11:02:36] [ANE compile] chunk_L08-15.aimodel (2/8): 2m31s so far (expected ~2m17s); ~13m42s left in total
+[11:03:06] [ANE compile] chunk_L08-15.aimodel (2/8): 3m01s so far (expected ~2m17s); ~13m42s left in total
+[11:03:37] [ANE compile] chunk_L08-15.aimodel (2/8): 3m31s so far (expected ~2m17s); ~13m42s left in total
+[11:03:41] [ANE compile] compiled chunk_L08-15.aimodel in 3m35s (2/8 done); ~21m32s left in total
+[11:03:41] [ANE compile] compiling chunk_L08-15.aimodel (3/8): expected ~3m35s, ~21m32s left in total
+[11:03:41] [ANE compile] loaded chunk_L08-15.aimodel in 0s (3/8 done); ~13m42s left in total
+[11:03:41] [ANE compile] compiling chunk_L16-23.aimodel (3/8): expected ~2m17s, ~13m42s left in total
+2026-11-30 11:03:55.318 python[38460:3880795] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:04:11] [ANE compile] chunk_L16-23.aimodel (3/8): 30s so far (expected ~2m17s); ~13m12s left in total
+[11:04:41] [ANE compile] chunk_L16-23.aimodel (3/8): 1m00s so far (expected ~2m17s); ~12m42s left in total
+[11:05:12] [ANE compile] chunk_L16-23.aimodel (3/8): 1m30s so far (expected ~2m17s); ~12m11s left in total
+[11:05:42] [ANE compile] chunk_L16-23.aimodel (3/8): 2m01s so far (expected ~2m17s); ~11m41s left in total
+[11:06:12] [ANE compile] chunk_L16-23.aimodel (3/8): 2m31s so far (expected ~2m17s); ~11m25s left in total
+[11:06:42] [ANE compile] chunk_L16-23.aimodel (3/8): 3m01s so far (expected ~2m17s); ~11m25s left in total
+[11:06:53] [ANE compile] compiled chunk_L16-23.aimodel in 3m12s (3/8 done); ~16m01s left in total
+[11:06:53] [ANE compile] compiling chunk_L16-23.aimodel (4/8): expected ~3m12s, ~16m01s left in total
+[11:06:53] [ANE compile] loaded chunk_L16-23.aimodel in 0s (4/8 done); ~11m25s left in total
+[11:06:53] [ANE compile] compiling chunk_L24-31.aimodel (4/8): expected ~2m17s, ~11m25s left in total
+2026-11-30 11:07:07.198 python[38460:3883223] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:07:23] [ANE compile] chunk_L24-31.aimodel (4/8): 30s so far (expected ~2m17s); ~10m55s left in total
+[11:07:54] [ANE compile] chunk_L24-31.aimodel (4/8): 1m00s so far (expected ~2m17s); ~10m25s left in total
+[11:08:24] [ANE compile] chunk_L24-31.aimodel (4/8): 1m30s so far (expected ~2m17s); ~9m54s left in total
+[11:08:54] [ANE compile] chunk_L24-31.aimodel (4/8): 2m01s so far (expected ~2m17s); ~9m24s left in total
+[11:09:24] [ANE compile] chunk_L24-31.aimodel (4/8): 2m31s so far (expected ~2m17s); ~9m08s left in total
+[11:09:54] [ANE compile] chunk_L24-31.aimodel (4/8): 3m01s so far (expected ~2m17s); ~9m08s left in total
+[11:10:21] [ANE compile] compiled chunk_L24-31.aimodel in 3m28s (4/8 done); ~13m50s left in total
+[11:10:21] [ANE compile] compiling chunk_L24-31.aimodel (5/8): expected ~3m28s, ~13m50s left in total
+[11:10:21] [ANE compile] loaded chunk_L24-31.aimodel in 0s (5/8 done); ~9m08s left in total
+[11:10:21] [ANE compile] compiling chunk_L32-39.aimodel (5/8): expected ~2m17s, ~9m08s left in total
+2026-11-30 11:10:35.359 python[38460:3885795] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:10:51] [ANE compile] chunk_L32-39.aimodel (5/8): 30s so far (expected ~2m17s); ~8m38s left in total
+[11:11:21] [ANE compile] chunk_L32-39.aimodel (5/8): 1m00s so far (expected ~2m17s); ~8m08s left in total
+[11:11:51] [ANE compile] chunk_L32-39.aimodel (5/8): 1m30s so far (expected ~2m17s); ~7m37s left in total
+[11:12:21] [ANE compile] chunk_L32-39.aimodel (5/8): 2m01s so far (expected ~2m17s); ~7m07s left in total
+[11:12:52] [ANE compile] chunk_L32-39.aimodel (5/8): 2m31s so far (expected ~2m17s); ~6m51s left in total
+[11:13:22] [ANE compile] chunk_L32-39.aimodel (5/8): 3m01s so far (expected ~2m17s); ~6m51s left in total
+[11:13:52] [ANE compile] chunk_L32-39.aimodel (5/8): 3m31s so far (expected ~2m17s); ~6m51s left in total
+[11:13:53] [ANE compile] compiled chunk_L32-39.aimodel in 3m32s (5/8 done); ~10m37s left in total
+[11:13:53] [ANE compile] compiling chunk_L32-39.aimodel (6/8): expected ~3m32s, ~10m37s left in total
+[11:13:53] [ANE compile] loaded chunk_L32-39.aimodel in 0s (6/8 done); ~6m51s left in total
+[11:13:53] [ANE compile] compiling chunk_L40-47.aimodel (6/8): expected ~2m17s, ~6m51s left in total
+2026-11-30 11:14:07.085 python[38460:3888444] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:14:23] [ANE compile] chunk_L40-47.aimodel (6/8): 30s so far (expected ~2m17s); ~6m21s left in total
+[11:14:53] [ANE compile] chunk_L40-47.aimodel (6/8): 1m00s so far (expected ~2m17s); ~5m51s left in total
+[11:15:24] [ANE compile] chunk_L40-47.aimodel (6/8): 1m30s so far (expected ~2m17s); ~5m21s left in total
+[11:15:54] [ANE compile] chunk_L40-47.aimodel (6/8): 2m01s so far (expected ~2m17s); ~4m50s left in total
+[11:16:24] [ANE compile] chunk_L40-47.aimodel (6/8): 2m31s so far (expected ~2m17s); ~4m34s left in total
+[11:16:54] [ANE compile] chunk_L40-47.aimodel (6/8): 3m01s so far (expected ~2m17s); ~4m34s left in total
+[11:17:14] [ANE compile] compiled chunk_L40-47.aimodel in 3m21s (6/8 done); ~6m42s left in total
+[11:17:14] [ANE compile] compiling chunk_L40-47.aimodel (7/8): expected ~3m21s, ~6m42s left in total
+[11:17:14] [ANE compile] loaded chunk_L40-47.aimodel in 0s (7/8 done); ~4m34s left in total
+[11:17:14] [ANE compile] compiling chunk_L48-55.aimodel (7/8): expected ~2m17s, ~4m34s left in total
+2026-11-30 11:17:28.267 python[38460:3890967] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:17:44] [ANE compile] chunk_L48-55.aimodel (7/8): 30s so far (expected ~2m17s); ~4m04s left in total
+[11:18:15] [ANE compile] chunk_L48-55.aimodel (7/8): 1m00s so far (expected ~2m17s); ~3m34s left in total
+[11:18:45] [ANE compile] chunk_L48-55.aimodel (7/8): 1m30s so far (expected ~2m17s); ~3m04s left in total
+[11:19:15] [ANE compile] chunk_L48-55.aimodel (7/8): 2m01s so far (expected ~2m17s); ~2m33s left in total
+[11:19:45] [ANE compile] chunk_L48-55.aimodel (7/8): 2m31s so far (expected ~2m17s); ~2m17s left in total
+[11:20:15] [ANE compile] chunk_L48-55.aimodel (7/8): 3m01s so far (expected ~2m17s); ~2m17s left in total
+[11:20:27] [ANE compile] compiled chunk_L48-55.aimodel in 3m13s (7/8 done); ~3m13s left in total
+[11:20:27] [ANE compile] compiling chunk_L48-55.aimodel (8/8): expected ~3m13s, ~3m13s left in total
+[11:20:27] [ANE compile] loaded chunk_L48-55.aimodel in 0s (8/8 done); ~2m17s left in total
+[11:20:27] [ANE compile] compiling chunk_L56-63.aimodel (8/8): expected ~2m17s, ~2m17s left in total
+2026-11-30 11:20:41.150 python[38460:3893391] Warning: no minimum deployment target from CoreAI's target spec; defaulting to the current device's platform and version (27.3.0).
+[11:20:57] [ANE compile] chunk_L56-63.aimodel (8/8): 30s so far (expected ~2m17s); ~1m47s left in total
+[11:21:27] [ANE compile] chunk_L56-63.aimodel (8/8): 1m00s so far (expected ~2m17s); ~1m17s left in total
+[11:21:57] [ANE compile] chunk_L56-63.aimodel (8/8): 1m30s so far (expected ~2m17s); ~47s left in total
+[11:22:28] [ANE compile] chunk_L56-63.aimodel (8/8): 2m01s so far (expected ~2m17s); ~16s left in total
+[11:22:58] [ANE compile] chunk_L56-63.aimodel (8/8): 2m31s so far (expected ~2m17s); ~0s left in total
+[11:23:28] [ANE compile] chunk_L56-63.aimodel (8/8): 3m01s so far (expected ~2m17s); ~0s left in total
+[11:23:51] [ANE compile] compiled chunk_L56-63.aimodel in 3m24s (8/8 done); ~0s left in total
+[11:23:51] [ANE compile] compiling chunk_L56-63.aimodel (9/8): expected ~3m24s, ~0s left in total
+[11:23:51] [ANE compile] loaded chunk_L56-63.aimodel in 0s (9/8 done); ~0s left in total
+[11:23:51] [ANE compile] done in 27m11s: 18 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds
+MPSGRAPH_ANE_BONDED_COMPILE_MODE EV is set to 2.

@@ -1,0 +1,3 @@
+./libgpu_v8_f8q_uw.dylib sha256 adff09954ab7ef4c (433752 bytes, from gpu_v8_f8q.swift sha256 729ee55c381422cd)
+./libdec_gpu_tree_uw.dylib sha256 959acb74d415ecf6 (164456 bytes, from dec_gpu_tree.swift sha256 8da3e9021d556a75)
+STAGE engines: PASS

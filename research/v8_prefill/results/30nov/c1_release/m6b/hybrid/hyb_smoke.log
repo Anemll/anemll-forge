@@ -1,0 +1,2 @@
+[agent_smoke] 2k SUMMARY tok/s 30.74 (token-weighted), tok/verify 3.655, output checksum 4cd4f465a3695010
+STAGE smoke: DIFFERS: expected checksum C1_SMOKE. On macOS 26C5047e this points at a setup problem; on another build the compiler can change numerics (compare the replies in /Users/anemll/c1test/hyb_logs/agent_smoke.json)

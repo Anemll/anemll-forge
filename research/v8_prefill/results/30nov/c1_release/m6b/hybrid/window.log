@@ -1,0 +1,27 @@
+2026-11-30 10:43:05 window start: waiting for the Bonsai server (pid 30109) to be idle
+2026-11-30 10:53:07 restart of the window: Anemll confirmed the server idle (proceed); quiet period 30 s
+2026-11-30 10:53:07 window start: waiting for the Bonsai server (pid 30109) to be idle
+2026-11-30 10:53:07 idle for 5 min: stopping the Bonsai server (pid 30109)
+2026-11-30 10:53:08 Bonsai server stopped
+2026-11-30 11:23:51 C1 test rc 0: 2026-11-30 11:23:51 B compile rc 0: [11:23:51] [ANE compile] done in 27m11s: 18 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds; internal free 79 GiB 2026-11-30 11:23:51 done 
+2026-11-30 11:23:51 aned cache not readable on m6b: hybrid stages skipped (needs the sudo chmod +a grant)
+2026-11-30 11:23:51 Bonsai server restarted: pid 42645
+2026-11-30 11:23:56 8766 answers /v1/models after 10 s
+2026-11-30 11:23:56 lock released
+2026-11-30 11:25:54 hybrid-only window (grant applied): default 5 min quiet gate
+2026-11-30 11:25:54 window start: waiting for the Bonsai server (pid 42645) to be idle
+2026-11-30 11:26:29 relaunch: Anemll confirmed nobody uses Bonsai (proceed); quiet period 30 s
+2026-11-30 11:26:29 window start: waiting for the Bonsai server (pid 42645) to be idle
+2026-11-30 11:26:29 no connection and log quiet 30 s: stopping the Bonsai server (pid 42645)
+2026-11-30 11:26:30 Bonsai server stopped
+2026-11-30 11:26:30 hybrid: pack the GPU-table kit from the 27 Nov tables and this Mac's compiled programs
+2026-11-30 11:26:36 kit pack rc 0: chunk_L56-63.aimodel: weight section 1.53 GiB sha256 56525f0904abc35d kit /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/gpu/w_dec8ts_c1: 1344 files, 8 programs 
+2026-11-30 11:26:44 hybrid stage engines rc 0: STAGE engines: PASS 
+2026-11-30 11:26:48 hybrid stage tables rc 0: STAGE tables: PASS (/Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/gpu/w_dec8ts_c1_local) 
+2026-11-30 11:26:56 hybrid stage serve rc 0: STAGE serve: PASS (pid 43109, http://127.0.0.1:8767/v1, log /Users/anemll/c1test/hyb_logs/v8_server.log) 
+2026-11-30 11:27:27 hybrid stage smoke rc 5: [agent_smoke] 2k SUMMARY tok/s 30.74 (token-weighted), tok/verify 3.655, output checksum 4cd4f465a3695010 STAGE smoke: DIFFERS: expected checksum C1_SMOKE. On macOS 26C5047e this points at a setup problem; on another build the compiler can change numerics (compare the replies in /Users/anemll/c1test
+2026-11-30 11:30:24 hybrid bench rc 0: [c1_hyb_m6b] 32k chat mt-bench-t0:0 prompt 32195 ttft 1.2s | gen 14 98.9 tok/s | 4.67 tok/verify, cycle 134 ms (verify 115.4) | nan W | sha 2d1fb5c121e32ff9 [c1_hyb_m6b] 32k chat mt-bench-t0:1 prompt 32049 ttft 0.5s | gen 272 22.2 tok/s | 2.92 tok/verify, cycle 133 ms (verify 114.1) | nan W | sha 41b8cb731e771053 [c1_hyb_m6b] 32k chat mt-bench-t0:2 prompt 32070 ttft 0.6s | gen 66 23.3 tok/s | 3.00
+2026-11-30 11:30:24 hybrid server stopped
+2026-11-30 11:30:24 Bonsai server restarted: pid 44207
+2026-11-30 11:30:34 8766 answers /v1/models after 15 s
+2026-11-30 11:30:34 lock released

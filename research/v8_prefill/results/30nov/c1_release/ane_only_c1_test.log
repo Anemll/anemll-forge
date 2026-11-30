@@ -1,0 +1,16 @@
+2026-11-30 09:35:11 start: code 0e41bb6+wt, build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_c1, state /Volumes/SSD4TB/anemll-forge-research/forge_state_c1test
+2026-11-30 09:43:46 compile rc 0: [09:35:14] [ctx] deriving the build capped at 16K (contexts [8, 16]K, same weights) into /Volumes/SSD4TB/anemll-forge-research/forge_state_c1test/builds/v8_dec8ts_c1-ctx16k-8d0e9df218d5: 8 packages, up to 10.9 GB [09:38:37] [ctx] 16K build ready in 203s [09:43:45] [ANE compile] done in 5m08s: 10 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds 
+2026-11-30 09:43:46 capped build: /Volumes/SSD4TB/anemll-forge-research/forge_state_c1test/builds/v8_dec8ts_c1-ctx16k-8d0e9df218d5 ( 10G)
+2026-11-30 09:43:46 STOP: internal disk 17 GiB free (< 22)
+2026-11-30 09:44:12 stopped after compile by the 22 GiB guard (17 GiB free: compile caches took ~22 GB); resuming at KL with FLOOR=16 (KL and server add no disk)
+2026-11-30 09:44:18 start: code 0e41bb6+wt, build /Volumes/SSD4TB/anemll-forge-research/v8_dec8ts_c1, state /Volumes/SSD4TB/anemll-forge-research/forge_state_c1test
+2026-11-30 09:44:18 capped build: /Volumes/SSD4TB/anemll-forge-research/forge_state_c1test/builds/v8_dec8ts_c1-ctx16k-8d0e9df218d5 ( 10G)
+KL-512 vs BF16, 8K entry, 64 seqs / 40,023 positions | C1 (main, ANE-only): mean 0.0761 median 0.0140 p99 0.633 top1 0.9034 ppl 2.1141 | release base: mean 0.0518 median 0.0086 p99 0.501 top1 0.9189 ppl 2.1306 | SA side paths: mean 0.0533 median 0.0088 p99 0.510 top1 0.9167 ppl 2.1315
+2026-11-30 09:53:28 server start rc 0: [qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from v8_dec8ts_c1 (ctx 16384) in 1s [qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8767/v1 (speculative ON, ctx 16384) 
+[09:53:29] prefill: 29 tok in 0.3s (86 tok/s) | decoding ...
+[09:53:31] prompt 29 (cached 0, prefill 29 in 0.3s) | gen 147 in 2.4s (60.7 tok/s, 7.00 tok/verify, accept 86% (accepted/7 per cycle: 0:5% 1:5% 2:5% 3:0% 4:5% 5:0% 6:0% 7:81%), ms/cycle 115 (draft 14.6 verify 99.6 sample 0.6 ctx 0.6 host 0.0)) | stop | ctx 176/16384 (8K entry)
+[09:53:32] prefill: 24 tok in 0.3s (71 tok/s) | decoding ...
+[09:53:36] prompt 24 (cached 0, prefill 24 in 0.3s) | gen 211 in 4.4s (48.1 tok/s, 5.55 tok/verify, accept 65% (accepted/7 per cycle: 0:11% 1:8% 2:11% 3:5% 4:8% 5:8% 6:11% 7:39%), ms/cycle 115 (draft 14.5 verify 99.9 sample 0.5 ctx 0.5 host 0.0)) | stop | ctx 235/16384 (8K entry)
+2026-11-30 09:53:37 server stopped
+2026-11-30 09:53:37 done
+2026-11-30 10:24:32 m6b: 16K copy derived 21 s, compiled 4 min 09 s; KL-512 stopped by the swap watchdog at sequence 38/64 (swap 266 -> 2061 MB): m6b has 24 GB and the Bonsai-2.5 ane-only server on m6b:8766 (another agent's, started 07:54) holds its Neural Engine model; 17.9 GB wired. Hybrid compile not started. Lock m6b-ane released.

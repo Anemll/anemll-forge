@@ -1,0 +1,302 @@
+[11:26:48] drafter ring snapshot: fix (DRAFT_RING_SNAP; 'system' keys ('system',))
+[qwen38-27b-ane] started 2026-11-30 11:26:48  pid 43109  listen 127.0.0.1:8767
+[qwen38-27b-ane] model dir     /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1  (max ctx 98304; Core AI: verify-8 contexts [8192, 16384, 32768, 65536, 98304], prefill-64 contexts [8192, 16384, 32768, 65536, 98304], KV kv8, one weight copy)
+[qwen38-27b-ane] checkpoint    /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/model
+[qwen38-27b-ane] speculative   ON  drafter /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel
+[qwen38-27b-ane] thinking      default off (clients override via chat_template_kwargs.enable_thinking); context-summary requests (Pi's compaction): off (--summary-think keeps the client's setting)
+[qwen38-27b-ane] think budget  low=2048,medium=6144,xhigh=12288 tokens per reasoning_effort (request field thinking_budget overrides; then closed with Qwen's budget phrase)
+[qwen38-27b-ane] sampling      defaults: temperature 1.0 thinking / 0.7 non-thinking, top_p 0.95 / 0.8, top_k 20, min_p 0.0 / 0; max_tokens 4096
+[qwen38-27b-ane] repetition    presence_penalty 0.0 thinking / 1.5 non-thinking; DRY multiplier 0.0 base 1.75 allowed 8 tokens; loop guard 3+ periods over 1536+ tokens
+[qwen38-27b-ane] python        /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+[11:26:50] ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[11:26:50] model: custom build (weights release_vq3pA_c1)
+[11:26:50] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1
+[11:26:50] KV cache: INT8 K / INT8 V + FP16 token/head scales | keys stored transposed (head dim x token: no key transposes in attention)
+[11:26:50] KV history in segments of [8192, 8192, 16384, 32768, 32768] rows: a longer context binds more segments, nothing is copied
+[11:26:50] [ANE compile] all 18 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+[11:26:51] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[11:26:51] loaded chunk_L00-07.aimodel (38 entries, 0s, bridge)
+[11:26:51] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[11:26:51] loaded chunk_L08-15.aimodel (38 entries, 0s, bridge)
+[11:26:51] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[11:26:51] loaded chunk_L16-23.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L24-31.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L32-39.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[11:26:52] loaded chunk_L40-47.aimodel (38 entries, 0s, bridge)
+[11:26:53] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[11:26:53] loaded chunk_L48-55.aimodel (38 entries, 0s, bridge)
+[11:26:53] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[11:26:53] loaded chunk_L56-63.aimodel (38 entries, 0s, bridge)
+[11:26:54] drafter: Core AI dflash2_lut4_gptq_nohead.aimodel (body only, drafting with the target's head)
+[qwen38-27b-ane] loaded batched prefill + head + DFlash2 drafter dflash2_lut4_gptq_nohead.aimodel from m6-96k-dec8ts-c1 (ctx 98304) in 4s
+[11:26:55] v8: GPU engine libgpu_v8_f8q_uw.dylib, 64 layers, 8 streams, KV INT8 (ANE cache, KV8)
+[11:26:55] v8: variant F8=x F8VS=1.0 FOLD=off KV8=true K8V16=true QK8=true TK=2048 Lmax=98304 T=128 | prep=attn_prep8qv_f8v qk=attn_qk8isk_tg softmax=attn_softmax8n_f8x pv=attn_pv_f8v fill=kv8_v_to_f8v | V copy=e4m3 (fp16 value x 1.0), 1 B | mask=boundary chunk only exp=half P=e4m3 | dylib /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/code/anemll-forge/research/v8_prefill/pipe/engine/libgpu_v8_f8q_uw.dylib sha256 adff09954ab7ef4c
+[11:26:55] v8: DeltaNet state handover on the GPU (48 layers x 2 sets wrapped)
+[11:26:55] v8: prefill engine ready in 1s (V8 for new spans >= 256 tokens)
+dec_init: attention kernel dec_attn_r4
+[11:26:56] dec8: BANNER decode GPU dylib /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/code/anemll-forge/research/v8_prefill/pipe/engine/libdec_gpu_tree_uw.dylib sha256 959acb74d415ecf6dd7e1b6b24e37e72539d7b4866cd3f64ccad941cf7945c17 | kernels /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/code/anemll-forge/research/v8_prefill/pipe/engine/dec_kernels_tree.metal sha256 674918fb1e682a2c5a780a72c1d4c579ee61655cefad1f514fc51a42ec207641 | attn=dec_attn_r4 (served dylib: no dec_variant) | V8_DEC8=auto
+[11:26:56] dec8: decode GPU engine /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/code/anemll-forge/research/v8_prefill/pipe/engine/libdec_gpu_tree_uw.dylib sha256 959acb74d415ecf6, kernels dec_kernels_tree.metal 674918fb1e682a2c; keep-alive hold 60 ms (DEC_KA_HOLD_MS), switch /Users/anemll/c1test/hyb_logs/ka
+[11:26:56] dec8: split verify ready (8 packages: dva -> GPU -> dvba -> GPU -> dvb), mode auto, 64K entry up to 0 keys
+[11:26:56] v8: text-level prompt match on; decode snapshots every 256 tokens (last 3); V8 rest >= 128, tail <= 8 rows on the bridge
+[11:26:56] tree: BANNER mode=tree8 policy=branched topc=4 tau=1.5 sampled=on t8 contexts [8, 16, 32, 64]K | split tree on (tdva/tdvba + dec_set_tree) | build /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1 | lookup off
+[11:26:56] slice: BANNER sliced decode entries [24, 40, 48, 56]K (binding the [32, 64]K entries' KV) | chain v8s + tree t8s | check off | runtime call sha c9994f2c35817642 | build /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1
+[qwen38-27b-ane] serving OpenAI API on http://127.0.0.1:8767/v1 (V8 prefill, speculative ON, ctx 98304)
+[11:26:58] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[11:26:58] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[11:26:58] prefill: 15 tok in 0.4s (43 tok/s) | decoding ...
+[11:26:58] slice: verify calls t8_8k 1
+[11:26:58] tree: 1 cycles: tree 1 (1.00 tok/verify, 110.5 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[11:26:58] prompt 15 (cached 0, prefill 15 in 0.4s) | gen 1 in 0.1s (7.2 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 139 (draft 27.7 verify 110.5 sample 0.1 ctx 0.6 host 0.3)) | stop | ctx 16/98304 (8K entry)
+[11:27:03] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 279 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[11:27:03] request: prompt 279 tok | cache: cold (no reusable state), reused 0 | prefilling 279 tok ...
+[11:27:03] v8: 16 ANE KV segments registered (ctx 8192)
+[11:27:04] v8: snapshot 'turn' at 256 (cut 272), taken during the run
+[11:27:05] v8: 279 tok (105 pad) in 1.0s (270 tok/s) + 95 ms handover / drafter context | setup 133 ms (V fill 0 ms, 0 rows)
+[11:27:05] prefill: 279 tok in 1.3s (219 tok/s) | decoding ...
+[11:27:12] decode snapshots: 1 taken (23 ms); kept: dec0, gen, turn
+[11:27:12] slice: verify calls t8_8k 41, v8_8k 21
+[11:27:12] tree: 62 cycles: tree 41 (4.24 tok/verify, 105.0 ms), chain 21 (6.95 tok/verify, 100.6 ms), other 0, lookup 0; accepted path off the chain rows in 24; sampled 0; lookup gated 0
+[11:27:12] prompt 279 (cached 0, prefill 279 in 1.3s) | gen 320 in 7.5s (42.8 tok/s, 5.16 tok/verify, accept 59% (accepted/7 per cycle: 0:0% 1:16% 2:8% 3:15% 4:19% 5:13% 6:5% 7:24%), ms/cycle 120 (draft 15.1 verify 103.5 sample 0.5 ctx 1.2 host 0.1)) | length | ctx 599/98304 (8K entry)
+[11:27:12] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 599 tok, prompt 74 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_coll'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly'
+[11:27:12] request: prompt 74 tok | cache: cold (no reusable state), reused 0 | prefilling 74 tok ...
+[11:27:13] snapshots dropped (their KV rows were rewritten): dec0, turn
+[11:27:13] prefill: 74 tok in 0.5s (157 tok/s) | decoding ...
+[11:27:23] decode: 242 tok, 10s, 24.0 tok/s, 2.88 tok/verify, accept 27%, ms/cycle 120 (draft 15.4 verify 103.3 sample 0.3 ctx 1.1 host 0.1)
+[11:27:26] decode snapshots: 1 taken (6 ms); kept: dec1, gen, system
+[11:27:26] slice: verify calls t8_8k 113
+[11:27:26] tree: 113 cycles: tree 113 (2.82 tok/verify, 103.3 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 59; sampled 0; lookup gated 0
+[11:27:26] prompt 74 (cached 0, prefill 74 in 0.5s) | gen 320 in 13.6s (23.6 tok/s, 2.83 tok/verify, accept 26% (accepted/7 per cycle: 0:14% 1:26% 2:33% 3:19% 4:9% 5:0% 6:0% 7:0%), ms/cycle 120 (draft 15.3 verify 103.3 sample 0.3 ctx 1.1 host 0.1)) | length | ctx 393/98304 (8K entry)
+[11:27:28] thinking off (max_tokens 8) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 393 tok, prompt 15 tok, first difference at 1:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree'
+   prompt: '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[11:27:28] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 2 ms): this prompt rewrites them
+[11:27:28] request: prompt 15 tok | cache: cold (no reusable state), reused 0 | prefilling 15 tok ...
+[11:27:29] snapshots dropped (their KV rows were rewritten): dec1, system
+[11:27:29] prefill: 15 tok in 0.2s (64 tok/s) | decoding ...
+[11:27:29] slice: verify calls t8_8k 1
+[11:27:29] tree: 1 cycles: tree 1 (1.00 tok/verify, 105.0 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[11:27:29] prompt 15 (cached 0, prefill 15 in 0.2s) | gen 1 in 0.1s (8.2 tok/s, 1.00 tok/verify, accept 0% (accepted/7 per cycle: 0:100% 1:0% 2:0% 3:0% 4:0% 5:0% 6:0% 7:0%), ms/cycle 122 (draft 16.4 verify 105.0 sample 0.1 ctx 0.5 host 0.1)) | stop | ctx 16/98304 (8K entry)
+[11:27:34] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 16 tok, prompt 142 tok, first difference at 1:
+   state : '<|im_start|>user\nSay OK.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOK'
+   prompt: '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that'
+[11:27:34] drafter ring (fix): snapshot slots 3, kept by position 3 (2 hold another prompt's rows), hidden 0 -> all written back
+[11:27:34] snapshot 'sysk': KV rows [0, 11) written back in 5 ms
+[11:27:34] request: prompt 142 tok | cache: restore 'sysk' snapshot, reused 11 | prefilling 131 tok ...
+[11:27:34] prefill: 131 tok in 0.6s (231 tok/s) | decoding ...
+[11:27:38] slice: verify calls t8_8k 9, v8_8k 23
+[11:27:38] tree: 31 cycles: tree 9 (4.56 tok/verify, 103.7 ms), chain 22 (7.09 tok/verify, 99.5 ms), other 0, lookup 0; accepted path off the chain rows in 4; sampled 0; lookup gated 0
+[11:27:38] prompt 142 (cached 11, prefill 131 in 0.6s) | gen 197 in 3.6s (54.5 tok/s, 6.35 tok/verify, accept 76% (accepted/7 per cycle: 0:0% 1:10% 2:10% 3:3% 4:10% 5:3% 6:10% 7:55%), ms/cycle 117 (draft 14.6 verify 100.7 sample 0.6 ctx 0.7 host 0.1)) | stop | ctx 339/98304 (8K entry)
+[11:27:38] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 339 tok, prompt 279 tok, first difference at 35:
+   state : ' sure that it passes the tests:\n```python\n\ndef special_factorial(n):\n    """The Brazilian factorial is defined as:\n    brazilian_factorial(n) ='
+   prompt: ' sure that it passes the tests:\n```python\n\ndef get_odd_collatz(n):\n    """\n    Given a positive integer n, return a sorted list that has the'
+[11:27:38] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:27:38] request: prompt 279 tok | cache: restore 'system' snapshot, reused 11 | prefilling 268 tok ...
+[11:27:39] v8: bridge 53 rows to 64 in 240 ms
+[11:27:39] v8: sync at 64 in 21 ms
+[11:27:39] v8: snapshot 'turn' at 192 (cut 272), taken during the run
+[11:27:39] v8: 215 tok (41 pad) in 0.5s (415 tok/s) + 40 ms handover / drafter context | setup 66 ms (V fill 64 ms, 64 rows)
+[11:27:39] prefill: 268 tok in 0.9s (302 tok/s) | decoding ...
+[11:27:44] decode snapshots: 1 taken (4 ms); kept: dec2, gen, system, turn
+[11:27:44] slice: verify calls t8_8k 1, v8_8k 40
+[11:27:44] tree: 41 cycles: tree 1 (6.00 tok/verify, 105.6 ms), chain 40 (7.88 tok/verify, 99.4 ms), other 0, lookup 0; accepted path off the chain rows in 1; sampled 0; lookup gated 0
+[11:27:44] prompt 279 (cached 11, prefill 268 in 0.9s) | gen 320 in 4.7s (67.5 tok/s, 7.80 tok/verify, accept 98% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:2% 5:5% 6:0% 7:93%), ms/cycle 115 (draft 14.6 verify 99.5 sample 0.7 ctx 0.7 host 0.1)) | length | ctx 600/98304 (8K entry)
+[11:27:44] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 600 tok, prompt 33 tok, first difference at 16:
+   state : ' are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_collatz(n'
+   prompt: ' are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a function to sort a dictionary by value.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[11:27:44] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:27:44] request: prompt 33 tok | cache: restore 'system' snapshot, reused 11 | prefilling 22 tok ...
+[11:27:45] snapshots dropped (their KV rows were rewritten): dec2, turn
+[11:27:45] prefill: 22 tok in 0.2s (88 tok/s) | decoding ...
+[11:27:46] slice: verify calls t8_8k 4, v8_8k 9
+[11:27:46] tree: 13 cycles: tree 4 (5.00 tok/verify, 104.3 ms), chain 9 (7.89 tok/verify, 101.0 ms), other 0, lookup 0; accepted path off the chain rows in 3; sampled 0; lookup gated 0
+[11:27:46] prompt 33 (cached 11, prefill 22 in 0.3s) | gen 91 in 1.5s (58.8 tok/s, 7.00 tok/verify, accept 86% (accepted/7 per cycle: 0:0% 1:0% 2:8% 3:8% 4:0% 5:8% 6:15% 7:62%), ms/cycle 119 (draft 15.3 verify 102.1 sample 0.6 ctx 1.0 host 0.1)) | stop | ctx 124/98304 (8K entry)
+[11:27:46] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 124 tok, prompt 76 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a function to sort a dictionary by value.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python\ndef sort'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+[11:27:46] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:27:46] request: prompt 76 tok | cache: restore 'system' snapshot, reused 11 | prefilling 65 tok ...
+[11:27:47] prefill: 65 tok in 0.4s (185 tok/s) | decoding ...
+[11:27:52] decode snapshots: 1 taken (6 ms); kept: dec0, gen, system
+[11:27:52] slice: verify calls t8_8k 15, v8_8k 32
+[11:27:52] tree: 46 cycles: tree 15 (4.40 tok/verify, 103.9 ms), chain 31 (7.48 tok/verify, 99.6 ms), other 0, lookup 0; accepted path off the chain rows in 5; sampled 0; lookup gated 0
+[11:27:52] prompt 76 (cached 11, prefill 65 in 0.4s) | gen 298 in 5.4s (55.4 tok/s, 6.48 tok/verify, accept 78% (accepted/7 per cycle: 0:0% 1:2% 2:13% 3:7% 4:7% 5:11% 6:7% 7:54%), ms/cycle 117 (draft 14.6 verify 101.0 sample 0.6 ctx 0.7 host 0.1)) | stop | ctx 374/98304 (8K entry)
+[11:27:52] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 374 tok, prompt 87 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nA cat eats nine sausages in 30 minutes. A dog can eat the same number of sausages in '
+[11:27:52] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:27:52] request: prompt 87 tok | cache: restore 'system' snapshot, reused 11 | prefilling 76 tok ...
+[11:27:53] snapshots dropped (their KV rows were rewritten): dec0
+[11:27:53] prefill: 76 tok in 0.5s (169 tok/s) | decoding ...
+[11:27:59] decode snapshots: 1 taken (3 ms); kept: dec1, gen, system
+[11:27:59] slice: verify calls t8_8k 12, v8_8k 36
+[11:27:59] tree: 48 cycles: tree 12 (4.42 tok/verify, 104.4 ms), chain 36 (7.53 tok/verify, 99.3 ms), other 0, lookup 0; accepted path off the chain rows in 7; sampled 0; lookup gated 0
+[11:27:59] prompt 87 (cached 11, prefill 76 in 0.5s) | gen 320 in 5.6s (57.1 tok/s, 6.67 tok/verify, accept 82% (accepted/7 per cycle: 0:2% 1:2% 2:8% 3:4% 4:6% 5:10% 6:0% 7:67%), ms/cycle 117 (draft 14.6 verify 100.6 sample 0.6 ctx 0.8 host 0.1)) | length | ctx 411/98304 (8K entry)
+[11:27:59] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 411 tok, prompt 68 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nA cat eats nine sausages in 30 minutes. A dog can eat the same number of sausages in '
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nThe product of integers 240 and $k$ is a perfect cube. What is the smallest possible positive value'
+[11:27:59] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:27:59] request: prompt 68 tok | cache: restore 'system' snapshot, reused 11 | prefilling 57 tok ...
+[11:27:59] snapshots dropped (their KV rows were rewritten): dec1
+[11:27:59] prefill: 57 tok in 0.2s (231 tok/s) | decoding ...
+[11:28:05] decode snapshots: 1 taken (2 ms); kept: dec2, gen, system
+[11:28:05] slice: verify calls t8_8k 14, v8_8k 33
+[11:28:05] tree: 47 cycles: tree 14 (5.07 tok/verify, 104.3 ms), chain 33 (7.61 tok/verify, 99.1 ms), other 0, lookup 0; accepted path off the chain rows in 7; sampled 0; lookup gated 0
+[11:28:05] prompt 68 (cached 11, prefill 57 in 0.3s) | gen 320 in 5.5s (58.4 tok/s, 6.81 tok/verify, accept 84% (accepted/7 per cycle: 0:0% 1:0% 2:4% 3:6% 4:11% 5:11% 6:15% 7:53%), ms/cycle 117 (draft 14.4 verify 100.7 sample 0.6 ctx 0.8 host 0.1)) | length | ctx 390/98304 (8K entry)
+[11:28:05] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 390 tok, prompt 199 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nThe product of integers 240 and $k$ is a perfect cube. What is the smallest possible positive value'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1 to 5, with 1 being very negative, 3'
+[11:28:05] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:28:05] request: prompt 199 tok | cache: restore 'system' snapshot, reused 11 | prefilling 188 tok ...
+[11:28:06] snapshots dropped (their KV rows were rewritten): dec2
+[11:28:06] prefill: 188 tok in 0.7s (280 tok/s) | decoding ...
+[11:28:06] slice: verify calls t8_8k 1, v8_8k 2
+[11:28:06] tree: 3 cycles: tree 1 (3.00 tok/verify, 105.6 ms), chain 2 (5.50 tok/verify, 101.0 ms), other 0, lookup 0; accepted path off the chain rows in 0; sampled 0; lookup gated 0
+[11:28:06] prompt 199 (cached 11, prefill 188 in 0.7s) | gen 14 in 0.4s (39.5 tok/s, 4.67 tok/verify, accept 52% (accepted/7 per cycle: 0:0% 1:0% 2:33% 3:33% 4:0% 5:0% 6:33% 7:0%), ms/cycle 118 (draft 14.7 verify 102.5 sample 0.4 ctx 0.5 host 0.1)) | stop | ctx 213/98304 (8K entry)
+[11:28:06] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 213 tok, prompt 53 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1 to 5, with 1 being very negative, 3'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory details such as smells, sounds, and visual elements to create an'
+[11:28:06] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:28:06] request: prompt 53 tok | cache: restore 'system' snapshot, reused 11 | prefilling 42 tok ...
+[11:28:07] prefill: 42 tok in 0.2s (171 tok/s) | decoding ...
+[11:28:16] slice: verify calls t8_8k 79
+[11:28:16] tree: 79 cycles: tree 79 (2.99 tok/verify, 103.0 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 40; sampled 0; lookup gated 0
+[11:28:16] prompt 53 (cached 11, prefill 42 in 0.3s) | gen 236 in 9.5s (24.9 tok/s, 2.99 tok/verify, accept 28% (accepted/7 per cycle: 0:14% 1:23% 2:27% 3:25% 4:10% 5:1% 6:0% 7:0%), ms/cycle 120 (draft 15.8 verify 103.0 sample 0.3 ctx 1.1 host 0.0)) | stop | ctx 289/98304 (8K entry)
+[11:28:16] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 289 tok, prompt 74 tok, first difference at 14:
+   state : '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory details such as smells, sounds, and visual elements to create an'
+   prompt: '\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly'
+[11:28:16] drafter ring (fix): snapshot slots 3, kept by position 3 (0 hold another prompt's rows), hidden 0 -> all written back
+[11:28:16] request: prompt 74 tok | cache: restore 'system' snapshot, reused 11 | prefilling 63 tok ...
+[11:28:17] prefill: 63 tok in 0.3s (241 tok/s) | decoding ...
+[11:28:27] decode: 246 tok, 10s, 24.6 tok/s, 2.89 tok/verify, accept 27%, ms/cycle 118 (draft 14.5 verify 101.9 sample 0.3 ctx 1.1 host 0.0)
+[11:28:30] decode snapshots: 1 taken (3 ms); kept: dec0, gen, system
+[11:28:30] slice: verify calls t8_8k 113
+[11:28:30] tree: 113 cycles: tree 113 (2.82 tok/verify, 101.8 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 59; sampled 0; lookup gated 0
+[11:28:30] prompt 74 (cached 11, prefill 63 in 0.3s) | gen 320 in 13.3s (24.1 tok/s, 2.83 tok/verify, accept 26% (accepted/7 per cycle: 0:14% 1:26% 2:33% 3:19% 4:9% 5:0% 6:0% 7:0%), ms/cycle 118 (draft 14.5 verify 101.8 sample 0.2 ctx 1.1 host 0.0)) | length | ctx 393/98304 (8K entry)
+[11:28:30] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 393 tok, prompt 32138 tok, first difference at 9:
+   state : '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your'
+   prompt: '<|im_start|>system\nYou are a helpful assistant. Reference material (a code base) follows; use it only if relevant.\n\n===== ANE_DELTANET_NUM'
+[11:28:30] snapshot 'system' (11 tok) kept as 'sysk' with its KV rows (0 MB, 0 ms): this prompt rewrites them
+[11:28:30] request: prompt 32138 tok | cache: cold (no reusable state), reused 0 | prefilling 32138 tok ...
+[11:28:31] [ctx] 8192 -> 32768 at pos 0: segments bound, no KV rows copied (152 ms)
+[11:28:31] v8: 48 ANE KV segments registered (ctx 32768), 64 old wraps dropped
+[11:29:33] v8: snapshot 'system' at 32000 (cut 32007), taken during the run
+[11:29:33] v8: snapshot 'turn' at 32128 (cut 32131), taken during the run
+[11:29:33] v8: 32138 tok (118 pad) in 61.8s (520 tok/s) + 375 ms handover / drafter context | setup 298 ms (V fill 0 ms, 0 rows)
+[11:29:33] snapshots dropped (their KV rows were rewritten): dec0
+[11:29:33] prefill: 32138 tok in 62.5s (514 tok/s) | decoding ...
+[11:29:36] slice: verify calls t8_32k 2, v8_32k 19
+[11:29:36] tree: 21 cycles: tree 2 (5.50 tok/verify, 126.0 ms), chain 19 (7.95 tok/verify, 114.6 ms), other 0, lookup 0; accepted path off the chain rows in 2; sampled 0; lookup gated 0
+[11:29:36] prompt 32138 (cached 0, prefill 32138 in 62.5s) | gen 162 in 2.8s (57.2 tok/s, 7.71 tok/verify, accept 96% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:0% 4:5% 5:5% 6:5% 7:86%), ms/cycle 135 (draft 16.9 verify 115.7 sample 0.7 ctx 1.4 host 0.1)) | stop | ctx 32300/98304 (32K entry)
+[11:29:36] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32300 tok, prompt 32275 tok, first difference at 32031:
+   state : ' sure that it passes the tests:\n```python\n\ndef special_factorial(n):\n    """The Brazilian factorial is defined as:\n    brazilian_factorial(n) ='
+   prompt: ' sure that it passes the tests:\n```python\n\ndef get_odd_collatz(n):\n    """\n    Given a positive integer n, return a sorted list that has the'
+[11:29:36] drafter ring (fix): snapshot slots 2048, kept by position 1747 (0 hold another prompt's rows), hidden 301 -> all written back
+[11:29:36] request: prompt 32275 tok | cache: restore 'system' snapshot, reused 32000 | prefilling 275 tok ...
+[11:29:36] v8: sync at 32000 in 7 ms
+[11:29:37] v8: snapshot 'turn' at 32256 (cut 32268), taken during the run
+[11:29:37] v8: 275 tok (109 pad) in 1.3s (205 tok/s) + 69 ms handover / drafter context | setup 4 ms (V fill 0 ms, 0 rows)
+[11:29:38] prefill: 275 tok in 1.4s (192 tok/s) | decoding ...
+[11:29:43] decode snapshots: 1 taken (15 ms); kept: dec1, gen, sysk, system, turn
+[11:29:43] slice: verify calls t8_32k 1, v8_32k 40
+[11:29:43] tree: 41 cycles: tree 1 (7.00 tok/verify, 122.3 ms), chain 40 (7.83 tok/verify, 112.8 ms), other 0, lookup 0; accepted path off the chain rows in 1; sampled 0; lookup gated 0
+[11:29:43] prompt 32275 (cached 32000, prefill 275 in 1.5s) | gen 320 in 5.4s (59.3 tok/s, 7.80 tok/verify, accept 97% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:2% 4:2% 5:0% 6:2% 7:93%), ms/cycle 131 (draft 16.8 verify 113.0 sample 0.7 ctx 0.8 host 0.1)) | length | ctx 32595/98304 (32K entry)
+[11:29:43] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32595 tok, prompt 32029 tok, first difference at 32012:
+   state : ' 2x the bytes<|im_end|>\n<|im_start|>user\nWrite a solution to the following problem and make sure that it passes the tests:\n```python\n\ndef get_odd_collatz(n'
+   prompt: ' 2x the bytes<|im_end|>\n<|im_start|>user\nWrite a function to sort a dictionary by value.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
+[11:29:43] drafter ring (fix): snapshot slots 2048, kept by position 1453 (0 hold another prompt's rows), hidden 595 -> all written back
+[11:29:43] request: prompt 32029 tok | cache: restore 'system' snapshot, reused 32000 | prefilling 29 tok ...
+[11:29:44] snapshots dropped (their KV rows were rewritten): dec1, turn
+[11:29:44] prefill: 29 tok in 0.5s (64 tok/s) | decoding ...
+[11:29:45] slice: verify calls t8_32k 5, v8_32k 5
+[11:29:45] tree: 9 cycles: tree 5 (4.40 tok/verify, 115.7 ms), chain 4 (6.25 tok/verify, 112.2 ms), other 0, lookup 0; accepted path off the chain rows in 3; sampled 0; lookup gated 0
+[11:29:45] prompt 32029 (cached 32000, prefill 29 in 0.5s) | gen 47 in 1.2s (39.1 tok/s, 5.22 tok/verify, accept 60% (accepted/7 per cycle: 0:11% 1:0% 2:22% 3:11% 4:0% 5:22% 6:0% 7:33%), ms/cycle 134 (draft 17.7 verify 114.1 sample 0.4 ctx 1.2 host 0.1)) | stop | ctx 32076/98304 (32K entry)
+[11:29:45] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32076 tok, prompt 32072 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nWrite a function to sort a dictionary by value.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n```python\ndef sort'
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+[11:29:45] drafter ring (fix): snapshot slots 2048, kept by position 1974 (0 hold another prompt's rows), hidden 74 -> all written back
+[11:29:45] request: prompt 32072 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 65 tok ...
+[11:29:46] prefill: 65 tok in 0.4s (154 tok/s) | decoding ...
+[11:29:50] slice: verify calls t8_32k 10, v8_32k 26
+[11:29:50] tree: 35 cycles: tree 10 (4.40 tok/verify, 115.7 ms), chain 25 (7.56 tok/verify, 111.3 ms), other 0, lookup 0; accepted path off the chain rows in 4; sampled 0; lookup gated 0
+[11:29:50] prompt 32072 (cached 32007, prefill 65 in 0.5s) | gen 233 in 4.6s (50.9 tok/s, 6.66 tok/verify, accept 81% (accepted/7 per cycle: 0:0% 1:3% 2:11% 3:6% 4:6% 5:6% 6:9% 7:60%), ms/cycle 131 (draft 16.9 verify 112.5 sample 0.6 ctx 0.7 host 0.1)) | stop | ctx 32305/98304 (32K entry)
+[11:29:51] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32305 tok, prompt 32083 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nCarmen has $100, Samantha has $25 more than Carmen, and Daisy has $50'
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nA cat eats nine sausages in 30 minutes. A dog can eat the same number of sausages in '
+[11:29:51] drafter ring (fix): snapshot slots 2048, kept by position 1745 (0 hold another prompt's rows), hidden 303 -> all written back
+[11:29:51] request: prompt 32083 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 76 tok ...
+[11:29:51] prefill: 76 tok in 0.6s (136 tok/s) | decoding ...
+[11:29:58] decode snapshots: 1 taken (3 ms); kept: dec2, gen, sysk, system
+[11:29:58] slice: verify calls t8_32k 18, v8_32k 32
+[11:29:58] tree: 50 cycles: tree 18 (4.39 tok/verify, 116.1 ms), chain 32 (7.62 tok/verify, 111.0 ms), other 0, lookup 0; accepted path off the chain rows in 11; sampled 0; lookup gated 0
+[11:29:58] prompt 32083 (cached 32007, prefill 76 in 0.6s) | gen 320 in 6.5s (48.9 tok/s, 6.40 tok/verify, accept 78% (accepted/7 per cycle: 0:2% 1:2% 2:8% 3:10% 4:8% 5:8% 6:8% 7:54%), ms/cycle 131 (draft 16.4 verify 112.9 sample 0.6 ctx 0.9 host 0.1)) | length | ctx 32406/98304 (32K entry)
+[11:29:58] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32406 tok, prompt 32064 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nA cat eats nine sausages in 30 minutes. A dog can eat the same number of sausages in '
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nThe product of integers 240 and $k$ is a perfect cube. What is the smallest possible positive value'
+[11:29:58] drafter ring (fix): snapshot slots 2048, kept by position 1649 (0 hold another prompt's rows), hidden 399 -> all written back
+[11:29:58] request: prompt 32064 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 57 tok ...
+[11:29:59] snapshots dropped (their KV rows were rewritten): dec2
+[11:29:59] prefill: 57 tok in 0.3s (195 tok/s) | decoding ...
+[11:30:05] decode snapshots: 1 taken (2 ms); kept: dec0, gen, sysk, system
+[11:30:05] slice: verify calls t8_32k 23, v8_32k 27
+[11:30:05] tree: 50 cycles: tree 23 (5.00 tok/verify, 114.4 ms), chain 27 (7.59 tok/verify, 111.1 ms), other 0, lookup 0; accepted path off the chain rows in 14; sampled 0; lookup gated 0
+[11:30:05] prompt 32064 (cached 32007, prefill 57 in 0.3s) | gen 320 in 6.5s (49.1 tok/s, 6.40 tok/verify, accept 77% (accepted/7 per cycle: 0:0% 1:2% 2:8% 3:8% 4:16% 5:6% 6:16% 7:44%), ms/cycle 130 (draft 16.0 verify 112.6 sample 0.6 ctx 1.0 host 0.1)) | length | ctx 32384/98304 (32K entry)
+[11:30:06] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32384 tok, prompt 32195 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nThe product of integers 240 and $k$ is a perfect cube. What is the smallest possible positive value'
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1 to 5, with 1 being very negative, 3'
+[11:30:06] drafter ring (fix): snapshot slots 2048, kept by position 1671 (0 hold another prompt's rows), hidden 377 -> all written back
+[11:30:06] request: prompt 32195 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 188 tok ...
+[11:30:06] snapshots dropped (their KV rows were rewritten): dec0
+[11:30:06] prefill: 188 tok in 0.8s (226 tok/s) | decoding ...
+[11:30:07] slice: verify calls t8_32k 3
+[11:30:07] tree: 3 cycles: tree 3 (4.67 tok/verify, 115.4 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 1; sampled 0; lookup gated 0
+[11:30:07] prompt 32195 (cached 32007, prefill 188 in 0.9s) | gen 14 in 0.4s (34.9 tok/s, 4.67 tok/verify, accept 52% (accepted/7 per cycle: 0:0% 1:0% 2:0% 3:67% 4:0% 5:33% 6:0% 7:0%), ms/cycle 134 (draft 16.6 verify 115.4 sample 0.4 ctx 1.1 host 0.1)) | stop | ctx 32209/98304 (32K entry)
+[11:30:07] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32209 tok, prompt 32049 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nEvaluate the following movie reviews on a scale of 1 to 5, with 1 being very negative, 3'
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory details such as smells, sounds, and visual elements to create an'
+[11:30:07] drafter ring (fix): snapshot slots 2048, kept by position 1842 (0 hold another prompt's rows), hidden 206 -> all written back
+[11:30:07] request: prompt 32049 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 42 tok ...
+[11:30:07] prefill: 42 tok in 0.3s (140 tok/s) | decoding ...
+[11:30:18] decode: 221 tok, 10s, 21.9 tok/s, 2.91 tok/verify, accept 27%, ms/cycle 133 (draft 17.6 verify 114.1 sample 0.3 ctx 1.0 host 0.1)
+[11:30:20] decode snapshots: 1 taken (4 ms); kept: dec1, gen, sysk, system
+[11:30:20] slice: verify calls t8_32k 93
+[11:30:20] tree: 93 cycles: tree 93 (2.92 tok/verify, 114.1 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 45; sampled 0; lookup gated 0
+[11:30:20] prompt 32049 (cached 32007, prefill 42 in 0.3s) | gen 272 in 12.4s (22.0 tok/s, 2.92 tok/verify, accept 27% (accepted/7 per cycle: 0:10% 1:27% 2:37% 3:17% 4:8% 5:2% 6:0% 7:0%), ms/cycle 133 (draft 17.5 verify 114.1 sample 0.3 ctx 1.0 host 0.1)) | stop | ctx 32321/98304 (32K entry)
+[11:30:20] thinking off (max_tokens 320) | temperature 0.0, top_p 0.8, min_p 0.0, presence 1.5
+[cache] model state 32321 tok, prompt 32070 tok, first difference at 32010:
+   state : ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nWrite a descriptive paragraph about a bustling marketplace, incorporating sensory details such as smells, sounds, and visual elements to create an'
+   prompt: ' decode: 2x the bytes<|im_end|>\n<|im_start|>user\nPicture yourself as a 100-years-old tree in a lush forest, minding your own business, when suddenly'
+[11:30:20] drafter ring (fix): snapshot slots 2048, kept by position 1729 (0 hold another prompt's rows), hidden 319 -> all written back
+[11:30:20] request: prompt 32070 tok | cache: restore 'system' snapshot, reused 32007 | prefilling 63 tok ...
+[11:30:21] snapshots dropped (their KV rows were rewritten): dec1
+[11:30:21] prefill: 63 tok in 0.3s (204 tok/s) | decoding ...
+[11:30:24] slice: verify calls t8_32k 22
+[11:30:24] tree: 22 cycles: tree 22 (3.00 tok/verify, 114.6 ms), chain 0 (0.00 tok/verify, 0.0 ms), other 0, lookup 0; accepted path off the chain rows in 12; sampled 0; lookup gated 0
+[11:30:24] prompt 32070 (cached 32007, prefill 63 in 0.3s) | gen 66 in 2.9s (22.5 tok/s, 3.00 tok/verify, accept 29% (accepted/7 per cycle: 0:9% 1:41% 2:18% 3:9% 4:18% 5:5% 6:0% 7:0%), ms/cycle 133 (draft 17.4 verify 114.6 sample 0.3 ctx 1.1 host 0.1)) | stop | ctx 32136/98304 (32K entry)

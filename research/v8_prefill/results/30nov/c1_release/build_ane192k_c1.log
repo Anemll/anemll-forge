@@ -1,0 +1,4 @@
+2026-11-30 09:19:33 start: code 703131e export /Volumes/SSD4TB/anemll-forge-research/exports/release_vq3pA_c1 out /Volumes/SSD4TB/anemll-forge-research/coreai_c1_m6_192k internal free 39 GiB
+2026-11-30 09:19:33 builder pid 89920, watchdog pid 89921
+2026-11-30 09:22:39 build rc 143; internal free 39 GiB; out 585M
+2026-11-30 09:22:48 stopped by me at 09:22 (user: one repo, hybrid and ANE-only reuse the same Core AI packages); partial output removed

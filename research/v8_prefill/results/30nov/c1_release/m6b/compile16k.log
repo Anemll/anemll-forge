@@ -1,0 +1,6 @@
+Torch version 2.14.0 has not been tested with coremltools. You may run into unexpected errors. Torch 2.7.0 is the most recent version that has been tested.
+ANE compile mode policy: m6 (ioreg soc-generation) -> bonded mode 2 (explicit override)
+[10:53:12] [ctx] using the build capped at 16K derived from /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/coreai/m6-96k-dec8ts-c1: /Users/anemll/c1test/state/builds/m6-96k-dec8ts-c1-ctx16k-43454efa7594
+[10:53:12] target graph: GDN_FAST=1 ATT_BLOCK=2048 ATT_BLOCK_PREFILL=4096 ATT_BLOCK_PREFILL_LONG=8192 above 96K | 8-bit attention: INT8 scores (step 1/4), FP8 softmax (probabilities and sum, FP8 scale 1/64), FP8 PV probabilities [ATT_INT8MM=s8,s8b,sm8,pvf8] | build /Users/anemll/c1test/state/builds/m6-96k-dec8ts-c1-ctx16k-43454efa7594
+[10:53:12] [ANE compile] all 10 packages already compiled for this Mac (macOS 26C5047e): loading from cache
+[10:53:12] [ANE compile] done in 0s: 10 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds

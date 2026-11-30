@@ -1,0 +1,3 @@
+10:18:08 watchdog armed: pid 35624 (/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python), swap 266 MB, limit +1024 MB
+10:24:04 WATCHDOG: swap grew 266 -> 2061 MB; killing pid 35624 and children
+10:53:13 watchdog armed: pid 37762 (/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python), swap 1000 MB, limit +1024 MB

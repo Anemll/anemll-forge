@@ -1,0 +1,9876 @@
+repo https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1 private: True
+/Volumes/SSD4TB/anemll-forge-research/hf_upload_c1.py:19: FutureWarning: 
+================================================================================
+`upload_large_folder` is DEPRECATED and will be removed in a future release.
+
+Use `upload_folder` instead:
+
+    api.upload_folder(repo_id="anemll/anemll-forge-qwen3.8-27B-96K-C1", repo_type="model", folder_path="/Volumes/SSD4TB/anemll-forge-research/hf_stage_96k_c1")
+================================================================================
+
+  api.upload_large_folder(repo_id=REPO, repo_type="model", folder_path=S, ignore_patterns=[".cache/**"],
+Recovering from metadata files:   0%|          | 0/5189 [00:00<?, ?it/s]Recovering from metadata files:   5%|▍         | 258/5189 [00:00<00:01, 2569.59it/s]Recovering from metadata files:  10%|▉         | 515/5189 [00:00<00:02, 2329.92it/s]Recovering from metadata files:  14%|█▍        | 750/5189 [00:00<00:01, 2257.75it/s]Recovering from metadata files:  19%|█▉        | 977/5189 [00:00<00:01, 2217.25it/s]Recovering from metadata files:  23%|██▎       | 1200/5189 [00:00<00:01, 2183.48it/s]Recovering from metadata files:  27%|██▋       | 1419/5189 [00:00<00:01, 2184.59it/s]Recovering from metadata files:  32%|███▏      | 1641/5189 [00:00<00:01, 2193.84it/s]Recovering from metadata files:  36%|███▌      | 1861/5189 [00:00<00:01, 2191.72it/s]Recovering from metadata files:  40%|████      | 2081/5189 [00:00<00:01, 2177.09it/s]Recovering from metadata files:  44%|████▍     | 2302/5189 [00:01<00:01, 2186.12it/s]Recovering from metadata files:  49%|████▊     | 2525/5189 [00:01<00:01, 2198.01it/s]Recovering from metadata files:  53%|█████▎    | 2746/5189 [00:01<00:01, 2199.36it/s]Recovering from metadata files:  57%|█████▋    | 2966/5189 [00:01<00:01, 2194.12it/s]Recovering from metadata files:  61%|██████▏   | 3186/5189 [00:01<00:00, 2182.10it/s]Recovering from metadata files:  66%|██████▌   | 3406/5189 [00:01<00:00, 2185.54it/s]Recovering from metadata files:  70%|██████▉   | 3628/5189 [00:01<00:00, 2194.62it/s]Recovering from metadata files:  74%|███████▍  | 3857/5189 [00:01<00:00, 2221.62it/s]Recovering from metadata files:  79%|███████▉  | 4092/5189 [00:01<00:00, 2256.87it/s]Recovering from metadata files:  83%|████████▎ | 4321/5189 [00:01<00:00, 2265.68it/s]Recovering from metadata files:  88%|████████▊ | 4552/5189 [00:02<00:00, 2277.95it/s]Recovering from metadata files:  92%|█████████▏| 4785/5189 [00:02<00:00, 2292.19it/s]Recovering from metadata files:  97%|█████████▋| 5016/5189 [00:02<00:00, 2295.75it/s]Recovering from metadata files: 100%|██████████| 5189/5189 [00:02<00:00, 2234.86it/s]
+
+
+
+---------- 2026-11-30 11:32:15 (0:00:00) ----------
+Files:   hashed 61/5189 (15.3G/16.3G) | pre-uploaded: 14/14 (15.3G/16.3G) (+5133 unsure) | committed: 56/5189 (15.3G/16.3G) | ignored: 0
+Workers: hashing: 6 | get upload mode: 0 | pre-uploading: 0 | committing: 0 | waiting: 0
+---------------------------------------------------
+Processing Files (0 / 0)      : |          |  0.00B /  0.00B            
+New Data Upload               : |          |  0.00B /  0.00B            [A
+
+  ...refill-and-decode-tps.png: 100%|██████████|  160kB /  160kB            [A[A
+
+
+  ...-speculative-decoding.png: 100%|██████████|  296kB /  296kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/17_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../w_dec8ts_c1/12_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/16_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/18_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/0_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/12_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...refill-and-decode-tps.png: 100%|██████████|  160kB /  160kB            [A[A
+
+
+  ...-speculative-decoding.png: 100%|██████████|  296kB /  296kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/17_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../w_dec8ts_c1/12_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/16_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/18_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/0_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/12_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 99 files]                : 100%|██████████|  145MB /  145MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (109 / 256)  :  42%|████▏     |  150MB /  359MB,   ???B/s  
+
+  .../gpu/w_dec8ts_c1/0_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/13_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/11_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/18_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/13_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/0_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/10_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/10_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 99 files]                : 100%|██████████|  134MB /  134MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/14_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../pagoda_adapter_24nov.png: 100%|██████████|  262kB /  262kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/0_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...fill/tree8-token-walk.gif: 100%|██████████|  570kB /  570kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/17_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/10_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/16_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/12_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 99 files]                : 100%|██████████|  144MB /  144MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/10_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/14_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/15_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/13_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/10_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/10_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/13_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...ttn-qke-tg-scratchpad.png: 100%|██████████|  584kB /  584kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 99 files]                : 100%|██████████|  129MB /  129MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/18_z.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...fill/tree8-token-walk.gif: 100%|██████████|  570kB /  570kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/10_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/13_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...ill/tree-verify-cover.png: 100%|██████████| 1.10MB / 1.10MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/14_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...savings-net-vs-splash.png: 100%|██████████|  157kB /  157kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/0_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 99 files]                : 100%|██████████|  144MB /  144MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/15_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/12_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/13_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/17_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/14_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/10_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/18_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/10_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 202 files]               : 100%|█████████▉|  290MB /  290MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (207 / 256)  :  84%|████████▍ |  301MB /  359MB, 29.1MB/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  46%|████▌     | 59.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  95%|█████████▍|  744kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  82%|████████▏ |  642kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  61%|██████▏   | 80.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  ...fill/tree8-token-walk.gif: 100%|██████████|  570kB /  570kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/20_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  81%|████████  |  633kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/22_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/27_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 237 files]               : 100%|█████████▉|  348MB /  348MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  :  99%|█████████▉|  357MB /  359MB, 34.3MB/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  46%|████▌     | 59.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  95%|█████████▍|  744kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  82%|████████▏ |  642kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  61%|██████▏   | 80.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  81%|████████  |  633kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  83%|████████▎ |  650kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  88%|████████▊ |  116kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  34%|███▍      | 45.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  90%|████████▉ |  707kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 239 files]               : 100%|█████████▉|  354MB /  354MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  :  99%|█████████▉|  358MB /  359MB, 34.0MB/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  46%|████▌     | 59.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  95%|█████████▍|  744kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  82%|████████▏ |  642kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  61%|██████▏   | 80.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  81%|████████  |  633kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  83%|████████▎ |  650kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  88%|████████▊ |  116kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  34%|███▍      | 45.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  90%|████████▉ |  707kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 239 files]               : 100%|█████████▉|  354MB /  354MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  61%|██████▏   | 80.4kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  87%|████████▋ |  684kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  73%|███████▎  | 95.1kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  86%|████████▌ |  678kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  88%|████████▊ |  690kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  53%|█████▎    | 70.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  93%|█████████▎|  730kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  354MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  : 100%|█████████▉|  358MB /  359MB, 33.4MB/s  
+New Data Upload               :  29%|██▉       |  524kB / 1.80MB, 51.0kB/s  [A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  61%|██████▏   | 80.4kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  87%|████████▋ |  684kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  73%|███████▎  | 95.1kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  86%|████████▌ |  678kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  88%|████████▊ |  690kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  53%|█████▎    | 70.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  93%|█████████▎|  730kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  354MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (0 / 0)      : |          |  0.00B /  0.00B            
+New Data Upload               : |          |  0.00B /  0.00B            [A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  61%|██████▏   | 80.4kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  87%|████████▋ |  684kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  73%|███████▎  | 95.1kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  86%|████████▌ |  678kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  88%|████████▊ |  690kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  53%|█████▎    | 70.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  93%|█████████▎|  730kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  354MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (0 / 0)      : |          |  0.00B /  0.00B            
+New Data Upload               : |          |  0.00B /  0.00B            [A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  77%|███████▋  |  101kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  92%|█████████▏|  726kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  84%|████████▍ |  110kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  92%|█████████▏|  722kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  93%|█████████▎|  729kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  72%|███████▏  | 95.0kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  96%|█████████▌|  753kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  : 100%|█████████▉|  359MB /  359MB, 32.4MB/s  
+New Data Upload               :  58%|█████▊    | 1.05MB / 1.80MB,  100kB/s  [AProcessing Files (0 / 0)      : |          |  0.00B /  0.00B            
+New Data Upload               : |          |  0.00B /  0.00B            [AProcessing Files (0 / 0)      : |          |  0.00B /  0.00B            
+New Data Upload               : |          |  0.00B /  0.00B            [A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  : 100%|█████████▉|  359MB /  359MB, 32.2MB/s  
+New Data Upload               :  87%|████████▋ | 1.57MB / 1.80MB,  149kB/s  [A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/37_out.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/36_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/39_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/33_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/34_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/33_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/38_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/37_out.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/36_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/39_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/33_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/34_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/33_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/38_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  107MB /  107MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (61 / 256)   :  29%|██▉       |  119MB /  406MB,   ???B/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/34_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/38_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/36_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/34_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/37_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/37_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  103MB /  103MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/3_o.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/33_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/35_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/38_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/36_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/35_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  109MB /  109MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/35_o.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/38_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/33_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/34_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/38_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/36_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/34_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  101MB /  101MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra:  93%|█████████▎|  122kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb:  99%|█████████▉|  781kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb:  98%|█████████▊|  768kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra:  95%|█████████▌|  125kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb:  98%|█████████▊|  767kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb:  98%|█████████▊|  769kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra:  98%|█████████▊|  129kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra:  92%|█████████▏|  120kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb:  99%|█████████▊|  776kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/38_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/34_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/37_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/33_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/34_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/37_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  101MB /  101MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (238 / 256)  : 100%|█████████▉|  359MB /  359MB, 28.8MB/s  
+New Data Upload               : 100%|█████████▉| 1.80MB / 1.80MB,  155kB/s  [A
+
+  .../gpu/w_dec8ts_c1/39_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A
+
+
+  ...c1/gpu/w_dec8ts_c1/3_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/36_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/33_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/36_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/38_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████|  105MB /  105MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/38_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/36_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/38_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/37_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/35_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/38_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/38_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 51 files]                : 100%|██████████| 97.4MB / 97.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/19_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/37_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/36_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/33_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/37_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/33_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/38_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/34_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 137 files]               : 100%|█████████▉|  248MB /  249MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (140 / 256)  :  63%|██████▎   |  255MB /  406MB, 24.4MB/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  35%|███▍      | 45.3kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  74%|███████▍  |  582kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  72%|███████▏  |  568kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  59%|█████▉    | 77.9kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  82%|████████▏ |  646kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  42%|████▏     | 55.6kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  21%|██        | 27.3kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/35_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...c1/gpu/w_dec8ts_c1/3_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 218 files]               : 100%|█████████▉|  360MB /  361MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (216 / 256)  :  92%|█████████▏|  373MB /  406MB, 35.6MB/s  
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[AProcessing Files (2 / 30)     :   6%|▌         | 2.23MB / 37.8MB,  219kB/s  
+
+  .../gpu/w_dec8ts_c1/19_k.lra: 100%|██████████|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/19_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/15_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/15_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/27_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  355MB /  355MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (256 / 256)  : 100%|██████████|  359MB /  359MB, 27.7MB/s  
+New Data Upload               : 100%|██████████| 1.80MB / 1.80MB,  149kB/s  [A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  35%|███▍      | 45.3kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  74%|███████▍  |  582kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  72%|███████▏  |  568kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  59%|█████▉    | 77.9kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  82%|████████▏ |  646kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  42%|████▏     | 55.6kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  21%|██        | 27.3kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  95%|█████████▌|  748kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  48%|████▊     | 63.2kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 238 files]               : 100%|█████████▉|  400MB /  400MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  :  99%|█████████▉|  402MB /  406MB, 38.1MB/s  
+
+  ...1/gpu/w_dec8ts_c1/9_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+  .../gpu/w_dec8ts_c1/22_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/1_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/1_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/24_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/16_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/20_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/12_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/22_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...odel-two-accelerators.png: 100%|██████████|  424kB /  424kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  352MB /  352MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+  ...gpu/w_dec8ts_c1/9_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/9_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/9_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 1 files]                 : 100%|██████████| 1.97MB / 1.97MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (11 / 11)    : 100%|██████████| 8.42MB / 8.42MB,  824kB/s  
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 19 files]                : 100%|█████████▉| 20.2MB / 20.3MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (28 / 30)    :  99%|█████████▉| 37.6MB / 37.8MB, 3.68MB/s  
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...c1/gpu/w_dec8ts_c1/7_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/6_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...c1/gpu/w_dec8ts_c1/7_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 30 files]                : 100%|██████████| 77.1MB / 77.1MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (40 / 46)    :  98%|█████████▊| 88.8MB / 90.9MB, 8.69MB/s  
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  35%|███▍      | 45.3kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  74%|███████▍  |  582kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  72%|███████▏  |  568kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  59%|█████▉    | 77.9kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  82%|████████▏ |  646kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  42%|████▏     | 55.6kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  21%|██        | 27.3kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  95%|█████████▌|  748kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  48%|████▊     | 63.2kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 241 files]               : 100%|█████████▉|  400MB /  401MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  :  99%|█████████▉|  403MB /  406MB, 37.8MB/s  
+
+  ...pu/w_dec8ts_c1/25_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/22_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/22_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/30_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/2_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/30_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/14_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/31_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...hared-3bit-vq-weights.png: 100%|██████████|  351kB /  351kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  347MB /  347MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/9_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 1 files]                 : 100%|██████████| 2.10MB / 2.10MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/59_o.lrb:  87%|████████▋ |  685kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 19 files]                : 100%|██████████| 27.0MB / 27.0MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/8_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...c1/gpu/w_dec8ts_c1/7_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/8_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|█████████▉| 78.0MB / 78.3MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (40 / 46)    :  99%|█████████▉| 90.2MB / 90.9MB, 8.74MB/s  
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  35%|███▍      | 45.3kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  74%|███████▍  |  582kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  72%|███████▏  |  568kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  59%|█████▉    | 77.9kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  82%|████████▏ |  646kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  42%|████▏     | 55.6kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  21%|██        | 27.3kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  95%|█████████▌|  748kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  48%|████▊     | 63.2kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 241 files]               : 100%|█████████▉|  400MB /  401MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../w_dec8ts_c1/30_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/11_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/12_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/33_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/16_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/29_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/20_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/11_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/15_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  349MB /  349MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/8_z.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 1 files]                 : 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/59_o.lrb:  87%|████████▋ |  685kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 19 files]                : 100%|██████████| 20.2MB / 20.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/6_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 79.4MB / 79.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  35%|███▍      | 45.3kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  74%|███████▍  |  582kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  72%|███████▏  |  568kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  59%|█████▉    | 77.9kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  82%|████████▏ |  646kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  42%|████▏     | 55.6kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  21%|██        | 27.3kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  95%|█████████▌|  748kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  48%|████▊     | 63.2kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 241 files]               : 100%|█████████▉|  400MB /  401MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/25_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/14_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...ttn-qke-tg-scratchpad.png: 100%|██████████|  584kB /  584kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/16_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/31_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/23_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/30_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...01-prefill-throughput.png: 100%|██████████|  193kB /  193kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/25_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  354MB /  354MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/59_o.lrb:  87%|████████▋ |  685kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 19 files]                : 100%|██████████| 30.3MB / 30.3MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/9_z.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 1 files]                 : 100%|██████████| 1.44MB / 1.44MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/27_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/26_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/19_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/29_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/0_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/10_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pers/anemll-forge-v02.pdf: 100%|██████████| 1.45MB / 1.45MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/31_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/19_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  336MB /  336MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[AProcessing Files (256 / 256)  : 100%|██████████|  359MB /  359MB, 26.7MB/s  
+New Data Upload               : 100%|██████████| 1.80MB / 1.80MB,  144kB/s  
+Validating                    : ██████████| 100%            
+  .../gpu/w_dec8ts_c1/27_v.f16: 100%|██████████| 10.5MB / 10.5MB            
+  .../gpu/w_dec8ts_c1/26_z.lra: 100%|██████████|  786kB /  786kB            
+  ...1/gpu/w_dec8ts_c1/19_k.i8: 100%|██████████| 5.24MB / 5.24MB            
+  ...pu/w_dec8ts_c1/29_out.lrb: 100%|██████████|  786kB /  786kB            
+  .../gpu/w_dec8ts_c1/0_ab.f16: 100%|██████████| 1.31MB / 1.31MB            
+  .../gpu/w_dec8ts_c1/10_z.lrb: 100%|██████████|  655kB /  655kB            
+  ...pers/anemll-forge-v02.pdf: 100%|██████████| 1.45MB / 1.45MB            
+  .../gpu/w_dec8ts_c1/31_q.lra: 100%|██████████| 1.57MB / 1.57MB            
+  .../gpu/w_dec8ts_c1/19_k.lrb: 100%|██████████|  655kB /  655kB            
+  [+ 246 files]               : 100%|██████████|  336MB /  336MB            
+
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...u/w_dec8ts_c1/8_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/62_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 85.8MB / 85.8MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  : 100%|█████████▉|  404MB /  406MB, 36.7MB/s  
+New Data Upload               :  21%|██▏       |  524kB / 2.44MB, 50.4kB/s  [A
+
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/9_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/9_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 1 files]                 : 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[AProcessing Files (11 / 11)    : 100%|██████████| 8.42MB / 8.42MB,  791kB/s  
+New Data Upload               : |          |  0.00B /  0.00B,  0.00B/s  
+Validating                    : ██████████| 100%            
+  ...gpu/w_dec8ts_c1/9_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  ...1/gpu/w_dec8ts_c1/8_z.lra: 100%|██████████|  786kB /  786kB            
+  ...gpu/w_dec8ts_c1/8_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/9_ab.f16: 100%|██████████| 1.31MB / 1.31MB            
+  ...u/w_dec8ts_c1/9_convw.f32: 100%|██████████|  164kB /  164kB            
+  ...gpu/w_dec8ts_c1/9_out.lra: 100%|██████████|  655kB /  655kB            
+  ...gpu/w_dec8ts_c1/9_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            
+  ...1/gpu/w_dec8ts_c1/9_z.lra: 100%|██████████|  786kB /  786kB            
+  ...gpu/w_dec8ts_c1/9_out.lrb: 100%|██████████|  786kB /  786kB            
+  [+ 1 files]                 : 100%|██████████| 1.31MB / 1.31MB            
+
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 15.6MB / 15.6MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (30 / 30)    : 100%|██████████| 37.8MB / 37.8MB, 3.55MB/s  
+New Data Upload               : 100%|██████████|  232kB /  232kB, 22.5kB/s  [A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 73.6MB / 73.6MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 33.7MB / 33.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/6_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 85.1MB / 85.1MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 25.4MB / 25.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 75.6MB / 75.6MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 21.7MB / 21.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  .../w_dec8ts_c1/62_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 74.9MB / 74.9MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 29.8MB / 29.8MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/6_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 79.5MB / 79.5MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  49%|████▊     | 63.7kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  80%|███████▉  |  626kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  78%|███████▊  |  615kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  68%|██████▊   | 89.3kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  86%|████████▌ |  676kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  55%|█████▍    | 71.8kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  38%|███▊      | 49.6kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  96%|█████████▌|  756kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  59%|█████▉    | 77.8kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 31.5MB / 31.5MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 83.3MB / 83.3MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  63%|██████▎   | 82.1kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  85%|████████▌ |  670kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  84%|████████▍ |  662kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  77%|███████▋  |  101kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  90%|████████▉ |  706kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  67%|██████▋   | 88.0kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  55%|█████▍    | 71.9kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  97%|█████████▋|  764kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  70%|███████   | 92.4kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  : 100%|█████████▉|  404MB /  406MB, 34.6MB/s  
+New Data Upload               :  43%|████▎     | 1.05MB / 2.44MB, 97.0kB/s  [A
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 30.3MB / 30.3MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb:  89%|████████▉ |  698kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra:  12%|█▏        | 15.8kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb:  83%|████████▎ |  649kB /  786kB            [A[A[A[A
+
+
+
+
+  ...c1/gpu/w_dec8ts_c1/7_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/8_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 33 files]                : 100%|██████████| 70.2MB / 70.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  77%|███████▋  |  101kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  91%|█████████ |  714kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  90%|█████████ |  709kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  86%|████████▌ |  112kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  94%|█████████▎|  736kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  80%|███████▉  |  104kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  72%|███████▏  | 94.2kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  98%|█████████▊|  773kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  82%|████████▏ |  107kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  : 100%|█████████▉|  405MB /  406MB, 34.3MB/s  
+New Data Upload               :  64%|██████▍   | 1.57MB / 2.44MB,  145kB/s  [A
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 31.5MB / 31.5MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/6_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/62_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|█████████▉| 83.9MB / 83.9MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (40 / 46)    : 100%|█████████▉| 90.9MB / 90.9MB, 7.97MB/s  
+New Data Upload               : 100%|█████████▉|  734kB /  734kB, 69.6kB/s  [A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  77%|███████▋  |  101kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  91%|█████████ |  714kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  90%|█████████ |  709kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  86%|████████▌ |  112kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  94%|█████████▎|  736kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  80%|███████▉  |  104kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  72%|███████▏  | 94.2kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  98%|█████████▊|  773kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  82%|████████▏ |  107kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 30.9MB / 30.9MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 86.2MB / 86.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra:  77%|███████▋  |  101kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb:  91%|█████████ |  714kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb:  90%|█████████ |  709kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra:  86%|████████▌ |  112kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb:  94%|█████████▎|  736kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra:  80%|███████▉  |  104kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra:  72%|███████▏  | 94.2kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb:  98%|█████████▊|  773kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra:  82%|████████▏ |  107kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  401MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 26.7MB / 26.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 77.5MB / 77.5MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (234 / 256)  : 100%|█████████▉|  406MB /  406MB, 33.4MB/s  
+New Data Upload               : 100%|█████████▉| 2.44MB / 2.44MB,  222kB/s  [A
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 22.2MB / 22.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 72.3MB / 72.3MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 25.7MB / 25.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 75.7MB / 75.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 21.9MB / 21.9MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/62_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/62_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 87.4MB / 87.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 31.7MB / 31.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 71.8MB / 71.8MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 25.4MB / 25.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 85.0MB / 85.0MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 30.7MB / 30.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/63_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 82.1MB / 82.1MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 21.7MB / 21.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 87.4MB / 87.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 30.6MB / 30.6MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 77.0MB / 77.0MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 20.7MB / 20.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 86.9MB / 86.9MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (46 / 46)    : 100%|██████████| 90.9MB / 90.9MB, 7.16MB/s  
+New Data Upload               : 100%|██████████|  734kB /  734kB, 62.5kB/s  [A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|█████████▉|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|█████████▉|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|█████████▉|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/5_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 24.1MB / 24.1MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/62_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 72.7MB / 72.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/39_k.lra: 100%|██████████|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/35_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  402MB /  402MB            [A[A[A[A[A[A[A[A[A[A[AProcessing Files (256 / 256)  : 100%|██████████|  406MB /  406MB, 30.3MB/s  
+New Data Upload               : 100%|██████████| 2.44MB / 2.44MB,  202kB/s  [A
+
+  .../gpu/w_dec8ts_c1/61_z.lra: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/60_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 30.8MB / 30.8MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/8_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A
+
+
+  ...u/w_dec8ts_c1/8_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 82.6MB / 82.6MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/47_o.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/45_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/50_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/44_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/40_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/45_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/54_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/50_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/54_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  398MB /  398MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A
+
+
+  ...gpu/w_dec8ts_c1/5_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/5_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../w_dec8ts_c1/61_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/61_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 26.4MB / 26.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/62_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/62_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 73.4MB / 73.4MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/51_k.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/58_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/51_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/42_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/53_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../w_dec8ts_c1/57_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/57_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/36_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/54_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  400MB /  400MB            [A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/5_z.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/60_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/60_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/5_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 29.2MB / 29.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/63_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/63_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/8_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/61_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 59.2MB / 59.2MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 20 files]                : 100%|██████████| 28.7MB / 28.7MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[AProcessing Files (30 / 30)    : 100%|██████████| 37.8MB / 37.8MB, 2.85MB/s  
+New Data Upload               : 100%|██████████|  232kB /  232kB, 18.0kB/s  
+Validating                    : ██████████| 100%            
+  ...u/w_dec8ts_c1/5_convw.f32: 100%|██████████|  164kB /  164kB            
+  ...pu/w_dec8ts_c1/60_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/60_z.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/59_q.lrb: 100%|██████████|  655kB /  655kB            
+  .../w_dec8ts_c1/60_convw.f32: 100%|██████████|  164kB /  164kB            
+  ...1/gpu/w_dec8ts_c1/59_v.i8: 100%|██████████| 5.24MB / 5.24MB            
+  ...1/gpu/w_dec8ts_c1/5_z.lra: 100%|██████████|  786kB /  786kB            
+  ...pu/w_dec8ts_c1/61_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/59_v.lra: 100%|██████████|  131kB /  131kB            
+  [+ 20 files]                : 100%|██████████| 28.7MB / 28.7MB            
+
+
+  ...pu/w_dec8ts_c1/57_out.lra: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/35_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/39_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/46_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/53_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/44_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/42_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/52_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  387MB /  387MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  .../gpu/w_dec8ts_c1/63_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lra: 100%|██████████| 1.57MB / 1.57MB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/6_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...u/w_dec8ts_c1/8_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/7_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/63_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 74.3MB / 74.3MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/33_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/41_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/52_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A
+
+
+
+
+
+  .../w_dec8ts_c1/46_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/48_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/42_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/47_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/51_k.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  394MB /  394MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...gpu/w_dec8ts_c1/6_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/63_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 36 files]                : 100%|██████████| 84.6MB / 84.6MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[AProcessing Files (46 / 46)    : 100%|██████████| 90.9MB / 90.9MB, 6.76MB/s  
+New Data Upload               : 100%|██████████|  734kB /  734kB, 59.0kB/s  
+Validating                    : ██████████| 100%            
+  ...gpu/w_dec8ts_c1/6_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/63_v.lra: 100%|██████████|  131kB /  131kB            
+  .../gpu/w_dec8ts_c1/63_o.lra: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/6_ab.f16: 100%|██████████| 1.31MB / 1.31MB            
+  ...pu/w_dec8ts_c1/62_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            
+  ...gpu/w_dec8ts_c1/8_out.lra: 100%|██████████|  655kB /  655kB            
+  ...pu/w_dec8ts_c1/62_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  ...u/w_dec8ts_c1/6_convw.f32: 100%|██████████|  164kB /  164kB            
+  ...pu/w_dec8ts_c1/62_out.lrb: 100%|██████████|  786kB /  786kB            
+  [+ 36 files]                : 100%|██████████| 84.6MB / 84.6MB            
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|██████████|  131kB /  131kB            [A[A
+
+
+  .../gpu/w_dec8ts_c1/50_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...gpu/w_dec8ts_c1/38_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/34_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/47_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/44_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_o.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  380MB /  380MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...1/gpu/w_dec8ts_c1/3_k.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/54_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A
+
+
+
+  ...1/gpu/w_dec8ts_c1/51_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/37_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/51_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/55_q.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/39_k.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/47_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/42_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  386MB /  386MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    :           |   0%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/58_out.lrb: 100%|██████████|  786kB /  786kB            [A[A
+
+
+  ...pu/w_dec8ts_c1/58_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  ...pu/w_dec8ts_c1/38_out.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A
+
+
+
+
+  ...pu/w_dec8ts_c1/38_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/51_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_k.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/43_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/55_v.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lra: 100%|██████████|  131kB /  131kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  381MB /  381MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/52_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  .../w_dec8ts_c1/52_convw.f32: 100%|██████████|  164kB /  164kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/39_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/47_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A
+
+
+
+
+
+  ...pu/w_dec8ts_c1/50_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/43_v.i8: 100%|██████████| 5.24MB / 5.24MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  ...1/gpu/w_dec8ts_c1/3_o.lrb: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/44_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/40_out.lra: 100%|██████████|  655kB /  655kB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  390MB /  390MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[A
+
+  ...pu/w_dec8ts_c1/53_qkv.lrb: 100%|██████████|  655kB /  655kB            [A[A
+
+
+  ...1/gpu/w_dec8ts_c1/3_v.lrb: 100%|██████████|  655kB /  655kB            [A[A[A
+
+
+
+  .../gpu/w_dec8ts_c1/45_z.lrb: 100%|██████████|  655kB /  655kB            [A[A[A[A
+
+
+
+
+  ...gpu/w_dec8ts_c1/49_ab.f16: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/47_k.f16: 100%|██████████| 10.5MB / 10.5MB            [A[A[A[A[A[A
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A
+
+
+
+
+
+
+
+  .../gpu/w_dec8ts_c1/37_z.lra: 100%|██████████|  786kB /  786kB            [A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/56_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+  ...pu/w_dec8ts_c1/53_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            [A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+  [+ 246 files]               : 100%|██████████|  387MB /  387MB            [A[A[A[A[A[A[A[A[A[A[A
+
+
+
+
+
+
+
+
+
+
+
+Validating                    : ██████████| 100%            [A[A[A[A[A[A[A[A[A[A[A[AProcessing Files (256 / 256)  : 100%|██████████|  406MB /  406MB, 27.9MB/s  
+New Data Upload               : 100%|██████████| 2.44MB / 2.44MB,  186kB/s  
+Validating                    : ██████████| 100%            
+  ...pu/w_dec8ts_c1/53_qkv.lrb: 100%|██████████|  655kB /  655kB            
+  ...1/gpu/w_dec8ts_c1/3_v.lrb: 100%|██████████|  655kB /  655kB            
+  .../gpu/w_dec8ts_c1/45_z.lrb: 100%|██████████|  655kB /  655kB            
+  ...gpu/w_dec8ts_c1/49_ab.f16: 100%|██████████| 1.31MB / 1.31MB            
+  .../gpu/w_dec8ts_c1/47_k.f16: 100%|██████████| 10.5MB / 10.5MB            
+  ...pu/w_dec8ts_c1/34_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            
+  .../gpu/w_dec8ts_c1/37_z.lra: 100%|██████████|  786kB /  786kB            
+  ...pu/w_dec8ts_c1/56_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            
+  ...pu/w_dec8ts_c1/53_qkv.lra: 100%|██████████| 1.31MB / 1.31MB            
+  [+ 246 files]               : 100%|██████████|  387MB /  387MB            
+hub: 5190 files; 37 build, 10 drafter, 8 model, 1347 kit, 3777 code; private: True

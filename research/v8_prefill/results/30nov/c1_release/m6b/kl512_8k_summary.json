@@ -1,0 +1,54 @@
+{
+ "build": "/Users/anemll/c1test/state/builds/m6-96k-dec8ts-c1-ctx16k-43454efa7594",
+ "format": "kv8",
+ "ctx_entry": 8192,
+ "sequences": 64,
+ "positions": 40023,
+ "mean_kl": 0.07610829430836853,
+ "median_kl": 0.014038111004433472,
+ "p99_kl": 0.6328758567404745,
+ "top1_agree": 0.9033555705469355,
+ "ppl": 2.1140608325047574,
+ "ref_ppl": 2.135539428201275,
+ "load_s": 2.17124080657959,
+ "eval_s": 188.57346892356873,
+ "numerics": {
+  "SILU": "tanh",
+  "MLP_SILU": "tanh",
+  "GDN_SQ": 16.0,
+  "GDN_SV": 64.0,
+  "MLP_DS_TABLE": null,
+  "MLP_DS": 1.0,
+  "GDN_FAST": true,
+  "ATT_BLOCK": 2048,
+  "ATT_BLOCK_PREFILL": 4096,
+  "ATT_BLOCK_LONG": 4096,
+  "ATT_LONG_FROM": 131072,
+  "TPS": [
+   64
+  ],
+  "TPS_LONG": [
+   32
+  ],
+  "PREFILL_LONG_FROM": 98304,
+  "ATT_BLOCK_PREFILL_LONG": 8192,
+  "ATT_INT8MM": "s8,s8b,sm8,pvf8",
+  "ATT_S8_UNIT": 0.25,
+  "ATT_S8B_UNIT": 0.25,
+  "ATT_PF8_UNIT": 0.015625,
+  "QCONV_INT8": false,
+  "KV_KEYS_T": true,
+  "KV_SEG": [
+   8192,
+   8192,
+   16384,
+   32768,
+   32768
+  ],
+  "V8_SPLIT": [
+   8192,
+   9216
+  ]
+ },
+ "reference_sha256": "84d25d998decd99d1841326c6811ae5dd7e63b34044853b33a7d51ac39164570"
+}

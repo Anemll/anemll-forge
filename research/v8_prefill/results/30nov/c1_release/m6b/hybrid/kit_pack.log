@@ -1,0 +1,9 @@
+chunk_L00-07.aimodel: weight section 1.26 GiB sha256 e0a921959a09ea59
+chunk_L08-15.aimodel: weight section 1.26 GiB sha256 54b92edd3bba5ced
+chunk_L16-23.aimodel: weight section 1.26 GiB sha256 4052ed5550cf1d5b
+chunk_L24-31.aimodel: weight section 1.54 GiB sha256 73903a64dbf81855
+chunk_L32-39.aimodel: weight section 1.53 GiB sha256 f6867c915c4616e3
+chunk_L40-47.aimodel: weight section 1.54 GiB sha256 e14c3cd477fd37da
+chunk_L48-55.aimodel: weight section 1.54 GiB sha256 1ca90d2c0493051c
+chunk_L56-63.aimodel: weight section 1.53 GiB sha256 56525f0904abc35d
+kit /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1/gpu/w_dec8ts_c1: 1344 files, 8 programs

@@ -1,0 +1,16 @@
+2026-11-30 10:13:35 start on m6b.net 26C5047e: repo /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1 ( 14G), main 57c4fe6
+2026-11-30 10:18:08 A compile rc 0: [10:13:59] [ctx] 16K build ready in 21s [10:18:08] [ANE compile] done in 4m09s: 10 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds 
+2026-11-30 10:24:04 A KL failed: {"sequence_index": 36, "positions": 830, "mean_kl": 0.15271961113786497, "top1_agree": 0.8156626506024096, "ppl": 3.1890051377797746, "seconds": 11.085646542022005}
+{"sequence_index": 37, "positions": 265, "mean_kl": 0.06531538495081889, "top1_agree": 0.9132075471698113, "ppl": 2.450079171157642, "seconds": 3.6213429589988664}
+{"sequence_index": 38, "positions": 664, "mean_kl": 0.0711323248012246, "top1_agree": 0.8930722891566265, "ppl": 2.0519920227717354, "seconds": 8.881082749983761}
+2026-11-30 10:53:09 start on m6b.net 26C5047e: repo /Users/anemll/Models/anemll-forge-qwen3.8-27B-96K-C1 ( 14G), main 57c4fe6
+2026-11-30 10:53:13 A compile rc 0: [10:53:12] [ANE compile] done in 0s: 10 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds 
+2026-11-30 10:56:25 A KL-512: mean 0.0761 median 0.0140 top1 0.9034 ppl 2.1141
+2026-11-30 10:56:25 A KL arrays sha256: 75f17118413a3f51 68e35b55cfe2cd6e 
+2026-11-30 10:56:28 A server start rc 0
+gen 1 8.2 tok/s 1.00 tok/verify
+gen 147 61.1 tok/s 7.00 tok/verify
+gen 211 48.3 tok/s 5.55 tok/verify
+2026-11-30 10:56:37 A server stopped
+2026-11-30 11:23:51 B compile rc 0: [11:23:51] [ANE compile] done in 27m11s: 18 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds; internal free 79 GiB
+2026-11-30 11:23:51 done

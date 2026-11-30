@@ -1,0 +1,10 @@
+2026-11-30 10:43:05 window start: waiting for the Bonsai server (pid 30109) to be idle
+2026-11-30 10:53:07 restart of the window: Anemll confirmed the server idle (proceed); quiet period 30 s
+2026-11-30 10:53:07 window start: waiting for the Bonsai server (pid 30109) to be idle
+2026-11-30 10:53:07 idle for 5 min: stopping the Bonsai server (pid 30109)
+2026-11-30 10:53:08 Bonsai server stopped
+2026-11-30 11:23:51 C1 test rc 0: 2026-11-30 11:23:51 B compile rc 0: [11:23:51] [ANE compile] done in 27m11s: 18 packages compiled and cached for macOS 26C5047e / python; the server now loads them in seconds; internal free 79 GiB 2026-11-30 11:23:51 done 
+2026-11-30 11:23:51 aned cache not readable on m6b: hybrid stages skipped (needs the sudo chmod +a grant)
+2026-11-30 11:23:51 Bonsai server restarted: pid 42645
+2026-11-30 11:23:56 8766 answers /v1/models after 10 s
+2026-11-30 11:23:56 lock released

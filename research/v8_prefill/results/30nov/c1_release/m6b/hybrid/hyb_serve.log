@@ -1,0 +1,5 @@
+ok    banner: libgpu_v8_f8q_uw.dylib
+ok    banner: libdec_gpu_tree_uw.dylib
+ok    banner: tree: BANNER mode=tree8 policy=branched
+ok    banner: slice: BANNER sliced decode entries [24, 40, 48, 56]K
+STAGE serve: PASS (pid 43109, http://127.0.0.1:8767/v1, log /Users/anemll/c1test/hyb_logs/v8_server.log)
