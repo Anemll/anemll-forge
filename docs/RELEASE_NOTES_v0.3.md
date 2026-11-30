@@ -85,7 +85,8 @@ are in the [README](../README.md#release-03-three-ways-to-run-it).
 
 ## Requirements and limits
 
-- M6 only, macOS 27.3. ANE only was tested on a 32 GB and a 24 GB M6; the hybrid with C1 on a 32 GB M6 (27 November,
+- M6 only, macOS 27.3. The packages use the M6's 8-bit attention (INT8 scores, FP8 softmax and P.V) and carry no M5
+  function set, unlike the release 0.2 bundle; M5 support for C1 is planned after this release. ANE only was tested on a 32 GB and a 24 GB M6; the hybrid with C1 on a 32 GB M6 (27 November,
   up to 96K, the development copy of the server) and a 24 GB M6 (up to 32K, this release's branch code).
 - C1 goes to 96K; the 192K packages of release 0.2.1 remain for longer contexts without the adapter.
 - The hybrid and TP2 lower the security of the whole Mac; use dedicated research machines. Apple supports RDMA over
