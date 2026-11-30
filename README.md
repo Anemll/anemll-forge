@@ -8,15 +8,21 @@ The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](http
 
 **Release 0.2.1** (19 October 2026, M6) runs the same release 0.2 weights with up to **192K context** (196,608 tokens), from [anemll/anemll-forge-qwen3.8-27B-192K](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-192K). Memory changes make it fit on a 32 GB Mac: an INT8 key and value cache (32.25 KiB per position, a third less than release 0.2's cache), drafters that use the target's output head (0.74 GB of Neural Engine memory instead of 1.60 GB, same speed), prefill rows chosen per context entry, and one cache allocated at a time as the context grows. See the [release 0.2.1 notes](docs/RELEASE_NOTES_v0.2.1.md) and [how to run it](#long-context-release-021-m6).
 
-**Super Adapter: Forge C1** (30 November 2026, M6, research preview) adds the harness-hub [Super Adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter), a LoRA trained with reinforcement learning inside the coding agents pi, Hermes Agent and OpenCode ([Harness adapters at scale](https://huggingface.co/blog/harness-adapters-at-scale)), fused into release 0.2's fp16 low-rank correction factors, with a drafter re-distilled on the adapted model: [anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1). The 3-bit weights are unchanged. The same Core AI packages run on the Neural Engine alone with this branch (up to 96K) or as the Neural Engine + GPU hybrid. On held-out agent sessions C1's KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release weights; on generic chat it moves further from BF16 (KL-512 0.076 against 0.052). See [three ways to run it](#three-ways-to-run-it) and [how to run Forge C1](#forge-c1-the-harness-super-adapter-fused-research-preview-m6-up-to-96k).
+**Release 0.3** (30 November 2026, M6) adds the harness-hub [Super Adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter), a LoRA trained with reinforcement learning inside the coding agents pi, Hermes Agent and OpenCode ([Harness adapters at scale](https://huggingface.co/blog/harness-adapters-at-scale)), fused into release 0.2's fp16 low-rank correction factors (**Forge C1**; the 3-bit weights are unchanged), with a drafter re-distilled on the adapted model, and three ways to run it:
+
+- **ANE only**, this branch, up to 96K: [anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1), no macOS security changes.
+- **Hybrid ANE + GPU**, branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill): the same packages, with the GPU on the token mixers and the long-context attention.
+- **Two-Mac TP2 ANE + GPU**, branch [`RDMA-tp2`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2#two-mac-tensor-parallel-tp2-branch-rdma-tp2): every layer split across two M6 Macs over Thunderbolt 4 RDMA, [anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1); at 32K, prefill 1,027 tok/s and decode 79.6 tok/s against 513 and 43.8 on one Mac.
+
+The hybrid and TP2 are research builds that lower macOS security (below). On held-out agent sessions C1's KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release weights; on generic chat it moves further from BF16 (KL-512 0.076 against 0.052). See the [release 0.3 notes](docs/RELEASE_NOTES_v0.3.md), [three ways to run it](#release-03-three-ways-to-run-it) and [how to run Forge C1](#forge-c1-the-harness-super-adapter-fused-research-preview-m6-up-to-96k).
 
 The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the included GPTQ, centroid fitting, QAT, corpus generation and export materialization code, with source provenance and reproduction limits.
 
 **Paper:** [Three Bit MLP Vector Quantization in Apple Neural Engine (PDF)](docs/papers/anemll-forge-v02.pdf) — release 0.2 methods, diagrams, evaluations and references.
 
-## Three ways to run it
+## Release 0.3: three ways to run it
 
-| | Runs on | Code | System changes |
+| | Runs on | Code | macOS security changes |
 |---|---|---|---|
 | **ANE only** | one M6 | this branch (`main`) | none |
 | **Hybrid ANE + GPU** | one M6 | branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) | Reduced security: SIP filesystem protections off, one read grant on the ANE compile cache |
