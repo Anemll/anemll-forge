@@ -16,11 +16,17 @@ PARSER = os.environ.get("HWX_PARSING", str(S / "hwx/src/hwx_dump/hwx_parsing"))
 
 def kern(p):
     b = open(p, "rb").read(65536); ncmds, off = struct.unpack_from("<I", b, 16)[0], 32
+    segs = []
     for _ in range(ncmds):
         cmd, size = struct.unpack_from("<2I", b, off)
         if cmd == 0x19 and b[off + 8:off + 24].rstrip(b"\0").decode().startswith("__KERN"):
-            return struct.unpack_from("<4Q", b, off + 24)[2:]
+            fo, fs = struct.unpack_from("<4Q", b, off + 24)[2:]
+            segs.append((fo, fs))
         off += size
+    assert segs, f"no __KERN segment in {p}"
+    start = min(fo for fo, _ in segs)
+    end = max(fo + fs for fo, fs in segs)
+    return start, end - start
 
 
 def unpack(buf, bits):
