@@ -58,7 +58,34 @@ def capped_manifest(man: dict, cap: int, source: Path | None = None) -> dict:
         for soc, names in (c.get("entries_by_soc") or {}).items():
             c["entries_by_soc"][soc] = {k: v for k, v in names.items() if any(k.endswith(t) for t in keep)}
     m["derived_ctx"] = {"cap": cap, **({"from": str(source)} if source else {})}
+    if shared(man):
+        # a shared-package build (the V8 hybrid build: two 4-layer chunks per 8-layer package, manifest "alias"):
+        # the capped copy keeps only the runtime's target entries up to the cap, so an ANE-only start compiles
+        # those and none of the package's V8 entries; without dec8 / v8_shared the V8 server refuses it
+        from qwen38_kv_cache import target_entry_names
+        want = target_entry_names(m)
+        for c in m["chunks"]:
+            c["alias"] = {k: v for k, v in c["alias"].items() if k in want}
+            c["entries"] = sorted(c["alias"])
+        for key in ("dec8", "v8_shared"):
+            m.pop(key, None)
+        m["derived_ctx"]["target_only"] = True
     return m
+
+
+def shared(man: dict) -> bool:
+    """A build whose packages hold two logical chunks each (manifest "alias", one physical function name per entry)."""
+    return any("alias" in c for c in man.get("chunks", []))
+
+
+def physical_entries(capped: dict) -> dict[str, list[str]]:
+    """{package file: the physical functions the capped build keeps}, merged over the chunks that share a package."""
+    out: dict[str, list[str]] = {}
+    for c in capped["chunks"]:
+        names = list(c["alias"].values()) if "alias" in c else list(c["entries"])
+        out.setdefault(c["file"], [])
+        out[c["file"]] += [n for n in names if n not in out[c["file"]]]
+    return out
 
 
 def path(root: Path, cap: int, state: Path | None = None) -> Path:
@@ -114,22 +141,23 @@ def prepare(root: Path, ctx, log=print, state: Path | None = None, create: bool 
     except ImportError as e:
         raise RuntimeError(f"a build capped at {cap // 1024}K is derived on this Mac, which needs the Core AI authoring "
                            f"package: python -m pip install coreai-core ({e})") from None
-    need = sum(f.stat().st_size for c in man["chunks"] for f in (root / c["file"]).rglob("*") if f.is_file())
+    keep = physical_entries(capped)  # per package file (a shared package once, with both chunks' functions)
+    need = sum(f.stat().st_size for p in keep for f in (root / p).rglob("*") if f.is_file())
     out.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(out).free
     if free < need * 1.05:
         raise RuntimeError(f"deriving the {cap // 1024}K build needs {need / 1e9:.1f} GB in {out}; "
                            f"{free / 1e9:.1f} GB free")
     log(f"[ctx] deriving the build capped at {cap // 1024}K (contexts {[c // 1024 for c in capped['ctxs']]}K, same "
-        f"weights) into {out}: {len(man['chunks'])} chunks, up to {need / 1e9:.1f} GB")
+        f"weights) into {out}: {len(keep)} packages, up to {need / 1e9:.1f} GB")
     t0 = time.time()
-    for c, cc in zip(man["chunks"], capped["chunks"]):
-        dst = out / c["file"]
+    for file, names in keep.items():
+        dst = out / file
         if dst.exists():
             continue
         tmp = dst.with_name(dst.stem + ".partial.aimodel")
         shutil.rmtree(tmp, ignore_errors=True)
-        strip_functions.strip(root / c["file"], tmp, {e: e for e in cc["entries"]})
+        strip_functions.strip(root / file, tmp, {e: e for e in names})
         tmp.rename(dst)
     head = man["head"]["file"]
     if not (out / head).exists():

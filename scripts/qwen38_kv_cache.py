@@ -58,8 +58,32 @@ def prefill_groups(manifest):
     return ("prefill " + ", ".join(words)) if words else "no prefill entries"
 
 
+def target_entry_names(manifest):
+    """The canonical entries the runtime calls: v8_<ctx> verify at every context, p<rows>_<ctx> prefill."""
+    names = {f"v8_{c // 1024}k" for c in manifest.get("ctxs", [])}
+    names.update(f"p{r}_{c // 1024}k" for c, r in prefill_rows(manifest).items())
+    return names
+
+
+def alias_entries(manifest, chunk):
+    """Shared-package builds (the V8 hybrid build, research/v8_prefill/v8/dec8_srv_manifest.py): each 8-layer package
+    holds two logical 4-layer chunks, and chunk["alias"] maps canonical names onto that group's physical functions
+    (v8_16k -> g1_v8_16k). The runtime takes only its target entries; the package's V8 entries (ffn_/mix_/t8_/dv*)
+    stay unused, so the same Core AI packages serve ANE-only and hybrid."""
+    alias, name = chunk["alias"], chunk.get("file", "chunk")
+    if not isinstance(alias, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in alias.items()):
+        raise ValueError(f"Invalid alias entry map for {name}")
+    required = target_entry_names(manifest)
+    missing = sorted(required - set(alias))
+    if missing:
+        raise ValueError(f"Incomplete alias entry map for {name}: missing {', '.join(missing)}")
+    return {k: alias[k] for k in sorted(required)}
+
+
 def cache_entries(manifest, chunk, mode):
     """Map runtime's canonical names onto a selected format's physical functions."""
+    if "alias" in chunk:
+        return alias_entries(manifest, chunk)
     if manifest.get("kv_cache", {}).get("format") != "selectable":
         return {name: name for name in chunk["entries"]}
     formats = chunk.get("entries_by_kv", {})

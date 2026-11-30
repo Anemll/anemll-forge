@@ -67,7 +67,8 @@ def main(argv=None):
     guide.hint_lines = [h for h in guide.hint_lines if "forge.py compile" not in h]  # this is that command
     guide.announce()
     t0 = time.time()
-    entries = [(c["file"], c.get("compiled")) for c in man["chunks"]] + [(man["head"]["file"], man["head"].get("compiled"))]
+    entries = list(dict.fromkeys(  # a shared-package build lists each package for two chunks: compile it once
+        [(c["file"], c.get("compiled")) for c in man["chunks"]] + [(man["head"]["file"], man["head"].get("compiled"))]))
 
     def load(file, compiled):
         target, _ = pick_package(a.build, file, compiled, stamp)

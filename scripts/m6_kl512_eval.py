@@ -57,8 +57,13 @@ def eval_build(build: Path, out: Path, fmt: str, ctx: int) -> Path:
     man = json.loads((build / "manifest.json").read_text())
     entry = f"v8_{ctx // 1024}k"
     man.update(ctxs=[ctx], pctxs=[], TP=0)
+    if any("alias" in ch for ch in man["chunks"]):
+        man.pop("ptp", None)  # shared-package build: the runtime then requires only the verify entry
     for ch in man["chunks"]:
-        if "entries_by_kv" in ch:  # selectable: keep both layouts (the runtime checks), only this entry mapped
+        if "alias" in ch:  # shared-package build: this logical chunk's verify entry, through its alias
+            ch["alias"] = {entry: ch["alias"][entry]}
+            ch["entries"] = [entry]
+        elif "entries_by_kv" in ch:  # selectable: keep both layouts (the runtime checks), only this entry mapped
             ch["entries_by_kv"] = {m: {entry: a[entry]} for m, a in ch["entries_by_kv"].items()}
             ch["entries"] = sorted({a[entry] for a in ch["entries_by_kv"].values()})
         else:

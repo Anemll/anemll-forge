@@ -210,7 +210,7 @@ class CompileGuide:
             mark_loading(None)
 
     def _load(self, label: str, fn):
-        if label not in self.cold:
+        if label not in self.cold or label in self.done:  # cached, or already loaded (a package shared by two chunks)
             return fn()
         i = len([l for l in self.done if l in self.cold]) + 1
         k = len(self.cold)
@@ -263,7 +263,8 @@ def target_guide(man: dict, root: Path, log=print, extra=(), mode: int | None = 
     """Guide for a target build: its chunks and head (plus extra (label, path, est) items, e.g. the drafter)."""
     s = build_settings(man)
     per = estimate_chunk_s(s)
-    items = [(c["file"], Path(root) / c["file"], per) for c in man.get("chunks", [])]
+    files = list(dict.fromkeys(c["file"] for c in man.get("chunks", [])))  # shared-package builds list a file twice
+    items = [(f, Path(root) / f, per) for f in files]
     if man.get("head"):
         items.append((man["head"]["file"], Path(root) / man["head"]["file"], HEAD_S))
     items += list(extra)

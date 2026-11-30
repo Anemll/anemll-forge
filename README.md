@@ -93,6 +93,26 @@ CTX=16K bash scripts/qwen38_server.sh start
 
 For longer contexts, use `--ctx 64K`, `96K`, `128K` or `192K` with the same `CTX`; 128K is the comfortable maximum on a 32 GB Mac. Each cap is a one-time compile and about 10 GB more disk in `~/.anemll-forge/builds/`; without a capped build for its `CTX`, the server uses the full download and compiles every entry on its first start. Start the server with the same Python that compiled (the compile cache is per Python executable). Up to 64K, the release 0.2 bundle above is faster and also runs on the M5 family. Why per-context builds, memory, speed per context and drafter choice: [release 0.2.1 notes](docs/RELEASE_NOTES_v0.2.1.md).
 
+### Forge C1: the harness super-adapter, fused (research preview, M6, up to 96K)
+
+[anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1) carries release 0.2's 3-bit weights unchanged with the [harness-hub super-adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter) fused into the fp16 low-rank correction factors (attention rank 64, MLP rank 32), and a drafter re-distilled on the adapted model. Its Core AI packages serve two runtimes: this branch runs them on the Neural Engine alone, and the research branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) runs them as the Neural Engine + GPU hybrid. Each package holds two 4-layer chunks; `--ctx` keeps only the ANE-only entries up to the cap (none of the hybrid entries), so a 16K cap compiles in about 5 minutes.
+
+```sh
+export FORGE_C1="$HOME/Models/anemll-forge-qwen3.8-27B-96K-C1"
+hf download anemll/anemll-forge-qwen3.8-27B-96K-C1 --local-dir "$FORGE_C1" \
+  --include "coreai/*" "drafter/*" "model/*" "*.md" "*.json" LICENSE NOTICE
+
+python forge.py compile --ctx 16K --build "$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
+  --draft "$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel"
+
+MODEL="$FORGE_C1/model" BUILD="$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
+DRAFT="$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel" \
+DRAFTER="$FORGE_C1/drafter/c1_jobB_gptq" \
+CTX=16K bash scripts/qwen38_server.sh start
+```
+
+Measured on the M6 (30 Nov 2026, macOS 27.3): deriving the 16K copy 203 s, compiling it with the drafter 5 min 08 s, a cached start about 1 s; decode at the 8K entry 60.7 tok/s on a short code reply (7.0 tokens per verify) and 48.1 tok/s on step-by-step arithmetic. Accuracy on the generic KL-512 chat trace (8K entry, 40,023 positions, against BF16 Qwen3.8-27B without the adapter): mean KL 0.0761, top-1 agreement 90.3 %, against 0.0518 and 91.9 % for release 0.2. C1's training targeted agent sessions (on held-out ones its KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release), so it trades some distance on generic chat for its agent behaviour.
+
 ## 3. Run a quick inference test
 
 Before starting a persistent server, test the target/drafter pair:

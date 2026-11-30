@@ -661,6 +661,7 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.cdim = 2 * c["linear_num_key_heads"] * dk + nv * dv
         self.gshapes = {"conv": (self.P + 3, self.cdim), "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
         self.chunks = []
+        self._pkgs = {}  # package file -> Model: a shared-package build (manifest "alias") loads each package once
         t_all = time.time()
         self.compile_guide = G.target_guide(man, root, log=self.log, extra=extra_packages,
                                             mode=int(os.environ.get(MODE_ENV, "0")))
@@ -722,10 +723,15 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.stats = {"calls": 0, "resize": [], "load_s": time.time() - t_all}
 
     def _load(self, file: str, entries: list[str], compiled: str | None = None):
+        shared = getattr(self, "_pkgs", {}).get(file)
+        if shared is not None:  # the second logical chunk of a shared package: same Model, its own functions
+            return shared, {e: shared.function(e) for e in entries}
         target, path = pick_package(self.root, file, compiled, self.log)
         for attempt in range(2):
             try:
                 model = self.B.Model(target, compute="ane")
+                if hasattr(self, "_pkgs"):
+                    self._pkgs[file] = model
                 return model, {e: model.function(e) for e in entries}
             except self.B.BridgeError as e:
                 if attempt or target != path:
