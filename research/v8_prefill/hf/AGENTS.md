@@ -38,6 +38,11 @@ Super-adapter repo (`anemll/anemll-forge-qwen3.8-27B-V8-96K-SuperAdapter`): `exp
 stage (and `REPO=~/Models/anemll-forge-qwen3.8-27B-V8-96K-SuperAdapter`, `hf download` of that repo in the
 bootstrap). It selects the adapter build, its GPU-table kit and its smoke checksum; rules and exit codes are the same.
 
+Forge C1 repo (`anemll/anemll-forge-qwen3.8-27B-96K-C1`, the super-adapter fused into the low-rank factors):
+`export VARIANT=c1` before every stage (and `REPO=~/Models/anemll-forge-qwen3.8-27B-96K-C1`). It selects the C1 build,
+its GPU-table kit, the Job B drafter `drafter/c1_jobB_gptq` and its smoke checksum; rules and exit codes are the same.
+ANE-only use of that repo goes through the main branch's server instead (the repository card), not these stages.
+
 ## Stages
 
 Run them in this order (`zsh $A all` runs them in sequence and stops at the first failure):

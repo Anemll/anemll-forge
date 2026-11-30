@@ -11,9 +11,15 @@
 # tables-rebuild: EXPORT_DIR, MODEL, BPY (DEPLOY.md 5b).
 # VARIANT=sa (24 Nov 2026): the super-adapter repo anemll/anemll-forge-qwen3.8-27B-V8-96K-SuperAdapter (build
 # coreai/m6-96k-dec8ts-sa, kit gpu/w_dec8ts_sa, its own smoke checksum); default: the V8-96K repo.
+# VARIANT=c1 (30 Nov 2026): Forge C1, the super-adapter fused into the fp16 low-rank factors, repo
+# anemll/anemll-forge-qwen3.8-27B-96K-C1 (build coreai/m6-96k-dec8ts-c1, kit gpu/w_dec8ts_c1, the Job B drafter
+# drafter/c1_jobB_gptq, its own smoke checksum). The same Core AI packages also run ANE-only on the main branch.
 set -u
+DN=all3
 if [ "${VARIANT:-base}" = sa ]; then
   HF_DEF=anemll/anemll-forge-qwen3.8-27B-V8-96K-SuperAdapter; BN=m6-96k-dec8ts-sa; KN=w_dec8ts_sa; SMOKE_DEF=9756d8d8e446b83f
+elif [ "${VARIANT:-base}" = c1 ]; then
+  HF_DEF=anemll/anemll-forge-qwen3.8-27B-96K-C1; BN=m6-96k-dec8ts-c1; KN=w_dec8ts_c1; SMOKE_DEF=C1_SMOKE; DN=c1_jobB_gptq
 else
   HF_DEF=anemll/anemll-forge-qwen3.8-27B-V8-96K; BN=m6-96k-dec8ts; KN=w_dec8ts; SMOKE_DEF=29aef2ec9db18a3f
 fi
@@ -22,7 +28,7 @@ CODE=$REPO/code/anemll-forge; V=$CODE/research/v8_prefill
 PY=${PY:-$REPO/.venv/bin/python}; PORT=${PORT:-8765}; LOGDIR=${LOGDIR:-$HOME/Library/Logs/anemll-forge}
 GUARD_GB=${GUARD_GB:-25}; BUILD=$REPO/coreai/$BN; KIT=$REPO/gpu/$KN; TABLES=${TABLES:-$REPO/gpu/${KN}_local}
 SMOKE=${SMOKE:-$SMOKE_DEF}; KIT_OS=26C5047e; HF_ID=${HF_ID:-$HF_DEF}
-DRAFT=$REPO/drafter/all3/dflash2_lut4_gptq_nohead.aimodel
+DRAFT_DIR=$REPO/drafter/$DN; DRAFT=$DRAFT_DIR/dflash2_lut4_gptq_nohead.aimodel
 mkdir -p $LOGDIR
 say() { print -r -- "$*"; }
 done_() { say "STAGE $1: $2"; exit ${3:-0}; }
@@ -113,7 +119,7 @@ tables_rebuild() {
 
 serve() {
   port_busy && done_ serve "FAIL: port $PORT in use" 4
-  REPO=$REPO BUILD=$BUILD TABLES=$TABLES PORT=$PORT LOGDIR=$LOGDIR PY=$PY nohup zsh $V/hf/serve_v8_96k.sh > $LOGDIR/agent_serve.out 2>&1 &
+  REPO=$REPO BUILD=$BUILD TABLES=$TABLES DRAFT_DIR=$DRAFT_DIR PORT=$PORT LOGDIR=$LOGDIR PY=$PY nohup zsh $V/hf/serve_v8_96k.sh > $LOGDIR/agent_serve.out 2>&1 &
   local L=$LOGDIR/v8_server.log i
   for i in $(seq 1 300); do
     grep -q "serving OpenAI API" $L 2>/dev/null && break
@@ -132,7 +138,7 @@ serve() {
 
 smoke() {
   port_busy || done_ smoke "FAIL: nothing on $PORT (stage serve)" 1
-  $PY $V/bench_tree/tree_bench.py --prompts $V/bench_tree/smoke_2k_v1.json --rungs 2k --tasks 1,8 --label agent_smoke \
+  $PY $V/bench_tree/tree_bench.py --prompts $V/bench_tree/smoke_2k_v1.json --port $PORT --rungs 2k --tasks 1,8 --label agent_smoke \
     --out $LOGDIR/agent_smoke.json --log $LOGDIR/v8_server.log --idle-s 5 > $LOGDIR/agent_smoke.log 2>&1 || { tail -20 $LOGDIR/agent_smoke.log; done_ smoke FAIL 1; }
   local line=$(grep "SUMMARY" $LOGDIR/agent_smoke.log | tail -1); say "$line"
   [[ $line == *"output checksum $SMOKE"* ]] && done_ smoke "PASS (replies token for token as on the development M6)"

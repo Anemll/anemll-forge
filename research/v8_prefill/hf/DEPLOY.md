@@ -184,6 +184,20 @@ smoke checksum `9756d8d8e446b83f`. `agent_deploy.sh` switches all three with `VA
 `BUILD=$REPO/coreai/m6-96k-dec8ts-sa TABLES=$REPO/gpu/w_dec8ts_sa_local`. The engine dylibs are the same
 (`build_engines.sh uw`). The adapter build runs both arms of the A/B in the card at 5-12 % lower decode speed.
 
+## 8c. Forge C1 (the super-adapter fused into the low-rank factors)
+
+The repo `anemll/anemll-forge-qwen3.8-27B-96K-C1` carries the same tree8 + sliced build with the super-adapter fused
+into the release's fp16 low-rank factors (attention rank 64, MLP rank 32; the 3-bit weights unchanged;
+`adapter/MODIFICATIONS_C1.md`) and the Job B drafter re-distilled on the adapted model. Every step above applies with
+four names changed: the build `coreai/m6-96k-dec8ts-c1`, the GPU-table kit `gpu/w_dec8ts_c1`, the drafter
+`drafter/c1_jobB_gptq` and the smoke checksum `C1_SMOKE`. `agent_deploy.sh` switches all four with `VARIANT=c1`; by
+hand, launch with `BUILD=$REPO/coreai/m6-96k-dec8ts-c1 TABLES=$REPO/gpu/w_dec8ts_c1_local
+DRAFT_DIR=$REPO/drafter/c1_jobB_gptq`, and compile with `--draft $REPO/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel`.
+The engine dylibs are the same (`build_engines.sh uw`).
+
+The same Core AI packages also run **ANE only** (no SIP change, no GPU tables, no engine dylibs) with the main
+branch's server: see the repository card, section "ANE only".
+
 ## 9. Known gaps
 
 - The research scripts other than `hf/serve_v8_96k.sh`, `pipe/gpu_tables_kit.py`, `pipe/build_gpu_tables.sh` and
