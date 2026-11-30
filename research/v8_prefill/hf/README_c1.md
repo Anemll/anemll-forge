@@ -25,10 +25,10 @@ tags:
 
 # ANEMLL Forge C1 · Qwen3.8-27B + harness super-adapter, fused · Neural Engine only or Neural Engine + GPU, 96K context (research preview)
 
-> **Research work, not a release.** One set of Core AI packages, two ways to run it on an M6 (32 GB, macOS 27.3):
-> **ANE only** with the main branch's server (no system changes), or the **hybrid** Neural Engine + GPU server of the
-> research branch (needs System Integrity Protection disabled and a one-time root permission). Tested only on the M6
-> that made it. The supported release: [anemll/anemll-forge-qwen3.8-27B-192K](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-192K).
+> **Research work, not a release.** One set of Core AI packages, two ways to run it on an M6 with macOS 27.3:
+> **ANE only** with the main branch's server (no system changes; tested on a 32 GB and a 24 GB M6), or the **hybrid**
+> Neural Engine + GPU server of the research branch (needs System Integrity Protection disabled and a one-time root
+> permission). The supported release: [anemll/anemll-forge-qwen3.8-27B-192K](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-192K).
 > The two-Mac tensor-parallel build of the same weights: [anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1).
 
 **What this is.** Release 0.2's 3-bit weights, byte for byte, with the harness-hub **super-adapter**
@@ -105,6 +105,7 @@ Measured on the M6 (30 Nov 2026, macOS 27.3, main branch with the shared-package
 | 16K copy: derive / compile (8 packages, head, drafter) | 203 s / 5 min 08 s; about 22 GB of compile caches on the internal disk |
 | start from the cache | about 1 s |
 | decode, 8K entry, greedy, thinking off | 60.7 tok/s on a short code reply (7.0 tokens per verify), 48.1 tok/s on step-by-step arithmetic |
+| second Mac (M6, 24 GB, same macOS), this repository as downloaded | derive 21 s, compile 4 min 09 s; KL-512 output arrays byte-identical to the first Mac's, the same replies token for token (61.1 / 48.3 tok/s) |
 
 **Accuracy.** Two measurements point in different directions, because C1 was trained on agent sessions:
 
@@ -124,7 +125,22 @@ of it; on generic chat it drifts further from BF16 (KL between the C1 and releas
 [DEPLOY.md](DEPLOY.md), section 8c, and [AGENTS.md](AGENTS.md): every stage of the V8-96K deployment with
 `VARIANT=c1` (this build, its GPU-table kit, the Job B drafter and its smoke checksum).
 
-MEASURED_HYBRID
+Measured on a second M6 (24 GB, macOS 27.3) with this repository as downloaded and `agent_deploy.sh VARIANT=c1`
+(code snapshot `COMMIT`), 30 Nov 2026; greedy, thinking off, up to 320 tokens per reply, the realistic prompt set of
+`bench_tree/realistic_v1.json`:
+
+| | |
+|---|---|
+| compile, every entry (8 packages, head, drafter) | 27 min 11 s |
+| stages `engines`, `tables`, `serve` | pass; `smoke` checksum `4cd4f465a3695010` |
+| decode, 2K prompts (9 tasks) | 43.6 tok/s token-weighted, 5.03 tokens per verify (code 56-69, math 57-60, chat 24-25 tok/s) |
+| decode, 32K prompts (9 tasks) | 42.5 tok/s, 5.41 tokens per verify (code 43-62, math 50-54, chat 22-23 tok/s) |
+| cold prefill, 32,138 tokens | 62.5 s, 514 tok/s |
+
+For comparison, the one-Mac baseline of the two-Mac article (27 Nov, the first M6, the development copy of the
+server with a faster dispatch path and a wider tree setting) measured 42.4 tok/s at 2K, 43.8 tok/s at 32K and 513 tok/s
+cold prefill at 32K (62.7 s) on the same weights and prompts. Chat ranges leave out a 14-token reply. 96K was not run
+on the 24 GB Mac.
 
 ## Files
 

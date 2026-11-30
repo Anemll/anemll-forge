@@ -190,7 +190,7 @@ The repo `anemll/anemll-forge-qwen3.8-27B-96K-C1` carries the same tree8 + slice
 into the release's fp16 low-rank factors (attention rank 64, MLP rank 32; the 3-bit weights unchanged;
 `adapter/MODIFICATIONS_C1.md`) and the Job B drafter re-distilled on the adapted model. Every step above applies with
 four names changed: the build `coreai/m6-96k-dec8ts-c1`, the GPU-table kit `gpu/w_dec8ts_c1`, the drafter
-`drafter/c1_jobB_gptq` and the smoke checksum `C1_SMOKE`. `agent_deploy.sh` switches all four with `VARIANT=c1`; by
+`drafter/c1_jobB_gptq` and the smoke checksum `4cd4f465a3695010`. `agent_deploy.sh` switches all four with `VARIANT=c1`; by
 hand, launch with `BUILD=$REPO/coreai/m6-96k-dec8ts-c1 TABLES=$REPO/gpu/w_dec8ts_c1_local
 DRAFT_DIR=$REPO/drafter/c1_jobB_gptq`, and compile with `--draft $REPO/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel`.
 The engine dylibs are the same (`build_engines.sh uw`).

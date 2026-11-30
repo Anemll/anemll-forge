@@ -19,7 +19,7 @@ DN=all3
 if [ "${VARIANT:-base}" = sa ]; then
   HF_DEF=anemll/anemll-forge-qwen3.8-27B-V8-96K-SuperAdapter; BN=m6-96k-dec8ts-sa; KN=w_dec8ts_sa; SMOKE_DEF=9756d8d8e446b83f
 elif [ "${VARIANT:-base}" = c1 ]; then
-  HF_DEF=anemll/anemll-forge-qwen3.8-27B-96K-C1; BN=m6-96k-dec8ts-c1; KN=w_dec8ts_c1; SMOKE_DEF=C1_SMOKE; DN=c1_jobB_gptq
+  HF_DEF=anemll/anemll-forge-qwen3.8-27B-96K-C1; BN=m6-96k-dec8ts-c1; KN=w_dec8ts_c1; SMOKE_DEF=4cd4f465a3695010; DN=c1_jobB_gptq
 else
   HF_DEF=anemll/anemll-forge-qwen3.8-27B-V8-96K; BN=m6-96k-dec8ts; KN=w_dec8ts; SMOKE_DEF=29aef2ec9db18a3f
 fi
