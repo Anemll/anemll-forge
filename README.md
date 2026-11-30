@@ -12,6 +12,32 @@ The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the incl
 
 **Paper:** [Three Bit MLP Vector Quantization in Apple Neural Engine (PDF)](docs/papers/anemll-forge-v02.pdf) — release 0.2 methods, diagrams, evaluations and references.
 
+## Three ways to run it
+
+| | Runs on | Code | System changes |
+|---|---|---|---|
+| **ANE only** | one M6 | this branch (`main`) | none |
+| **Hybrid ANE + GPU** | one M6 | branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) | Reduced security: SIP filesystem protections off, one read grant on the ANE compile cache |
+| **Two-Mac TP2, ANE + GPU** | two M6 Macs, one Thunderbolt 4 cable | branch [`RDMA-tp2`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2#two-mac-tensor-parallel-tp2-branch-rdma-tp2) | Reduced security: third-party kexts for RDMA over Thunderbolt 4, SIP kext signing and filesystem protections off, the same read grant |
+
+**ANE only (this branch).** The model runs entirely on the Neural Engine with stock macOS security. Besides release 0.2 and the 192K packages of release 0.2.1, this branch now runs **Forge C1**, release 0.2 with the harness-hub super-adapter fused into its fp16 low-rank correction factors ([anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1); the adapter: [Harness adapters at scale](https://huggingface.co/blog/harness-adapters-at-scale)). It reads that repository's Core AI packages directly, the same packages the hybrid runs. How to run it: [Forge C1](#forge-c1-the-harness-super-adapter-fused-research-preview-m6-up-to-96k).
+
+**Hybrid ANE + GPU (research branch).** The GPU takes over the token mixers (attention and DeltaNet) during prefill, while the Neural Engine runs the MLPs, and the attention over the KV history during decode; prefill is about twice the Neural Engine alone (590 to 660 tok/s at 2K to 16K against about 300). The GPU reads the Neural Engine's own compiled weights instead of holding a second copy, and those live in `/Library/Caches/com.apple.aned`, which System Integrity Protection guards. Once per Mac:
+
+1. In recoveryOS (hold the power button until "Options" appears), Utilities > Terminal: `csrutil enable --without fs` (filesystem protections off, everything else on), then restart.
+2. Grant your user read access to the compile cache:
+   `sudo chmod -R +a "user:$(id -un) allow list,search,read,readattr,readextattr,readsecurity,file_inherit,directory_inherit" /Library/Caches/com.apple.aned`
+
+This lowers the security of the whole Mac; use a dedicated research machine. Builds: [V8-96K](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-V8-96K) and Forge C1 (`VARIANT=c1`); every step is in the branch's [DEPLOY.md](https://github.com/Anemll/anemll-forge/blob/v8-gpu-ane-prefill/research/v8_prefill/hf/DEPLOY.md) and [why it needs these changes](https://github.com/Anemll/anemll-forge/blob/v8-gpu-ane-prefill/research/v8_prefill/README.md#requirements-root-and-sip).
+
+**Two-Mac TP2 (research branch).** Every layer is split across two M6 Macs, which exchange partial results over RDMA on a Thunderbolt 4 cable, each running the hybrid on its half. With Forge C1 at 32K context, prefill reaches 1,027 tok/s and decode 79.6 tok/s, against 513 and 43.8 tok/s for one Mac running the hybrid ([the article](https://github.com/Anemll/anemll-forge/blob/RDMA-tp2/docs/papers/tp2-two-mac/paper.md), model [anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1)). Apple supports RDMA over Thunderbolt only on Thunderbolt 5 Macs ([TN3205](https://developer.apple.com/documentation/technotes/tn3205-low-latency-communication-with-rdma-over-thunderbolt)); on Thunderbolt 4 it needs side-loaded drivers from [Anemll/tb4-rdma-enabler](https://github.com/Anemll/tb4-rdma-enabler). On both Macs, in recoveryOS:
+
+1. Utilities > Startup Security Utility: **Reduced Security**, and check "Allow user management of kernel extensions from identified developers".
+2. Utilities > Terminal: `csrutil enable --without kext --without fs` (kext signing off for the RDMA drivers, filesystem protections off for the GPU's access to the Neural Engine's weights), then `rdma_ctl enable`. Restart without reopening Startup Security Utility.
+3. Back in macOS: install the drivers with the fork's `rdma-setup.sh`, and grant the same compile-cache read access as for the hybrid.
+
+Tested on macOS 27.3 build 26C5047e only: with the RDMA drivers loaded, Neural Engine calls hung on 27.2, 27.2.1 and a 27.3 beta. The workflow, launch and tests: [the branch README](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2#two-mac-tensor-parallel-tp2-branch-rdma-tp2).
+
 ## Hardware and software
 
 - **M6 is the main development and performance target.** M5, M5 Pro, and M5 Max are also supported; expect roughly half the M6 throughput (about 2× slower) for comparable ANE workloads. This is approximate guidance, not a matched benchmark across every chip and context size. The release 0.2.1 long-context packages (192K) are M6 only for now.
