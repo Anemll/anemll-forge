@@ -419,12 +419,14 @@ def cmd_check(a):
         kind = Bld.CFG["layer_types"][i]
         layer = Bld.LayerW(W, i).float()
         mix = layer.mix.float()
-        tests = [("mlp.gate_proj", layer.rin, layer.gate), ("mlp.down_proj", layer.rmid, layer.down)]
+        tests = [("mlp.gate_proj", layer.rin, layer.gate), ("mlp.up_proj", layer.rin, layer.up),
+                 ("mlp.down_proj", layer.rmid, layer.down)]
         if kind == "linear_attention":
-            tests += [("linear_attn.in_proj_qkv", mix.rmix, mix.qkv), ("linear_attn.out_proj", mix.rout, mix.out)]
+            tests += [("linear_attn.in_proj_qkv", mix.rmix, mix.qkv), ("linear_attn.in_proj_z", mix.rmix, mix.z),
+                      ("linear_attn.out_proj", mix.rout, mix.out)]
         else:
             tests += [("self_attn.q_proj", mix.rmix, mix.q), ("self_attn.k_proj", mix.rmix, mix.k),
-                      ("self_attn.o_proj", mix.rout, mix.o)]
+                      ("self_attn.v_proj", mix.rmix, mix.v), ("self_attn.o_proj", mix.rout, mix.o)]
         for sub, rot, conv in tests:
             pn = f"{PRE}layers.{i}.{sub}"
             lut, idx, scale = load_src_mat(f"layer_{i:02d}.safetensors", pn)

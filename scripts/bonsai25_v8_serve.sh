@@ -46,7 +46,7 @@ exec env V8_V02="$ROOT" MODEL="$MODEL_DIR" EMBED_NPY="$MODEL_DIR/embed_tokens_fp
   F8="${V8_F8-x}" QKE="${QKE-tg}" TREE="${TREE-1}" TREE_SAMPLED="${TREE_SAMPLED:-1}" \
   RUNG_SLICE="${RUNG_SLICE-24,40,48,56}" \
   NGRAM_DRAFT="${NGRAM_DRAFT:-0}" DRAFT_RING_SNAP="${DRAFT_RING_SNAP:-fix}" \
-  FUSE=all I8=1 I8T=1 I8TV=_k256 LUTC=1 I8A=1 I8KV=0 LRM=0 QK8=1 TKV=2048 \
+  FUSE=all I8=1 I8T=1 I8TV=_k256 LUTC=1 I8A=1 I8KV=0 LRM="${LRM:-0}" QK8=1 TKV=2048 \
   "$PY" "$P/v8_server.py" --v8-dec8 1 \
     --v8-gpu-manifest "$GM" --v8-dylib "${V8_SRV_DYLIB:-libgpu_v8_f8q_uw.dylib}" \
     --hf "$MODEL_DIR" --model-dir "$BUILD" --ctx "${CTX:-98304}" \

@@ -98,6 +98,18 @@ def main():
     res["rope_inv"] = (1.0 / cfg["rope_parameters"]["rope_theta"] ** (np.arange(0, rot, 2) / rot)).astype(np.float32).tolist()
     w32 = lambda name, a: (np.ascontiguousarray(a, np.float32).tofile(out / name), name)[1]  # noqa: E731
     w16 = lambda name, a: (np.ascontiguousarray(a, np.float16).tofile(out / name), name)[1]  # noqa: E731
+
+    def pad_lr(a, b):
+        """Zero-pad low-rank (Cout, r) / (r, Cin) along rank axis to a multiple of 64 (gpu_v8_f8q denseSplit / LRM)."""
+        r = b.shape[0]
+        if r % 64 == 0:
+            return a, b
+        rp = ((r + 63) // 64) * 64
+        ap = np.zeros((a.shape[0], rp), dtype=a.dtype)
+        bp = np.zeros((rp, b.shape[1]), dtype=b.dtype)
+        ap[:, :r] = a
+        bp[:r, :] = b
+        return ap, bp
     for i in range(l0, l1):
         ch = next(c for c in man["chunks"] if c["layers"][0] <= i <= c["layers"][1])
         for f0 in [f for f in kern_bytes if f != ch["file"]]:   # 22 Nov: keep one chunk's HWX weights in memory (layers run in order)
@@ -132,7 +144,8 @@ def main():
             m = {"hwx": hi, "tab": f"{i}_{name}.tab", "bits": int(np.log2(lut.shape[0])), "G": G, "cin": int(idx.shape[1]),
                  "cout": int(idx.shape[0] * cd), "cd": cd, "fmul": 1.0 / fold, "lr_a": None, "lr_b": None}
             if p + "/lr_a" in W:
-                m["lr_a"], m["lr_b"] = w16(f"{i}_{name}.lra", W[p + "/lr_a"]), w16(f"{i}_{name}.lrb", W[p + "/lr_b"])
+                lra, lrb = pad_lr(W[p + "/lr_a"], W[p + "/lr_b"])
+                m["lr_a"], m["lr_b"] = w16(f"{i}_{name}.lra", lra), w16(f"{i}_{name}.lrb", lrb)
             L["mats"][name] = m
             print(f"layer {i} {name}: {m['bits']}-bit cd{cd} G{G} {m['cout']}x{m['cin']} fold {fold:g}", flush=True)
         if kind == "gdn":
@@ -158,9 +171,13 @@ def main():
                         wd = wd * W[q + "/scale"].astype(np.float32).reshape(-1)[:, None]
                 else:
                     wd = W[q + "/dense"].astype(np.float32)
+                if q + "/lr_a" in W:
+                    lra, lrb = pad_lr(W[q + "/lr_a"], W[q + "/lr_b"])
+                    lra_f, lrb_f = w16(f"{i}_{n}.lra", lra), w16(f"{i}_{n}.lrb", lrb)
+                else:
+                    lra_f, lrb_f = None, None
                 L["dense"][n] = {"w": w16(f"{i}_{n}.f16", wd), "cout": int(wd.shape[0]), "cin": int(wd.shape[1]),
-                                 "lr_a": w16(f"{i}_{n}.lra", W[q + "/lr_a"]) if q + "/lr_a" in W else None,
-                                 "lr_b": w16(f"{i}_{n}.lrb", W[q + "/lr_b"]) if q + "/lr_a" in W else None}
+                                 "lr_a": lra_f, "lr_b": lrb_f}
             L["qn"] = w32(f"{i}_qn.f32", 1 + W[p + "q_norm.weight"])
             L["kn"] = w32(f"{i}_kn.f32", 1 + W[p + "k_norm.weight"])
         res["layers"].append(L)

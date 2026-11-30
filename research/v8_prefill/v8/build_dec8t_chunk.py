@@ -49,7 +49,9 @@ import build_tree_probe as TPB  # noqa: E402  (B.tri / GDNW.qkv_heads take anc /
 TREE_FORM = os.environ.get("TREE_FORM", "ctap")
 if TREE_FORM == "gather":
     import build_tree_decomp as TDC  # noqa: E402,F401  (its qkv_heads_gather patch; GATHER["on"] while tracing)
-TREE_CTXS = [int(c) for c in os.environ.get("TREE_CTXS", "8192,16384,32768,65536").split(",") if c]
+CTXS = [int(c) for c in os.environ.get("V8_CTXS", "8192,16384,32768,65536,98304").split(",") if c]
+TREE_CTXS = ([int(c) for c in os.environ["TREE_CTXS"].split(",") if c]
+             if "TREE_CTXS" in os.environ else [c for c in CTXS if c <= 65536])
 if TREE_FORM == "corr":
     import torch.nn.functional as _F
     _qkv_tree = V.B.GDNW.qkv_heads   # build_tree_probe's ctap form (and the served form when no tree traces)
@@ -103,7 +105,6 @@ def _tree_off():
 
 
 B, M = V.B, V.M
-CTXS = [8192, 16384, 32768, 65536, 98304]
 
 
 class TreeV(B.Entry):
@@ -257,8 +258,19 @@ def main():
     mb = B.save_program(entries, out / fname)
     info = {"file": fname, "layers": [layers[0], layers[-1]], "entries": [x[0] for x in entries], "groups": ginfo,
             "split": {n: {"in": i, "out": o} for n, _, i, o in split}, "y_prev_tap": groups[0][-1].i in taps_all,
-            "mb": round(mb), "split_ffn": V.SPLIT, "tree": {"form": TREE_FORM, "ctxs": TREE_CTXS, "rows": 8,
-                                                                  "sliced": {str(w): min(c for c in CTXS if c > w) for w in TREE_SLICED}}}
+            "mb": round(mb), "split_ffn": V.SPLIT, "ctxs": CTXS, "kv_seg": B.KV_SEG_SIZES,
+            "numerics": {"SILU": B.SILU, "MLP_SILU": B.MLP_SILU, "GDN_SQ": B.GDN_SQ, "GDN_SV": B.GDN_SV,
+                         "MLP_DS_TABLE": None, "MLP_DS": B.MLP_DS, "GDN_FAST": bool(B.GDN_FAST),
+                         "ATT_BLOCK": B.ATT_BLOCK, "ATT_BLOCK_PREFILL": B.ATT_BLOCK_PREFILL,
+                         "ATT_BLOCK_LONG": B.ATT_BLOCK_LONG, "ATT_LONG_FROM": B.ATT_LONG_FROM,
+                         "TPS": B.TPS, "TPS_LONG": B.TPS_LONG, "PREFILL_LONG_FROM": B.PREFILL_LONG_FROM,
+                         "ATT_BLOCK_PREFILL_LONG": B.ATT_BLOCK_PREFILL_LONG, "ATT_INT8MM": B.ATT_INT8MM,
+                         "ATT_S8_UNIT": B.ATT_S8_UNIT, "ATT_S8B_UNIT": B.ATT_S8B_UNIT,
+                         "ATT_PF8_UNIT": float(os.environ.get("ATT_PF8_UNIT", 1 / 64)),
+                         "QCONV_INT8": bool(B.QCONV_INT8), "KV_KEYS_T": bool(B.KV_KEYS_T),
+                         "KV_SEG": B.KV_SEG_SIZES, "V8_SPLIT": V.SPLIT},
+            "tree": {"form": TREE_FORM, "ctxs": TREE_CTXS, "rows": 8,
+                     "sliced": {str(w): min(c for c in CTXS if c > w) for w in TREE_SLICED}}}
     (out / f"{fname}.info.json").write_text(json.dumps(info, indent=1))
     print(f"{fname}: {len(entries)} entries, {mb:.0f} MB in {time.time() - t0:.0f}s", flush=True)
 

@@ -11,6 +11,8 @@ base_dir = Path(sys.argv[2] if len(sys.argv) > 2 else "/Volumes/SSD4TB/anemll-fo
 base = json.loads((base_dir / "manifest.json").read_text())
 by_layers = {tuple(c["layers"]): c for c in base["chunks"]}
 chunks = []
+ctxs_override = None
+kv_seg_override = None
 for p in sorted(out.glob("chunk_L*.aimodel.info.json")):
     i = json.loads(p.read_text())
     gs = []
@@ -18,13 +20,29 @@ for p in sorted(out.glob("chunk_L*.aimodel.info.json")):
         b = by_layers[tuple(g["layers"])]
         assert (g["gdn_j"], g["att_j"], g["taps"]) == (b["gdn_j"], b["att_j"], b["taps"]), (p.name, g, b["file"])
         gs.append(b)
+    num = dict(gs[0]["numerics"])
+    if "numerics" in i:
+        num.update(i["numerics"])
+    if "ctxs" in i:
+        ctxs_override = i["ctxs"]
+    if "kv_seg" in i:
+        kv_seg_override = i["kv_seg"]
+    ectx = [ctxs_override, ctxs_override] if ctxs_override else gs[0].get("entries_ctx")
     chunks.append({"file": i["file"], "layers": i["layers"], "entries": i["entries"],
                    "gdn_j": gs[0]["gdn_j"] + [j + 4 for j in gs[1]["gdn_j"]], "att_j": [3, 7],
-                   "taps": gs[0]["taps"] + gs[1]["taps"], "mb": i["mb"], "numerics": gs[0]["numerics"],
-                   "entries_ctx": gs[0].get("entries_ctx"), "groups": i["groups"], "split": i["split"],
+                   "taps": gs[0]["taps"] + gs[1]["taps"], "mb": i["mb"], "numerics": num,
+                   "entries_ctx": ectx, "groups": i["groups"], "split": i["split"],
                    "y_prev_tap": i["y_prev_tap"]})
 m = dict(base)
 m["chunks"] = chunks
+if ctxs_override:
+    m["ctxs"] = list(ctxs_override)
+    m["pctxs"] = list(ctxs_override)
+    m["ptp"] = {str(c): m["ptp"].get(str(c), m.get("TP", 64)) for c in ctxs_override}
+    m["kv_len"] = {str(c): c for c in ctxs_override}
+    m["pkv_len"] = {str(c): c for c in ctxs_override}
+if kv_seg_override:
+    m["kv_seg"] = list(kv_seg_override)
 if os.environ.get("EXPORT_DIR"):
     m["export"] = os.environ["EXPORT_DIR"]
 if os.environ.get("HEAD_FILE"):
