@@ -14,7 +14,7 @@ The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](http
 - **Hybrid ANE + GPU**, branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill): the same packages, with the GPU on the token mixers and the long-context attention.
 - **Two-Mac TP2 ANE + GPU**, branch [`RDMA-tp2`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2#two-mac-tensor-parallel-tp2-branch-rdma-tp2): every layer split across two M6 Macs over Thunderbolt 4 RDMA, [anemll/anemll-forge-qwen3.8-27B-TP2-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1); at 32K, prefill 1,027 tok/s and decode 79.6 tok/s against 513 and 43.8 on one Mac.
 
-The hybrid and TP2 are research builds that lower macOS security (below). On held-out agent sessions C1's KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release weights; on generic chat it moves further from BF16 (KL-512 0.076 against 0.052). See the [release 0.3 notes](docs/RELEASE_NOTES_v0.3.md), [three ways to run it](#release-03-three-ways-to-run-it) and [how to run Forge C1](#forge-c1-the-harness-super-adapter-fused-research-preview-m6-up-to-96k).
+The hybrid and TP2 are research builds that lower macOS security (below). On held-out agent sessions C1's KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release weights; on generic chat it moves further from BF16 (KL-512 0.076 against 0.052). See the [release 0.3 notes](docs/RELEASE_NOTES_v0.3.md), [three ways to run it](#release-03-three-ways-to-run-it) and [how to run Forge C1](#release-03-the-super-adapter-forge-c1-m6-up-to-96k).
 
 The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the included GPTQ, centroid fitting, QAT, corpus generation and export materialization code, with source provenance and reproduction limits.
 
@@ -28,7 +28,7 @@ The [quantization training guide](docs/QUANTIZATION_TRAINING.md) covers the incl
 | **Hybrid ANE + GPU** | one M6 | branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) | Reduced security: SIP filesystem protections off, one read grant on the ANE compile cache |
 | **Two-Mac TP2, ANE + GPU** | two M6 Macs, one Thunderbolt 4 cable | branch [`RDMA-tp2`](https://github.com/Anemll/anemll-forge/tree/RDMA-tp2#two-mac-tensor-parallel-tp2-branch-rdma-tp2) | Reduced security: third-party kexts for RDMA over Thunderbolt 4, SIP kext signing and filesystem protections off, the same read grant |
 
-**ANE only (this branch).** The model runs entirely on the Neural Engine with stock macOS security. Besides release 0.2 and the 192K packages of release 0.2.1, this branch now runs **Forge C1**, release 0.2 with the harness-hub super-adapter fused into its fp16 low-rank correction factors ([anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1); the adapter: [Harness adapters at scale](https://huggingface.co/blog/harness-adapters-at-scale)). It reads that repository's Core AI packages directly, the same packages the hybrid runs. How to run it: [Forge C1](#forge-c1-the-harness-super-adapter-fused-research-preview-m6-up-to-96k).
+**ANE only (this branch).** The model runs entirely on the Neural Engine with stock macOS security. Besides release 0.2 and the 192K packages of release 0.2.1, this branch now runs **Forge C1**, release 0.2 with the harness-hub super-adapter fused into its fp16 low-rank correction factors ([anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1); the adapter: [Harness adapters at scale](https://huggingface.co/blog/harness-adapters-at-scale)). It reads that repository's Core AI packages directly, the same packages the hybrid runs. How to run it: [Forge C1](#release-03-the-super-adapter-forge-c1-m6-up-to-96k).
 
 **Hybrid ANE + GPU (research branch).** The GPU takes over the token mixers (attention and DeltaNet) during prefill, while the Neural Engine runs the MLPs, and the attention over the KV history during decode; prefill is about twice the Neural Engine alone (590 to 660 tok/s at 2K to 16K against about 300). The GPU reads the Neural Engine's own compiled weights instead of holding a second copy, and those live in `/Library/Caches/com.apple.aned`, which System Integrity Protection guards. Once per Mac:
 
@@ -77,7 +77,33 @@ The requirements file provides starting version pins for inference from prepared
 
 ## 2. Download the model and drafter
 
-Model files: **[anemll/anemll-forge-qwen3.8-27B](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main)** — [Core AI target](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/coreai), [DFlash2 drafter](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/drafter), and [tokenizer/config/embeddings](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/model).
+Start with release 0.3, the Super Adapter (Forge C1). The release 0.2 bundle below also runs on the M5 family and is the one steps 3 and 4 use as `FORGE_BUNDLE`.
+
+### Release 0.3: the Super Adapter (Forge C1, M6, up to 96K)
+
+Model files: **[anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main)**: [Core AI packages](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/coreai/m6-96k-dec8ts-c1), [DFlash2 drafter](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/drafter/c1_jobB_gptq), and [tokenizer/config/embeddings](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1/tree/main/model).
+
+Release 0.2's 3-bit weights, unchanged, with the harness-hub [Super Adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter) fused into the fp16 low-rank correction factors (attention rank 64, MLP rank 32), and a drafter re-distilled on the adapted model. The same Core AI packages serve two runtimes: this branch runs them on the Neural Engine alone, and the research branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) runs them as the Neural Engine + GPU hybrid ([release 0.3](#release-03-three-ways-to-run-it)). Each package holds two 4-layer chunks; `--ctx` keeps only the ANE-only entries up to the cap (none of the hybrid entries), so a 16K cap compiles in about 5 minutes.
+
+```sh
+export FORGE_C1="$HOME/Models/anemll-forge-qwen3.8-27B-96K-C1"
+hf download anemll/anemll-forge-qwen3.8-27B-96K-C1 --local-dir "$FORGE_C1" \
+  --include "coreai/*" "drafter/*" "model/*" "*.md" "*.json" LICENSE NOTICE
+
+python forge.py compile --ctx 16K --build "$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
+  --draft "$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel"
+
+MODEL="$FORGE_C1/model" BUILD="$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
+DRAFT="$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel" \
+DRAFTER="$FORGE_C1/drafter/c1_jobB_gptq" \
+CTX=16K bash scripts/qwen38_server.sh start
+```
+
+Measured on the M6 (30 Nov 2026, macOS 27.3, 32 GB): deriving the 16K copy 203 s, compiling it with the drafter 5 min 08 s, a cached start about 1 s; decode at the 8K entry 60.7 tok/s on a short code reply (7.0 tokens per verify) and 48.1 tok/s on step-by-step arithmetic. Accuracy on the generic KL-512 chat trace (8K entry, 40,023 positions, against BF16 Qwen3.8-27B without the adapter): mean KL 0.0761, top-1 agreement 90.3 %, against 0.0518 and 91.9 % for release 0.2. C1's training targeted agent sessions (on held-out ones its KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release), so it trades some distance on generic chat for its agent behaviour. On a second M6 with 24 GB, from the repository as downloaded: compile 4 min 09 s, KL-512 output arrays byte-identical to the first Mac's and the same replies token for token.
+
+### Release 0.2 bundle (M6 and M5, up to 64K)
+
+Model files: **[anemll/anemll-forge-qwen3.8-27B](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main)**: [Core AI target](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/coreai), [DFlash2 drafter](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/drafter), and [tokenizer/config/embeddings](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/main/model).
 
 **Model update (10 October 2026, release 0.2):** the published target packages use three-bit MLP weights and online token-mixer rotations fitted with GPTQ and QAT, with the faster ANE graph, transposed FP16 keys and INT8 values. The matching output head and DFlash2 package were also rebuilt; download the complete pair into a new directory. Both M6 and M5 function sets ship in the bundle. Prepared context entries are **8K, 16K, 32K, 48K and 64K**. The first start compiles the new packages once. The server startup line and `/health` report the loaded release, graph and cache format. The [4 October revision `1192a9c`](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/1192a9c83d1b3e7ad76602ed6ec6d05e6852cad2) retains release 0.1 weights; the older [`cd7dfc6`](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B/tree/cd7dfc605ccad091b961f7788939c30d01c3793e) has selectable FP16/V8 packages with the earlier graph.
 
@@ -126,26 +152,6 @@ CTX=16K bash scripts/qwen38_server.sh start
 ```
 
 For longer contexts, use `--ctx 64K`, `96K`, `128K` or `192K` with the same `CTX`; 128K is the comfortable maximum on a 32 GB Mac. Each cap is a one-time compile and about 10 GB more disk in `~/.anemll-forge/builds/`; without a capped build for its `CTX`, the server uses the full download and compiles every entry on its first start. Start the server with the same Python that compiled (the compile cache is per Python executable). Up to 64K, the release 0.2 bundle above is faster and also runs on the M5 family. Why per-context builds, memory, speed per context and drafter choice: [release 0.2.1 notes](docs/RELEASE_NOTES_v0.2.1.md).
-
-### Forge C1: the harness Super Adapter, fused (research preview, M6, up to 96K)
-
-[anemll/anemll-forge-qwen3.8-27B-96K-C1](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-96K-C1) carries release 0.2's 3-bit weights unchanged with the [harness-hub super-adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter) fused into the fp16 low-rank correction factors (attention rank 64, MLP rank 32), and a drafter re-distilled on the adapted model. Its Core AI packages serve two runtimes: this branch runs them on the Neural Engine alone, and the research branch [`v8-gpu-ane-prefill`](https://github.com/Anemll/anemll-forge/tree/v8-gpu-ane-prefill) runs them as the Neural Engine + GPU hybrid. Each package holds two 4-layer chunks; `--ctx` keeps only the ANE-only entries up to the cap (none of the hybrid entries), so a 16K cap compiles in about 5 minutes.
-
-```sh
-export FORGE_C1="$HOME/Models/anemll-forge-qwen3.8-27B-96K-C1"
-hf download anemll/anemll-forge-qwen3.8-27B-96K-C1 --local-dir "$FORGE_C1" \
-  --include "coreai/*" "drafter/*" "model/*" "*.md" "*.json" LICENSE NOTICE
-
-python forge.py compile --ctx 16K --build "$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
-  --draft "$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel"
-
-MODEL="$FORGE_C1/model" BUILD="$FORGE_C1/coreai/m6-96k-dec8ts-c1" \
-DRAFT="$FORGE_C1/drafter/c1_jobB_gptq/dflash2_lut4_gptq_nohead.aimodel" \
-DRAFTER="$FORGE_C1/drafter/c1_jobB_gptq" \
-CTX=16K bash scripts/qwen38_server.sh start
-```
-
-Measured on the M6 (30 Nov 2026, macOS 27.3): deriving the 16K copy 203 s, compiling it with the drafter 5 min 08 s, a cached start about 1 s; decode at the 8K entry 60.7 tok/s on a short code reply (7.0 tokens per verify) and 48.1 tok/s on step-by-step arithmetic. Accuracy on the generic KL-512 chat trace (8K entry, 40,023 positions, against BF16 Qwen3.8-27B without the adapter): mean KL 0.0761, top-1 agreement 90.3 %, against 0.0518 and 91.9 % for release 0.2. C1's training targeted agent sessions (on held-out ones its KL to BF16 + adapter is 0.360, against 0.625 for the exact adapter on the release), so it trades some distance on generic chat for its agent behaviour.
 
 ## 3. Run a quick inference test
 
