@@ -109,8 +109,8 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
             "url": "https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2/tree/4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b",
         },
         "adaptation": {
-            "session": "G4-3 Bonsai 2.5 DFlash2 re-distillation (step 512)",
-            "quantization": "m6_lut4_gptq (LUT4 + pcs, INT8 conv, body-only shared target head_T8)",
+            "session": "G4-9 Bonsai 2.5 G4-8-matched DFlash2 re-distillation (B=8, SA32 + <think>)",
+            "quantization": "m6_all3_gptq (2x64 + pcs, INT8 conv, 686 MiB body-only shared target head_T8, MASK_SCALE=1.0)",
             "target_export": MODEL_EXPORT_NAME,
             "head_export": None,
             "head_normw": "head_normw_fp16.npy (G4-8 step 260 final_norm gain)",
@@ -151,13 +151,13 @@ tags:
 
 # {repo_name} (Pure-ANE {ctx_k}K)
 
-Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** ANE weights), paired with a body-only **G4-3 Bonsai-2.5 DFlash2** speculative drafter (`{drafter_pkg_name}`, sharing the target `head_T8.aimodel`).
+Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** ANE weights), paired with a body-only **G4-9 Bonsai-2.5 DFlash2** speculative drafter (`{drafter_pkg_name}`, `m6_all3_gptq` `686 MiB`, sharing the target `head_T8.aimodel`).
 
 - **Target hardware:** Apple **M6** (`{target_ram}`, macOS 27+, Core AI bonded compile mode 2).
 - **Execution mode:** **100% Pure ANE** (`0 B` GPU memory required; no special `com.apple.aned` permissions required).
 - **Context ladder:** **{ctxs_str}** (`kv8` INT8 keys + INT8 values, plus rung-sliced `24K/40K/48K/56K` decode entries).
 - **Cold ANE compile (M6):** `{compile_s}`; warm load `~2.6s`.
-- **Bundle size:** `10.03 GiB` (`6.42 GiB` target chunks + `0.31 GiB` `head_T8` + `0.89 GiB` body-only drafter + `0.24 GiB` selector + `2.4 GiB` FP16 host embedding).
+- **Bundle size:** `9.82 GiB` (`6.42 GiB` target chunks + `0.31 GiB` `head_T8` + `0.67 GiB` G4-9 `m6_all3_gptq` body-only drafter + `0.24 GiB` selector + `2.4 GiB` FP16 host embedding).
 
 ## Measured M6 Pure-ANE Performance & Memory
 
@@ -278,27 +278,24 @@ def stage_one(src_build: Path, src_model: Path, src_drafter: Path, pack_dir: Pat
         _copy_tree(src_build / head_name, cdir / head_name)
     (cdir / "manifest.json").write_text(json.dumps(man, indent=2) + "\n")
 
-    # 2. Drafter (body-only shared head)
+    # 2. Drafter (body-only shared head; always refresh so drafter upgrades overwrite cleanly)
     ddir = out_dir / "drafter"
     ddir.mkdir(parents=True, exist_ok=True)
     draft_pkg_name = "dflash2_lut4_gptq_nohead.aimodel"
-    if not (ddir / draft_pkg_name).exists():
-        _copy_tree(src_drafter / draft_pkg_name, ddir / draft_pkg_name)
+    _copy_tree(src_drafter / draft_pkg_name, ddir / draft_pkg_name)
     dmeta = json.loads((src_drafter / "dflash2_lut4_gptq_nohead.json").read_text())
-    dmeta["export"] = "g4_3/drafter_m6_lut4_gptq"
+    dmeta["export"] = "g4_9/drafter_m6_all3_gptq"
     dmeta["target_export"] = MODEL_EXPORT_NAME
     dmeta["head_export"] = None
     (ddir / "dflash2_lut4_gptq_nohead.json").write_text(json.dumps(dmeta, indent=2) + "\n")
     for fname in ("config.json", "head_normw_fp16.npy", "selector.safetensors"):
-        dst = ddir / fname
-        if not dst.exists():
-            shutil.copy2(src_drafter / fname, dst)
+        shutil.copy2(src_drafter / fname, ddir / fname)
     (ddir / "DFLASH2_SOURCE.json").write_text(json.dumps(build_drafter_source(draft_pkg_name), indent=2) + "\n")
     shutil.copy2(ROOT / "release/huggingface/LICENSE", ddir / "LICENSE")
     (ddir / "NOTICE").write_text(
         "Independent Bonsai DFlash2 adaptation by ProCreations (4cfb6ad, Apache-2.0), "
         "derived from z-lab/Qwen3.8-27B-DFlash2 and prism-ml/Ternary-Bonsai-2-27B. "
-        "Re-distilled for prism-ml/Ternary-Bonsai-2.5-27B by ANEMLL (G4-3) and quantized to m6_lut4_gptq.\n"
+        "Re-distilled for prism-ml/Ternary-Bonsai-2.5-27B G4-8 by ANEMLL (G4-9) and quantized to m6_all3_gptq.\n"
     )
 
     # 3. Model tokenizer / config / FP16 embed_tokens
@@ -337,7 +334,7 @@ def main() -> int:
     base = Path("/Volumes/SSD4TB/anemll-forge-research/bonsai25")
     ap.add_argument("--src-build", type=Path, default=base / "v8_g4_8_96k_no_att_int8mm")
     ap.add_argument("--src-model", type=Path, default=base / "model_g4_8")
-    ap.add_argument("--src-drafter", type=Path, default=base / "drafter_g4_8_m6_lut4_gptq")
+    ap.add_argument("--src-drafter", type=Path, default=base / "drafter_g4_9_m6_all3_gptq")
     ap.add_argument("--pack-dir", type=Path, default=base / "pack")
     ap.add_argument("--stage-root", type=Path, default=base / "hf_stage")
     ap.add_argument("--ctxs", default="64,96", help="Comma-separated K caps to stage (default: 64,96)")

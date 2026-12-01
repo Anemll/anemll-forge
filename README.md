@@ -4,7 +4,7 @@
 
 ## Ternary-Bonsai-2.5-27B (Pure-ANE 64K & 96K), branch `bonsai-2.5`
 
-This branch adds Apple Neural Engine (Core AI) inference for **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`**, `6.42 GiB` ANE target weights) paired with the G4-3 Bonsai-2.5 body-only DFlash2 speculative drafter (`0.89 GiB`, sharing `head_T8.aimodel`).
+This branch adds Apple Neural Engine (Core AI) inference for **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`**, `6.42 GiB` ANE target weights) paired with the G4-9 Bonsai-2.5 body-only DFlash2 speculative drafter (`m6_all3_gptq`, `686 MiB`, sharing `head_T8.aimodel`).
 
 - **Pure-ANE bundles (0 B GPU, no `com.apple.aned` permissions required):**
   - **64K (`anemll/anemll-forge-bonsai-2.5-27B-64K`, M6 16 GB+):** `8K/16K/32K/64K` + rungs `24K/40K/48K/56K` (`40` functions/chunk). Cold compile `15m55s`; `57.5 tok/s` short coding decode; `56,081`-token needle PASS at `202.3 tok/s` Pure-ANE prefill; `~12.1 GiB` total at 8K (`1.54 GiB` process + `~10.6 GiB` ANE wired) and `~15.55 GiB` at full 64K (`3.31 GiB` process + `~12.2 GiB` ANE wired; use `forge.py compile --ctx 32K` on M6 16 GB for extra macOS headroom).
