@@ -549,20 +549,40 @@ class SliceHead(nn.Module):
         super().__init__()
         self.T = T
         self.register_buffer("normw", normw_f16.view(1, HID, 1, 1).clone())
-        self.rin = B.Hadamard(HID, rot_seed) if rot_seed is not None else nn.Identity()
+        self.rin = FastHadamard1024(HID, rot_seed) if rot_seed is not None else nn.Identity()
         cd = int(lut.shape[1])
-        step = -(-(v1 - v0) // parts)
-        if step % cd != 0:
-            step += cd - (step % cd)
+        self.even_odd = (lut.shape == (16, 2))
         mods = []
-        for a in range(v0, v1, step):
-            b = min(a + step, v1)
-            W = {
-                "h/lut": lut,
-                "h/idx": np.ascontiguousarray(idx[a // cd : b // cd]),
-                "h/scale": np.ascontiguousarray(scale[a:b]),
-            }
-            mods.append(B.QConv(W, "h"))
+        if self.even_odd:
+            # Bit-exact decomposition of VQ 2x16 into [even rows | odd rows] scalar 1x16 LUT4 QConvs.
+            # Hits M6 ANE's 135 GB/s scalar LUT4 fast path (2.31 ms vs 6.02 ms) at 159 MB; worker unmaps indices in O(K).
+            lut0 = np.ascontiguousarray(lut[:, 0:1])
+            lut1 = np.ascontiguousarray(lut[:, 1:2])
+            p_half = max(1, parts // 2)
+            step = -(-(v1 - v0) // p_half)
+            if step % 2 != 0:
+                step += 1
+            for lut_c, off in ((lut0, 0), (lut1, 1)):
+                for a in range(v0, v1, step):
+                    b = min(a + step, v1)
+                    W = {
+                        "h/lut": lut_c,
+                        "h/idx": np.ascontiguousarray(idx[a // 2 : b // 2]),
+                        "h/scale": np.ascontiguousarray(scale[a + off : b : 2]),
+                    }
+                    mods.append(B.QConv(W, "h"))
+        else:
+            step = -(-(v1 - v0) // parts)
+            if step % cd != 0:
+                step += cd - (step % cd)
+            for a in range(v0, v1, step):
+                b = min(a + step, v1)
+                W = {
+                    "h/lut": lut,
+                    "h/idx": np.ascontiguousarray(idx[a // cd : b // cd]),
+                    "h/scale": np.ascontiguousarray(scale[a:b]),
+                }
+                mods.append(B.QConv(W, "h"))
         self.parts = nn.ModuleList(mods)
 
     def example(self):
@@ -1000,6 +1020,11 @@ def export_heads(out: Path, rank_only: int | None = None):
         m = SliceHead(normw, lut, idx, scale, v0, v1, 8, parts=4, rot_seed=rot_seed).eval().to(torch.float16)
         m16 = WrapHeadT(m, 16).eval()
         mb = B.save_program([("head_T8", m, ["x"], ["logits"]), ("head_T16", m16, ["x"], ["logits"])], p)
+        eo_flag = p.with_suffix(".eo")
+        if m.even_odd:
+            eo_flag.write_text("even_odd_cat\n")
+        elif eo_flag.exists():
+            eo_flag.unlink()
         del m, m16
         B.KNOWN_LUTS.clear()
         gc.collect()

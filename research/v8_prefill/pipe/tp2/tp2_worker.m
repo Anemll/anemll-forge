@@ -952,7 +952,9 @@ typedef struct {
     int64_t head_xst, head_yst;
     void *head_fn8, *head_x8, *head_y8, *head_bind8;
     int64_t head_xst8, head_yst8;
+    int head_eo; // 1 if head_tp{rank}_half.eo exists: output layout is [even(V_HALF/2) | odd(V_HALF/2)]
 } Rank64;
+static int g_head_eo = 0;
 
 static inline void *pf64Bind(const Rank64 *R, int i) { return R->has_pf64_custom ? R->ane_bind64f[i] : R->ane_bind64[i]; }
 static inline void *pf64XBuf(const Rank64 *R, int i) { return R->has_pf64_custom ? R->ane_x64f : R->ane_x64[i]; }
@@ -1232,6 +1234,13 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, in
     if (stat(hpkg.UTF8String, &hst) == 0) {
         R->head_model = CAI.model_load(hpkg.UTF8String, 0, 1, err, sizeof err);
         if (!R->head_model) die("CAI load head %s: %s", hpkg.UTF8String, err);
+        NSString *heo = [rankDir stringByAppendingFormat:@"/ane/head_tp%d_half.eo", rank];
+        R->head_eo = [[NSFileManager defaultManager] fileExistsAtPath:heo] ? 1 : 0;
+        g_head_eo = R->head_eo;
+        if (R->head_eo) {
+            printf("WORKER R%d: head_tp%d_half.eo detected (fast even/odd scalar LUT4 head layout)\n", rank, rank);
+            fflush(stdout);
+        }
         char hfn[32]; snprintf(hfn, sizeof hfn, "head_T%d", T);
         R->head_fn = CAI.func_load(R->head_model, hfn, err, sizeof err);
         if (!R->head_fn) die("head func %s: %s", hfn, err);
@@ -1890,7 +1899,7 @@ static void encodeGpuFFNSlice(id<MTLComputeCommandEncoder> e, PipeT *P, LayerGPU
 }
 
 // ---- TP2 Metal 4.1 GPU DFlash2 Drafter (5 layers, 460/498 MB per Mac, ~4.2 ms GPU + direct 2-ANE head_T8!) ---------
-typedef struct { id<MTLBuffer> idx, lut, sc; uint32_t O, K; } DLut4;
+typedef struct { id<MTLBuffer> idx, lut, sc; uint32_t O, K, fmt; } DLut4; // fmt: 0=lut4t32, 1=vq2x16(.idx4t), 2=vq2x64(.idx6t32)
 typedef struct { id<MTLBuffer> w8, sc; uint32_t O, K; } DI8;
 typedef struct {
     id<MTLBuffer> in_ln, post_ln, qn, kn, abase, mbase;
@@ -1900,7 +1909,8 @@ typedef struct {
 } DLayer;
 typedef struct {
     int ready, rank;
-    uint32_t F_mlp; // 8192 (R0) or 9216 (R1)
+    uint32_t F_mlp; // 8192 (R0) or 9216 (R1) or 8704 (balanced)
+    float mask_scale; // 0.7f legacy Qwen3.8, 1.0f for Bonsai 2.5 G4-9 (loaded from mask_scale.f32 if present)
     id<MTLBuffer> hidden_norm, final_norm, head_nw, mask_emb, sel_hp;
     DLut4 fc;       // O=5120, K=12800 (scale pre-multiplied by 1/16 to guarantee zero fp16 overflow!)
     DLayer L[5];
@@ -1920,7 +1930,19 @@ typedef struct { uint32_t max_slot, ck, nc, pad; } DraftAttnPrm;
 static DLut4 loadDLut4(id<MTLDevice> dev, NSString *dir, NSString *pfx, uint32_t O, uint32_t K, float sc_mul, size_t *tot) {
     DLut4 w;
     size_t b0 = 0, b1 = 0, b2 = 0;
-    w.idx = loadBuf(dev, [dir stringByAppendingFormat:@"/%@.lut4t32", pfx], &b0);
+    NSString *p6 = [dir stringByAppendingFormat:@"/%@.idx6t32", pfx];
+    NSString *p4 = [dir stringByAppendingFormat:@"/%@.idx4t", pfx];
+    NSString *pl = [dir stringByAppendingFormat:@"/%@.lut4t32", pfx];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:p6]) {
+        w.idx = loadBuf(dev, p6, &b0);
+        w.fmt = 2u;
+    } else if ([[NSFileManager defaultManager] fileExistsAtPath:p4]) {
+        w.idx = loadBuf(dev, p4, &b0);
+        w.fmt = 1u;
+    } else {
+        w.idx = loadBuf(dev, pl, &b0);
+        w.fmt = 0u;
+    }
     w.lut = loadBuf(dev, [dir stringByAppendingFormat:@"/%@.lut", pfx], &b1);
     w.sc  = loadBuf(dev, [dir stringByAppendingFormat:@"/%@.scale", pfx], &b2);
     w.O = O; w.K = K;
@@ -1960,6 +1982,14 @@ static void loadGpuDrafter(id<MTLDevice> dev, NSString *dir, int rank, GpuDrafte
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:gs0 error:nil];
     unsigned long long gsz = attrs ? [attrs fileSize] : 0ULL;
     gd->F_mlp = (gsz >= 1024ULL && (gsz % 2ULL) == 0ULL) ? (uint32_t)(gsz / 2ULL) : ((rank == 0) ? 8192u : 9216u);
+    gd->mask_scale = 0.7f;
+    NSString *msPath = [dir stringByAppendingPathComponent:@"mask_scale.f32"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:msPath]) {
+        NSData *msd = [NSData dataWithContentsOfFile:msPath];
+        if (msd && msd.length >= 4) memcpy(&gd->mask_scale, msd.bytes, 4);
+    }
+    const char *msEnv = getenv("TP2_DRAFT_MASK_SCALE");
+    if (msEnv && msEnv[0]) gd->mask_scale = (float)atof(msEnv);
     size_t tot = 0, b = 0;
     gd->hidden_norm = loadBuf(dev, [dir stringByAppendingPathComponent:@"hidden_norm.f32"], &b); tot += b;
     gd->final_norm  = loadBuf(dev, [dir stringByAppendingPathComponent:@"final_norm.f32"], &b); tot += b;
@@ -3078,18 +3108,46 @@ static void neonHalfTopK(const float16_t *row, uint32_t vbase, int V, int K, Bes
     }
 }
 
+static inline uint32_t eoUnmapTok(uint32_t tok, uint32_t vbase) {
+    uint32_t j = tok - vbase;
+    uint32_t half = (uint32_t)(TP2_V_HALF / 2);
+    return vbase + ((j < half) ? (j << 1) : (((j - half) << 1) | 1u));
+}
+
+static inline void copyHeadLogitsRow(uint16_t *dst, const uint16_t *src, int head_eo) {
+    if (!head_eo) {
+        memcpy(dst, src, (size_t)TP2_V_HALF * 2u);
+        return;
+    }
+    const uint32_t half = (uint32_t)(TP2_V_HALF / 2);
+    const uint16_t *ev = src, *od = src + half;
+    for (uint32_t j = 0; j < half; j++) {
+        dst[2u * j]      = ev[j];
+        dst[2u * j + 1u] = od[j];
+    }
+}
+
 static void localHeadTopKBuf(const _Float16 *y, int64_t yst, int rank, int T, int K, BestTok *out_flat) {
     uint32_t vbase = (rank == 0) ? 0u : (uint32_t)TP2_V_HALF;
+    int eo = g_head_eo;
     if (T >= 4) {
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
         dispatch_apply((size_t)T, q, ^(size_t t) {
             const float16_t *row = (const float16_t *)(y + t * (size_t)yst);
-            neonHalfTopK(row, vbase, (int)TP2_V_HALF, K, out_flat + t * (size_t)K);
+            BestTok *dst = out_flat + t * (size_t)K;
+            neonHalfTopK(row, vbase, (int)TP2_V_HALF, K, dst);
+            if (eo) {
+                for (int k = 0; k < K; k++) dst[k].tok = eoUnmapTok(dst[k].tok, vbase);
+            }
         });
     } else {
         for (int t = 0; t < T; t++) {
             const float16_t *row = (const float16_t *)(y + (size_t)t * yst);
-            neonHalfTopK(row, vbase, (int)TP2_V_HALF, K, out_flat + (size_t)t * (size_t)K);
+            BestTok *dst = out_flat + (size_t)t * (size_t)K;
+            neonHalfTopK(row, vbase, (int)TP2_V_HALF, K, dst);
+            if (eo) {
+                for (int k = 0; k < K; k++) dst[k].tok = eoUnmapTok(dst[k].tok, vbase);
+            }
         }
     }
 }
@@ -3139,14 +3197,17 @@ found_tok:
 
 static void localHeadArgmaxBuf(const _Float16 *y, int64_t yst, int rank, int T, BestTok out[TP2_MAX_T]) {
     uint32_t vbase = (rank == 0) ? 0u : (uint32_t)TP2_V_HALF;
+    int eo = g_head_eo;
     if (T >= 4) {
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
         dispatch_apply((size_t)T, q, ^(size_t t) {
             neonRowArgmax((const float16_t *)(y + t * (size_t)yst), vbase, &out[t]);
+            if (eo) out[t].tok = eoUnmapTok(out[t].tok, vbase);
         });
     } else {
         for (int t = 0; t < T; t++) {
             neonRowArgmax((const float16_t *)(y + (size_t)t * yst), vbase, &out[t]);
+            if (eo) out[t].tok = eoUnmapTok(out[t].tok, vbase);
         }
     }
 }
@@ -4336,8 +4397,8 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
         uint32_t half_bytes = (uint32_t)((size_t)T * TP2_V_HALF * 2);
         if (R->rank == 0) {
             for (int t = 0; t < T; t++) {
-                memcpy(ctrl->logits + (size_t)t * TP2_VOCAB,
-                       hy + (size_t)t * hy_st, (size_t)TP2_V_HALF * 2);
+                copyHeadLogitsRow(ctrl->logits + (size_t)t * TP2_VOCAB,
+                                  hy + (size_t)t * hy_st, R->head_eo);
             }
             // Receive Rank 1's [T, V_HALF] fp16 into shm->bulk_buf and scatter into second half
             uint64_t s = ++(*seq);
@@ -4353,8 +4414,8 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
         } else {
             uint16_t *dst = (uint16_t *)shm->bulk_buf;
             for (int t = 0; t < T; t++) {
-                memcpy(dst + (size_t)t * TP2_V_HALF,
-                       hy + (size_t)t * hy_st, (size_t)TP2_V_HALF * 2);
+                copyHeadLogitsRow(dst + (size_t)t * TP2_V_HALF,
+                                  hy + (size_t)t * hy_st, R->head_eo);
             }
             uint64_t s = ++(*seq);
             atomic_store_explicit(&shm->cmd_op, HELPER_OP_TCP_SEND, memory_order_relaxed);
@@ -4485,6 +4546,34 @@ static API_AVAILABLE(macos(26.0)) inline void m4DLut4Off(M4Enc *m, PipeT *Pd, co
                                                          id<MTLBuffer> x, id<MTLBuffer> y32, NSUInteger y32_off,
                                                          id<MTLBuffer> y16, uint32_t wf16) {
     uint32_t zero = 0u;
+    if (w->fmt == 2u) {
+        id<MTLComputePipelineState> pso = Pd->vq2x64_sg1_fr ? Pd->vq2x64_sg1_fr : Pd->vq2x64_32;
+        NSUInteger nth = 32;
+        if (w->O <= 2048u && w->K >= 5120u && Pd->vq2x64_4sg) { pso = Pd->vq2x64_4sg; nth = 128; }
+        else if (w->O <= 5120u && Pd->vq2x64_4sg_fr)          { pso = Pd->vq2x64_4sg_fr; nth = 64; } // 2sg_tl!
+        [m->e setComputePipelineState:pso];
+        m4Buf(m, w->idx, 0, 0); m4Buf(m, w->lut, 0, 1); m4Buf(m, w->sc, 0, 2);
+        m4Buf(m, x, 0, 3); m4Buf(m, g_gd.dummy, 0, 4); m4Buf(m, g_gd.dummy, 0, 5);
+        m4Buf(m, y32, y32_off, 6); m4Buf(m, y16, 0, 7);
+        m4Bytes(m, &w->O, 4, 8); m4Bytes(m, &w->K, 4, 9); m4Bytes(m, &zero, 4, 10);
+        m4Bytes(m, &wf16, 4, 11);
+        [m->e dispatchThreadgroups:MTLSizeMake(w->O / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+        return;
+    }
+    if (w->fmt == 1u) {
+        id<MTLComputePipelineState> pso = Pd->vq2x16_sg1_fr ? Pd->vq2x16_sg1_fr : Pd->vq2x16_32;
+        NSUInteger nth = 32;
+        if (w->O <= 2048u && w->K >= 5120u && Pd->vq2x16_4sg) { pso = Pd->vq2x16_4sg; nth = 128; }
+        else if (w->O <= 5120u && Pd->vq2x16_2sg)             { pso = Pd->vq2x16_2sg; nth = 64; }
+        [m->e setComputePipelineState:pso];
+        m4Buf(m, w->idx, 0, 0); m4Buf(m, w->lut, 0, 1); m4Buf(m, w->sc, 0, 2);
+        m4Buf(m, x, 0, 3); m4Buf(m, g_gd.dummy, 0, 4); m4Buf(m, g_gd.dummy, 0, 5);
+        m4Buf(m, y32, y32_off, 6); m4Buf(m, y16, 0, 7);
+        m4Bytes(m, &w->O, 4, 8); m4Bytes(m, &w->K, 4, 9); m4Bytes(m, &zero, 4, 10);
+        m4Bytes(m, &wf16, 4, 11);
+        [m->e dispatchThreadgroups:MTLSizeMake(w->O / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(nth, 1, 1)];
+        return;
+    }
     if (g_r20 && Pd->lut4_sg1_fr && Pd->lut4_2sg_fr && Pd->lut4_4sg_fr) {
         id<MTLComputePipelineState> pso = Pd->lut4_sg1_fr;
         NSUInteger nth = 32;
@@ -4673,7 +4762,7 @@ static API_AVAILABLE(macos(26.0)) void encodeDraftAttnM4(M4Enc *m, PipeT *Pd, in
         [m->e dispatchThreadgroups:MTLSizeMake(20, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         m4Bar(m);
     } else {
-        float msc = 0.7f;
+        float msc = g_gd.mask_scale;
         [m->e setComputePipelineState:Pd->d_rms];
         m4Buf(m, g_gd.x32, 0, 0); m4Buf(m, L->in_ln, 0, 1); m4Buf(m, g_gd.n16, 0, 2); m4Bytes(m, &msc, 4, 3);
         [m->e dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -5294,10 +5383,16 @@ static BestTok runPrefillHead1(Rank64 *R, Tp2Shm *shm, uint64_t *seq, Tp2CtrlShm
     const uint16_t *hy = (const uint16_t *)CAI.buf_addr(hy_buf);
     uint32_t half_bytes = (uint32_t)((size_t)TP2_V_HALF * 2);
     if (R->rank == 0) {
-        memcpy(ctrl->logits, hy, half_bytes);
+        copyHeadLogitsRow(ctrl->logits, hy, R->head_eo);
         shmRecvBulk(shm, seq, ctrl->logits + TP2_V_HALF, half_bytes, 0);
     } else {
-        shmSendBulk(shm, seq, hy, half_bytes);
+        if (R->head_eo) {
+            uint16_t tmp_lg[TP2_V_HALF];
+            copyHeadLogitsRow(tmp_lg, hy, 1);
+            shmSendBulk(shm, seq, tmp_lg, half_bytes);
+        } else {
+            shmSendBulk(shm, seq, hy, half_bytes);
+        }
     }
     return best0;
 }
