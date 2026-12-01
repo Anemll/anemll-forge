@@ -16,9 +16,11 @@ COMMANDS = {"release-manifest", "download", "quick-test"}
 MANIFEST = "release.json"
 DEFAULT_REPO = "anemll/anemll-forge-qwen3.8-27B"
 DEFAULT_DRAFTER = "dflash2_lut4_gptq.aimodel"
+ALLOWED_DRAFTERS = (DEFAULT_DRAFTER, "dflash2_lut4_gptq_nohead.aimodel")
 SELECTOR_FILE = "selector.safetensors"
 SELECTOR_KEYS = ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook")
 ROOT_DOCUMENTS = {"README.md", "LICENSE", "NOTICE", "MODIFICATIONS.md", "QWEN_SOURCE.json"}
+OPTIONAL_ROOT_DOCUMENTS = {"BONSAI_SOURCE.json"}
 MODIFICATION_NOTICE = "Converted/quantized by ANEMLL; see MODIFICATIONS.md for details."
 TEXT_SUFFIXES = {".json", ".md", ".txt", ".yaml", ".yml", ".toml", ".xml", ".plist"}
 
@@ -108,13 +110,14 @@ def validate_manifest(m):
         roots["drafter"] = str(relative(d.get("path")))
         for key in ("model", "metadata", "config", "codebooks"):
             relative(d.get(key))
-        if d["model"] != DEFAULT_DRAFTER or d["metadata"] != Path(DEFAULT_DRAFTER).with_suffix(".json").as_posix():
-            raise ValueError("Release must use the tested dflash2_lut4_gptq.aimodel and matching sidecar")
+        if d["model"] not in ALLOWED_DRAFTERS or d["metadata"] != Path(d["model"]).with_suffix(".json").as_posix():
+            raise ValueError("Release must use a tested DFlash2 .aimodel package and matching sidecar")
         if d["config"] != "config.json" or d["codebooks"] != SELECTOR_FILE:
             raise ValueError("Drafter requires config.json and compact selector.safetensors")
-        for key in ("target_export", "head_export"):
-            if len(relative(d.get(key)).parts) != 1:
-                raise ValueError("Drafter target/head identities must be export names")
+        if len(relative(d.get("target_export")).parts) != 1:
+            raise ValueError("Drafter target_export identity must be an export name")
+        if d.get("head_export") is not None and len(relative(d.get("head_export")).parts) != 1:
+            raise ValueError("Drafter head_export identity must be an export name or null (shared target head)")
         taps = d.get("taps")
         if not isinstance(taps, list) or not taps or any(type(i) is not int or not 0 <= i < 64 for i in taps):
             raise ValueError("Invalid drafter target taps")
@@ -131,7 +134,7 @@ def validate_manifest(m):
         name = str(relative(entry.get("path")))
         group = entry.get("component")
         if group == "documentation":
-            if name not in ROOT_DOCUMENTS:
+            if name not in ROOT_DOCUMENTS and name not in OPTIONAL_ROOT_DOCUMENTS:
                 raise ValueError(f"Unexpected root documentation file: {name}")
         elif group not in roots or not name.startswith(roots[group] + "/"):
             raise ValueError(f"File is outside its component: {name}")
@@ -166,6 +169,8 @@ def validate_manifest(m):
         for key in ("metadata", "config", "codebooks"):
             if roots["drafter"] + "/" + d[key] not in seen:
                 raise ValueError(f"Missing drafter file in inventory: {d[key]}")
+        if d.get("head_export") is None and roots["drafter"] + "/head_normw_fp16.npy" not in seen:
+            raise ValueError("Body-only drafter requires head_normw_fp16.npy in inventory")
         prefix = roots["drafter"] + "/" + d["model"] + "/"
         if not any(name.startswith(prefix) for name in seen):
             raise ValueError("Drafter package is absent from inventory")
@@ -330,7 +335,11 @@ def check_selector(p, vocab, rank):
 
 def drafter_paths(build, draft=None, directory=None):
     """Resolve the tested release drafter; never substitute a legacy Core ML/RTN package."""
-    pkg = Path(draft).expanduser().resolve() if draft else build.parent / "drafter" / DEFAULT_DRAFTER
+    if draft:
+        pkg = Path(draft).expanduser().resolve()
+    else:
+        ddir = Path(directory).expanduser().resolve() if directory else build.parent / "drafter"
+        pkg = next((ddir / name for name in ALLOWED_DRAFTERS if (ddir / name).is_dir()), ddir / DEFAULT_DRAFTER)
     directory = Path(directory).expanduser().resolve() if directory else pkg.parent
     if pkg.suffix != ".aimodel" or not pkg.is_dir():
         raise ValueError(f"Missing Core AI DFlash2 drafter: {pkg}. Supply --draft/--drafter, or --plain for diagnostics.")
@@ -396,9 +405,10 @@ def check_drafter(root, m):
         raise ValueError("Missing Core AI DFlash2 package")
     target = json.loads(local(root, m["runtimes"]["coreai"]["path"] + "/manifest.json").read_text())
     cfg, meta = check_drafter_pair(pkg, directory, target, model_config(root, m))
+    expected_head = Path(meta["head_export"]).parent.name if meta.get("head_export") is not None else None
     if (d["taps"] != cfg["dflash_config"]["target_layer_ids"]
             or d["target_export"] != Path(meta["target_export"]).name
-            or d["head_export"] != Path(meta["head_export"]).parent.name):
+            or d.get("head_export") != expected_head):
         raise ValueError("Release drafter association disagrees with its runtime metadata")
     return cfg, meta
 
@@ -436,6 +446,12 @@ def make_manifest(a):
         if not p.is_file():
             raise ValueError(f"Missing release documentation: {name}")
         m["files"].append(dict(path=name, component="documentation", bytes=p.stat().st_size, sha256=digest(p)))
+    for name in sorted(OPTIONAL_ROOT_DOCUMENTS):
+        p = root / name
+        if p.is_symlink():
+            raise ValueError(f"Release documentation must not be a symlink: {name}")
+        if p.is_file():
+            m["files"].append(dict(path=name, component="documentation", bytes=p.stat().st_size, sha256=digest(p)))
     # Notices describe derived binary artifacts; authors must also put accurate change
     # notices into any modified source files or package metadata they distribute.
     groups = {"model": root / "model"}
@@ -456,13 +472,14 @@ def make_manifest(a):
         if "coreai" not in m["runtimes"]:
             raise ValueError("A release drafter requires a Core AI target")
         target = json.loads((root / "coreai/manifest.json").read_text())
-        cfg, meta = check_drafter_pair(root / "drafter" / DEFAULT_DRAFTER, root / "drafter", target,
-                                       model_config(root, m))
-        m["drafter"] = dict(path="drafter", runtime="coreai", model=DEFAULT_DRAFTER,
-                            metadata=Path(DEFAULT_DRAFTER).with_suffix(".json").as_posix(),
+        draft_pkg, draft_dir = drafter_paths(root / "coreai", directory=root / "drafter")
+        cfg, meta = check_drafter_pair(draft_pkg, draft_dir, target, model_config(root, m))
+        head_exp = Path(meta["head_export"]).parent.name if meta.get("head_export") is not None else None
+        m["drafter"] = dict(path="drafter", runtime="coreai", model=draft_pkg.name,
+                            metadata=Path(draft_pkg.name).with_suffix(".json").as_posix(),
                             config="config.json", codebooks=SELECTOR_FILE,
                             target_export=Path(meta["target_export"]).name,
-                            head_export=Path(meta["head_export"]).parent.name,
+                            head_export=head_exp,
                             taps=cfg["dflash_config"]["target_layer_ids"])
         groups["drafter"] = root / "drafter"
     if "coreai" in m["runtimes"]:
@@ -676,7 +693,10 @@ def smoke(root, m, runtime, ctx, prompt, tokens, plain=False):
     if not plain:
         from dflash2_ane_drafter import load_codebooks
         from dflash2_coreai_drafter import CoreAIDrafter
-        drafter = CoreAIDrafter(dpkg, dcfg, load_codebooks(ddir), model.emb)
+        shared = m["drafter"].get("head_export") is None
+        normw = np.load(ddir / "head_normw_fp16.npy") if shared else None
+        drafter = CoreAIDrafter(dpkg, dcfg, load_codebooks(ddir), model.emb,
+                                head=(model.head if shared else None), normw=normw)
     load_seconds = time.perf_counter() - start
     output, start = [], time.perf_counter()
     stops = {i for i in (tok.token_to_id("<|im_end|>"), tok.token_to_id("<|endoftext|>")) if i is not None}

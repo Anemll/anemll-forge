@@ -61,6 +61,8 @@ def prefill_groups(manifest):
 def cache_entries(manifest, chunk, mode):
     """Map runtime's canonical names onto a selected format's physical functions."""
     if manifest.get("kv_cache", {}).get("format") != "selectable":
+        if isinstance(chunk.get("alias"), dict) and chunk["alias"]:
+            return {name: chunk["alias"].get(name, name) for name in chunk["entries"]}
         return {name: name for name in chunk["entries"]}
     formats = chunk.get("entries_by_kv", {})
     aliases = formats.get(mode) if isinstance(formats, dict) else None

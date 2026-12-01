@@ -263,7 +263,11 @@ def target_guide(man: dict, root: Path, log=print, extra=(), mode: int | None = 
     """Guide for a target build: its chunks and head (plus extra (label, path, est) items, e.g. the drafter)."""
     s = build_settings(man)
     per = estimate_chunk_s(s)
-    items = [(c["file"], Path(root) / c["file"], per) for c in man.get("chunks", [])]
+    items, seen = [], set()
+    for c in man.get("chunks", []):
+        if c["file"] not in seen:
+            seen.add(c["file"])
+            items.append((c["file"], Path(root) / c["file"], per))
     if man.get("head"):
         items.append((man["head"]["file"], Path(root) / man["head"]["file"], HEAD_S))
     items += list(extra)

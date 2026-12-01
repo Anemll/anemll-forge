@@ -57,8 +57,13 @@ def main(argv=None):
     a.build = ctx_variant.prepare(a.build, a.ctx, stamp)
     man = json.loads((a.build / "manifest.json").read_text())
     stamp(graph_line(man, a.build))
+    uniq_chunks, seen = [], set()
+    for c in man["chunks"]:
+        if c["file"] not in seen:
+            seen.add(c["file"])
+            uniq_chunks.append(c)
     if a.force:
-        pkgs = [a.build / c["file"] for c in man["chunks"]] + [a.build / man["head"]["file"]] + ([a.draft] if a.draft else [])
+        pkgs = [a.build / c["file"] for c in uniq_chunks] + [a.build / man["head"]["file"]] + ([a.draft] if a.draft else [])
         n = sum(G.purge(p) for p in pkgs)
         stamp(f"{G.TAG} --force: purged {n} cached specializations of {len(pkgs)} packages "
               f"(macOS {G.os_build()} / {G.process_key()})")
@@ -67,7 +72,7 @@ def main(argv=None):
     guide.hint_lines = [h for h in guide.hint_lines if "forge.py compile" not in h]  # this is that command
     guide.announce()
     t0 = time.time()
-    entries = [(c["file"], c.get("compiled")) for c in man["chunks"]] + [(man["head"]["file"], man["head"].get("compiled"))]
+    entries = [(c["file"], c.get("compiled")) for c in uniq_chunks] + [(man["head"]["file"], man["head"].get("compiled"))]
 
     def load(file, compiled):
         target, _ = pick_package(a.build, file, compiled, stamp)

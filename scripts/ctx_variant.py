@@ -17,6 +17,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -38,13 +39,17 @@ def tag(ctx: int) -> str:
     return f"_{ctx // 1024}k"
 
 
+def _entry_ctx(name: str) -> int | None:
+    m = re.search(r"_(\d+)k$", name)
+    return int(m.group(1)) * 1024 if m else None
+
+
 def capped_manifest(man: dict, cap: int, source: Path | None = None) -> dict:
     """The manifest of the build capped at `cap`: contexts, rows, KV lengths and chunk entries up to it."""
     ctxs = [c for c in man["ctxs"] if c <= cap]
     if not ctxs:
         raise ValueError(f"no context entry at or below {cap}; this build has {man['ctxs']}")
     m = copy.deepcopy(man)
-    keep = {tag(c) for c in ctxs}
     m["ctxs"] = ctxs
     m["pctxs"] = [c for c in man.get("pctxs", []) if c <= cap]
     for key in ("kv_len", "pkv_len", "ptp"):
@@ -52,11 +57,23 @@ def capped_manifest(man: dict, cap: int, source: Path | None = None) -> dict:
             m[key] = {c: v for c, v in m[key].items() if int(c) <= cap}
     if m.get("ptp"):
         m["TP"] = max(m["ptp"].values())
+    if isinstance(m.get("kv_seg"), list) and m["kv_seg"]:
+        segs, acc = [], 0
+        for s in m["kv_seg"]:
+            if acc >= cap:
+                break
+            segs.append(s)
+            acc += s
+        m["kv_seg"] = segs
+    keep_entry = lambda e: (ec := _entry_ctx(e)) is not None and ec <= cap
     for c in m["chunks"]:
-        c["entries"] = [e for e in c["entries"] if any(e.endswith(t) for t in keep)]
+        c["entries"] = [e for e in c["entries"] if keep_entry(e)]
+        kept_set = set(c["entries"])
+        if isinstance(c.get("alias"), dict):
+            c["alias"] = {k: v for k, v in c["alias"].items() if k in kept_set}
         c.pop("compiled", None)
         for soc, names in (c.get("entries_by_soc") or {}).items():
-            c["entries_by_soc"][soc] = {k: v for k, v in names.items() if any(k.endswith(t) for t in keep)}
+            c["entries_by_soc"][soc] = {k: v for k, v in names.items() if keep_entry(k)}
     m["derived_ctx"] = {"cap": cap, **({"from": str(source)} if source else {})}
     return m
 
@@ -114,22 +131,29 @@ def prepare(root: Path, ctx, log=print, state: Path | None = None, create: bool 
     except ImportError as e:
         raise RuntimeError(f"a build capped at {cap // 1024}K is derived on this Mac, which needs the Core AI authoring "
                            f"package: python -m pip install coreai-core ({e})") from None
-    need = sum(f.stat().st_size for c in man["chunks"] for f in (root / c["file"]).rglob("*") if f.is_file())
+    uniq_files = list(dict.fromkeys(c["file"] for c in man["chunks"]))
+    need = sum(f.stat().st_size for fname in uniq_files for f in (root / fname).rglob("*") if f.is_file())
     out.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(out).free
     if free < need * 1.05:
         raise RuntimeError(f"deriving the {cap // 1024}K build needs {need / 1e9:.1f} GB in {out}; "
                            f"{free / 1e9:.1f} GB free")
     log(f"[ctx] deriving the build capped at {cap // 1024}K (contexts {[c // 1024 for c in capped['ctxs']]}K, same "
-        f"weights) into {out}: {len(man['chunks'])} chunks, up to {need / 1e9:.1f} GB")
+        f"weights) into {out}: {len(uniq_files)} packages ({len(man['chunks'])} groups), up to {need / 1e9:.1f} GB")
     t0 = time.time()
-    for c, cc in zip(man["chunks"], capped["chunks"]):
-        dst = out / c["file"]
+    keep_by_file: dict[str, dict[str, str]] = {fname: {} for fname in uniq_files}
+    for cc in capped["chunks"]:
+        amap = cc.get("alias") or {}
+        for e in cc["entries"]:
+            phys = amap.get(e, e)
+            keep_by_file[cc["file"]][phys] = phys
+    for fname in uniq_files:
+        dst = out / fname
         if dst.exists():
             continue
         tmp = dst.with_name(dst.stem + ".partial.aimodel")
         shutil.rmtree(tmp, ignore_errors=True)
-        strip_functions.strip(root / c["file"], tmp, {e: e for e in cc["entries"]})
+        strip_functions.strip(root / fname, tmp, keep_by_file[fname])
         tmp.rename(dst)
     head = man["head"]["file"]
     if not (out / head).exists():

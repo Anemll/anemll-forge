@@ -3,10 +3,17 @@
 # compiled ANE .aimodel packages (p64 prefill + t8/t8s/v8 decode verify + DFlash2 ANE drafter).
 #
 # Usage:
+#   BUNDLE=/path/to/downloaded-bundle PORT=8766 scripts/bonsai25_ane_serve.sh [extra v8_server.py flags]
 #   PORT=8766 BIND_HOST=0.0.0.0 scripts/bonsai25_ane_serve.sh [extra v8_server.py flags]
 set -euo pipefail
 
 ROOT=${ROOT:-${0:a:h:h}}
+if [ -n "${BUNDLE:-}" ]; then
+  MODEL_DIR=${MODEL_DIR:-$BUNDLE/model}
+  BUILD=${BUILD:-$BUNDLE/coreai}
+  DRAFTER_DIR=${DRAFTER_DIR:-$BUNDLE/drafter}
+  LOG_DIR=${LOG_DIR:-$BUNDLE/logs}
+fi
 BASE=${BASE:-/Volumes/SSD4TB/anemll-forge-research/bonsai25}
 MODEL_DIR=${MODEL_DIR:-$BASE/model_g4_8}
 BUILD=${BUILD:-$BASE/v8_g4_8_96k_no_att_int8mm}
@@ -21,7 +28,16 @@ if [ -z "${DRAFT_PKG:-}" ]; then
 fi
 LOG_DIR=${LOG_DIR:-$BASE/logs_g4_8_ane_only}
 PORT=${PORT:-8768}
-PY=${PY:-/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python}
+PY=${PY:-$(command -v python3)}
+if [ -x "$ROOT/.venv/bin/python" ]; then
+  PY=${PY_OVERRIDE:-$ROOT/.venv/bin/python}
+elif [ -x /Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python ]; then
+  PY=${PY_OVERRIDE:-/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge/.venv/bin/python}
+fi
+if [ -z "${CTX:-}" ] && [ -f "$BUILD/manifest.json" ]; then
+  CTX=$("$PY" -c 'import json,sys; print(max(json.load(open(sys.argv[1]))["ctxs"]))' "$BUILD/manifest.json")
+fi
+CTX=${CTX:-98304}
 P=$ROOT/research/v8_prefill/pipe
 
 mkdir -p "$LOG_DIR"

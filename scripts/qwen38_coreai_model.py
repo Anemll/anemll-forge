@@ -661,6 +661,7 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.cdim = 2 * c["linear_num_key_heads"] * dk + nv * dv
         self.gshapes = {"conv": (self.P + 3, self.cdim), "rec": (nv, dk, dv), "pend": (nv, 3 * self.P + 1, dv)}
         self.chunks = []
+        self._shared_models = {}
         t_all = time.time()
         self.compile_guide = G.target_guide(man, root, log=self.log, extra=extra_packages,
                                             mode=int(os.environ.get(MODE_ENV, "0")))
@@ -668,8 +669,11 @@ class CoreAIQwenBridge(CoreAIQwen):
         for ch in man["chunks"]:
             t0 = time.time()
             aliases = cache_entries(man, ch, self.kv_cache_dtype)
-            model, physical = self.compile_guide.load(
-                ch["file"], lambda ch=ch, aliases=aliases: self._load(ch["file"], list(aliases.values()), ch.get("compiled")))
+            if ch["file"] in self._shared_models:
+                model, physical = self._load(ch["file"], list(aliases.values()), ch.get("compiled"))
+            else:
+                model, physical = self.compile_guide.load(
+                    ch["file"], lambda ch=ch, aliases=aliases: self._load(ch["file"], list(aliases.values()), ch.get("compiled")))
             fns = {canonical: physical[name] for canonical, name in aliases.items()}
             self.chunks.append({"model": model, "fns": fns, "names": dict(aliases), "layers": ch["layers"],
                                 "gdn_j": ch["gdn_j"], "att_j": ch["att_j"], "taps": ch["taps"], "last": ch["layers"][1]})
@@ -722,10 +726,16 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.stats = {"calls": 0, "resize": [], "load_s": time.time() - t_all}
 
     def _load(self, file: str, entries: list[str], compiled: str | None = None):
+        shared = getattr(self, "_shared_models", None)
+        if shared is not None and file in shared:
+            model = shared[file]
+            return model, {e: model.function(e) for e in entries}
         target, path = pick_package(self.root, file, compiled, self.log)
         for attempt in range(2):
             try:
                 model = self.B.Model(target, compute="ane")
+                if shared is not None:
+                    shared[file] = model
                 return model, {e: model.function(e) for e in entries}
             except self.B.BridgeError as e:
                 if attempt or target != path:
