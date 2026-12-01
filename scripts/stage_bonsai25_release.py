@@ -136,6 +136,9 @@ license: apache-2.0
 base_model:
   - prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit
   - Qwen/Qwen3.8-27B
+base_model_relation: quantized
+pipeline_tag: text-generation
+library_name: anemll-forge
 tags:
   - apple-neural-engine
   - coreai

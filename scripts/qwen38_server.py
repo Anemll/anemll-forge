@@ -78,7 +78,7 @@ def parse(argv=None):
                         "non-thinking sampling defaults")
     p.add_argument("--summary-no-think", action="store_true", help=argparse.SUPPRESS)  # the default since 5 Oct
     p.add_argument("--max-tokens", type=int, default=4096, help="default completion limit")
-    p.add_argument("--think-budget", default="low=2048,medium=6144,xhigh=12288",
+    p.add_argument("--think-budget", default="minimal=1024,low=2048,medium=6144,high=12288,xhigh=20480",
                    help="reasoning tokens per reasoning_effort before the server closes the thinking (no effort: "
                         "medium); at most max(max_tokens - 4096, max_tokens / 2); 0 = no limit")
     p.add_argument("--presence", type=float, default=0.0,
