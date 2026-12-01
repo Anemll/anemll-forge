@@ -762,7 +762,7 @@ static id<MTLBuffer> allocBuf(id<MTLDevice> dev, size_t n) {
     return b;
 }
 
-typedef struct { id<MTLBuffer> idx, lut, sc, lra, lrb; uint32_t O, K, R_LR, is_scalar, is_tiled32; } VQProj;
+typedef struct { id<MTLBuffer> idx, lut, sc, lra, lrb; uint32_t O, K, R_LR, is_scalar, is_tiled32, is_vq2x16; } VQProj;
 typedef struct { id<MTLBuffer> w8, sc, lra, lrb; uint32_t O, K, R_LR; } I8Proj;
 
 typedef struct {
@@ -841,7 +841,7 @@ static void gatherEmbIdsToXDec(const uint16_t *emb, const uint32_t *ids, int T, 
 }
 
 static void loadVQ2x16PreTiled(id<MTLDevice> dev, NSString *d, NSString *pfx, uint32_t O, uint32_t K, VQProj *p) {
-    p->O = O; p->K = K; p->is_tiled32 = 0;
+    p->O = O; p->K = K; p->is_tiled32 = 0; p->is_vq2x16 = 1;
     NSString *lut4P32 = [d stringByAppendingFormat:@"/%@.lut4t32", pfx];
     NSString *lut4P   = [d stringByAppendingFormat:@"/%@.lut4t", pfx];
     if ([[NSFileManager defaultManager] fileExistsAtPath:lut4P32]) {
@@ -863,13 +863,20 @@ static void loadVQ2x16PreTiled(id<MTLDevice> dev, NSString *d, NSString *pfx, ui
     p->R_LR = (uint32_t)(lraB / ((size_t)O * 2));
 }
 static void loadVQ2x64PreTiled(id<MTLDevice> dev, NSString *d, NSString *pfx, uint32_t O, uint32_t K, id<MTLBuffer> dummy, VQProj *p, int allow_32) {
-    p->O = O; p->K = K; p->is_tiled32 = 0;
+    p->O = O; p->K = K; p->is_tiled32 = 0; p->is_scalar = 0; p->is_vq2x16 = 0;
     NSString *p32 = [d stringByAppendingFormat:@"/%@.idx6t32", pfx];
+    NSString *p64 = [d stringByAppendingFormat:@"/%@.idx6t", pfx];
+    NSString *p16 = [d stringByAppendingFormat:@"/%@.idx4t", pfx];
     if (allow_32 && [[NSFileManager defaultManager] fileExistsAtPath:p32]) {
         p->idx = loadBuf(dev, p32, NULL);
         p->is_tiled32 = 1;
+    } else if ([[NSFileManager defaultManager] fileExistsAtPath:p64]) {
+        p->idx = loadBuf(dev, p64, NULL);
+    } else if ([[NSFileManager defaultManager] fileExistsAtPath:p16]) {
+        p->idx = loadBuf(dev, p16, NULL);
+        p->is_vq2x16 = 1;
     } else {
-        p->idx = loadBuf(dev, [d stringByAppendingFormat:@"/%@.idx6t", pfx], NULL);
+        p->idx = loadBuf(dev, p64, NULL);
     }
     p->lut = loadBuf(dev, [d stringByAppendingFormat:@"/%@.lut", pfx], NULL);
     p->sc  = loadBuf(dev, [d stringByAppendingFormat:@"/%@.scale", pfx], NULL);
@@ -1852,13 +1859,13 @@ static void encodeGpuFFNSlice(id<MTLComputeCommandEncoder> e, PipeT *P, LayerGPU
         }
     }
     if (P->dec_swfw_h16) {
-        encVQ2x64Body(e, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1);
-        encVQ2x64Body(e, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1);
+        (L->ffn_g.is_vq2x16 ? encVQ2x16Body : encVQ2x64Body)(e, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1);
+        (L->ffn_u.is_vq2x16 ? encVQ2x16Body : encVQ2x64Body)(e, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:P->dec_swfw_h16];
     } else {
-        encVQ2x64Body(e, P, 0, &L->ffn_g, P->hrot, P->ffn_g32, P->dummy, 0);
-        encVQ2x64Body(e, P, 1, &L->ffn_u, P->hrot, P->ffn_u32, P->dummy, 0);
+        (L->ffn_g.is_vq2x16 ? encVQ2x16Body : encVQ2x64Body)(e, P, 0, &L->ffn_g, P->hrot, P->ffn_g32, P->dummy, 0);
+        (L->ffn_u.is_vq2x16 ? encVQ2x16Body : encVQ2x64Body)(e, P, 1, &L->ffn_u, P->hrot, P->ffn_u32, P->dummy, 0);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:P->dec_swfw];
     }
@@ -1879,7 +1886,7 @@ static void encodeGpuFFNSlice(id<MTLComputeCommandEncoder> e, PipeT *P, LayerGPU
             [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
     }
-    encVQ2x64Body(e, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1);
+    (L->ffn_d.is_vq2x16 ? encVQ2x16Body : encVQ2x64Body)(e, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1);
 }
 
 // ---- TP2 Metal 4.1 GPU DFlash2 Drafter (5 layers, 460/498 MB per Mac, ~4.2 ms GPU + direct 2-ANE head_T8!) ---------
@@ -2617,8 +2624,8 @@ static API_AVAILABLE(macos(26.0)) void encodeGpuFFNSliceM4(M4Enc *m, PipeT *P, L
             m4Dense1(m, P, 1, L->ffn_u.lrb, P->hrot, L->ffn_u.R_LR, TP2_HID, gu_sp);
             m4Bar(m);
         }
-        m4VQ2x64FR(m, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1, L->ffn_g.R_LR > 0 ? gu_sp : 0u);
-        m4VQ2x64FR(m, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1, L->ffn_u.R_LR > 0 ? gu_sp : 0u);
+        (L->ffn_g.is_vq2x16 ? m4VQ2x16FR : m4VQ2x64FR)(m, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1, L->ffn_g.R_LR > 0 ? gu_sp : 0u);
+        (L->ffn_u.is_vq2x16 ? m4VQ2x16FR : m4VQ2x64FR)(m, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1, L->ffn_u.R_LR > 0 ? gu_sp : 0u);
         m4Bar(m);
 
         [m->e setComputePipelineState:P->dec_swfw_h16];
@@ -2632,7 +2639,7 @@ static API_AVAILABLE(macos(26.0)) void encodeGpuFFNSliceM4(M4Enc *m, PipeT *P, L
             m4Dense1(m, P, 0, L->ffn_d.lrb, P->ffn_arot, L->ffn_d.R_LR, L->F_gpu, d_splits);
             m4Bar(m);
         }
-        m4VQ2x64FR(m, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1, L->ffn_d.R_LR > 0 ? d_splits : 0u);
+        (L->ffn_d.is_vq2x16 ? m4VQ2x16FR : m4VQ2x64FR)(m, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1, L->ffn_d.R_LR > 0 ? d_splits : 0u);
         return;
     }
 
@@ -2651,8 +2658,8 @@ static API_AVAILABLE(macos(26.0)) void encodeGpuFFNSliceM4(M4Enc *m, PipeT *P, L
             m4Bar(m);
         }
     }
-    m4VQ2x64(m, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1);
-    m4VQ2x64(m, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1);
+    (L->ffn_g.is_vq2x16 ? m4VQ2x16 : m4VQ2x64)(m, P, 0, &L->ffn_g, P->hrot, P->dummy, P->ffn_g32, 1);
+    (L->ffn_u.is_vq2x16 ? m4VQ2x16 : m4VQ2x64)(m, P, 1, &L->ffn_u, P->hrot, P->dummy, P->ffn_u32, 1);
     m4Bar(m);
 
     [m->e setComputePipelineState:P->dec_swfw_h16];
@@ -2673,7 +2680,7 @@ static API_AVAILABLE(macos(26.0)) void encodeGpuFFNSliceM4(M4Enc *m, PipeT *P, L
             m4Bar(m);
         }
     }
-    m4VQ2x64(m, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1);
+    (L->ffn_d.is_vq2x16 ? m4VQ2x16 : m4VQ2x64)(m, P, 0, &L->ffn_d, P->ffn_arot, P->dummy, y_out_f16, 1);
 }
 
 // ---- Option B: T=64 / T=128 Prefill Half-Mixer + GPU FFN Encoders (in-place CS/S and K8/KS/V8/VS) ------------------
@@ -2912,8 +2919,14 @@ static void encodeGpuFFNSlicePF64(id<MTLComputeCommandEncoder> e, PipeT *P, Laye
         encDense2(e, P, 1, P->tr32[1], P->tr16[1], L->ffn_u.R_LR, 8, 1);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
-    encVQ2x64BodySub(e, P, 0, &L->ffn_g, r_off, F_sub, TP2_HID, 0, P->hrot, P->ffn_g32, P->dummy, 0);
-    encVQ2x64BodySub(e, P, 1, &L->ffn_u, r_off, F_sub, TP2_HID, 0, P->hrot, P->ffn_u32, P->dummy, 0);
+    if (L->ffn_g.is_vq2x16) {
+        if (r_off != 0 || F_sub != L->F_gpu) die("PF64 partial GPU FFN slice not supported for VQ2x16 (use full-ANE pf_ane0=8192/pf_ane1=9216 or F_sub==F_gpu)");
+        encVQ2x16Body(e, P, 0, &L->ffn_g, P->hrot, P->ffn_g32, P->dummy, 0);
+        encVQ2x16Body(e, P, 1, &L->ffn_u, P->hrot, P->ffn_u32, P->dummy, 0);
+    } else {
+        encVQ2x64BodySub(e, P, 0, &L->ffn_g, r_off, F_sub, TP2_HID, 0, P->hrot, P->ffn_g32, P->dummy, 0);
+        encVQ2x64BodySub(e, P, 1, &L->ffn_u, r_off, F_sub, TP2_HID, 0, P->hrot, P->ffn_u32, P->dummy, 0);
+    }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [e setComputePipelineState:P->pf_swf4];
@@ -2929,7 +2942,11 @@ static void encodeGpuFFNSlicePF64(id<MTLComputeCommandEncoder> e, PipeT *P, Laye
         encDense2(e, P, 0, P->tr32[0], P->tr16[0], L->ffn_d.R_LR, d_splits, 1);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
-    encVQ2x64BodySub(e, P, 0, &L->ffn_d, 0, TP2_HID, F_sub, r_off, P->ffn_arot, P->pf_out32, y_out_f16, 1);
+    if (L->ffn_d.is_vq2x16) {
+        encVQ2x16Body(e, P, 0, &L->ffn_d, P->ffn_arot, P->pf_out32, y_out_f16, 1);
+    } else {
+        encVQ2x64BodySub(e, P, 0, &L->ffn_d, 0, TP2_HID, F_sub, r_off, P->ffn_arot, P->pf_out32, y_out_f16, 1);
+    }
 }
 
 static id<MTLCommandBuffer> commitRank64Async(id<MTLCommandQueue> q, PipeT *P, Rank64 *R, uint32_t p0, const TreeGDNPrm *tp) {

@@ -26,9 +26,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file
 
-V02 = "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02"
+V02 = os.environ.get("V8_V02", str(Path(__file__).resolve().parents[4]))
 sys.path[:0] = [V02 + "/coreai", V02 + "/scripts", str(Path(__file__).resolve().parent)]
 
 os.environ.setdefault("EXPORT_DIR", os.path.expanduser("~/tp2/src_sa"))
@@ -96,7 +97,7 @@ class FastHadamard1024(nn.Module):
         assert (b1 - b0) % 1024 == 0 and b0 % 1024 == 0
         self.g = (b1 - b0) // 1024
         self.n_sub = b1 - b0
-        signs = np.random.default_rng(seed).choice([-1.0, 1.0], n)[b0:b1].astype(np.float16)
+        signs = M.rotation_signs(int(seed), n)[b0:b1].astype(np.float16)
         h32 = (hadamard(32).astype(np.float32) / np.sqrt(32.0)).astype(np.float16)
         self.register_buffer("signs", torch.from_numpy(np.ascontiguousarray(signs)).view(1, self.n_sub, 1, 1))
         self.register_buffer("h32", torch.from_numpy(np.ascontiguousarray(h32)).view(32, 32, 1, 1))
@@ -544,15 +545,23 @@ class WrapT(nn.Module):
 
 class SliceHead(nn.Module):
     def __init__(self, normw_f16: torch.Tensor, lut: np.ndarray, idx: np.ndarray, scale: np.ndarray,
-                 v0: int, v1: int, T: int, parts: int = 4):
+                 v0: int, v1: int, T: int, parts: int = 4, rot_seed: int | None = None):
         super().__init__()
         self.T = T
         self.register_buffer("normw", normw_f16.view(1, HID, 1, 1).clone())
+        self.rin = B.Hadamard(HID, rot_seed) if rot_seed is not None else nn.Identity()
+        cd = int(lut.shape[1])
         step = -(-(v1 - v0) // parts)
+        if step % cd != 0:
+            step += cd - (step % cd)
         mods = []
         for a in range(v0, v1, step):
             b = min(a + step, v1)
-            W = {"h/lut": lut, "h/idx": np.ascontiguousarray(idx[a:b]), "h/scale": np.ascontiguousarray(scale[a:b])}
+            W = {
+                "h/lut": lut,
+                "h/idx": np.ascontiguousarray(idx[a // cd : b // cd]),
+                "h/scale": np.ascontiguousarray(scale[a:b]),
+            }
             mods.append(B.QConv(W, "h"))
         self.parts = nn.ModuleList(mods)
 
@@ -560,7 +569,7 @@ class SliceHead(nn.Module):
         return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.5,)
 
     def forward(self, x):
-        h = B.rms_hidden(x, self.normw)
+        h = self.rin(B.rms_hidden(x, self.normw))
         return torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.parts], 1)
 
 
@@ -574,7 +583,7 @@ class WrapHeadT(nn.Module):
         return (torch.randn(1, HID, 1, self.T, dtype=torch.float16) * 0.5,)
 
     def forward(self, x):
-        h = B.rms_hidden(x, self.mod.normw)
+        h = self.mod.rin(B.rms_hidden(x, self.mod.normw))
         return torch.cat([p(h).reshape(-1, self.T).transpose(0, 1) for p in self.mod.parts], 1)
 
 
@@ -609,9 +618,16 @@ def pack_vq_or_lut4_tiled(idx, lut, scale, lr_a, lr_b, out_dir: Path, prefix: st
     else:
         raise ValueError(f"Unsupported lut shape {lut.shape}")
     np.ascontiguousarray(scale.reshape(-1), np.float16).tofile(out_dir / f"{prefix}.scale")
-    np.ascontiguousarray(lr_a, np.float16).tofile(out_dir / f"{prefix}.lra")
-    np.ascontiguousarray(lr_b, np.float16).tofile(out_dir / f"{prefix}.lrb")
-    return {"cout": int(O), "cin": int(K), "rank": int(lr_a.shape[1]), "cd": cd}
+    rank = 0
+    if lr_a is not None and lr_b is not None:
+        rank = int(lr_a.shape[1])
+        np.ascontiguousarray(lr_a, np.float16).tofile(out_dir / f"{prefix}.lra")
+        np.ascontiguousarray(lr_b, np.float16).tofile(out_dir / f"{prefix}.lrb")
+    for stale_ext in (".idx6t", ".idx6t32"):
+        stale = out_dir / f"{prefix}{stale_ext}"
+        if stale.exists():
+            stale.unlink()
+    return {"cout": int(O), "cin": int(K), "rank": rank, "cd": cd}
 
 
 def pack_vq2x64_tiled(idx: np.ndarray, lut: np.ndarray, scale: np.ndarray, lr_a, lr_b, out_dir: Path, prefix: str) -> dict:
@@ -647,7 +663,19 @@ def save_i8(w8, sc, lr_a, lr_b, out_dir: Path, prefix: str) -> dict:
 def rot_signs(seed, n: int) -> np.ndarray:
     if seed is None or int(seed) < 0:
         return np.ones(n, np.float32)
-    return np.random.default_rng(int(seed)).choice([-1.0, 1.0], n).astype(np.float32)
+    return M.rotation_signs(int(seed), n).astype(np.float32)
+
+
+def _deq_vq_to_i8(W: dict, key: str, r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+    """Dequantize a VQ2x16 / LUT4 matrix slice [r0:r1] to per-output-channel symmetric INT8."""
+    lut = W[key + "/lut"].astype(np.float32)
+    cd = int(lut.shape[1])
+    idx = W[key + "/idx"][r0 // cd : r1 // cd]
+    sc = W[key + "/scale"].reshape(-1)[r0:r1].astype(np.float32)
+    w = lut[idx].transpose(0, 2, 1).reshape(r1 - r0, -1) * sc[:, None]
+    sc_i8 = np.maximum(np.abs(w).max(axis=1) / 127.0, 1e-6).astype(np.float16)
+    w8 = np.clip(np.rint(w / sc_i8.astype(np.float32)[:, None]), -127, 127).astype(np.int8)
+    return w8, sc_i8
 
 
 def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_gpu_bounds: tuple[int, int]) -> dict:
@@ -732,16 +760,22 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
             d, "q",
         )
         kv_r0, kv_r1 = rank * 512, (rank + 1) * 512
+        if p + "k_proj.weight/int8" in W:
+            k_w8, k_sc = W[p + "k_proj.weight/int8"][kv_r0:kv_r1], W[p + "k_proj.weight/scale"].reshape(-1)[kv_r0:kv_r1]
+        else:
+            k_w8, k_sc = _deq_vq_to_i8(W, p + "k_proj.weight", kv_r0, kv_r1)
         meta["k"] = save_i8(
-            W[p + "k_proj.weight/int8"][kv_r0:kv_r1],
-            W[p + "k_proj.weight/scale"].reshape(-1)[kv_r0:kv_r1],
+            k_w8, k_sc,
             W[p + "k_proj.weight/lr_a"][kv_r0:kv_r1],
             W[p + "k_proj.weight/lr_b"],
             d, "k",
         )
+        if p + "v_proj.weight/int8" in W:
+            v_w8, v_sc = W[p + "v_proj.weight/int8"][kv_r0:kv_r1], W[p + "v_proj.weight/scale"].reshape(-1)[kv_r0:kv_r1]
+        else:
+            v_w8, v_sc = _deq_vq_to_i8(W, p + "v_proj.weight", kv_r0, kv_r1)
         meta["v"] = save_i8(
-            W[p + "v_proj.weight/int8"][kv_r0:kv_r1],
-            W[p + "v_proj.weight/scale"].reshape(-1)[kv_r0:kv_r1],
+            v_w8, v_sc,
             W[p + "v_proj.weight/lr_a"][kv_r0:kv_r1],
             W[p + "v_proj.weight/lr_b"],
             d, "v",
@@ -761,19 +795,22 @@ def export_gpu_layer(W: dict, i: int, kind: str, rank_dir: Path, rank: int, ffn_
 
     km = lambda m: f"{i}/mlp.{m}_proj.weight"
     has_lr = f"{km('gate')}/lr_a" in W
-    meta["ffn_gate"] = pack_vq2x64_tiled(
-        W[km("gate") + "/idx"][b0 // 2 : b1 // 2], W[km("gate") + "/lut"],
+    ffn_lut = W[km("gate") + "/lut"]
+    ffn_cd = int(ffn_lut.shape[1])
+    pack_ffn = pack_vq_or_lut4_tiled if int(ffn_lut.shape[0]) == 16 else pack_vq2x64_tiled
+    meta["ffn_gate"] = pack_ffn(
+        W[km("gate") + "/idx"][b0 // ffn_cd : b1 // ffn_cd], W[km("gate") + "/lut"],
         W[km("gate") + "/scale"].reshape(-1)[b0:b1],
         W[km("gate") + "/lr_a"][b0:b1] if has_lr else None,
         W[km("gate") + "/lr_b"] if has_lr else None, d, "ffn_gate",
     )
-    meta["ffn_up"] = pack_vq2x64_tiled(
-        W[km("up") + "/idx"][b0 // 2 : b1 // 2], W[km("up") + "/lut"],
+    meta["ffn_up"] = pack_ffn(
+        W[km("up") + "/idx"][b0 // ffn_cd : b1 // ffn_cd], W[km("up") + "/lut"],
         W[km("up") + "/scale"].reshape(-1)[b0:b1],
         W[km("up") + "/lr_a"][b0:b1] if has_lr else None,
         W[km("up") + "/lr_b"] if has_lr else None, d, "ffn_up",
     )
-    meta["ffn_down"] = pack_vq2x64_tiled(
+    meta["ffn_down"] = pack_ffn(
         W[km("down") + "/idx"][:, b0:b1], W[km("down") + "/lut"],
         W[km("down") + "/scale"],
         W[km("down") + "/lr_a"] if has_lr else None,
@@ -934,26 +971,33 @@ def export_chunk(out: Path, chunk_idx: int, with_t64: bool = False, with_pf128_f
               f"(entries={ents} gdn={meta['pf_ane_ch']//1024}K+{meta['pf_gpu_ch']//1024}K attn={meta['pf_ane_ch_attn']//1024}K+{meta['pf_gpu_ch_attn']//1024}K): {mb:.1f}MB", flush=True)
 
 
-def export_heads(out: Path):
+def export_heads(out: Path, rank_only: int | None = None):
     t0 = time.time()
     torch.set_num_threads(8)
     ck = M.Checkpoint()
     normw = (1.0 + ck.get("model.language_model.norm.weight").float()).to(torch.float16)
-    t = load_file(M.EXPORT_DIR / "lm_head.safetensors")
+    lm_path = M.EXPORT_DIR / "lm_head.safetensors"
+    with safe_open(lm_path, framework="pt") as f:
+        lm_meta = f.metadata() or {}
+    rot_seed = int(lm_meta["seed_in"]) if lm_meta.get("basis") == "online" and "seed_in" in lm_meta else None
+    t = load_file(lm_path)
     lut = np.ascontiguousarray(t["lm_head.lut"].numpy(), np.float16)
     idx = np.ascontiguousarray(t["lm_head.idx"].numpy(), np.uint8)
     scale = np.ascontiguousarray(t["lm_head.scale"].numpy().reshape(-1), np.float16)
     del t
     gc.collect()
+    print(f"[heads] lut={lut.shape} idx={idx.shape} rot_seed={rot_seed}", flush=True)
 
-    for rk, (v0, v1) in enumerate([(0, V_HALF), (V_HALF, VOCAB)]):
+    ranks = [rank_only] if rank_only in (0, 1) else [0, 1]
+    for rk in ranks:
+        v0, v1 = (0, V_HALF) if rk == 0 else (V_HALF, VOCAB)
         p = out / f"tp{rk}" / "ane" / f"head_tp{rk}_half.aimodel"
         p.parent.mkdir(parents=True, exist_ok=True)
         if p.exists():
             print(f"[head tp{rk}] already exists -> skipping", flush=True)
             continue
         B.KNOWN_LUTS.clear()
-        m = SliceHead(normw, lut, idx, scale, v0, v1, 8, parts=4).eval().to(torch.float16)
+        m = SliceHead(normw, lut, idx, scale, v0, v1, 8, parts=4, rot_seed=rot_seed).eval().to(torch.float16)
         m16 = WrapHeadT(m, 16).eval()
         mb = B.save_program([("head_T8", m, ["x"], ["logits"]), ("head_T16", m16, ["x"], ["logits"])], p)
         del m, m16
@@ -1083,7 +1127,7 @@ def main():
                      wl3a8=a.wl3a8, fast_had=a.fast_had, lr_i8=a.lr_i8, dec_wl3a8=a.dec_wl3a8,
                      dec_ane0=a.dec_ane0, dec_ane1=a.dec_ane1)
     if a.head:
-        export_heads(out)
+        export_heads(out, rank_only=a.rank)
     if a.finalize:
         finalize(out, rank_only=a.rank)
 
