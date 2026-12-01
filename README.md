@@ -2,6 +2,23 @@
 
 **A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
 
+## Ternary-Bonsai-2.5-27B (Pure-ANE 64K & 96K), branch `bonsai-2.5`
+
+This branch adds Apple Neural Engine (Core AI) inference for **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`**, `6.42 GiB` ANE target weights) paired with the G4-3 Bonsai-2.5 body-only DFlash2 speculative drafter (`0.89 GiB`, sharing `head_T8.aimodel`).
+
+- **Pure-ANE bundles (0 B GPU, no `com.apple.aned` permissions required):**
+  - **64K (`anemll/anemll-forge-bonsai-2.5-27B-64K`, M6 16 GB+):** `8K/16K/32K/64K` + rungs `24K/40K/48K/56K` (`40` functions/chunk). Cold compile `15m55s`; `57.5 tok/s` short coding decode; `56,081`-token needle PASS at `202.3 tok/s` Pure-ANE prefill; `~12.1 GiB` total at 8K (`1.54 GiB` process + `~10.6 GiB` ANE wired) and `~15.55 GiB` at full 64K (`3.31 GiB` process + `~12.2 GiB` ANE wired; use `forge.py compile --ctx 32K` on M6 16 GB for extra macOS headroom).
+  - **96K (`anemll/anemll-forge-bonsai-2.5-27B-96K`, M6 24 GB / 32 GB+):** `8K/16K/32K/64K/96K` + rungs `24K/40K/48K/56K` (`44` functions/chunk). Cold compile `19m27s`; `57.5 tok/s` short coding decode; `72,397`-token needle PASS at `175.6 tok/s` Pure-ANE prefill; `~20.1 GiB` total at full 96K (`4.46 GiB` process + `~15.7 GiB` ANE wired).
+- **Verified M6 ANE Quality (G4-8 Step 260):** `401/401` matrices bit-exact; Gate 1 (`ev_`, 40,023 pos) **KL `0.005120`** (median `0.001087`, p99 `0.04698`, top-1 `97.08%`); Gate 2 24K replay **KL `1.1790`** (`-9.2%` vs G4-7); overnight PrismML M6 ANE benchmarks: `bfcl_v3` **`82.80%`** (`500/500`), `ifeval` **4-avg `82.01%`** (`541/541`, `think=off`), `aime` 25+26 **`83.33%`** (`60/60`, `28/28=100%` when `<12.2K` cap), `mmlu_redux` **`77.50%`** (`88.27%` excl. 384-tok truncations), `livecodebench` v6 Easy **`26/26 (100%)`** (`38/39=97.4%` when `<6.1K` cap).
+
+```zsh
+# Download, compile once, verify, and serve Pure-ANE (64K or 96K)
+python forge.py download --repo anemll/anemll-forge-bonsai-2.5-27B-64K --output ~/Models/bonsai25-64k
+python forge.py compile --build ~/Models/bonsai25-64k/coreai
+python forge.py quick-test --bundle ~/Models/bonsai25-64k
+BUNDLE=~/Models/bonsai25-64k PORT=8766 scripts/bonsai25_ane_serve.sh
+```
+
 The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)**, developed by the **Qwen Team / Alibaba Cloud**. The release runs a **Core AI target with a Swift bridge and the matching Core AI DFlash2 speculative drafter**. Both target and drafter are included in the model bundle. Core ML conversion code and research findings remain available for reproduction and learning.
 
 **Release 0.2** replaces the quantized weights: every MLP matrix is a three-bit vector lookup table, the token mixers get online Hadamard rotations, and the weights are fitted by GPTQ and quantization-aware training (QAT) against the BF16 model. On the M6 ANE, KL-512 to BF16 falls from 0.184 to **0.052** and top-1 agreement rises from 86.0% to **91.9%**, at the previous packages' speed and with less compiled ANE memory. Details: [quantization](docs/QUANTIZATION.md#release-02-three-bit-mlp-and-token-mixer-rotations).
