@@ -8,8 +8,8 @@ Created using Bonsai by **Prism ML** (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`
 
 - **GitHub branch:** `bonsai-2.5` (`git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git`)
 - **64K Pure-ANE bundle (M6 16 GB+):** `anemll/anemll-forge-bonsai-2.5-27B-64K` (`9.82 GiB`, 55 files)
-  - Context ladder: `8K, 16K, 32K, 48K, 64K` (`kv8` segments `[8K, 8K, 16K, 16K, 16K]`) + rung-sliced decode entries `24K/40K/56K`.
-  - Supports `forge.py compile --ctx 32K`, `--ctx 48K`, or full `64K` directly from the downloaded HF bundle (no internal checkpoints required).
+  - Context ladder: `8K, 16K, 32K, 64K` (`kv8` segments `[8K, 8K, 16K, 32K]`) + rung-sliced decode entries `24K/40K/48K/56K`.
+  - Supports `forge.py compile --ctx 32K` or full `64K` directly from the downloaded HF bundle (no internal checkpoints required).
 - **96K Pure-ANE bundle (M6 24 GB / 32 GB+):** `anemll/anemll-forge-bonsai-2.5-27B-96K` (`9.83 GiB`, 55 files)
   - Context ladder: `8K, 16K, 32K, 64K, 96K` (`kv8` segments `[8K, 8K, 16K, 32K, 32K]`) + rung-sliced decode entries `24K/40K/48K/56K`.
 - **Weights & drafter:**
@@ -39,10 +39,6 @@ Core AI compiles each chunk as a whole and reserves ANE scratch for its largest 
   ```zsh
   python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 32K
   ```
-- **M6 16 GB (community testing - `48K`):**
-  ```zsh
-  python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 48K
-  ```
 - **M6 24 GB / 32 GB+ (or 16 GB stress testing - full `64K`):**
   ```zsh
   python forge.py compile --build ~/Models/bonsai25-64k/coreai
@@ -59,9 +55,8 @@ Core AI compiles each chunk as a whole and reserves ANE scratch for its largest 
 python forge.py quick-test --bundle ~/Models/bonsai25-64k
 
 # Serve OpenAI-compatible API (Pure ANE, 0 B GPU)
-# IMPORTANT: When using a --ctx 32K or --ctx 48K capped compile, pass matching CTX so the server loads the capped build!
+# IMPORTANT: When using a --ctx 32K capped compile, pass CTX=32768 so the server loads the capped build!
 BUNDLE=~/Models/bonsai25-64k CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh   # 32K cap
-BUNDLE=~/Models/bonsai25-64k CTX=49152 PORT=8766 scripts/bonsai25_ane_serve.sh   # 48K cap
 BUNDLE=~/Models/bonsai25-64k CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh   # full 64K
 ```
 

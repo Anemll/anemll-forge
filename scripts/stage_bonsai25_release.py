@@ -132,19 +132,18 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable `~13.4 GiB` total RAM; 16 GB testers please try `--ctx 48K` (`~14.3 GiB` est.) and full `64K` (`~15.3 GiB` peak) directly from this bundle)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at `~19.9 GiB` at 96K, measured on a 32 GB M6 Mac mini)"
-    ctxs_str = "8K, 16K, 32K, 48K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
-    rungs_str = "24K/40K/56K" if ctx_k == 64 else "24K/40K/48K/56K"
-    seg_str = "[8K, 8K, 16K, 16K, 16K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"
-    compile_s = "~16m (8 stripped chunks, 42 functions/chunk; shorter with --ctx 32K / --ctx 48K)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
+    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable `~13.4 GiB` total RAM; full `64K` peaks at `~15.3 GiB` - 16 GB testers welcome to test full `64K`)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at `~19.9 GiB` at 96K, measured on a 32 GB M6 Mac mini)"
+    ctxs_str = "8K, 16K, 32K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
+    rungs_str = "24K/40K/48K/56K"
+    seg_str = "[8K, 8K, 16K, 32K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"
+    compile_s = "15m55s (8 stripped chunks, 40 functions/chunk; shorter with --ctx 32K)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
     bundle_gib = "9.82 GiB" if ctx_k == 64 else "9.83 GiB"
     chunks_gib = "6.23 GiB"
     compile_cmd = (
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
         "#    Recommended on M6 16 GB: start with --ctx 32K (~13.4 GiB est. total RAM).\n"
         "python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 32K\n"
-        "#    16 GB testers: try native --ctx 48K (~14.3 GiB est.) or full 64K (~15.3 GiB peak):\n"
-        "# python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 48K\n"
+        "#    On 24/32 GB+ (or to test full 64K on 16 GB), omit --ctx 32K:\n"
         "# python forge.py compile --build ~/Models/{repo_name}/coreai"
         if ctx_k == 64 else
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
@@ -152,9 +151,8 @@ def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
     ).format(repo_name=repo_name)
     serve_cmd = (
         "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
-        "#    Pass matching CTX when using a --ctx 32K or --ctx 48K compile:\n"
+        "#    IMPORTANT: Pass CTX=32768 when using a --ctx 32K compile:\n"
         "BUNDLE=~/Models/{repo_name} CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh\n"
-        "# BUNDLE=~/Models/{repo_name} CTX=49152 PORT=8766 scripts/bonsai25_ane_serve.sh   # 48K\n"
         "# BUNDLE=~/Models/{repo_name} CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh   # full 64K"
         if ctx_k == 64 else
         "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
@@ -170,9 +168,9 @@ def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
         if ctx_k == 64 else
         "8K (`301.8` / `32.3`), 16K (`287.0` / `24.0`), 32K (`254.6` / `26.6`), 64K (`203.4` / `30.2` tok/s prefill / decode), 96K (`175.6` tok/s prefill) - 5/5 needle PASS (measured on 32 GB M6 Mac mini)."
     )
-    title_suffix = "Pure-ANE 32K / 48K / 64K" if ctx_k == 64 else f"Pure-ANE {ctx_k}K"
+    title_suffix = "Pure-ANE 32K / 64K" if ctx_k == 64 else f"Pure-ANE {ctx_k}K"
     top_note = (
-        "\n> **This `-64K` bundle supports native `32K`, `48K`, and `64K` builds from one download** (`--ctx 32K`, `--ctx 48K`, or full `64K`). On Apple M6 16 GB, start with `--ctx 32K` (`CTX=32768`), then try `--ctx 48K` (`CTX=49152`) or full `64K`.\n"
+        "\n> **This `-64K` bundle supports `8K`, `16K`, `32K`, and `64K` builds from one download** (`--ctx 32K` or full `64K`). On Apple M6 16 GB, start with `--ctx 32K` (`CTX=32768`); 16 GB testers are welcome to test full `64K` (`CTX=65536`).\n"
         if ctx_k == 64 else ""
     )
     return f"""---
