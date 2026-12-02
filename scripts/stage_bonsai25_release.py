@@ -132,11 +132,22 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "16 GB+ (8K uses ~11.9 GiB; full 64K peaks at ~15.3 GiB - tight on 16 GB; use `forge.py compile --ctx 32K` for comfortable macOS headroom)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at ~19.9 GiB at 96K, measured on a 32 GB M6 Mac mini)"
+    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable ~13.4 GiB headroom; full 64K peaks at ~15.3 GiB - 16 GB testers please try 64K and 48K via `scripts/bonsai25_build_48k.sh`)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at ~19.9 GiB at 96K, measured on a 32 GB M6 Mac mini)"
     ctxs_str = "8K, 16K, 32K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
     compile_s = "15m55s (8 stripped chunks, 40 functions/chunk)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
     bundle_gib = "9.82 GiB" if ctx_k == 64 else "9.83 GiB"
     chunks_gib = "6.23 GiB"
+    compile_cmd = (
+        "# 2. One-time ANE compile (cached by macOS build + Python)\n"
+        "#    Recommended on M6 16 GB: start with --ctx 32K (~13.4 GiB est. total RAM).\n"
+        "python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 32K\n"
+        "#    On 24/32 GB+ (or to test full 64K headroom on 16 GB), omit --ctx 32K:\n"
+        "# python forge.py compile --build ~/Models/{repo_name}/coreai\n"
+        "#    16 GB testers: feedback on 64K and native 48K (via scripts/bonsai25_build_48k.sh) is welcome!"
+        if ctx_k == 64 else
+        "# 2. One-time ANE compile (cached by macOS build + Python)\n"
+        "python forge.py compile --build ~/Models/{repo_name}/coreai"
+    ).format(repo_name=repo_name)
     mem_row = (
         "| **64K Pure-ANE (this bundle)** | `15m55s` | `43-65 tok/s` (8K code/JSON/think) | `302 -> 203 tok/s` prefill, `24-32 tok/s` decode (8K-64K needle PASS) | `1.54 -> 3.31 GiB` | `~10.4 -> ~12.0 GiB` | `~11.9 -> ~15.3 GiB` |"
         if ctx_k == 64 else
@@ -234,9 +245,7 @@ bash coreai/swift_bridge/build.sh
 # 1. Download and SHA-verify this bundle
 python forge.py download --repo anemll/{repo_name} --output ~/Models/{repo_name}
 
-# 2. One-time ANE compile (cached by macOS build + Python)
-#    On M6 16 GB, optionally add `--ctx 32K` for extra macOS memory headroom.
-python forge.py compile --build ~/Models/{repo_name}/coreai
+{compile_cmd}
 
 # 3. Verify integrity and run a speculative smoke test
 python forge.py quick-test --bundle ~/Models/{repo_name}
