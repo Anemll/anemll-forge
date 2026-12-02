@@ -80,15 +80,23 @@ def build_bonsai_source(pack_dir: Path) -> dict:
         },
         "verified_quality": {
             "prep_parity": "401/401 matrices bit-exact (worst dense rel err 3.72e-05, head 4.69e-06)",
+            "bf16_fold_parity_ev_vs_b25": {"mean_kl": 0.00531, "median_kl": 0.00118, "top1_pct": 97.12, "ppl": 2.3886},
             "m6_ane_kl_ev_40023pos": {"mean_kl": 0.005120, "median_kl": 0.001087, "p99_kl": 0.04698, "top1_pct": 97.08},
             "m6_ane_24k_replay_kl": 1.1790,
             "m6_ane_71k_needle": "PASS",
+            "vllm_bf16_fold_prism_benchmarks_2433": {
+                "aime_25_26_60_32k_think": {"hard_wall": "45/60 (75.00%)", "think_stop": "52/60 (86.67%; AIME25 25/30, AIME26 27/30)", "non_cap": "45/47 (95.74%)", "caps": 13},
+                "livecodebench_v6_175_32k_think": {"hard_wall": "120/175 (68.57%)", "think_stop": "142/175 (81.14%; E 43/43, M 50/52, H 49/80)", "non_cap": "112/117 (95.73%)", "caps": 58},
+                "gpqa_diamond_198_24k_think": {"hard_wall": "129/198 (65.15%)", "think_stop": "171/198 (86.36%)", "non_cap": "128/133 (96.24%)", "caps": 65},
+                "mmlu_redux_1000_8k_think": {"hard_wall": "872/1000 (87.20%)", "non_cap": "867/909 (95.38%)", "caps": 91},
+                "mmlu_redux_1000_2k_nothink": {"hard_wall": "887/1000 (88.70%)", "non_cap": "885/961 (92.09%)", "caps": 39},
+            },
             "m6_ane_prism_benchmarks": {
                 "bfcl_v3_500": "82.80% (414/500; 83.64% excl. 5 harness 400s)",
                 "ifeval_541_nothink": "4-avg 82.01% (P-strict 77.26%, I-strict 83.93%, P-loose 80.41%, I-loose 86.45%)",
-                "aime25_26_60_cap12k": "83.33% (50/60; 28/28=100.0% when finished under 12.2K cap)",
-                "mmlu_redux_1000_nothink": "77.50% raw at max_tokens=384; 88.27% (775/878) when not truncated",
-                "livecodebench_v6_89_cap6k": "68.54% (61/89; Easy 26/26=100.0%; 38/39=97.4% when finished under 6.1K cap)",
+                "aime25_26_60_cap12k": "83.33% (50/60; 28/28=100.0% non-cap under 12.2K)",
+                "mmlu_redux_1000_nothink": "77.50% raw at max_tokens=384; 88.27% (775/878) non-truncated",
+                "livecodebench_v6_89_cap6k": "68.54% (61/89; Easy 26/26=100.0%; 38/39=97.4% non-cap under 6.1K)",
             },
         },
         "source_pack_summary": {
@@ -123,13 +131,18 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "M6 16 GB+ (8K-32K comfortable; 64K peaks at ~15.55 GiB; use `forge.py compile --ctx 32K` for extra headroom on 16 GB)" if ctx_k <= 64 else "M6 24 GB / 32 GB+"
+    target_ram = "16 GB+ (8K-32K comfortable; 64K peaks at ~15.3 GiB; use `forge.py compile --ctx 32K` for extra headroom on 16 GB)" if ctx_k <= 64 else "24 GB / 32 GB+"
     ctxs_str = "8K, 16K, 32K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
     compile_s = "15m55s (8 stripped chunks, 40 functions/chunk)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
     mem_row = (
-        "| **64K Pure-ANE (this bundle)** | `15m55s` | `57.5 tok/s` (8K) | `202.3 tok/s` (`56,081`-tok needle PASS) | `1.54 -> 3.31 GiB` | `~10.6 -> ~12.2 GiB` | `~12.1 -> ~15.55 GiB` |"
+        "| **64K Pure-ANE (this bundle)** | `15m55s` | `43-65 tok/s` (code/JSON/think) | `302 -> 203 tok/s` (8K-64K needle PASS) | `1.54 -> 3.31 GiB` | `~10.4 -> ~12.0 GiB` | `~11.9 -> ~15.3 GiB` |"
         if ctx_k == 64 else
-        "| **96K Pure-ANE (this bundle)** | `19m27s` | `57.5 tok/s` (8K) | `175.6 tok/s` (`72,397`-tok needle PASS) | `1.54 -> 4.46 GiB` | `~10.6 -> ~15.7 GiB` | `~12.1 -> ~20.1 GiB` |"
+        "| **96K Pure-ANE (this bundle)** | `19m27s` | `43-65 tok/s` (code/JSON/think) | `302 -> 176 tok/s` (8K-96K needle PASS) | `1.54 -> 4.46 GiB` | `~10.4 -> ~15.5 GiB` | `~11.9 -> ~19.9 GiB` |"
+    )
+    prefill_scaling = (
+        "8K (`301.8 tok/s`), 16K (`287.0 tok/s`), 32K (`254.6 tok/s`), 64K (`203.4 tok/s`) - 4/4 needle PASS."
+        if ctx_k == 64 else
+        "8K (`301.8 tok/s`), 16K (`287.0 tok/s`), 32K (`254.6 tok/s`), 64K (`203.4 tok/s`), 96K (`175.6 tok/s`) - 5/5 needle PASS."
     )
     return f"""---
 license: apache-2.0
@@ -151,9 +164,9 @@ tags:
 
 # {repo_name} (Pure-ANE {ctx_k}K)
 
-Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** ANE weights), paired with a body-only **G4-9 Bonsai-2.5 DFlash2** speculative drafter (`{drafter_pkg_name}`, `m6_all3_gptq` `686 MiB`, sharing the target `head_T8.aimodel`).
+Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** ANE weights), paired with the body-only **G4-9 Bonsai-2.5 DFlash2** speculative drafter (`{drafter_pkg_name}`, `m6_all3_gptq` 3-bit `2x64` VQ, `686 MiB`, sharing the target `head_T8.aimodel`).
 
-- **Target hardware:** Apple **M6** (`{target_ram}`, macOS 27+, Core AI bonded compile mode 2).
+- **Target hardware:** Apple **M6** ({target_ram}; macOS 27+, Core AI bonded compile mode 2).
 - **Execution mode:** **100% Pure ANE** (`0 B` GPU memory required; no special `com.apple.aned` permissions required).
 - **Context ladder:** **{ctxs_str}** (`kv8` INT8 keys + INT8 values, plus rung-sliced `24K/40K/48K/56K` decode entries).
 - **Cold ANE compile (M6):** `{compile_s}`; warm load `~2.6s`.
@@ -161,22 +174,48 @@ Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-
 
 ## Measured M6 Pure-ANE Performance & Memory
 
-| Bundle | Cold Compile | Short Decode (8K) | Long-Context Prefill & Needle | Process Footprint | ANE Wired Delta | Est. Total RAM |
+| Bundle | Cold Compile | Short Decode (8K) | Cold Prefill & Needle | Process Footprint | ANE Wired Delta | Est. Total RAM |
 |---|---:|---:|---|---:|---:|---:|
 {mem_row}
 
-## Verified M6 ANE Quality (G4-8 Step 260)
+- **Cold Pure-ANE prefill scaling:** {prefill_scaling}
+- **Two-Mac TP2 (`2x ANE + 2x GPU` over TB4 RDMA, same `G4-8` weights + `G4-9` `2x GPU` drafter):** up to **`139.4 tok/s`** decode on HumanEval 1 at 8K (`117.5 tok/s` at 96K), **`1,346 -> 854 tok/s`** cold prefill (8K-96K), and `~7.5 / ~6.4 GiB` per Mac at 96K (fits two 16 GB M6 Macs).
+
+## Verified Quality (G4-8 Step 260, `2.15 bpw` VQ + `r=32` LoRA)
+
+### 1. Conversion Fidelity vs. Upstream Bonsai 2.5 (`0-96K` KL & On-Device M6 ANE Verification)
+
+Direct apples-to-apples logit and behavioral verification against upstream `prism-ml/Ternary-Bonsai-2.5-27B`:
 
 | Metric | Result | Notes |
 |---|---:|---|
 | Prep matrix parity | **401/401 bit-exact** | Worst dense rel err `3.72e-05`, `lm_head` `4.69e-06` |
-| Gate 1 (`ev_`, 40,023 pos) | **KL `0.005120`** | Median `0.001087`, p99 `0.04698`, top-1 **`97.08%`** |
-| Gate 2 (24K long-context replay) | **KL `1.1790`** | `-9.2%` vs G4-7 (`1.2986`) across 4K-24K |
-| `bfcl_v3` (`500/500`, `think=off`) | **`82.80%`** | `83.64%` (`414/495`) excl. 5 harness dup-system 400s |
-| `ifeval` (`541/541`, `think=off`) | **4-avg `82.01%`** | P-strict `77.26%`, I-strict `83.93%`, P-loose `80.41%`, I-loose `86.45%` |
-| `aime` 25+26 (`60/60`, `12.2K` cap) | **`83.33%`** | AIME25 `24/30`, AIME26 `26/30`; **`28/28 (100%)`** when `<12.2K` cap |
-| `mmlu_redux` (`1,000/1,000`, `think=off`) | **`77.50%`** | **`88.27%`** (`775/878`) excluding `122` items truncated at `max_tokens=384` |
-| `livecodebench` v6 (`89/175`, `6.1K` cap) | **`68.54%`** | Easy **`26/26 (100%)`**; **`38/39 (97.4%)`** when `<6.1K` cap |
+| Software BF16 fold (`ev_vs_b25`) | **KL `0.00531`** | Median `0.00118`, top-1 **`97.12%`**, `ppl 2.3886` |
+| M6 ANE Gate 1 (`ev_`, 40,023 pos) | **KL `0.005120`** | Median `0.001087`, p99 `0.04698`, top-1 **`97.08%`** |
+| `onpolicy_eval` vs native B2.5 | **KL `0.268`** | Top-1 **`89.06%`** (`-12.8%` KL vs G4-7) |
+| `holdout_agentic` (`0-8K`) | **KL `0.364`** | Median `0.00428`, top-1 **`87.28%`** (`-11.6%` vs G4-7) |
+| `dev_32k` (`0-32K` overall) | **KL `0.538`** | Median `0.00780` (`-8.7%` vs G4-7) |
+| `eval_64k96k` (`64K + 96K`) | **KL `0.423`** | Median `0.00328`, top-1 **`86.80%`** (`-11.9%` vs G4-7) |
+| M6 ANE Gate 2 (`24K` replay) | **KL `1.1790`** | `-9.2%` vs G4-7 (`1.2986`) across 4K-24K |
+| Behavioral & `<think>` gate | **PASS** | `10/10` code, `8/10` tools, `10K` needle & `16K` edit PASS; `<think>` `230.5` vs native `234.1` mean tok (`8/8` clean `</think>`) |
+| `bfcl_v3` (`500/500`, M6 ANE, `think=off`) | **`82.80%`** | `83.64%` (`414/495`) excl. 5 harness dup-system 400s |
+| `ifeval` (`541/541`, M6 ANE, `think=off`) | **4-avg `82.01%`** | P-strict `77.26%`, I-strict `83.93%`, P-loose `80.41%`, I-loose `86.45%` |
+
+### 2. Reasoning & Knowledge Benchmarks vs. Upstream Reference (2,433 Problems)
+
+| Benchmark | Qwen3.8 FP16 (PrismML) | Bonsai 2.5 27B (PrismML `xhigh`) | ANEMLL G4-8 (`2.15 bpw`, Budget-Capped) | Eval Cap & Notes |
+|---|---:|---:|---:|---|
+| **MMLU-Redux** (`1,000`) | `91.5` | `89.1` | **`88.7`** (`think=OFF`, 2K) / `87.2` (`think=ON`, 8K) | Single-pass; matches M6 ANE `88.27%` non-truncated (`39` / `91` cap hits) |
+| **GPQA Diamond** (`198`) | `90.5` | `87.7` | **`86.4`** (`171/198`, 24K cap) | Single-pass, 24K cap + end-of-budget `</think>` close (`65.2%` strict hard-wall, `65` cap hits) |
+| **AIME26** (`30`) | `94.6` | `94.2` | **`90.0`** (`27/30`, 32K cap) | Single-pass, 32K cap + end-of-budget `</think>` close (`76.7%` strict hard-wall; AIME 25+26: `86.7%` / `52/60`, `13` cap hits) |
+| **LiveCodeBench v6** (`175`) | `87.6` | `83.0` | **`81.1`** (`142/175`, 32K cap) | Single-pass, 32K cap + end-of-budget `</think>` close (`68.6%` strict hard-wall, `58` cap hits; E `43/43`, M `50/52`, H `49/80`) |
+
+*Evaluation note: Upstream Qwen3.8 FP16 and Bonsai 2.5 27B columns are PrismML's published full-budget `xhigh` results ([source](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)). ANEMLL G4-8 scores were measured via exact BF16 weight fold (`ev_vs_b25 KL = 0.00531`, `top1 = 97.12%`, BF16 KV cache, official PrismML sampling, single pass) under tighter 24K/32K thinking caps; when a reasoning trace reached the token cap inside `<think>`, `</think>` was appended so the model could emit its final answer (strict hard-wall scores without closing are noted per row).*
+
+## Recommended Sampling Parameters (Official Bonsai 2.5 Defaults)
+
+- **Thinking mode (`xhigh` default):** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`
+- **Non-thinking / instruct mode:** `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5`, `repetition_penalty=1.0`
 
 ## Quickstart (Pure ANE on Apple M6)
 
@@ -200,7 +239,7 @@ BUNDLE=~/Models/{repo_name} PORT=8766 scripts/bonsai25_ane_serve.sh
 ## Attribution & Licenses
 
 - **Upstream target:** [prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit) (revision `aa432fd0e17612f6684e728d4d3c42b6656bcabb`, Apache-2.0), based on [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0, Copyright 2026 Alibaba Cloud).
-- **Upstream drafter:** Derived from [ProCreations/Ternary-Bonsai-2-27B-DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2) (revision `4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b`, Apache-2.0) and re-distilled for Bonsai 2.5 (G4-3).
+- **Upstream drafter:** Derived from [ProCreations/Ternary-Bonsai-2-27B-DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2) (revision `4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b`, Apache-2.0) and re-distilled for Bonsai 2.5 G4-8 (G4-9 `m6_all3_gptq`).
 - See `LICENSE`, `NOTICE`, `MODIFICATIONS.md`, `BONSAI_SOURCE.json`, `QWEN_SOURCE.json`, and `drafter/DFLASH2_SOURCE.json` for full provenance.
 """
 
@@ -212,7 +251,7 @@ This bundle is an independent ANEMLL Forge conversion of `prism-ml/Ternary-Bonsa
 
 1. **Quantization & QAT (`G4-8`, `2.15 bpw` ANE weights):** Converted PrismML's Hadamard-rotated ternary weights into Core AI `2x16` vector-LUT palettization with `400` rank-32 LoRA adapters and 8K-96K long-context QAT continuation (step 260).
 2. **Core AI Pure-ANE packaging (`{ctx_k}K`):** Packed 64 layers into 8 shared-weight 8-layer `.aimodel` chunks (`g0_`/`g1_` aliases), a `head_T8.aimodel` vocabulary head, and `kv8` (INT8 K + INT8 V) cache functions up to `{ctx_k}K` (unused GPU/DecSplit entries stripped).
-3. **Speculative drafter:** Re-distilled the 5-layer DFlash2 drafter (`ProCreations/Ternary-Bonsai-2-27B-DFlash2` init) for Bonsai 2.5 (G4-3), quantized to `m6_lut4_gptq` body-only (`dflash2_lut4_gptq_nohead.aimodel`), and paired with G4-8 `head_normw_fp16.npy` to share the target `head_T8.aimodel`.
+3. **Speculative drafter:** Re-distilled the 5-layer DFlash2 drafter (`ProCreations/Ternary-Bonsai-2-27B-DFlash2` init) for Bonsai 2.5 G4-8 (G4-9), quantized to `m6_all3_gptq` (3-bit `2x64` VQ, `686 MiB`) body-only (`dflash2_lut4_gptq_nohead.aimodel`, `MASK_SCALE=1.0`), and paired with G4-8 `head_normw_fp16.npy` to share the target `head_T8.aimodel`.
 4. **Host embedding:** Exported FP16 `model/embed_tokens_fp16.npy` in the original unrotated basis (inverting PrismML's `(E D) H` pack basis).
 5. **Portable manifests:** Replaced local build machine paths in `coreai/manifest.json` and `drafter/dflash2_lut4_gptq_nohead.json` with relative paths and generated SHA-256 inventory `release.json`.
 """
@@ -234,7 +273,7 @@ https://huggingface.co/Qwen/Qwen3.8-27B
 Original drafter: ProCreations/Ternary-Bonsai-2-27B-DFlash2
 Revision: 4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b
 License: Apache-2.0 (preserved in drafter/LICENSE and drafter/NOTICE).
-Re-distilled for Ternary-Bonsai-2.5-27B by ANEMLL (G4-3).
+Re-distilled for Ternary-Bonsai-2.5-27B G4-8 by ANEMLL (G4-9).
 
 ANEMLL Forge conversion, Core AI packaging, and quantization modifications are documented in MODIFICATIONS.md.
 """
