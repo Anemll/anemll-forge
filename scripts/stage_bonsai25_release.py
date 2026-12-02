@@ -132,7 +132,7 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable ~13.4 GiB headroom; 16 GB testers please try `--ctx 48K` (~14.3 GiB est.) and full 64K (~15.3 GiB peak) directly from this bundle)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at ~19.9 GiB at 96K, measured on a 32 GB M6 Mac mini)"
+    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable `~13.4 GiB` total RAM; 16 GB testers please try `--ctx 48K` (`~14.3 GiB` est.) and full `64K` (`~15.3 GiB` peak) directly from this bundle)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at `~19.9 GiB` at 96K, measured on a 32 GB M6 Mac mini)"
     ctxs_str = "8K, 16K, 32K, 48K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
     rungs_str = "24K/40K/56K" if ctx_k == 64 else "24K/40K/48K/56K"
     seg_str = "[8K, 8K, 16K, 16K, 16K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"

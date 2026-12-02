@@ -400,7 +400,7 @@ Created using Bonsai by **Prism ML** (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`
 
 ### Compute Cost (`G4-6` to `G4-9`)
 
-The entire 27B quantization, short + 8K-96K long-context QAT, and 3-bit DFlash2 drafter pipeline runs on a single GPU in **8.16 GPU-hours (~$9.05 pure compute)**:
+The entire 27B quantization, short + 8K-96K long-context QAT, and 3-bit DFlash2 drafter pipeline runs on a single GPU in **8.16 GPU-hours (`~$9.05` pure compute)**:
 
 | Final Pipeline Stage | Exact Logged Time | Hardware | Pure Compute |
 | --- | ---: | --- | ---: |
