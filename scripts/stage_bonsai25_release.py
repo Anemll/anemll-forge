@@ -170,6 +170,11 @@ def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
         if ctx_k == 64 else
         "8K (`301.8` / `32.3`), 16K (`287.0` / `24.0`), 32K (`254.6` / `26.6`), 64K (`203.4` / `30.2` tok/s prefill / decode), 96K (`175.6` tok/s prefill) - 5/5 needle PASS (measured on 32 GB M6 Mac mini)."
     )
+    title_suffix = "Pure-ANE 32K / 48K / 64K" if ctx_k == 64 else f"Pure-ANE {ctx_k}K"
+    top_note = (
+        "\n> **This `-64K` bundle supports native `32K`, `48K`, and `64K` builds from one download** (`--ctx 32K`, `--ctx 48K`, or full `64K`). On Apple M6 16 GB, start with `--ctx 32K` (`CTX=32768`), then try `--ctx 48K` (`CTX=49152`) or full `64K`.\n"
+        if ctx_k == 64 else ""
+    )
     return f"""---
 license: apache-2.0
 base_model:
@@ -188,7 +193,8 @@ tags:
   - 2-bit
 ---
 
-# {repo_name} (Pure-ANE {ctx_k}K)
+# {repo_name} ({title_suffix})
+{top_note}
 
 Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)** (`G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** over the 24.35B 64-layer body weights: `6.08 GiB` raw = `5.67 GiB` VQ + `0.41 GiB` LoRA, with `lm_head`, FP16 `mmap` embeddings, and 3-bit drafter outside), paired with the body-only **G4-9 Bonsai-2.5 DFlash2** speculative drafter (`{drafter_pkg_name}`, `m6_all3_gptq` 3-bit `2x64` VQ, `685 MiB`, sharing the target `head_T8.aimodel`).
 
