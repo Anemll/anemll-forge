@@ -256,37 +256,40 @@ BUNDLE=~/Models/{repo_name} PORT=8766 scripts/bonsai25_ane_serve.sh
 
 ## Attribution & Licenses
 
-- **Upstream target:** [prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit) (revision `aa432fd0e17612f6684e728d4d3c42b6656bcabb`, Apache-2.0), based on [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (Apache-2.0, Copyright 2026 Alibaba Cloud).
+Created using Bonsai by **[Prism ML](https://prismml.com)** (Copyright 2026-present Prism ML, Inc., Apache-2.0).
+
+- **Upstream target:** [prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit) (revision `aa432fd0e17612f6684e728d4d3c42b6656bcabb`, Copyright 2026-present Prism ML, Inc., Apache-2.0), built from [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (Copyright 2026 Alibaba Cloud, Apache-2.0).
 - **Upstream drafter:** Derived from [ProCreations/Ternary-Bonsai-2-27B-DFlash2](https://huggingface.co/ProCreations/Ternary-Bonsai-2-27B-DFlash2) (revision `4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b`, Apache-2.0) and re-distilled for Bonsai 2.5 G4-8 (G4-9 `m6_all3_gptq`).
-- See `LICENSE`, `NOTICE`, `MODIFICATIONS.md`, `BONSAI_SOURCE.json`, `QWEN_SOURCE.json`, and `drafter/DFLASH2_SOURCE.json` for full provenance.
+- See `LICENSE`, `NOTICE`, `MODIFICATIONS.md`, `BONSAI_SOURCE.json`, `QWEN_SOURCE.json`, and `drafter/DFLASH2_SOURCE.json` for full Apache-2.0 notices and provenance.
 """
 
 
 def build_modifications(ctx_k: int) -> str:
     return f"""# Modifications ({ctx_k}K Pure-ANE Bundle)
 
-This bundle is an independent ANEMLL Forge conversion of `prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit` (built on `Qwen/Qwen3.8-27B`) for the Apple M6 Neural Engine (Core AI):
+This bundle is an independent ANEMLL Forge conversion created using Bonsai by Prism ML (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`, built from `Qwen/Qwen3.8-27B`) for the Apple M6 Neural Engine (Core AI):
 
-1. **Quantization & QAT (`G4-8`, `2.15 bpw` ANE weights):** Converted PrismML's Hadamard-rotated ternary weights into Core AI `2x16` vector-LUT palettization with `400` rank-32 LoRA adapters and 8K-96K long-context QAT continuation (step 260).
+1. **Quantization & QAT (`G4-8`, `2.15 bpw` body ANE weights):** Converted Prism ML's Hadamard-rotated ternary weights into Core AI `2x16` vector-LUT palettization with `400` rank-32 LoRA adapters and 8K-96K long-context QAT continuation (step 260).
 2. **Core AI Pure-ANE packaging (`{ctx_k}K`):** Packed 64 layers into 8 shared-weight 8-layer `.aimodel` chunks (`g0_`/`g1_` aliases), a `head_T8.aimodel` vocabulary head, and `kv8` (INT8 K + INT8 V) cache functions up to `{ctx_k}K` (unused GPU/DecSplit entries stripped).
-3. **Speculative drafter:** Re-distilled the 5-layer DFlash2 drafter (`ProCreations/Ternary-Bonsai-2-27B-DFlash2` init) for Bonsai 2.5 G4-8 (G4-9), quantized to `m6_all3_gptq` (3-bit `2x64` VQ, `686 MiB`) body-only (`dflash2_lut4_gptq_nohead.aimodel`, `MASK_SCALE=1.0`), and paired with G4-8 `head_normw_fp16.npy` to share the target `head_T8.aimodel`.
-4. **Host embedding:** Exported FP16 `model/embed_tokens_fp16.npy` in the original unrotated basis (inverting PrismML's `(E D) H` pack basis).
+3. **Speculative drafter:** Re-distilled the 5-layer DFlash2 drafter (`ProCreations/Ternary-Bonsai-2-27B-DFlash2` init) for Bonsai 2.5 G4-8 (G4-9), quantized to `m6_all3_gptq` (3-bit `2x64` VQ, `685 MiB`) body-only (`dflash2_lut4_gptq_nohead.aimodel`, `MASK_SCALE=1.0`), and paired with G4-8 `head_normw_fp16.npy` to share the target `head_T8.aimodel`.
+4. **Host embedding:** Exported FP16 `model/embed_tokens_fp16.npy` in the original unrotated basis (inverting Prism ML's `(E D) H` pack basis).
 5. **Portable manifests:** Replaced local build machine paths in `coreai/manifest.json` and `drafter/dflash2_lut4_gptq_nohead.json` with relative paths and generated SHA-256 inventory `release.json`.
 """
 
 
 def build_notice() -> str:
     return """ANEMLL Forge Ternary-Bonsai-2.5-27B Pure-ANE conversion with paired DFlash2 drafter
+Created using Bonsai by Prism ML.
 
 Upstream target: prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit
 Revision: aa432fd0e17612f6684e728d4d3c42b6656bcabb
-License: Apache-2.0 (preserved in LICENSE; PrismML notice included below).
-PrismML NOTICE:
-Ternary-Bonsai-2.5-27B is a ternary-quantized model based on Qwen3.8-27B, developed by PrismML.
+License: Apache-2.0 (preserved in LICENSE).
 
-Base architecture: Qwen/Qwen3.8-27B
-Developed by the Qwen Team. Copyright 2026 Alibaba Cloud. Apache-2.0.
-https://huggingface.co/Qwen/Qwen3.8-27B
+Upstream Prism ML NOTICE.txt (verbatim):
+This software is copyright 2026-present Prism ML, Inc. It is available under the Apache 2.0 license.
+If you publicly deploy or redistribute this software, we would appreciate attribution such as: "Created using Bonsai by Prism ML."
+
+This software is built from Qwen3.8-27B, Copyright 2026 Alibaba Cloud, which is available under the Apache 2.0 License: https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/LICENSE
 
 Original drafter: ProCreations/Ternary-Bonsai-2-27B-DFlash2
 Revision: 4cfb6ad03268fed0f60ca96c1a659c0b1c77e50b
