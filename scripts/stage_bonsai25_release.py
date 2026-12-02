@@ -219,9 +219,14 @@ Direct apples-to-apples logit and behavioral verification against upstream `pris
 
 ## Quickstart (Pure ANE on Apple M6)
 
-Clone the `bonsai-2.5` branch of `anemll-forge` and build the Swift Core AI bridge (`bash coreai/swift_bridge/build.sh`):
+Clone the **[`bonsai-2.5`](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5)** branch of **[Anemll/anemll-forge](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5)** and build the Swift Core AI bridge:
 
 ```zsh
+# 0. Clone the bonsai-2.5 branch and build the Swift Core AI bridge
+git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git
+cd anemll-forge
+bash coreai/swift_bridge/build.sh
+
 # 1. Download and SHA-verify this bundle
 python forge.py download --repo anemll/{repo_name} --output ~/Models/{repo_name}
 
