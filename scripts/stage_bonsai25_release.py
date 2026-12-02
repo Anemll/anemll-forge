@@ -132,21 +132,33 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable ~13.4 GiB headroom; full 64K peaks at ~15.3 GiB - 16 GB testers please try 64K and 48K via `scripts/bonsai25_build_48k.sh`)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at ~19.9 GiB at 96K, measured on a 32 GB M6 Mac mini)"
-    ctxs_str = "8K, 16K, 32K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
-    compile_s = "15m55s (8 stripped chunks, 40 functions/chunk)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
+    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable ~13.4 GiB headroom; 16 GB testers please try `--ctx 48K` (~14.3 GiB est.) and full 64K (~15.3 GiB peak) directly from this bundle)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at ~19.9 GiB at 96K, measured on a 32 GB M6 Mac mini)"
+    ctxs_str = "8K, 16K, 32K, 48K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
+    rungs_str = "24K/40K/56K" if ctx_k == 64 else "24K/40K/48K/56K"
+    seg_str = "[8K, 8K, 16K, 16K, 16K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"
+    compile_s = "~16m (8 stripped chunks, 42 functions/chunk; shorter with --ctx 32K / --ctx 48K)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
     bundle_gib = "9.82 GiB" if ctx_k == 64 else "9.83 GiB"
     chunks_gib = "6.23 GiB"
     compile_cmd = (
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
         "#    Recommended on M6 16 GB: start with --ctx 32K (~13.4 GiB est. total RAM).\n"
         "python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 32K\n"
-        "#    On 24/32 GB+ (or to test full 64K headroom on 16 GB), omit --ctx 32K:\n"
-        "# python forge.py compile --build ~/Models/{repo_name}/coreai\n"
-        "#    16 GB testers: feedback on 64K and native 48K (via scripts/bonsai25_build_48k.sh) is welcome!"
+        "#    16 GB testers: try native --ctx 48K (~14.3 GiB est.) or full 64K (~15.3 GiB peak):\n"
+        "# python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 48K\n"
+        "# python forge.py compile --build ~/Models/{repo_name}/coreai"
         if ctx_k == 64 else
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
         "python forge.py compile --build ~/Models/{repo_name}/coreai"
+    ).format(repo_name=repo_name)
+    serve_cmd = (
+        "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
+        "#    Pass matching CTX when using a --ctx 32K or --ctx 48K compile:\n"
+        "BUNDLE=~/Models/{repo_name} CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh\n"
+        "# BUNDLE=~/Models/{repo_name} CTX=49152 PORT=8766 scripts/bonsai25_ane_serve.sh   # 48K\n"
+        "# BUNDLE=~/Models/{repo_name} CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh   # full 64K"
+        if ctx_k == 64 else
+        "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
+        "BUNDLE=~/Models/{repo_name} PORT=8766 scripts/bonsai25_ane_serve.sh"
     ).format(repo_name=repo_name)
     mem_row = (
         "| **64K Pure-ANE (this bundle)** | `15m55s` | `43-65 tok/s` (8K code/JSON/think) | `302 -> 203 tok/s` prefill, `24-32 tok/s` decode (8K-64K needle PASS) | `1.54 -> 3.31 GiB` | `~10.4 -> ~12.0 GiB` | `~11.9 -> ~15.3 GiB` |"
@@ -182,9 +194,10 @@ Pure Apple Neural Engine (Core AI) conversion of **[prism-ml/Ternary-Bonsai-2.5-
 
 - **Target hardware:** Apple **M6** ({target_ram}; macOS 27+, Core AI bonded compile mode 2).
 - **Execution mode:** **100% Pure ANE** (`0 B` GPU memory required; no special `com.apple.aned` permissions required).
-- **Context ladder:** **{ctxs_str}** (`kv8` INT8 keys + INT8 values, plus rung-sliced `24K/40K/48K/56K` decode entries).
+- **Context ladder:** **{ctxs_str}** (`kv8` INT8 keys + INT8 values, segments `{seg_str}`, plus rung-sliced `{rungs_str}` decode entries).
 - **Cold ANE compile (M6):** `{compile_s}`; warm load `~2.6s`.
 - **Bundle size:** `{bundle_gib}` (`{chunks_gib}` 8 target chunks + `0.30 GiB` `head_T8` + `0.67 GiB` 3-bit G4-9 `m6_all3_gptq` drafter + `0.24 GiB` selector + `2.40 GiB` FP16 host embedding & tokenizer). `embed_tokens_fp16.npy` (`2.37 GiB`) is opened with `mmap_mode="r"`, so only touched token rows page into RAM and clean pages drop under memory pressure without swapping.
+- **Quantization & QAT compute cost:** `7.32 GPU-hrs` (`~$8.10` pure compute on `1x` GPU: 3-pass Hessian LoftQ `2x16` + `r=32`, `0-8K` gentle QAT, `8K-96K` long-context QAT); `8.16 GPU-hrs` (`~$9.05`) including the 3-bit G4-9 DFlash2 drafter (`10.37 h` / `12.57 h` billed end-to-end; see `docs/QUANTIZATION.md`).
 
 ## Measured M6 Pure-ANE Performance & Memory (32 GB M6 Mac mini)
 
@@ -237,9 +250,11 @@ Direct apples-to-apples logit and behavioral verification against upstream `pris
 Clone the **[`bonsai-2.5`](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5)** branch of **[Anemll/anemll-forge](https://github.com/Anemll/anemll-forge/tree/bonsai-2.5)** and build the Swift Core AI bridge:
 
 ```zsh
-# 0. Clone the bonsai-2.5 branch and build the Swift Core AI bridge
+# 0. Clone the bonsai-2.5 branch, install inference deps (includes coreai-core), and build the Swift Core AI bridge
 git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git
 cd anemll-forge
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-inference.txt
 bash coreai/swift_bridge/build.sh
 
 # 1. Download and SHA-verify this bundle
@@ -250,8 +265,7 @@ python forge.py download --repo anemll/{repo_name} --output ~/Models/{repo_name}
 # 3. Verify integrity and run a speculative smoke test
 python forge.py quick-test --bundle ~/Models/{repo_name}
 
-# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)
-BUNDLE=~/Models/{repo_name} PORT=8766 scripts/bonsai25_ane_serve.sh
+{serve_cmd}
 ```
 
 ## Attribution & Licenses

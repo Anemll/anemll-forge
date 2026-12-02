@@ -387,6 +387,33 @@ Three-bit lookup tables make a QAT step about 1.7 times slower than the first re
 - **64K serving** with the drafter needs about 2 GB of swap headroom on a 32 GB M6, as the first release does.
 - The best QAT step was the last (600 of 600); longer training may help.
 
+## Bonsai 2.5 (`G4-6` to `G4-9`): `2.15 bpw` 2x16 VQ + Rank-32 LoRA + Long-Context QAT
+
+Created using Bonsai by **Prism ML** (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`, Copyright 2026-present Prism ML, Inc., Apache-2.0). Because upstream Ternary-Bonsai-2.5-27B is already trained in a blockwise 1,024-wide signed Hadamard ternary basis (`1.76 bpw` in `PTQ1_0`), ANEMLL Forge converts all 401 linear matrices into ANE-native `vector 2x16 + pcs` palettization (`400` body matrices with rank-32 LoRA + `lm_head` without LoRA) while preserving Prism ML's explicit Hadamard rotation signs (`rotation_signs.safetensors`):
+
+- **Weight accounting:** `6.08 GiB` raw 64-layer body weights (`5.67 GiB` `2x16` VQ + `0.41 GiB` `400x` rank-32 LoRA = **`2.144 bpw`** over `24.35B` params; `6.37 GiB` / `2.137 bpw` including `0.30 GiB` `lm_head`). Compiled Core AI packages on HF are `6.23 GiB` (8 stripped target chunks) + `0.30 GiB` `head_T8.aimodel`; `mmap` FP16 host embeddings (`2.37 GiB`) and the 3-bit G4-9 DFlash2 drafter (`685 MiB` body + `242.5 MiB` selector) are outside the `2.15 bpw` body metric.
+- **KL fidelity vs. native Bonsai 2.5 (`G4-8` step 260 / cumulative step 560):**
+  - On-device M6 ANE Gate 1 (`ev_`, 40,023 pos): **KL `0.005120`** (median `0.001087`, p99 `0.04698`, top-1 **`97.08%`**)
+  - Exact BF16 fold (`ev_vs_b25`): **KL `0.00531`** (median `0.00118`, top-1 **`97.12%`**, `ppl 2.3886`)
+  - Long-context KL vs. native Bonsai 2.5: `onpolicy_eval` **`0.268`** (`89.06%`), `holdout_agentic (0-8K)` **`0.364`** (`87.28%`), `dev_32k (0-32K)` **`0.538`** (med `0.00780`), `eval_64k96k (64K+96K)` **`0.423`** (med `0.00328`, `86.80%`)
+  - On-device M6 ANE Gate 2 (`24K` replay): **KL `1.1790`** (`-9.2%` vs `G4-7`)
+
+### Compute Cost (`G4-6` to `G4-9`)
+
+The entire 27B quantization, short + 8K-96K long-context QAT, and 3-bit DFlash2 drafter pipeline runs on a single GPU in **8.16 GPU-hours (~$9.05 pure compute)**:
+
+| Final Pipeline Stage | Exact Logged Time | Hardware | Pure Compute |
+| --- | ---: | --- | ---: |
+| 0. Base short teacher caches (`1.28M` pos, native Bonsai 2.5) | `15 min` (`0.25 h`) | `1x G4` | `2.8 CU` |
+| 1. `G4-6` - 3-Pass Hessian LoftQ `2x16` + `r=32` (all 400 matrices) | `67.1 min` (`1.12 h`, `4,025 s`) | `1x G4` | `12.5 CU` |
+| 2. `G4-7` - `0-8K` Gentle QAT (20m on-policy/Pi caches + 66m 300 steps + 12m gate) | `98.1 min` (`1.63 h`, `5,884 s`) | `1x G4` | `18.3 CU` |
+| 3. `G4-8` - `8K-96K` Long-Ctx QAT (22m `1.94M`-tok caches + 212m 260 steps + 25m gate) | `258.9 min` (`4.32 h`, `15,532 s`) | `1x A100-80GB` | `47.4 CU` |
+| **TOTAL - 27B Model (`2.15 bpw`, `0-96K` ANE)** | **`7.32 GPU-hrs` (`439 min`)** | **`1x GPU`** | **`81.0 CU (~$8.10)`** |
+| + Optional `G4-9` - DFlash2 Speculative Drafter (re-distill `25.6m` + GPTQ/QAT `~25m`) | `+51 min` (`+0.84 h`) | `1x G4` | `+9.4 CU` |
+| **TOTAL - 27B Model + Quantized DFlash2 Drafter** | **`8.16 GPU-hrs` (`490 min`)** | **`1x GPU`** | **`90.5 CU (~$9.05)`** |
+
+*(For reference, actual billed time across the final 4 sessions including VM bootstrap, Drive transfers, and one-time `G4-8` OOM debugging / `G4-9` retry was `10.37 h` / `114.64 CU` (`~$11.46`) for the 27B model alone, or `12.57 h` / `139.24 CU` (`~$13.92`) with the drafter.)*
+
 ## Reproduction and validation
 
 ### Rebuild the recipe deliberately

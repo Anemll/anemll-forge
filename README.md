@@ -2,23 +2,39 @@
 
 **A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
 
-## Ternary-Bonsai-2.5-27B (Pure-ANE 64K & 96K), branch `bonsai-2.5`
+## Ternary-Bonsai-2.5-27B (Pure-ANE 64K & 96K) - `bonsai-2.5` branch
+
+> **Important:** Bonsai 2.5 support lives on the dedicated **`bonsai-2.5`** branch (`git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git`). See [AGENTS.md](AGENTS.md) for the complete deployment runbook, memory rules, and Two-Mac TP2 instructions.
 
 This branch adds Apple Neural Engine (Core AI) inference created using Bonsai by **[Prism ML](https://prismml.com)** (**[prism-ml/Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit)**, Copyright 2026-present Prism ML, Inc., Apache-2.0, built from Qwen/Qwen3.8-27B, Copyright 2026 Alibaba Cloud; `G4-8` `2x16` VQ + `400` rank-32 LoRA + 8K-96K long-context QAT continuation, **`2.15 bpw`** over the 24.35B body weights: `6.08 GiB` raw / `6.23 GiB` Core AI chunks, with `lm_head`, `mmap` FP16 embeddings, and 3-bit drafter outside) paired with the G4-9 Bonsai-2.5 body-only DFlash2 speculative drafter (`m6_all3_gptq`, `685 MiB`, sharing `head_T8.aimodel`).
 
 - **Pure-ANE bundles (0 B GPU, no `com.apple.aned` permissions required; measured on a 32 GB M6 Mac mini):**
-  - **64K ([anemll/anemll-forge-bonsai-2.5-27B-64K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-64K), `9.82 GiB`, M6 16 GB+):** `8K/16K/32K/64K` + rungs `24K/40K/48K/56K` (`40` functions/chunk). Cold compile `15m55s`; `43-65 tok/s` short 8K code/JSON/think decode (`24-32 tok/s` mid/long-context decode); `302 -> 203 tok/s` cold Pure-ANE prefill (8K-64K needle PASS); `~11.9 GiB` total at 8K and `~15.3 GiB` peak at 64K (embeddings are `mmap`-backed). **On M6 16 GB, start with `forge.py compile --ctx 32K`** (`~13.4 GiB` est. total RAM); 16 GB testers are welcome to test full `64K` and native `48K` (export script: `scripts/bonsai25_build_48k.sh`).
+  - **64K ([anemll/anemll-forge-bonsai-2.5-27B-64K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-64K), `9.82 GiB`, M6 16 GB+):** native `8K/16K/32K/48K/64K` KV segments (`[8K, 8K, 16K, 16K, 16K]`) + rungs `24K/40K/56K`. `43-65 tok/s` short 8K code/JSON/think decode (`24-32 tok/s` mid/long-context decode); `302 -> 203 tok/s` cold Pure-ANE prefill (8K-64K needle PASS); `~11.9 GiB` total at 8K and `~15.3 GiB` peak at 64K (embeddings are `mmap`-backed). **On M6 16 GB, start with `--ctx 32K`** (`~13.4 GiB` est. total RAM); 16 GB owners are encouraged to test `--ctx 48K` (`~14.3 GiB` est.) and full `64K` directly from this HF bundle.
   - **96K ([anemll/anemll-forge-bonsai-2.5-27B-96K](https://huggingface.co/anemll/anemll-forge-bonsai-2.5-27B-96K), `9.83 GiB`, M6 24 GB / 32 GB+):** `8K/16K/32K/64K/96K` + rungs `24K/40K/48K/56K` (`44` functions/chunk). Cold compile `19m27s`; `43-65 tok/s` short 8K code/JSON/think decode (`24-32 tok/s` 8K-64K decode); `175.6 tok/s` Pure-ANE prefill at 96K (`72,397`-token needle PASS); `~19.9 GiB` peak at 96K (measured on 32 GB M6 Mac mini).
 - **Two-Mac TP2 (`2x ANE + 2x GPU` over TB4 RDMA, `G4-8` + `G4-9` `2x GPU` drafter + `2.31 ms` EO-head):** Up to **`139.4 tok/s`** decode (HumanEval 1 at 8K; **`117.5 tok/s`** at 96K), **`1,346 -> 854 tok/s`** cold prefill (8K-96K), and `~7.5 / ~6.4 GiB` per Mac at full 96K (fits two 16 GB M6 Macs).
 - **Verified Quality (G4-8 Step 260, `2.15 bpw` body VQ + `r=32` LoRA):** `401/401` matrices bit-exact; M6 ANE Gate 1 (`ev_`, 40,023 pos) **KL `0.005120`** (top-1 `97.08%`); long-context KL vs native Bonsai 2.5 `0.364` (`0-8K`), `0.538` (`0-32K`), `0.423` (`64K/96K`); M6 ANE 24K replay **KL `1.1790`** (`-9.2%` vs G4-7); capped BF16-fold benchmarks (`ev_vs_b25 KL = 0.00531`, official PrismML sampling, single pass with end-of-budget `</think>` close): `MMLU-Redux` **`88.7%`** (`think=off`, 2K) / `87.2%` (`think=on`, 8K), `GPQA Diamond` **`86.4%`** (`171/198`, 24K cap), `AIME26` **`90.0%`** (`27/30`, 32K cap; AIME 25+26 `86.7%`), `LiveCodeBench v6` **`81.1%`** (`142/175`, 32K cap); plus on-device M6 ANE `think=off` checks (`bfcl_v3` **`82.80%`**, `ifeval` **4-avg `82.01%`**).
 
 ```zsh
-# Download, compile once, verify, and serve Pure-ANE (64K or 96K)
+# 1. Clone the bonsai-2.5 branch, install inference deps (includes coreai-core for --ctx 32K/48K), and build Swift bridge
+git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git
+cd anemll-forge
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-inference.txt
+bash coreai/swift_bridge/build.sh
+
+# 2. Download the 64K bundle (9.82 GiB - use this for 16 GB M6, including --ctx 32K and --ctx 48K)
+#    (For 24/32 GB+ with 96K context, use anemll/anemll-forge-bonsai-2.5-27B-96K instead)
 python forge.py download --repo anemll/anemll-forge-bonsai-2.5-27B-64K --output ~/Models/bonsai25-64k
-# On M6 16 GB, start with --ctx 32K (omit --ctx 32K on 24/32 GB+ or to test full 64K)
+
+# 3. One-time ANE compile
+#    M6 16 GB: start with --ctx 32K (then try --ctx 48K or full 64K)
 python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 32K
+# python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 48K   # 16 GB testing
+# python forge.py compile --build ~/Models/bonsai25-64k/coreai             # full 64K (24/32 GB+ or 16 GB test)
+
+# 4. Verify and serve Pure-ANE (IMPORTANT: pass matching CTX=32768 or CTX=49152 so the server uses your capped compile!)
 python forge.py quick-test --bundle ~/Models/bonsai25-64k
-BUNDLE=~/Models/bonsai25-64k PORT=8766 scripts/bonsai25_ane_serve.sh
+BUNDLE=~/Models/bonsai25-64k CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh
 ```
 
 The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)**, developed by the **Qwen Team / Alibaba Cloud**. The release runs a **Core AI target with a Swift bridge and the matching Core AI DFlash2 speculative drafter**. Both target and drafter are included in the model bundle. Core ML conversion code and research findings remain available for reproduction and learning.
