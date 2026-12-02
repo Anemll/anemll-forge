@@ -35,22 +35,37 @@ def _kl_stats(lb, ls):
     return float(np.abs(a - b).max()), float(kl.max()), int((a.argmax(1) == b.argmax(1)).sum()), a.shape[0]
 
 
+def _active_widths(mb, requested):
+    """Keep requested sliced widths that sit strictly below a ladder entry, are not native ladder entries,
+    and exist as v8s_<w>k / t8s_<w>k in every chunk (handles --ctx 32K/48K caps and native 48K builds)."""
+    ladder_set = set(mb.ladder)
+    max_ctx = max(mb.ladder) if mb.ladder else 0
+    active = []
+    for w in requested:
+        if w >= max_ctx or w in ladder_set:
+            continue
+        if all(f"{kind}_{w // 1024}k" in ch["fns"] for ch in mb.chunks for kind in ("v8s", "t8s")):
+            active.append(w)
+    return active
+
+
 class Slicer:
-    def __init__(self, eng, tree, log=print):
+    def __init__(self, eng, tree, log=print, widths=None):
         mb = eng.model
         self.mb, self.tree, self.log, self.split = mb, tree, log, getattr(eng, "dec8", None)
-        assert WIDTHS, "RUNG_SLICE is empty"
+        self.widths = list(WIDTHS if widths is None else widths)
+        assert self.widths, "RUNG_SLICE has no active widths for this ladder/build"
         sha = _sha_call(mb)
         assert sha == CALL_SHA, f"runtime call changed ({sha} != {CALL_SHA}): update Slicer.chain_call first"
         self.bind = {}
-        for w in WIDTHS:
+        for w in self.widths:
             self.bind[w] = min(c for c in mb.ladder if c > w)
             for kind in ("v8s", "t8s"):
                 nm = f"{kind}_{w // 1024}k"
                 missing = [i for i, ch in enumerate(mb.chunks) if nm not in ch["fns"]]
                 assert not missing, f"{nm} missing in chunks {missing}: not a sliced build (v8/build_dec8ts_all.sh)"
         self.masks = {}
-        for w in WIDTHS:   # one (1, w) mask per width, shared by every chunk's v8s / t8s entries (layouts checked)
+        for w in self.widths:   # one (1, w) mask per width, shared by every chunk's v8s / t8s entries (layouts checked)
             b = mb.chunks[0]["fns"][f"t8s_{w // 1024}k"].buffer("input", "mask")
             assert tuple(b.shape) == (1, w), (w, b.shape)
             for ch in mb.chunks:
@@ -62,7 +77,7 @@ class Slicer:
             self.masks[w] = (b, b.np)
         self.req = {}
         self.chk = [0, 0.0, 0.0, 0, 0]   # calls, max |diff|, max KL, argmax equal rows, rows
-        self.log(f"slice: BANNER sliced decode entries {[w // 1024 for w in WIDTHS]}K (binding the "
+        self.log(f"slice: BANNER sliced decode entries {[w // 1024 for w in self.widths]}K (binding the "
                  f"{sorted({b // 1024 for b in self.bind.values()})}K entries' KV) | chain v8s + tree t8s | check "
                  f"{'on (bigger entry kept: served outputs)' if CHECK else 'off'} | runtime call sha {sha} | build {mb.root}")
 
@@ -70,7 +85,7 @@ class Slicer:
         mb = self.mb
         if self.split is not None and self.split.use(p0):
             return None
-        for w in WIDTHS:
+        for w in self.widths:
             if self.bind[w] == mb.ctx and p0 + mb.T <= w:
                 return w
         return None
@@ -177,7 +192,11 @@ class Slicer:
 
 
 def install(eng, tree, log=print):
-    s = Slicer(eng, tree, log)
+    active = _active_widths(eng.model, WIDTHS)
+    if not active:
+        log(f"slice: no active sliced entries from {[w // 1024 for w in WIDTHS]}K for ladder {[c // 1024 for c in eng.model.ladder]}K; skipping")
+        return None
+    s = Slicer(eng, tree, log, widths=active)
     mb = eng.model
     s.prev_call, mb.call = mb.call, s.chain_call
     s.prev_tree_call, tree.call = tree.call, s.tree_call
