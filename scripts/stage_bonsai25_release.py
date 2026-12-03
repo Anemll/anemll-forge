@@ -139,18 +139,19 @@ def build_drafter_source(drafter_pkg_name: str) -> dict:
 
 
 def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
-    target_ram = "16 GB+ (**start with `--ctx 32K`** on 16 GB for comfortable `~13.4 GiB` total RAM; full `64K` peaks at `~15.3 GiB` - 16 GB testers welcome to test full `64K`)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at `~19.9 GiB` at 96K, measured on a 32 GB M6 Mac mini)"
-    ctxs_str = "8K, 16K, 32K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
-    rungs_str = "24K/40K/48K/56K"
-    seg_str = "[8K, 8K, 16K, 32K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"
-    compile_s = "15m55s (8 stripped chunks, 40 functions/chunk; shorter with --ctx 32K)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
-    bundle_gib = "9.82 GiB" if ctx_k == 64 else "9.83 GiB"
+    target_ram = "16 GB+ (**verified `--ctx 48K`** at `+12.43 GiB` RAM delta / `3m31s` compile, or start with `--ctx 32K`; full `64K` verified at `+12.45 GiB` post-58K delta / `~15.3 GiB` peak)" if ctx_k <= 64 else "24 GB / 32 GB+ (peaks at `~19.9 GiB` at 96K, measured on a 32 GB M6 Mac mini)"
+    ctxs_str = "8K, 16K, 32K, 48K, 64K" if ctx_k == 64 else "8K, 16K, 32K, 64K, 96K"
+    rungs_str = "24K/40K/56K" if ctx_k == 64 else "24K/40K/48K/56K"
+    seg_str = "[8K, 8K, 16K, 16K, 16K]" if ctx_k == 64 else "[8K, 8K, 16K, 32K, 32K]"
+    compile_s = "3m31s with --ctx 48K; ~16-24m full 64K (8 stripped chunks, 42 functions/chunk; shorter with --ctx 32K)" if ctx_k == 64 else "19m27s (8 stripped chunks, 44 functions/chunk)"
+    bundle_gib = "9.83 GiB"
     chunks_gib = "6.23 GiB"
     compile_cmd = (
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
-        "#    Recommended on M6 16 GB: start with --ctx 32K (~13.4 GiB est. total RAM).\n"
-        "python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 32K\n"
-        "#    On 24/32 GB+ (or to test full 64K on 16 GB), omit --ctx 32K:\n"
+        "#    Recommended on M6 16 GB: --ctx 48K (3m31s compile, +12.43 GiB RAM delta) or --ctx 32K:\n"
+        "python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 48K\n"
+        "# python forge.py compile --build ~/Models/{repo_name}/coreai --ctx 32K   # smallest footprint\n"
+        "#    On 24/32 GB+ (or to test full 64K on 16 GB), omit --ctx:\n"
         "# python forge.py compile --build ~/Models/{repo_name}/coreai"
         if ctx_k == 64 else
         "# 2. One-time ANE compile (cached by macOS build + Python)\n"
@@ -158,26 +159,28 @@ def build_readme(ctx_k: int, repo_name: str, drafter_pkg_name: str) -> str:
     ).format(repo_name=repo_name)
     serve_cmd = (
         "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
-        "#    IMPORTANT: Pass CTX=32768 when using a --ctx 32K compile:\n"
-        "BUNDLE=~/Models/{repo_name} CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh\n"
+        "#    IMPORTANT: Pass matching CTX=49152 or CTX=32768 when using a capped compile:\n"
+        "BUNDLE=~/Models/{repo_name} CTX=49152 PORT=8766 scripts/bonsai25_ane_serve.sh   # 48K\n"
+        "# BUNDLE=~/Models/{repo_name} CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh   # 32K\n"
         "# BUNDLE=~/Models/{repo_name} CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh   # full 64K"
         if ctx_k == 64 else
         "# 4. Serve OpenAI-compatible API (Pure ANE, 0 B GPU)\n"
         "BUNDLE=~/Models/{repo_name} PORT=8766 scripts/bonsai25_ane_serve.sh"
     ).format(repo_name=repo_name)
     mem_row = (
-        "| **64K Pure-ANE (this bundle)** | `15m55s` | `43-65 tok/s` (8K code/JSON/think) | `302 -> 203 tok/s` prefill, `24-32 tok/s` decode (8K-64K needle PASS) | `1.54 -> 3.31 GiB` | `~10.4 -> ~12.0 GiB` | `~11.9 -> ~15.3 GiB` |"
+        "| **48K capped (`--ctx 48K`, this bundle)** | `3m31s` | `70.9 tok/s` (8K code smoke) | `234 tok/s` cold prefill (`42,199`-tok 2/2 needle PASS) | `1.44 GiB` anon | `+10.98 GiB` | `+12.43 GiB` delta |\n"
+        "| **64K full (this bundle)** | `~16-24m` | `43-65 tok/s` (8K code/JSON/think) | `302 -> 203 tok/s` prefill (normal power), `55,495`-tok 2/2 needle PASS (all 5 segs) | `1.54 -> 3.31 GiB` | `+8.16 -> +11.97 GiB` | `+12.45 GiB` delta (`~15.3 GiB` peak) |"
         if ctx_k == 64 else
         "| **96K Pure-ANE (this bundle)** | `19m27s` | `43-65 tok/s` (8K code/JSON/think) | `302 -> 176 tok/s` prefill (8K-96K needle PASS), `24-32 tok/s` decode (8K-64K) | `1.54 -> 4.46 GiB` | `~10.4 -> ~15.5 GiB` | `~11.9 -> ~19.9 GiB` |"
     )
     prefill_scaling = (
-        "8K (`301.8` / `32.3`), 16K (`287.0` / `24.0`), 32K (`254.6` / `26.6`), 64K (`203.4` / `30.2` tok/s prefill / decode) - 4/4 needle PASS (3-bit G4-9 drafter, measured on 32 GB M6 Mac mini)."
+        "8K (`301.8` / `32.3`), 16K (`287.0` / `24.0`), 32K (`254.6` / `26.6`), 48K (`234` tok/s at 42K, 2/2 dual-needle PASS), 64K (`203.4` / `30.2` tok/s prefill / decode; 55.5K 2/2 dual-needle PASS across all 5 segments) - 5/5 context ladder PASS (3-bit G4-9 drafter, measured on 32 GB M6 Mac mini)."
         if ctx_k == 64 else
         "8K (`301.8` / `32.3`), 16K (`287.0` / `24.0`), 32K (`254.6` / `26.6`), 64K (`203.4` / `30.2` tok/s prefill / decode), 96K (`175.6` tok/s prefill) - 5/5 needle PASS (measured on 32 GB M6 Mac mini)."
     )
-    title_suffix = "Pure-ANE 32K / 64K" if ctx_k == 64 else f"Pure-ANE {ctx_k}K"
+    title_suffix = "Pure-ANE 32K / 48K / 64K" if ctx_k == 64 else f"Pure-ANE {ctx_k}K"
     top_note = (
-        "\n> **This `-64K` bundle supports `8K`, `16K`, `32K`, and `64K` builds from one download** (`--ctx 32K` or full `64K`). On Apple M6 16 GB, start with `--ctx 32K` (`CTX=32768`); 16 GB testers are welcome to test full `64K` (`CTX=65536`).\n"
+        "\n> **This `-64K` bundle supports native `32K`, `48K`, and `64K` builds from one download** (`--ctx 32K`, `--ctx 48K`, or full `64K`, segments `[8K, 8K, 16K, 16K, 16K]`). On Apple M6 16 GB, `--ctx 48K` (`CTX=49152`) is live-verified at **`+12.43 GiB` RAM delta** (`3m31s` compile); `--ctx 32K` (`CTX=32768`) and full `64K` (`CTX=65536`) are also supported.\n"
         if ctx_k == 64 else ""
     )
     return f"""---

@@ -7,9 +7,9 @@ Created using Bonsai by **Prism ML** (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`
 ## 1. Branch & Published Hugging Face Bundles
 
 - **GitHub branch:** `bonsai-2.5` (`git clone -b bonsai-2.5 https://github.com/Anemll/anemll-forge.git`)
-- **64K Pure-ANE bundle (M6 16 GB+):** `anemll/anemll-forge-bonsai-2.5-27B-64K` (`9.82 GiB`, 55 files)
-  - Context ladder: `8K, 16K, 32K, 64K` (`kv8` segments `[8K, 8K, 16K, 32K]`) + rung-sliced decode entries `24K/40K/48K/56K`.
-  - Supports `forge.py compile --ctx 32K` or full `64K` directly from the downloaded HF bundle (no internal checkpoints required).
+- **64K Pure-ANE bundle (M6 16 GB+):** `anemll/anemll-forge-bonsai-2.5-27B-64K` (`9.83 GiB`, 52 files)
+  - Context ladder: `8K, 16K, 32K, 48K, 64K` (`kv8` segments `[8K, 8K, 16K, 16K, 16K]`) + rung-sliced decode entries `24K/40K/56K` (`42` functions/chunk).
+  - Supports `forge.py compile --ctx 32K`, `--ctx 48K`, or full `64K` directly from the downloaded HF bundle (no internal checkpoints required). `--ctx 48K` is live-verified on M6 (`3m31s` compile, `70.9 tok/s` 8K coding decode, `234 tok/s` cold prefill, `2/2` dual-needle PASS at 42K, `+12.43 GiB` RAM delta).
 - **96K Pure-ANE bundle (M6 24 GB / 32 GB+):** `anemll/anemll-forge-bonsai-2.5-27B-96K` (`9.83 GiB`, 55 files)
   - Context ladder: `8K, 16K, 32K, 64K, 96K` (`kv8` segments `[8K, 8K, 16K, 32K, 32K]`) + rung-sliced decode entries `24K/40K/48K/56K`.
 - **Weights & drafter:**
@@ -39,6 +39,10 @@ Core AI compiles each chunk as a whole and reserves ANE scratch for its largest 
   ```zsh
   python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 32K
   ```
+- **M6 16 GB (`48K` - verified `+12.43 GiB` RAM delta, `3m31s` compile):**
+  ```zsh
+  python forge.py compile --build ~/Models/bonsai25-64k/coreai --ctx 48K
+  ```
 - **M6 24 GB / 32 GB+ (or 16 GB stress testing - full `64K`):**
   ```zsh
   python forge.py compile --build ~/Models/bonsai25-64k/coreai
@@ -55,8 +59,9 @@ Core AI compiles each chunk as a whole and reserves ANE scratch for its largest 
 python forge.py quick-test --bundle ~/Models/bonsai25-64k
 
 # Serve OpenAI-compatible API (Pure ANE, 0 B GPU)
-# IMPORTANT: When using a --ctx 32K capped compile, pass CTX=32768 so the server loads the capped build!
+# IMPORTANT: When using a --ctx 32K or --ctx 48K capped compile, pass matching CTX so the server loads the capped build!
 BUNDLE=~/Models/bonsai25-64k CTX=32768 PORT=8766 scripts/bonsai25_ane_serve.sh   # 32K cap
+BUNDLE=~/Models/bonsai25-64k CTX=49152 PORT=8766 scripts/bonsai25_ane_serve.sh   # 48K cap
 BUNDLE=~/Models/bonsai25-64k CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh   # full 64K
 ```
 
@@ -70,7 +75,7 @@ BUNDLE=~/Models/bonsai25-64k CTX=65536 PORT=8766 scripts/bonsai25_ane_serve.sh  
 4. **Memory architecture:**
    - `model/embed_tokens_fp16.npy` (`2.37 GiB`) is loaded via `np.load(mmap_mode="r")` (or row-read `NpyRows` on external volumes), so only active token rows page into RAM and clean pages drop under pressure without swapping.
    - `kv8` cache costs `32.25 KiB/token` (`0.25 GiB` @ 8K, `1.01 GiB` @ 32K, `1.51 GiB` @ 48K, `2.02 GiB` @ 64K, `3.02 GiB` @ 96K).
-   - Reference Pure-ANE totals measured on a 32 GB M6 Mac mini with the 3-bit G4-9 drafter: `~11.9 GiB` (8K), `~13.4 GiB` est. (32K), `~14.3 GiB` est. (48K), `~15.3 GiB` (64K), `~19.9 GiB` (96K).
+   - Reference Pure-ANE totals measured on a 32 GB M6 Mac mini with the 3-bit G4-9 drafter: `~11.9 GiB` (8K), `~13.4 GiB` est. (32K), `+12.43 GiB` delta (48K live at 42K), `+12.45 GiB` delta / `~15.3 GiB` peak (64K), `~19.9 GiB` (96K).
 5. **Sampling defaults (official Prism ML Bonsai 2.5):**
    - Thinking (`xhigh` default): `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`.
    - Non-thinking / instruct: `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5`, `repetition_penalty=1.0`.
