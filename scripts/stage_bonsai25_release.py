@@ -85,7 +85,14 @@ def build_bonsai_source(pack_dir: Path) -> dict:
             "m6_ane_kl_ev_40023pos": {"mean_kl": 0.005120, "median_kl": 0.001087, "p99_kl": 0.04698, "top1_pct": 97.08},
             "m6_ane_24k_replay_kl": 1.1790,
             "m6_ane_71k_needle": "PASS",
-            "vllm_bf16_fold_prism_benchmarks_2433": {
+            "vllm_bf16_fold_prism_benchmarks_2433_xhigh_pure": {
+                "aime_25_26_60_65k_think": {"pure_xhigh": "55/60 (91.67%; AIME25 28/30 = 93.33%, AIME26 27/30 = 90.00%)", "completed_think": "55/57 (96.49%)", "caps": 3, "mean_tok": 19986},
+                "mmlu_redux_1000_32k_think": {"pure_xhigh": "925/1000 (92.50%)", "completed_think": "925/999 (92.59%)", "caps": 1, "mean_tok": 1795},
+                "mmlu_redux_1000_2k_nothink": {"pure_xhigh": "887/1000 (88.70%)", "completed_think": "885/961 (92.09%)", "caps": 39, "mean_tok": 636},
+                "gpqa_diamond_198_65k_think": {"pure_xhigh": "169/198 (85.35%)", "completed_think": "169/184 (91.85%)", "caps": 14, "mean_tok": 19370},
+                "livecodebench_v6_175_65k_think": {"pure_xhigh": "146/175 (83.43%; E 43/43 = 100%, M 50/52 = 96.2%, H 53/80 = 66.2%)", "completed_think": "145/153 (94.77%)", "caps": 22, "mean_tok": 24264},
+            },
+            "vllm_bf16_fold_prism_benchmarks_2433_capped_pass1": {
                 "aime_25_26_60_32k_think": {"hard_wall": "45/60 (75.00%)", "think_stop": "52/60 (86.67%; AIME25 25/30, AIME26 27/30)", "non_cap": "45/47 (95.74%)", "caps": 13},
                 "livecodebench_v6_175_32k_think": {"hard_wall": "120/175 (68.57%)", "think_stop": "142/175 (81.14%; E 43/43, M 50/52, H 49/80)", "non_cap": "112/117 (95.73%)", "caps": 58},
                 "gpqa_diamond_198_24k_think": {"hard_wall": "129/198 (65.15%)", "think_stop": "171/198 (86.36%)", "non_cap": "128/133 (96.24%)", "caps": 65},
@@ -233,16 +240,16 @@ Direct apples-to-apples logit and behavioral verification against upstream `pris
 | `bfcl_v3` (`500/500`, M6 ANE, `think=off`) | **`82.80%`** | On-device non-thinking prompt check (`83.64%` excl. 5 harness 400s); not directly comparable to PrismML's native `xhigh` BFCL v3 |
 | `ifeval` (`541/541`, M6 ANE, `think=off`) | **4-avg `82.01%`** | P-strict `77.26%`, I-strict `83.93%`, P-loose `80.41%`, I-loose `86.45%` |
 
-### 2. Capped BF16-Fold Benchmarks vs. PrismML Full-Budget `xhigh` Reference (2,433 Problems)
+### 2. Pure Unmodified `xhigh` Benchmarks vs. PrismML Reference (2,433 Problems, 65K/32K, Zero `THINK_STOP`)
 
-| Benchmark | Qwen3.8 FP16 (PrismML) | Bonsai 2.5 27B (PrismML Full-Budget `xhigh`) | ANEMLL G4-8 (`2.15 bpw`, Capped BF16 Fold) | Eval Cap & Notes |
+| Benchmark | Qwen3.8 FP16 (PrismML) | Bonsai 2.5 27B (PrismML `xhigh`) | ANEMLL G4-8 (`2.15 bpw`, Pure `xhigh` BF16 Fold) | Completed `</think>` Acc & Stats |
 |---|---:|---:|---:|---|
-| **MMLU-Redux** (`1,000`) | `91.5` | `89.1` | **`88.7`** (`think=OFF`, 2K) / `87.2` (`think=ON`, 8K) | Single-pass capped fold; matches M6 ANE `88.27%` non-truncated (`39` / `91` cap hits) |
-| **GPQA Diamond** (`198`) | `90.5` | `87.7` | **`86.4`** (`171/198`, 24K cap) | Single-pass capped fold, 24K cap + end-of-budget `</think>` close (`65.2%` strict hard-wall, `65` cap hits) |
-| **AIME26** (`30`) | `94.6` | `94.2` | **`90.0`** (`27/30`, 32K cap) | Single-pass capped fold, 32K cap + end-of-budget `</think>` close (`76.7%` strict hard-wall; AIME 25+26: `86.7%` / `52/60`, `13` cap hits) |
-| **LiveCodeBench v6** (`175`) | `87.6` | `83.0` | **`81.1`** (`142/175`, 32K cap) | Single-pass capped fold, 32K cap + end-of-budget `</think>` close (`68.6%` strict hard-wall, `58` cap hits; E `43/43`, M `50/52`, H `49/80`) |
+| **MMLU-Redux** (`1,000`, `think=ON`, 32K) | `91.5` | `89.1` | **`92.50%`** (`925/1,000`) | `92.59%` (`925/999`) completed, `1` cap hit, mean `1,795` tok (`think=OFF` 2K: **`88.70%`** `887/1,000`, `92.09%` completed, `39` cap hits, mean `636` tok) |
+| **AIME 2025 + 2026** (`60`, 65K) | `94.6` *(AIME26)* | `94.2` *(AIME26)* | **`91.67%`** (`55/60`: AIME25 **`93.33%`** `28/30`, AIME26 **`90.00%`** `27/30`) | `96.49%` (`55/57`) completed, `3` cap hits, mean `19,986` tok |
+| **GPQA Diamond** (`198`, 65K) | `90.5` | `87.7` | **`85.35%`** (`169/198`) | `91.85%` (`169/184`) completed, `14` cap hits, mean `19,370` tok (prior 24K `THINK_STOP` rescue: `86.36%` `171/198`) |
+| **LiveCodeBench v6** (`175`, 65K) | `87.6` | `83.0` | **`83.43%`** (`146/175`) | E `43/43` (`100%`), M `50/52` (`96.2%`), H `53/80` (`66.2%`); `94.77%` (`145/153`) completed, `22` cap hits, mean `24,264` tok |
 
-*Evaluation note: Upstream Qwen3.8 FP16 and Bonsai 2.5 27B columns are PrismML's published full-budget `xhigh` results ([source](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)). ANEMLL G4-8 scores are **capped BF16-fold** evaluations (`ev_vs_b25 KL = 0.00531`, `top1 = 97.12%`, BF16 KV cache, official PrismML sampling, single pass) under tighter 24K/32K thinking budgets; when a reasoning trace reached the cap inside `<think>`, Qwen's standard graceful-close phrase (`</think>`) was appended to emit a final answer (strict hard-wall scores without closing are noted per row).*
+*Evaluation note: Upstream Qwen3.8 FP16 and Bonsai 2.5 27B columns are PrismML's published full-budget `xhigh` results ([source](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)). ANEMLL G4-8 scores are **pure unmodified `xhigh`** evaluations of the exact G4-8 Step 260 (cum step 560) `2.15 bpw` VQ + `r=32` LoRA weights (`ev_vs_b25 KL = 0.00531`, `top1 = 97.12%`, BF16-fold vLLM on A100, BF16 KV cache, official PrismML sampling, single pass, **zero `THINK_STOP`**, 65K cap on AIME/GPQA/LCB and 32K on MMLU-Redux think).*
 
 ## Recommended Sampling Parameters (Official Bonsai 2.5 Defaults)
 

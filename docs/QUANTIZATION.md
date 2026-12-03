@@ -397,6 +397,12 @@ Created using Bonsai by **Prism ML** (`prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit`
   - Exact BF16 fold (`ev_vs_b25`): **KL `0.00531`** (median `0.00118`, top-1 **`97.12%`**, `ppl 2.3886`)
   - Long-context KL vs. native Bonsai 2.5: `onpolicy_eval` **`0.268`** (`89.06%`), `holdout_agentic (0-8K)` **`0.364`** (`87.28%`), `dev_32k (0-32K)` **`0.538`** (med `0.00780`), `eval_64k96k (64K+96K)` **`0.423`** (med `0.00328`, `86.80%`)
   - On-device M6 ANE Gate 2 (`24K` replay): **KL `1.1790`** (`-9.2%` vs `G4-7`)
+- **Pure Unmodified `xhigh` Benchmarks (2,433 problems, BF16-fold vLLM on A100, official PrismML `xhigh` 65K/32K budgets, zero `THINK_STOP`):**
+  - `AIME 25+26` (`60`, 65K): **`91.67%`** (`55/60`: AIME 2025 **`93.33%`** `28/30`, AIME 2026 **`90.00%`** `27/30`; completed `</think>` acc `96.49%` `55/57`, `3` cap hits, mean `19,986` tok)
+  - `MMLU-Redux` (`1,000`, `think=on`, 32K): **`92.50%`** (`925/1,000`; completed `</think>` acc `92.59%` `925/999`, `1` cap hit, mean `1,795` tok)
+  - `MMLU-Redux` (`1,000`, `think=off`, 2K): **`88.70%`** (`887/1,000`; completed acc `92.09%` `885/961`, `39` cap hits at 2K, mean `636` tok)
+  - `GPQA Diamond` (`198`, 65K): **`85.35%`** (`169/198`; completed `</think>` acc `91.85%` `169/184`, `14` cap hits, mean `19,370` tok)
+  - `LiveCodeBench v6` (`175`, 65K): **`83.43%`** (`146/175`: Easy `43/43` `100%`, Med `50/52` `96.2%`, Hard `53/80` `66.2%`; completed `</think>` acc `94.77%` `145/153`, `22` cap hits, mean `24,264` tok)
 
 ### Compute Cost (`G4-6` to `G4-9`)
 
