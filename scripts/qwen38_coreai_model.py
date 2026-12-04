@@ -628,6 +628,8 @@ class CoreAIQwenBridge(CoreAIQwen):
         self.B = B
         soc = SOC.detect_soc()
         self.bonded_compile_mode = SOC.apply(strict=True, log=log, soc=soc)
+        import ane_guard  # M6 bonded-only programs: the ANE startup guard once per boot, before the first load
+        ane_guard.ensure(self.bonded_compile_mode, log)
         self.soc = soc
         import soc_variant  # a build with per-chip function sets: this chip's set (derived once on an M5)
         root = soc_variant.prepare(root, soc.klass, log)
