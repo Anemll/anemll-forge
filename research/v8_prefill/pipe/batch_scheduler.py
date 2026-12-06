@@ -606,11 +606,25 @@ class BatchScheduler:
                     self._step_decode_single_safe(slot)
             return
 
-        # 1. Draft per slot (DFlash2 chain: 7 drafts -> 8 verify rows per slot)
+        # 1. Draft per slot (DFlash2 tree8 when available + enabled, else chain8: 8 verify rows per slot)
         t_draft0 = time.perf_counter()
         blocks: list[list[int]] = []
         drafts_per_slot: list[list[int]] = []
         positions: list[int] = []
+        tr = getattr(eng, "tree", None)
+        can_tree = (
+            tr is not None
+            and eng.drafter is not None
+            and getattr(self.batch_backend, "supports_tree", False)
+            and os.environ.get("V8B_TREE", "1") != "0"
+        )
+        tv_mod = None
+        if can_tree:
+            import tree_verify as tv_mod  # noqa: PLC0415
+        trees_spec: list[tuple[list[int], list[int], int, int]] = []
+        tree_meta: list[tuple[np.ndarray, np.ndarray] | None] = []  # (parent, tok) if tree used for this slot
+        any_tree = False
+
         for slot in ready:
             req = slot.request
             self.pool.activate(slot)
@@ -618,12 +632,42 @@ class BatchScheduler:
             positions.append(p)
             if eng.drafter is not None:
                 d = eng.drafter
-                drafts = [int(t) for t in d.propose(req.anchor, p)[0]]
-                drafts_per_slot.append(drafts)
-                blocks.append([req.anchor] + drafts)
+                path0, info = d.propose(req.anchor, p)
+                drafts = [int(t) for t in path0]
+                used_tree = False
+                if can_tree and tv_mod is not None and (req.temp <= 0 or tv_mod.SAMPLED) and tv_mod.POLICY != "cap":
+                    try:
+                        f = info._make_logits
+                        cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
+                        raw, rr = cl["raw"], cl.get("r")
+                        cand = info["cand"].numpy()
+                        unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
+                            1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
+                        )
+                        hp = info["hp"].numpy().astype(np.float32)
+                        parent, tok, depth, _prob, ctok, _cprob = tv_mod.build_tree(
+                            req.anchor, cand, unary, hp, tr.pc, tr.sc
+                        )
+                        if len(tok) == 8 and (tv_mod.POLICY == "always" or not tv_mod.is_chain(parent, tok, ctok)):
+                            _, _, lo, hi = tv_mod.masks(parent)
+                            blocks.append([int(t) for t in tok])
+                            drafts_per_slot.append(drafts)
+                            trees_spec.append((parent.tolist(), depth.tolist(), int(lo), int(hi)))
+                            tree_meta.append((parent, tok))
+                            used_tree = True
+                            any_tree = True
+                    except Exception:  # noqa: BLE001
+                        used_tree = False
+                if not used_tree:
+                    drafts_per_slot.append(drafts)
+                    blocks.append([req.anchor] + drafts)
+                    trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
+                    tree_meta.append(None)
             else:
                 drafts_per_slot.append([])
                 blocks.append([req.anchor])
+                trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
+                tree_meta.append(None)
         dt_draft = time.perf_counter() - t_draft0
 
         # Ensure live slot state is saved before batch backend inspects all slots
@@ -631,19 +675,59 @@ class BatchScheduler:
 
         # 2. ONE batched forward pass (GPU batched mixer + ANE FFN) across all `ready` slots!
         t_ver0 = time.perf_counter()
-        logits_list, feats_list = self.batch_backend.verify_batch(ready, blocks)
+        if any_tree:
+            logits_list, feats_list = self.batch_backend.verify_batch(ready, blocks, trees=trees_spec)
+        else:
+            logits_list, feats_list = self.batch_backend.verify_batch(ready, blocks)
         dt_ver = time.perf_counter() - t_ver0
 
-        # 3. Speculative accept + sample per slot
+        # 3. Speculative accept + sample per slot (tree walk when slot used tree8, else chain walk)
         t_samp0 = time.perf_counter()
         accepted_counts: list[int] = []
+        accepted_paths: list[list[int]] = []
         emitted_per_slot: list[tuple[list[int], list[int]]] = []
         for idx, slot in enumerate(ready):
             req = slot.request
             lg = logits_list[idx]
             drafts = drafts_per_slot[idx]
+            tm_slot = tree_meta[idx]
             eng.min_p = float(req.min_p or 0.0)
-            if drafts:
+            if tm_slot is not None:
+                parent, tok = tm_slot
+                kids: dict[int, dict[int, int]] = {}
+                for r_ in range(1, len(tok)):
+                    kids.setdefault(int(parent[r_]), {})[int(tok[r_])] = r_
+                if req.temp > 0 and tv_mod is not None:
+                    temp, top_p, top_k, presence = req.samp
+
+                    def _row_dist(v_, toks_, _lg=lg, _req=req, _t=temp, _tp=top_p, _tk=top_k, _pr=presence):
+                        return eng.dist(_lg[v_], _t, _tp, _tk, _req.seen, _pr, _req.out + toks_, _req.dry_cfg)
+
+                    def _on_accept(t_, _req=req):
+                        _req.seen[t_] = 1.0
+
+                    path, nxt, _ = tv_mod.walk_sampled(_row_dist, kids, req.rng, eng.stops, _on_accept)
+                else:
+                    v, path, nxt = 0, [0], None
+                    while True:
+                        a = self.S.argmax(lg[v])
+                        c = kids.get(v, {}).get(a)
+                        if c is None:
+                            nxt = a
+                            break
+                        if a in eng.stops:
+                            nxt = a
+                            break
+                        req.seen[a] = 1.0
+                        path.append(c)
+                        v = c
+                k = len(path) - 1
+                req.acc_hist[min(k, 7)] += 1
+                accepted_counts.append(len(path))
+                accepted_paths.append(path)
+                acc_toks = [int(tok[r_]) for r_ in path[1:]]
+                emitted_per_slot.append((acc_toks + [nxt], [req.anchor] + acc_toks))
+            elif drafts:
                 k, nxt = 0, None
                 while k < len(drafts):
                     temp, top_p, top_k, presence = req.samp
@@ -676,16 +760,21 @@ class BatchScheduler:
                     nxt = eng.sample(lg[len(drafts)], *req.samp[:3], req.rng, req.seen, req.samp[3], req.out + drafts, req.dry_cfg)
                 req.acc_hist[k] += 1
                 accepted_counts.append(k + 1)
+                accepted_paths.append(list(range(k + 1)))
                 emitted_per_slot.append((drafts[:k] + [nxt], [req.anchor] + drafts[:k]))
             else:
                 nxt = eng.sample(lg[0], req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
                 accepted_counts.append(1)
+                accepted_paths.append([0])
                 emitted_per_slot.append(([nxt], [req.anchor]))
         dt_samp = time.perf_counter() - t_samp0
 
         # 4. Commit accepted tokens into batch backend & drafter ring per slot
         t_ctx0 = time.perf_counter()
-        self.batch_backend.accept_batch(ready, accepted_counts)
+        if any_tree and getattr(self.batch_backend, "supports_tree", False):
+            self.batch_backend.accept_batch(ready, accepted_counts, paths=accepted_paths)
+        else:
+            self.batch_backend.accept_batch(ready, accepted_counts)
         if self.pool.active_slot is not None and self.pool.active_slot in ready:
             s_act = self.pool.active_slot
             eng.model.pos = s_act.pos
@@ -695,17 +784,19 @@ class BatchScheduler:
             req = slot.request
             new, committed = emitted_per_slot[idx]
             n_acc = accepted_counts[idx]
+            path_rows = accepted_paths[idx]
             p0 = positions[idx]
             slot.fed.extend(committed)
             if self.pool.active_slot is slot:
                 eng.fed = list(slot.fed)
             if eng.drafter is not None and feats_list is not None and feats_list[idx] is not None:
                 self.pool.activate(slot)
+                feats_sel = feats_list[idx][path_rows]
                 lazy = hasattr(eng.drafter, "flush")
                 if lazy:
-                    eng.drafter.add_context(feats_list[idx][:n_acc], np.arange(p0, p0 + n_acc), flush=False)
+                    eng.drafter.add_context(feats_sel, np.arange(p0, p0 + n_acc), flush=False)
                 else:
-                    eng.drafter.add_context(feats_list[idx][:n_acc], np.arange(p0, p0 + n_acc))
+                    eng.drafter.add_context(feats_sel, np.arange(p0, p0 + n_acc))
         self.pool._save_active()
         dt_ctx = time.perf_counter() - t_ctx0
 

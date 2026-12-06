@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes as C_
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,7 @@ class V8BatchDecode:
         self.att = [L["i"] for L in gl if L["kind"] != "gdn"]
         self.gdn = [L["i"] for L in gl if L["kind"] == "gdn"]
         self.glay = (C_.c_int32 * len(self.gdn))(*self.gdn)
+        self.alay = (C_.c_int32 * len(self.att))(*self.att)
         self.nconv = 11 * 10240
         self.npend = 48 * 25 * 128
 
@@ -112,11 +114,46 @@ class V8BatchDecode:
             g.v8b_commit_batch_async.argtypes = [
                 C_.c_int32, C_.POINTER(C_.c_int32), C_.POINTER(C_.c_int32), C_.c_int32, C_.POINTER(C_.c_int32)
             ]
+        if hasattr(g, "v8b_commit_batch_tree_async"):
+            g.v8b_commit_batch_tree_async.restype = C_.c_int32
+            g.v8b_commit_batch_tree_async.argtypes = [
+                C_.c_int32,
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.c_int32,
+                C_.POINTER(C_.c_int32),
+                C_.c_int32,
+                C_.POINTER(C_.c_int32),
+            ]
         g.v8b_mix_layer.restype = C_.c_double
         g.v8b_mix_layer.argtypes = [
             C_.c_int32, C_.c_int32, C_.POINTER(C_.c_int32), C_.POINTER(C_.c_int32), C_.c_int32, C_.c_int32
         ]
+        if hasattr(g, "v8b_mix_layer_tree"):
+            g.v8b_mix_layer_tree.restype = C_.c_double
+            g.v8b_mix_layer_tree.argtypes = [
+                C_.c_int32,
+                C_.c_int32,
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_int32),
+                C_.POINTER(C_.c_uint32),
+                C_.POINTER(C_.c_uint32),
+                C_.c_int32,
+                C_.c_int32,
+            ]
+        if hasattr(g, "v8b_lm_head_init"):
+            g.v8b_lm_head_init.restype = C_.c_int32
+            g.v8b_lm_head_init.argtypes = [C_.c_char_p, C_.c_char_p]
+            g.v8b_lm_head_out_ptr.restype = C_.c_void_p
+            g.v8b_lm_head_out_ptr.argtypes = []
+            g.v8b_lm_head.restype = C_.c_double
+            g.v8b_lm_head.argtypes = [C_.c_int32, C_.c_int32]
         self.g = g
+        self.supports_tree = hasattr(g, "v8b_mix_layer_tree") and hasattr(g, "v8b_commit_batch_tree_async")
 
         lmax = max(self.mb.ladder)
         nl = g.v8b_init(str(gpu_manifest).encode(), str(engine_dir).encode(), self.max_batch, lmax)
@@ -127,6 +164,22 @@ class V8BatchDecode:
         self.wb = g.v8b_wrap(self.xb.address, self.xb.nbytes)
         assert self.wa >= 0 and self.wb >= 0
 
+        # Optional batched GPU LM head (A2: streams 606 MiB ONCE across all B slots instead of B x ANE h8)
+        self.gpu_head_v = 0
+        self.gpu_head_out: np.ndarray | None = None
+        if hasattr(g, "v8b_lm_head_init") and os.environ.get("V8B_GPU_HEAD", "1") != "0":
+            tdir = Path(gpu_manifest).parent
+            bp, mp = tdir / "lm_head_4b.bin", tdir / "lm_head_meta.bin"
+            if bp.is_file() and mp.is_file():
+                hv = g.v8b_lm_head_init(str(bp).encode(), str(mp).encode())
+                if hv > 0:
+                    ptr = g.v8b_lm_head_out_ptr()
+                    assert ptr, "v8b_lm_head_out_ptr returned NULL"
+                    self.gpu_head_v = int(hv)
+                    self.gpu_head_out = np.ctypeslib.as_array(
+                        (C_.c_uint16 * (TP * self.gpu_head_v)).from_address(ptr)
+                    ).view(np.float16).reshape(TP, self.gpu_head_v)
+
         # Per-slot tracking: wrapped KV segment handles, wrapped GDN bridge handles, and state authority
         self._slot_kv_sig: dict[int, tuple] = {}
         self._slot_kv_handles: dict[int, list[int]] = {}
@@ -134,7 +187,11 @@ class V8BatchDecode:
         self._slot_sth_sig: dict[int, tuple] = {}
         self._gpu_gdn_live: set[int] = set()  # slots whose latest GDN state lives in libgpu_v8_batch
 
-        self.log(f"[batch] V8BatchDecode ready ({dylib}, {nl} layers, max_slots={self.max_batch}, T=64 ANE ffn_L)")
+        head_str = f"GPU batched head (V={self.gpu_head_v})" if self.gpu_head_out is not None else "ANE h8"
+        self.log(
+            f"[batch] V8BatchDecode ready ({dylib}, {nl} layers, max_slots={self.max_batch}, "
+            f"T=64 ANE ffn_L, tree8={self.supports_tree}, head={head_str})"
+        )
 
     @classmethod
     def try_create(cls, engine, build_dir, gpu_manifest, engine_dir, max_batch=4, log=print):
@@ -228,8 +285,14 @@ class V8BatchDecode:
         )
 
     # ---- BatchScheduler backend protocol ----
-    def verify_batch(self, slots: list[Any], blocks: list[list[int]]) -> tuple[list[np.ndarray], list[np.ndarray]]:
-        """Run ONE batched forward pass (64 layers GPU mixer + ANE ffn_L) across `slots` (8 rows/slot)."""
+    def verify_batch(
+        self,
+        slots: list[Any],
+        blocks: list[list[int]],
+        trees: list[tuple[list[int], list[int], int, int]] | None = None,
+    ) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """Run ONE batched forward pass (64 layers GPU mixer + ANE ffn_L) across `slots` (8 rows/slot).
+        When `trees` is provided (per-slot `(parent8, depth8, am0, am1)`), uses unified tree8+chain8 kernels."""
         B = len(slots)
         assert 1 <= B <= self.max_batch and B * ROWS_PER_SLOT <= TP
         for slot in slots:
@@ -246,27 +309,56 @@ class V8BatchDecode:
 
         slot_ids_c = (C_.c_int32 * B)(*(s.slot_id for s in slots))
         p0s_c = (C_.c_int32 * B)(*(s.pos for s in slots))
+        use_tree_fn = trees is not None and self.supports_tree
+        if use_tree_fn:
+            parents_flat = []
+            depths_flat = []
+            am0s = []
+            am1s = []
+            for par, dep, lo, hi in trees:
+                p_pad = (list(par) + list(range(len(par) - 1, 7)))[:8]
+                d_pad = (list(dep) + list(range(len(dep), 8)))[:8]
+                parents_flat.extend(int(x) for x in p_pad)
+                depths_flat.extend(int(x) for x in d_pad)
+                am0s.append(int(lo) & 0xFFFFFFFF)
+                am1s.append(int(hi) & 0xFFFFFFFF)
+            par_c = (C_.c_int32 * (B * 8))(*parents_flat)
+            dep_c = (C_.c_int32 * (B * 8))(*depths_flat)
+            am0_c = (C_.c_uint32 * B)(*am0s)
+            am1_c = (C_.c_uint32 * B)(*am1s)
+
         tap_set = set(self.taps)
         captured_taps: dict[int, np.ndarray] = {}
 
         # 64 layers: GPU batched mixer (xb -> xa) + ANE ffn_L (xa -> xb)
         for L in range(NL):
-            dt = self.g.v8b_mix_layer(L, B, slot_ids_c, p0s_c, self.wb, self.wa)
+            if use_tree_fn:
+                dt = self.g.v8b_mix_layer_tree(L, B, slot_ids_c, p0s_c, par_c, dep_c, am0_c, am1_c, self.wb, self.wa)
+            else:
+                dt = self.g.v8b_mix_layer(L, B, slot_ids_c, p0s_c, self.wb, self.wa)
             if dt < 0:
-                raise RuntimeError(f"v8b_mix_layer(L={L}, B={B}) failed with {dt}")
+                raise RuntimeError(f"v8b_mix_layer(L={L}, B={B}, tree={use_tree_fn}) failed with {dt}")
             self.ffn_plans[L].run()
             if L in tap_set:
                 captured_taps[L] = np.array(xb_np[0, :, 0, : B * ROWS_PER_SLOT], dtype=np.float16)
 
-        # LM head (h8, 8 rows) once per active slot
+        # Batched GPU LM head (ONCE for all B slots) or fallback to ANE h8 per slot
         logits_list: list[np.ndarray] = []
-        hx_np = self.hx.np
-        hlog_np = self.hout["logits"].np
-        for b, blk in enumerate(blocks):
-            hx_np[:] = 0
-            hx_np[0, :, 0, :ROWS_PER_SLOT] = xb_np[0, :, 0, b * ROWS_PER_SLOT : (b + 1) * ROWS_PER_SLOT]
-            self.hplan.run()
-            logits_list.append(np.array(hlog_np[: len(blk)]))
+        if self.gpu_head_out is not None:
+            dt_h = self.g.v8b_lm_head(B, self.wb)
+            if dt_h < 0:
+                raise RuntimeError(f"v8b_lm_head(B={B}) failed with {dt_h}")
+            for b, blk in enumerate(blocks):
+                r0 = b * ROWS_PER_SLOT
+                logits_list.append(np.array(self.gpu_head_out[r0 : r0 + len(blk)]))
+        else:
+            hx_np = self.hx.np
+            hlog_np = self.hout["logits"].np
+            for b, blk in enumerate(blocks):
+                hx_np[:] = 0
+                hx_np[0, :, 0, :ROWS_PER_SLOT] = xb_np[0, :, 0, b * ROWS_PER_SLOT : (b + 1) * ROWS_PER_SLOT]
+                self.hplan.run()
+                logits_list.append(np.array(hlog_np[: len(blk)]))
 
         # Assemble per-slot drafter tap features [8, len(taps) * 5120] fp16
         feats_list: list[np.ndarray] = []
@@ -277,10 +369,29 @@ class V8BatchDecode:
 
         return logits_list, feats_list
 
-    def accept_batch(self, slots: list[Any], accepted_counts: list[int]) -> None:
-        """Exact per-slot k-step GDN commit (single async concurrent GPU command buffer overlapping next draft)."""
+    def accept_batch(
+        self,
+        slots: list[Any],
+        accepted_counts: list[int],
+        paths: list[list[int]] | None = None,
+    ) -> None:
+        """Exact per-slot tree/chain GDN commit + GPU KV8 compaction (single async concurrent Metal CB)."""
         B = len(slots)
-        if hasattr(self.g, "v8b_commit_batch_async"):
+        if paths is not None and self.supports_tree:
+            s_arr = (C_.c_int32 * B)(*(s.slot_id for s in slots))
+            k_arr = (C_.c_int32 * B)(*(int(k) for k in accepted_counts))
+            p0_arr = (C_.c_int32 * B)(*(int(s.pos) for s in slots))
+            pflat: list[int] = []
+            for p_ in paths:
+                pp = (list(p_) + [0] * 8)[:8]
+                pflat.extend(int(x) for x in pp)
+            pf_arr = (C_.c_int32 * (B * 8))(*pflat)
+            rc = self.g.v8b_commit_batch_tree_async(
+                B, s_arr, k_arr, pf_arr, p0_arr, len(self.gdn), self.glay, len(self.att), self.alay
+            )
+            if rc < 0:
+                raise RuntimeError(f"v8b_commit_batch_tree_async failed with {rc}")
+        elif hasattr(self.g, "v8b_commit_batch_async"):
             s_arr = (C_.c_int32 * B)(*(s.slot_id for s in slots))
             k_arr = (C_.c_int32 * B)(*(int(k) for k in accepted_counts))
             rc = self.g.v8b_commit_batch_async(B, s_arr, k_arr, len(self.gdn), self.glay)
