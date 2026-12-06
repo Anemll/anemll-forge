@@ -45,8 +45,14 @@ def main(argv=None):
                     "derived once from --build (scripts/ctx_variant.py); a server started with that CTX uses it")
     a = ap.parse_args(argv)
     try:
-        SOC.apply(strict=True)
+        mode = SOC.apply(strict=True)
     except SOC.UnsupportedSocError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    import ane_guard  # M6 bonded-only programs: the ANE startup guard once per boot, before the first load
+    try:
+        ane_guard.ensure(mode, stamp)
+    except ane_guard.GuardError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if a.follow:

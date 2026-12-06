@@ -150,6 +150,16 @@ Still open:
   targets compile and load successfully.
 - Changing the M6 release defaults or measured results.
 
+## 8a. Mode 2 startup guard (M6)
+
+Mode 2 programs are bonded-only. Right after a reboot the ANE driver's load balancer has not
+switched to bonded dispatch yet; a bonded-only request then hangs about 100 s and the kernel keeps retrying it until
+the next reboot (reproduced on 26C5047e and 26C5056a; details and an Apple report in
+[ane-bonded-guard](https://github.com/Anemll/ane-bonded-guard)). `scripts/ane_guard.py` runs that guard once per boot
+before the first mode 2 load (target runtime, `coreai_compile.py`, DFlash2 drafter) and stops the load if it fails
+(exit 3: the ANE is stuck, reboot). The guard's marker (`/tmp/anemll_ane_bonded_unlocked_<boot session id>`) makes
+later loads of the same boot skip it. Mode 1 (M5 family) packages keep their single-ANE variants and are not guarded.
+
 ## 9. Validation status
 
 This spec is based on: one successful **base M5** mode-`1` full load (2026-10-04,

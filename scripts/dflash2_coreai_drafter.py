@@ -37,7 +37,11 @@ class CoreAIDrafter:
         meta = json.loads(pkg.with_suffix(".json").read_text())
         self.W, self.T, self.R, self.RP = meta["W"], meta["T"], meta["R"], meta["RP"]
         self.feat_scale = meta["feat_scale"]
-        self.model = B.Model(pkg, compute=os.environ.get("COREAI_DRAFTER_COMPUTE", "ane"))  # cpu / gpu: numerics checks
+        compute = os.environ.get("COREAI_DRAFTER_COMPUTE", "ane")  # cpu / gpu: numerics checks
+        if compute == "ane":  # M6 bonded-only programs: the ANE startup guard once per boot, before the first load
+            import ane_guard
+            ane_guard.ensure(int(os.environ.get(ane_compile_mode.MODE_ENV) or 0), print)
+        self.model = B.Model(pkg, compute=compute)
         fd, fc = self.model.function("draft"), self.model.function("ctx64")
         self.din = {n: fd.buffer("input", n) for n in fd.input_names}
         self.dout = {n: fd.buffer("output", n) for n in fd.output_names}

@@ -1,0 +1,9 @@
+Adapter (repository anemll/anemll-forge-qwen3.8-27B-96K-C1 only):
+harness-hub/Qwen3.8-27B-super-adapter, Apache-2.0, by the harness-hub team.
+https://huggingface.co/harness-hub/Qwen3.8-27B-super-adapter
+Blog: https://huggingface.co/blog/harness-adapters-at-scale
+Its pinned revision and PEFT configuration are recorded in c1/C1_SOURCE.json and c1/adapter_config.json.
+ANEMLL used the adapter (unmerged, on the BF16 Qwen3.8-27B) as the teacher for a distillation that trained only
+the fp16 low-rank correction factors of the quantized release 0.2 weights (Forge C1); the 3-bit weights are
+unchanged. The upstream adapter weights themselves are not redistributed. No affiliation with or endorsement by
+harness-hub or Hugging Face is claimed.
