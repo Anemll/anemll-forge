@@ -65,9 +65,23 @@ class Tp2Bridge:
             )
 
         self.T = int(info["T"])
-        self.Lmax = int(info["Lmax"])
-        self.ctx = min(int(ctx), self.Lmax)
-        self.ladder = [self.ctx]
+        self.max_Lmax = int(info["Lmax"])
+        self.max_ctx = min(int(ctx), self.max_Lmax)
+        self.has_multi_slot = bool(info.get("has_multi_slot", False))
+        self.has_batch2 = bool(info.get("has_batch2", False))
+        if self.has_multi_slot:
+            rungs = [c for c in (8192, 16384, 32768, 65536, 98304, 131072, 196608) if c <= self.max_ctx]
+            if not rungs or rungs[-1] != self.max_ctx:
+                rungs.append(self.max_ctx)
+            self.ladder = sorted(set(rungs))
+            self.Lmax = self.ladder[0]
+            self.ctx = self.ladder[0]
+        else:
+            self.Lmax = self.max_Lmax
+            self.ctx = self.max_ctx
+            self.ladder = [self.ctx]
+        self.active_slot_id = 0
+        self._slot_lmax = {0: self.Lmax}
         self.pos = 0
         self.hi = 0
         self.pending = 0
@@ -100,21 +114,48 @@ class Tp2Bridge:
 
         self.log(
             f"tp2_only: bridge ready (T={self.T}, dyn_t8={int(getattr(self.cli, 'has_dyn_t8', False))}, "
+            f"multi_slot={int(self.has_multi_slot)}, batch2={int(self.has_batch2)}, "
             f"pf64=1, pf128={int(getattr(self.cli, 'has_pf128', False))}, "
             f"pf256={int(getattr(self.cli, 'has_pf256', False))}, pf768={int(getattr(self.cli, 'has_pf768', False))}, "
             f"pf1024={int(getattr(self.cli, 'has_pf1024', False))}, pf2048={int(getattr(self.cli, 'has_pf2048', False))}, "
             f"pf4096={int(getattr(self.cli, 'has_pf4096', False))}, emb_ids={int(getattr(self.cli, 'has_emb_ids', False))}, "
             f"topk_rdma={int(getattr(self.cli, 'has_topk_rdma', False))}, "
-            f"Lmax={self.Lmax}, ctx={self.ctx}, short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
+            f"Lmax={self.max_Lmax}, ladder={self.ladder}, short_max={self._short_max}, head={'shared' if self.head is not None else 'none'})"
         )
 
-    # ---- Capacity & reset ----
+    # ---- Capacity, multi-slot control & reset ----
     def cap(self, ctx: int) -> int:
         # Leave 64 rows of safety margin for the final T=64 prefill block
-        return min(int(ctx), self.Lmax - TP2_PF_T)
+        return min(int(ctx) - TP2_PF_T, self.max_Lmax - TP2_PF_T)
 
     def fit(self, need: int) -> bool:
         return int(need) <= self.cap(self.ctx)
+
+    def tp2_set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0) -> int:
+        lmax = self.cli.set_slot(slot_id, need_ctx=need_ctx, keep_rows=keep_rows)
+        self.active_slot_id = int(slot_id)
+        self._slot_lmax[int(slot_id)] = lmax
+        self.Lmax = lmax
+        if lmax > 0:
+            self.ctx = lmax
+        return lmax
+
+    def tp2_free_slot(self, slot_id: int) -> None:
+        self.cli.free_slot(slot_id)
+        self._slot_lmax[int(slot_id)] = 0
+        if self.active_slot_id == int(slot_id):
+            self.Lmax = 0
+
+    def tp2_save_sys(self, slot_id: int, pos: int) -> float:
+        return self.cli.save_sys(slot_id, pos)
+
+    def tp2_clone_slot(self, src_id: int, dst_id: int, n_tokens: int, need_ctx: int = 0, use_sys: bool = True) -> tuple[int, float]:
+        dst_lmax, ms = self.cli.clone_slot(src_id, dst_id, n_tokens, need_ctx=need_ctx, use_sys=use_sys)
+        self._slot_lmax[int(dst_id)] = dst_lmax
+        if self.active_slot_id == int(dst_id):
+            self.Lmax = dst_lmax
+            self.ctx = dst_lmax
+        return dst_lmax, ms
 
     def tp(self) -> int:
         return TP2_PF_T

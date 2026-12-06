@@ -73,8 +73,17 @@ typedef struct {
 #define TP2_OP_PREFILL1024 15u      // NP4x T_GPU=256 + Ffn4 cross-layer pipelined TP2 prefill (NP4=2..4, 257..1024 tok)
 #define TP2_OP_PREFILL2048 16u      // NP8x T_GPU=512 + Ffn8_1io cross-layer pipelined TP2 prefill (NP8=2..8, 513..4096 tok)
 #define TP2_OP_DRAFT_HEAD  17u      // Distributed 2-ANE shared draft head (head_T8 on R0+R1) + RDMA merged top-K!
-#define TP2_OP_DRAFT_SYNC  18u      // Sync Python drafter KV ring (slot_pos + 5L K/V) to TP2 GPU drafter on prefill/restore
-#define TP2_OP_DRAFT_STEP  19u      // Full 5-layer TP2 Metal 4 GPU DFlash2 drafter + direct 2-ANE head_T8 + optional fused commit!
+#define TP2_OP_DRAFT_SYNC    18u      // Sync Python drafter KV ring (slot_pos + 5L K/V) to TP2 GPU drafter on prefill/restore
+#define TP2_OP_DRAFT_STEP    19u      // Full 5-layer TP2 Metal 4 GPU DFlash2 drafter + direct 2-ANE head_T8 + optional fused commit!
+#define TP2_OP_SET_SLOT      20u      // Multi-slot continuous batching: switch active resident slot (layer=slot_id, count=need_ctx, p0=keep_rows)
+#define TP2_OP_CLONE_SLOT    21u      // Local GPU clone of KV[0..count) + GDN + drafter ring (layer=src, flags=dst|0x100*use_sys, p0=need_ctx)
+#define TP2_OP_FREE_SLOT     22u      // Evict idle slot KV buffers (layer=slot_id) to reclaim GPU memory
+#define TP2_OP_SAVE_SYS      23u      // Save local 48L GDN + 5L drafter 'system' snapshot (layer=slot_id, count=pos)
+#define TP2_OP_VERIFY_BATCH2 24u      // True batched B=2 x T=8 (=T=16) verify across two resident slots (layer=slotA|(slotB<<8), p0=p0A, count=p0B)
+#define TP2_OP_COMMIT_BATCH2 25u      // Commit both slotA and slotB in one RPC (layer=slotA|(slotB<<8), p0=p0A, count=p0B, flags=lenA|(lenB<<8))
+
+#define TP2_MAX_SLOTS 4u
+#define TP2_CLONE_USE_SYS    0x100u
 
 // Feature capability bits returned in TP2_OP_PING resp.reserved:
 #define TP2_CAP_PF64       (1u << 0)
@@ -90,6 +99,8 @@ typedef struct {
 #define TP2_CAP_PF4096     (1u << 10)
 #define TP2_CAP_DRAFT_HEAD (1u << 11)
 #define TP2_CAP_GPU_DRAFT  (1u << 12)
+#define TP2_CAP_MULTI_SLOT (1u << 13)
+#define TP2_CAP_BATCH2     (1u << 14)
 
 // TP2_OP_DRAFT_STEP flags:
 #define TP2_DFLAG_COMMIT      (1u << 0)  // Fuse commitRank64 + ingest accepted last_taps[commit_path] before drafting!

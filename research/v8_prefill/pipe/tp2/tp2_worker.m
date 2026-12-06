@@ -1352,9 +1352,9 @@ static void loadRank64(id<MTLDevice> dev, NSString *rankDir, int rank, int T, in
 static void resetState64(Rank64 *R, int scrub_kv) {
     for (int i = 0; i < R->n_layers; i++) {
         if (!R->L[i].is_attn) {
-            memset(R->L[i].CS.contents, 0, R->L[i].CS.length);
-            memset(R->L[i].S.contents, 0, R->L[i].S.length);
-        } else if (scrub_kv) {
+            if (R->L[i].CS) memset(R->L[i].CS.contents, 0, R->L[i].CS.length);
+            if (R->L[i].S)  memset(R->L[i].S.contents, 0, R->L[i].S.length);
+        } else if (scrub_kv && R->L[i].K8) {
             memset(R->L[i].K8.contents, 0, R->L[i].K8.length);
             memset(R->L[i].KS.contents, 0, R->L[i].KS.length);
             memset(R->L[i].V8.contents, 0, R->L[i].V8.length);
@@ -1394,12 +1394,14 @@ typedef struct {
     id<MTLComputePipelineState> dec_rinv, dec_rfw, dec_fwk, dec_gnfw, dec_swfw, dec_swfw_h16, g_conv_qkv;
     id<MTLComputePipelineState> g_conv, g_conv_c, g_qkv, g_gates, g_rec, g_rec_qkh, g_rec_c, g_norm;
     id<MTLComputePipelineState> a_prep, a_attn, a_comb, a_comp, ka_spin;
+    // T=16 B=2 batched multi-slot glue kernels
+    id<MTLComputePipelineState> g_conv_qkv_b2, g_split_gates_b2, g_pack_o_b2, a_prep_b2, a_comb_b2;
     // T=8 TP2 GPU DFlash2 drafter pipelines
     id<MTLComputePipelineState> d_rms, d_gc0, d_gc1, d_gc1_ss, d_rms_app, d_qkv, d_ckv, d_ckv_idx, d_attn, d_amg, d_sw, d_fin, d_hp, d_i8;
     // T=64 prefill-only fused glue & FlashAttention pipelines
     id<MTLComputePipelineState> pf_rp3, pf_rfw4, pf_rfw8, pf_gnf4, pf_swf4, pf_fw4;
     id<MTLComputePipelineState> pf_gc, pf_gg, pf_gr, pf_aqk, pf_asm, pf_apv, pf_asm_f8, pf_apv_f8, pf_apv_f8_m, pf_amg;
-    id<MTLBuffer> h32, h16, hrot, qkv_or_qg, z_or_kp, vp, ab_out, conv, qh, qkh, vh, beta, o_raw;
+    id<MTLBuffer> h32, h16, hrot, qkv_or_qg, z_or_kp, vp, ab_out, conv, qh, qkh, vh, beta, dec16, o_raw;
     id<MTLBuffer> on, orot, part[3], tr32[3], tr16[3], Q8, QS, OP, MP, LP, cs, dummy, dec_inv;
     id<MTLBuffer> ffn_g32, ffn_u32, ffn_a32, ffn_arot, ffn_y16, ka_buf;
     // T=64 prefill-only scratch
@@ -1496,6 +1498,12 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
             P->d_fin  = mkP(dev, lib, @"draft_final_rms_hx");
             P->d_hp   = mkP(dev, lib, @"draft_sel_hp");
             P->d_i8   = mkP(dev, lib, @"draft_i8_vec16_2r");
+        } else if (T == 16) {
+            P->g_conv_qkv_b2    = mkP(dev, lib, @"gdn_conv_qkv_dec_b2");
+            P->g_split_gates_b2 = mkP(dev, lib, @"gdn_split_gates_b2");
+            P->g_pack_o_b2      = mkP(dev, lib, @"gdn_pack_o_b2");
+            P->a_prep_b2        = mkP(dev, lib, @"attn_prepT_i8_b2");
+            P->a_comb_b2        = mkP(dev, lib, @"attn_combine_gateT_b2");
         }
     } else {
         P->lut4_t32 = mkP(dev, lib, @"lut4_mmT_lr_t32");
@@ -1529,6 +1537,7 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
     P->qkh = allocBuf(dev, is_pf ? 64 : (size_t)8 * 2 * T * 128 * 4);
     P->vh = allocBuf(dev, (size_t)24 * T * 128 * 4);
     P->beta = allocBuf(dev, (size_t)24 * T * 4);
+    if (T == 16) P->dec16 = allocBuf(dev, (size_t)24 * 16 * 4);
     P->o_raw = allocBuf(dev, (size_t)24 * T * 128 * 4);
     P->on = allocBuf(dev, (size_t)3072 * T * 4);
     P->orot = allocBuf(dev, (size_t)3072 * T * 2);
@@ -1904,6 +1913,7 @@ typedef struct {
     uint16_t *last_taps_rank; // [TP2_MAX_T, 12800] fp16 (R0: [0..12799], R1: [12800..25599])
     int last_T;
     int pre_kv_valid;         // 0, 8, or 16: number of rows precomputed in pre_k32/pre_v32 during head!
+    int pre_kv_slot[2];       // slot_id owning ch 0 (rows 0..7) and ch 1 (rows 8..15) in pre_k32/pre_v32, or -1
     uint64_t pre_kv_ev;       // Pd->spin_ev value signaled when pre_k32/pre_v32 GPU CB finishes
 } GpuDrafter;
 static GpuDrafter g_gd;
@@ -1937,6 +1947,8 @@ static void resetGpuDrafter(GpuDrafter *gd) {
     if (!gd || !gd->ready) return;
     for (int i = 0; i < 2048; i++) gd->slot_pos[i] = -1;
     gd->pre_kv_valid = 0;
+    gd->pre_kv_slot[0] = -1;
+    gd->pre_kv_slot[1] = -1;
     gd->pre_kv_ev = 0;
 }
 static inline void waitPreKvCPU(PipeT *Pd) {
@@ -2020,8 +2032,8 @@ static void loadGpuDrafter(id<MTLDevice> dev, NSString *dir, int rank, GpuDrafte
     fflush(stdout);
 }
 
-static inline void captureTapRank(const uint16_t *x_ht, int tap_idx, int T) {
-    if (!g_gd.ready || !g_gd.last_taps_rank) return;
+static inline void captureTapRankRange(const uint16_t *x_ht, int tap_idx, int T_stride, int t_off, int nv, uint16_t *dst_base) {
+    if (!g_gd.ready || !dst_base) return;
     int c0 = 0, c1 = 0, dst_off = 0;
     if (g_gd.rank == 0) {
         if (tap_idx == 0)      { c0 = 0; c1 = 5120; dst_off = 0; }
@@ -2035,12 +2047,16 @@ static inline void captureTapRank(const uint16_t *x_ht, int tap_idx, int T) {
         else return;
     }
     int nc = c1 - c0;
-    for (int t = 0; t < T; t++) {
-        uint16_t *dst = g_gd.last_taps_rank + (size_t)t * 12800u + (size_t)dst_off;
+    for (int t = 0; t < nv; t++) {
+        uint16_t *dst = dst_base + (size_t)t * 12800u + (size_t)dst_off;
         for (int k = 0; k < nc; k++) {
-            dst[k] = x_ht[(size_t)(c0 + k) * (size_t)T + (size_t)t];
+            dst[k] = x_ht[(size_t)(c0 + k) * (size_t)T_stride + (size_t)(t_off + t)];
         }
     }
+}
+
+static inline void captureTapRank(const uint16_t *x_ht, int tap_idx, int T) {
+    captureTapRankRange(x_ht, tap_idx, T, 0, T, g_gd.last_taps_rank);
 }
 
 static inline void add2F16(const _Float16 *a, const _Float16 *b, _Float16 *dst, size_t n) {
@@ -2135,6 +2151,9 @@ static API_AVAILABLE(macos(26.0)) inline void m4Bar(M4Enc *m) {
 static API_AVAILABLE(macos(26.0)) void m4AddBuf(id<MTLResidencySet> rs, id<MTLBuffer> b) {
     if (b) [rs addAllocation:b];
 }
+static API_AVAILABLE(macos(26.0)) void m4RemoveBuf(id<MTLResidencySet> rs, id<MTLBuffer> b) {
+    if (b) [rs removeAllocation:b];
+}
 static API_AVAILABLE(macos(26.0)) void m4AddVQ(id<MTLResidencySet> rs, const VQProj *p) {
     m4AddBuf(rs, p->idx); m4AddBuf(rs, p->lut); m4AddBuf(rs, p->sc); m4AddBuf(rs, p->lra); m4AddBuf(rs, p->lrb);
 }
@@ -2146,13 +2165,115 @@ static API_AVAILABLE(macos(26.0)) void m4AddPipe(id<MTLResidencySet> rs, const P
     m4AddBuf(rs, P->h32); m4AddBuf(rs, P->h16); m4AddBuf(rs, P->hrot);
     m4AddBuf(rs, P->qkv_or_qg); m4AddBuf(rs, P->z_or_kp); m4AddBuf(rs, P->vp); m4AddBuf(rs, P->ab_out);
     m4AddBuf(rs, P->conv); m4AddBuf(rs, P->qh); m4AddBuf(rs, P->qkh); m4AddBuf(rs, P->vh);
-    m4AddBuf(rs, P->beta); m4AddBuf(rs, P->o_raw); m4AddBuf(rs, P->on); m4AddBuf(rs, P->orot);
+    m4AddBuf(rs, P->beta); m4AddBuf(rs, P->dec16); m4AddBuf(rs, P->o_raw); m4AddBuf(rs, P->on); m4AddBuf(rs, P->orot);
     for (int s = 0; s < 3; s++) { m4AddBuf(rs, P->part[s]); m4AddBuf(rs, P->tr32[s]); m4AddBuf(rs, P->tr16[s]); }
     m4AddBuf(rs, P->Q8); m4AddBuf(rs, P->QS); m4AddBuf(rs, P->OP); m4AddBuf(rs, P->MP); m4AddBuf(rs, P->LP);
     m4AddBuf(rs, P->cs); m4AddBuf(rs, P->dummy); m4AddBuf(rs, P->dec_inv);
     m4AddBuf(rs, P->ffn_g32); m4AddBuf(rs, P->ffn_u32); m4AddBuf(rs, P->ffn_a32);
     m4AddBuf(rs, P->ffn_arot); m4AddBuf(rs, P->ffn_y16); m4AddBuf(rs, P->ka_buf);
 }
+
+// ---- Multi-Slot Resident State + Local 'system' Snapshot (C=1/2/4 TP2 Continuous Batching) -------------------------
+typedef struct {
+    uint32_t Lmax;
+    int last_T;
+    id<MTLBuffer> gdn_CS[TP2_NLAYERS];
+    id<MTLBuffer> gdn_S[TP2_NLAYERS];
+    id<MTLBuffer> gdn_pqkv[TP2_NLAYERS];
+    id<MTLBuffer> gdn_pkh[TP2_NLAYERS];
+    id<MTLBuffer> gdn_pdec[TP2_NLAYERS];
+    id<MTLBuffer> gdn_pU[TP2_NLAYERS];
+    id<MTLBuffer> K8[TP2_NLAYERS];
+    id<MTLBuffer> KS[TP2_NLAYERS];
+    id<MTLBuffer> V8[TP2_NLAYERS];
+    id<MTLBuffer> VS[TP2_NLAYERS];
+    id<MTLBuffer> Vf[TP2_NLAYERS];
+    id<MTLBuffer> d_ring_K[5];
+    id<MTLBuffer> d_ring_V[5];
+    int64_t d_slot_pos[2048];
+    uint16_t *d_last_taps; // [TP2_MAX_T, 12800] fp16
+} Tp2Slot;
+
+typedef struct {
+    int valid;
+    uint32_t pos;
+    uint8_t *gdn_CS[TP2_NLAYERS];
+    uint8_t *gdn_S[TP2_NLAYERS];
+    int has_draft;
+    uint8_t *d_ring_K[5];
+    uint8_t *d_ring_V[5];
+    int64_t d_slot_pos[2048];
+} Tp2SysSnap;
+
+static int g_num_slots = 1;
+static uint32_t g_max_slot_lmax = 98304u;
+static int g_active_slot = 0;
+static Tp2Slot g_slots[TP2_MAX_SLOTS];
+static Tp2SysSnap g_sys_snap;
+
+static void initSlots(id<MTLDevice> dev, Rank64 *R) {
+    memset((void *)g_slots, 0, sizeof g_slots);
+    memset((void *)&g_sys_snap, 0, sizeof g_sys_snap);
+    g_active_slot = 0;
+    // Slot 0 wraps the buffers allocated by loadRank64 + loadGpuDrafter
+    Tp2Slot *S0 = &g_slots[0];
+    S0->Lmax = R->Lmax;
+    S0->last_T = R->T;
+    for (int i = 0; i < R->n_layers; i++) {
+        if (!R->L[i].is_attn) {
+            S0->gdn_CS[i]   = R->L[i].CS;
+            S0->gdn_S[i]    = R->L[i].S;
+            S0->gdn_pqkv[i] = R->L[i].pend_qkv;
+            S0->gdn_pkh[i]  = R->L[i].pend_kh;
+            S0->gdn_pdec[i] = R->L[i].pend_dec;
+            S0->gdn_pU[i]   = R->L[i].pend_U;
+        } else {
+            S0->K8[i] = R->L[i].K8;
+            S0->KS[i] = R->L[i].KS;
+            S0->V8[i] = R->L[i].V8;
+            S0->VS[i] = R->L[i].VS;
+            S0->Vf[i] = R->L[i].Vf;
+        }
+    }
+    if (g_gd.ready) {
+        for (int l = 0; l < 5; l++) {
+            S0->d_ring_K[l] = g_gd.L[l].ring_K;
+            S0->d_ring_V[l] = g_gd.L[l].ring_V;
+        }
+        memcpy(S0->d_slot_pos, g_gd.slot_pos, sizeof(S0->d_slot_pos));
+        S0->d_last_taps = g_gd.last_taps_rank;
+    }
+    for (int s = 1; s < g_num_slots; s++) {
+        Tp2Slot *Ss = &g_slots[s];
+        Ss->Lmax = 0u; // dynamic lazy KV allocation via ensureSlotKv!
+        Ss->last_T = R->T;
+        for (int i = 0; i < R->n_layers; i++) {
+            if (!R->L[i].is_attn) {
+                Ss->gdn_CS[i]   = allocBuf(dev, 3u * 5120u * 4u);
+                Ss->gdn_S[i]    = allocBuf(dev, 24u * 128u * 128u * 2u);
+                Ss->gdn_pqkv[i] = allocBuf(dev, 5120u * (size_t)R->T * 4u);
+                Ss->gdn_pkh[i]  = allocBuf(dev, 8u * (size_t)R->T * 128u * 4u);
+                Ss->gdn_pdec[i] = allocBuf(dev, 24u * (size_t)R->T * 4u);
+                Ss->gdn_pU[i]   = allocBuf(dev, 24u * (size_t)R->T * 128u * 4u);
+            }
+        }
+        if (g_gd.ready) {
+            for (int l = 0; l < 5; l++) {
+                Ss->d_ring_K[l] = allocBuf(dev, (size_t)4 * 2056u * 128u * 2u);
+                Ss->d_ring_V[l] = allocBuf(dev, (size_t)4 * 2056u * 128u * 2u);
+            }
+            for (int k = 0; k < 2048; k++) Ss->d_slot_pos[k] = -1;
+            if (posix_memalign((void **)&Ss->d_last_taps, 64, (size_t)TP2_MAX_T * 12800u * 2u) != 0) die("alloc slot d_last_taps");
+            memset(Ss->d_last_taps, 0, (size_t)TP2_MAX_T * 12800u * 2u);
+        }
+    }
+    if (g_num_slots > 1) {
+        printf("WORKER R%d: Multi-slot resident pool initialized: %d slots (slot0 Lmax=%u, max_slot_lmax=%u, lazy KV for slots 1..%d)\n",
+               R->rank, g_num_slots, S0->Lmax, g_max_slot_lmax, g_num_slots - 1);
+        fflush(stdout);
+    }
+}
+
 static void initM4Verify(id<MTLDevice> dev, Rank64 *R, PipeT *P, PipeT *P8, id<MTLBuffer> xbuf, id<MTLBuffer> mix_send) {
     if (!g_use_mtl4) return;
     if (@available(macOS 26.0, *)) {
@@ -2160,7 +2281,7 @@ static void initM4Verify(id<MTLDevice> dev, Rank64 *R, PipeT *P, PipeT *P8, id<M
         g_m4.q4 = [dev newMTL4CommandQueue];
         if (!g_m4.q4) return;
         MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
-        rsd.initialCapacity = 4096;
+        rsd.initialCapacity = 8192;
         g_m4.rs = [dev newResidencySetWithDescriptor:rsd error:&err];
         if (!g_m4.rs) { fprintf(stderr, "MTL4 residencySet err: %s\n", err.localizedDescription.UTF8String); return; }
         MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
@@ -2186,15 +2307,19 @@ static void initM4Verify(id<MTLDevice> dev, Rank64 *R, PipeT *P, PipeT *P8, id<M
                 m4AddVQ(g_m4.rs, &L->qkv); m4AddVQ(g_m4.rs, &L->z); m4AddVQ(g_m4.rs, &L->out);
                 m4AddBuf(g_m4.rs, L->ab); m4AddBuf(g_m4.rs, L->cw); m4AddBuf(g_m4.rs, L->dt);
                 m4AddBuf(g_m4.rs, L->nega); m4AddBuf(g_m4.rs, L->nw);
-                m4AddBuf(g_m4.rs, L->CS); m4AddBuf(g_m4.rs, L->S);
-                m4AddBuf(g_m4.rs, L->pend_qkv); m4AddBuf(g_m4.rs, L->pend_kh);
-                m4AddBuf(g_m4.rs, L->pend_dec); m4AddBuf(g_m4.rs, L->pend_U);
+                for (int s = 0; s < g_num_slots; s++) {
+                    m4AddBuf(g_m4.rs, g_slots[s].gdn_CS[i]); m4AddBuf(g_m4.rs, g_slots[s].gdn_S[i]);
+                    m4AddBuf(g_m4.rs, g_slots[s].gdn_pqkv[i]); m4AddBuf(g_m4.rs, g_slots[s].gdn_pkh[i]);
+                    m4AddBuf(g_m4.rs, g_slots[s].gdn_pdec[i]); m4AddBuf(g_m4.rs, g_slots[s].gdn_pU[i]);
+                }
             } else {
                 m4AddVQ(g_m4.rs, &L->q); m4AddVQ(g_m4.rs, &L->o);
                 m4AddI8(g_m4.rs, &L->k); m4AddI8(g_m4.rs, &L->v);
                 m4AddBuf(g_m4.rs, L->qn); m4AddBuf(g_m4.rs, L->kn);
-                m4AddBuf(g_m4.rs, L->K8); m4AddBuf(g_m4.rs, L->KS);
-                m4AddBuf(g_m4.rs, L->V8); m4AddBuf(g_m4.rs, L->VS); m4AddBuf(g_m4.rs, L->Vf);
+                for (int s = 0; s < g_num_slots; s++) {
+                    m4AddBuf(g_m4.rs, g_slots[s].K8[i]); m4AddBuf(g_m4.rs, g_slots[s].KS[i]);
+                    m4AddBuf(g_m4.rs, g_slots[s].V8[i]); m4AddBuf(g_m4.rs, g_slots[s].VS[i]); m4AddBuf(g_m4.rs, g_slots[s].Vf[i]);
+                }
             }
         }
         if (g_gd.ready) {
@@ -2210,7 +2335,9 @@ static void initM4Verify(id<MTLDevice> dev, Rank64 *R, PipeT *P, PipeT *P8, id<M
                 m4AddBuf(g_m4.rs, D->mkp.w8); m4AddBuf(g_m4.rs, D->mkp.sc);
                 DLut4 *ls[7] = {&D->q, &D->k, &D->v, &D->o, &D->gate, &D->up, &D->down};
                 for (int k = 0; k < 7; k++) { m4AddBuf(g_m4.rs, ls[k]->idx); m4AddBuf(g_m4.rs, ls[k]->lut); m4AddBuf(g_m4.rs, ls[k]->sc); }
-                m4AddBuf(g_m4.rs, D->ring_K); m4AddBuf(g_m4.rs, D->ring_V);
+                for (int s = 0; s < g_num_slots; s++) {
+                    m4AddBuf(g_m4.rs, g_slots[s].d_ring_K[l]); m4AddBuf(g_m4.rs, g_slots[s].d_ring_V[l]);
+                }
             }
             m4AddBuf(g_m4.rs, g_gd.x32); m4AddBuf(g_m4.rs, g_gd.n16); m4AddBuf(g_m4.rs, g_gd.g0_16);
             m4AddBuf(g_m4.rs, g_gd.dyn32); m4AddBuf(g_m4.rs, g_gd.q32); m4AddBuf(g_m4.rs, g_gd.k32); m4AddBuf(g_m4.rs, g_gd.v32);
@@ -2226,7 +2353,7 @@ static void initM4Verify(id<MTLDevice> dev, Rank64 *R, PipeT *P, PipeT *P8, id<M
         [g_m4.rs commit];
         [g_m4.q4 addResidencySet:g_m4.rs];
         g_m4.ready = 1;
-        printf("WORKER R%d: Metal 4 MTL4CommandQueue + static MTLResidencySet READY for runVerify64!\n", R->rank);
+        printf("WORKER R%d: Metal 4 MTL4CommandQueue + static MTLResidencySet READY for runVerify64 (slots=%d)!\n", R->rank, g_num_slots);
         fflush(stdout);
     }
 }
@@ -2594,6 +2721,205 @@ static API_AVAILABLE(macos(26.0)) void encodeHalfMixerM4(M4Enc *m, PipeT *P, Lay
             }
             m4VQ2x16(m, P, 0, &L->o, P->orot, P->dummy, out_f16, 1);
         }
+    }
+}
+
+typedef struct {
+    uint32_t p0, Lmax, t_off;
+    float eps;
+} AttnPrepB2Prm;
+
+static API_AVAILABLE(macos(26.0)) void encodeHalfMixerBatch2M4(
+    M4Enc *m, PipeT *P, PipeT *P8, LayerGPU *L, int layer_i,
+    Tp2Slot *SA, Tp2Slot *SB, id<MTLBuffer> xbuf, id<MTLBuffer> out_f16,
+    uint32_t p0A, const TreeGDNPrm *tpA, const AttnPrm *apA_in,
+    uint32_t p0B, const TreeGDNPrm *tpB, const AttnPrm *apB_in)
+{
+    float eps = 1e-6f;
+    uint32_t wh16 = L->is_attn ? 0u : 1u;
+    [m->e setComputePipelineState:P->dec_rfw];
+    m4Buf(m, xbuf, 0, 0); m4Buf(m, L->ln1, 0, 1); m4Buf(m, L->rot_in, 0, 2);
+    m4Buf(m, P->dec_inv, 0, 3); m4Buf(m, P->hrot, 0, 4); m4Buf(m, P->h16, 0, 5);
+    m4Bytes(m, &wh16, 4, 6);
+    [m->e dispatchThreadgroups:MTLSizeMake(5, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    m4Bar(m);
+
+    if (!L->is_attn) {
+        m4Dense1(m, P, 0, L->qkv.lrb, P->hrot, L->qkv.R_LR, TP2_HID, 8);
+        m4Dense1(m, P, 1, L->z.lrb,   P->hrot, L->z.R_LR,   TP2_HID, 8);
+        m4Dense1(m, P, 2, L->ab,      P->h16,  64,          TP2_HID, 8);
+        m4Bar(m);
+        m4Dense2(m, P, 0, P->tr32[0], P->tr16[0], L->qkv.R_LR, 8, 1);
+        m4Dense2(m, P, 1, P->tr32[1], P->tr16[1], L->z.R_LR,   8, 1);
+        if (g_r20 && P->g_gates_fr) {
+            uint32_t sp8 = 8u;
+            [m->e setComputePipelineState:P->g_gates_fr];
+            m4Buf(m, P->part[2], 0, 0); m4Buf(m, L->dt, 0, 1); m4Buf(m, L->nega, 0, 2);
+            m4Buf(m, P->beta, 0, 3); m4Buf(m, P->dec16, 0, 4); m4Bytes(m, &sp8, 4, 5);
+            [m->e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(24, 16, 1)];
+            m4Bar(m);
+        } else {
+            m4Dense2(m, P, 2, P->ab_out, P->dummy, 64, 8, 0);
+            m4Bar(m);
+            [m->e setComputePipelineState:P->g_gates];
+            m4Buf(m, P->ab_out, 0, 0); m4Buf(m, L->dt, 0, 1); m4Buf(m, L->nega, 0, 2);
+            m4Buf(m, P->beta, 0, 3); m4Buf(m, P->dec16, 0, 4);
+            [m->e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(24, 16, 1)];
+        }
+        // Weight-bound QKV + Z projections ONCE at T=16 across both slots!
+        m4VQ2x16(m, P, 0, &L->qkv, P->hrot, P->qkv_or_qg, P->dummy, 0);
+        m4VQ2x16(m, P, 1, &L->z,   P->hrot, P->z_or_kp,   P->dummy, 0);
+        m4Bar(m);
+
+        // Parallel dual-slot GDN conv + recurrence (slotA uses P8 scratch, slotB uses disjoint P scratch -> 3 barriers instead of 6, 2x GPU occupancy!)
+        {
+            uint32_t t_offA = 0u, t_offB = 8u;
+            [m->e setComputePipelineState:P->g_conv_qkv_b2];
+            m4Buf(m, P->qkv_or_qg, 0, 0); m4Buf(m, SA->gdn_CS[layer_i], 0, 1); m4Buf(m, L->cw, 0, 2);
+            m4Buf(m, P8->qh, 0, 3); m4Buf(m, SA->gdn_pkh[layer_i], 0, 4); m4Buf(m, P8->vh, 0, 5);
+            m4Buf(m, P8->qkh, 0, 6); m4Buf(m, SA->gdn_pqkv[layer_i], 0, 7);
+            m4Bytes(m, tpA, sizeof(*tpA), 8); m4Bytes(m, &t_offA, 4, 9);
+            [m->e dispatchThreadgroups:MTLSizeMake(40, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            m4Buf(m, P->qkv_or_qg, 0, 0); m4Buf(m, SB->gdn_CS[layer_i], 0, 1); m4Buf(m, L->cw, 0, 2);
+            m4Buf(m, P->qh, 0, 3); m4Buf(m, SB->gdn_pkh[layer_i], 0, 4); m4Buf(m, P->vh, 0, 5);
+            m4Buf(m, P->qkh, 0, 6); m4Buf(m, SB->gdn_pqkv[layer_i], 0, 7);
+            m4Bytes(m, tpB, sizeof(*tpB), 8); m4Bytes(m, &t_offB, 4, 9);
+            [m->e dispatchThreadgroups:MTLSizeMake(40, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [m->e setComputePipelineState:P->g_split_gates_b2];
+            m4Buf(m, P->beta, 0, 0); m4Buf(m, P->dec16, 0, 1);
+            m4Buf(m, P8->beta, 0, 2); m4Buf(m, SA->gdn_pdec[layer_i], 0, 3);
+            m4Bytes(m, &t_offA, 4, 4);
+            [m->e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(24, 8, 1)];
+
+            m4Buf(m, P->beta, 0, 0); m4Buf(m, P->dec16, 0, 1);
+            m4Buf(m, P->conv, 0, 2); m4Buf(m, SB->gdn_pdec[layer_i], 0, 3);
+            m4Bytes(m, &t_offB, 4, 4);
+            [m->e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(24, 8, 1)];
+            m4Bar(m);
+
+            [m->e setComputePipelineState:P8->g_rec_qkh];
+            m4Buf(m, P8->qkh, 0, 0); m4Buf(m, P8->vh, 0, 1); m4Buf(m, SA->gdn_pdec[layer_i], 0, 2);
+            m4Buf(m, P8->beta, 0, 3); m4Buf(m, SA->gdn_S[layer_i], 0, 4);
+            m4Buf(m, P8->o_raw, 0, 5); m4Buf(m, SA->gdn_pU[layer_i], 0, 6);
+            m4Bytes(m, tpA, sizeof(*tpA), 7);
+            [m->e dispatchThreadgroups:MTLSizeMake(24, 2, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            m4Buf(m, P->qkh, 0, 0); m4Buf(m, P->vh, 0, 1); m4Buf(m, SB->gdn_pdec[layer_i], 0, 2);
+            m4Buf(m, P->conv, 0, 3); m4Buf(m, SB->gdn_S[layer_i], 0, 4);
+            m4Buf(m, P->conv, 4096, 5); m4Buf(m, SB->gdn_pU[layer_i], 0, 6);
+            m4Bytes(m, tpB, sizeof(*tpB), 7);
+            [m->e dispatchThreadgroups:MTLSizeMake(24, 2, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            m4Bar(m);
+
+            [m->e setComputePipelineState:P->g_pack_o_b2];
+            m4Buf(m, P8->o_raw, 0, 0); m4Buf(m, P->o_raw, 0, 1); m4Bytes(m, &t_offA, 4, 2);
+            [m->e dispatchThreadgroups:MTLSizeMake(24, 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            m4Buf(m, P->conv, 4096, 0); m4Buf(m, P->o_raw, 0, 1); m4Bytes(m, &t_offB, 4, 2);
+            [m->e dispatchThreadgroups:MTLSizeMake(24, 8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            m4Bar(m);
+        }
+
+        [m->e setComputePipelineState:P->dec_gnfw];
+        m4Buf(m, P->o_raw, 0, 0); m4Buf(m, P->z_or_kp, 0, 1); m4Buf(m, L->nw, 0, 2);
+        m4Buf(m, L->rot_out, 0, 3); m4Buf(m, P->orot, 0, 4); m4Bytes(m, &eps, 4, 5);
+        [m->e dispatchThreadgroups:MTLSizeMake(3, 16, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m4Bar(m);
+
+        m4Dense1(m, P, 0, L->out.lrb, P->orot, L->out.R_LR, 3072, 6);
+        m4Bar(m);
+        m4Dense2(m, P, 0, P->tr32[0], P->tr16[0], L->out.R_LR, 6, 1);
+        m4Bar(m);
+        m4VQ2x16(m, P, 0, &L->out, P->orot, P->dummy, out_f16, 1);
+    } else {
+        m4Dense1(m, P, 0, L->q.lrb, P->hrot, L->q.R_LR, TP2_HID, 8);
+        m4Dense1(m, P, 1, L->k.lrb, P->hrot, L->k.R_LR, TP2_HID, 8);
+        m4Dense1(m, P, 2, L->v.lrb, P->hrot, L->v.R_LR, TP2_HID, 8);
+        m4Bar(m);
+        m4Dense2(m, P, 0, P->tr32[0], P->tr16[0], L->q.R_LR, 8, 1);
+        m4Dense2(m, P, 1, P->tr32[1], P->tr16[1], L->k.R_LR, 8, 1);
+        m4Dense2(m, P, 2, P->tr32[2], P->tr16[2], L->v.R_LR, 8, 1);
+        m4Bar(m);
+        m4VQ2x16(m, P, 0, &L->q, P->hrot, P->qkv_or_qg, P->dummy, 0);
+        m4I8(m, P, 1, &L->k, P->hrot, P->z_or_kp);
+        m4I8(m, P, 2, &L->v, P->hrot, P->vp);
+        m4Bar(m);
+
+        // Parallel dual-slot Attn prep + KV8 attention + combine (slotA uses P8 scratch, slotB uses disjoint P scratch!)
+        {
+            uint32_t t_offA = 0u, t_offB = 8u;
+            AttnPrepB2Prm prmA = { p0A, SA->Lmax, 0u, eps };
+            AttnPrepB2Prm prmB = { p0B, SB->Lmax, 8u, eps };
+
+            [m->e setComputePipelineState:P->a_prep_b2];
+            m4Buf(m, P->qkv_or_qg, 0, 0); m4Buf(m, P->z_or_kp, 0, 1); m4Buf(m, P->vp, 0, 2);
+            m4Buf(m, L->qn, 0, 3); m4Buf(m, L->kn, 0, 4); m4Buf(m, P->cs, 0, 5);
+            m4Buf(m, P8->Q8, 0, 6); m4Buf(m, P8->QS, 0, 7);
+            m4Buf(m, SA->K8[layer_i], 0, 8); m4Buf(m, SA->KS[layer_i], 0, 9);
+            m4Buf(m, SA->V8[layer_i], 0, 10); m4Buf(m, SA->VS[layer_i], 0, 11);
+            m4Bytes(m, &prmA, sizeof(prmA), 12);
+            m4Buf(m, SA->Vf[layer_i], 0, 13);
+            [m->e dispatchThreadgroups:MTLSizeMake(16, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            m4Buf(m, P->qkv_or_qg, 0, 0); m4Buf(m, P->z_or_kp, 0, 1); m4Buf(m, P->vp, 0, 2);
+            m4Buf(m, L->qn, 0, 3); m4Buf(m, L->kn, 0, 4); m4Buf(m, P->cs, 0, 5);
+            m4Buf(m, P->Q8, 0, 6); m4Buf(m, P->QS, 0, 7);
+            m4Buf(m, SB->K8[layer_i], 0, 8); m4Buf(m, SB->KS[layer_i], 0, 9);
+            m4Buf(m, SB->V8[layer_i], 0, 10); m4Buf(m, SB->VS[layer_i], 0, 11);
+            m4Bytes(m, &prmB, sizeof(prmB), 12);
+            m4Buf(m, SB->Vf[layer_i], 0, 13);
+            [m->e dispatchThreadgroups:MTLSizeMake(16, 8, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            m4Bar(m);
+
+            AttnPrm apA = *apA_in, apB = *apB_in;
+            uint32_t nA = p0A + 8u, nB = p0B + 8u;
+            uint32_t ckA = (nA <= 1024) ? 256 : ((nA <= 4096) ? 512 : ((nA <= 16384) ? 2048 : 4096));
+            uint32_t ckB = (nB <= 1024) ? 256 : ((nB <= 4096) ? 512 : ((nB <= 16384) ? 2048 : 4096));
+            uint32_t ncA = (nA + ckA - 1u) / ckA, ncB = (nB + ckB - 1u) / ckB;
+            apA.n = nA; apA.p0 = p0A; apA.ck = ckA; apA.nc = ncA; apA.Lmax = SA->Lmax;
+            apB.n = nB; apB.p0 = p0B; apB.ck = ckB; apB.nc = ncB; apB.Lmax = SB->Lmax;
+
+            [m->e setComputePipelineState:P8->a_attn];
+            m4Buf(m, P8->Q8, 0, 0); m4Buf(m, P8->QS, 0, 1);
+            m4Buf(m, SA->K8[layer_i], 0, 2); m4Buf(m, SA->KS[layer_i], 0, 3);
+            m4Buf(m, SA->V8[layer_i], 0, 4); m4Buf(m, SA->VS[layer_i], 0, 5);
+            m4Buf(m, P8->OP, 0, 6); m4Buf(m, P8->MP, 0, 7); m4Buf(m, P8->LP, 0, 8);
+            m4Bytes(m, &apA, sizeof(apA), 9);
+            [m->e dispatchThreadgroups:MTLSizeMake(ncA, 3, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            m4Buf(m, P->Q8, 0, 0); m4Buf(m, P->QS, 0, 1);
+            m4Buf(m, SB->K8[layer_i], 0, 2); m4Buf(m, SB->KS[layer_i], 0, 3);
+            m4Buf(m, SB->V8[layer_i], 0, 4); m4Buf(m, SB->VS[layer_i], 0, 5);
+            m4Buf(m, P->OP, 0, 6); m4Buf(m, P->MP, 0, 7); m4Buf(m, P->LP, 0, 8);
+            m4Bytes(m, &apB, sizeof(apB), 9);
+            [m->e dispatchThreadgroups:MTLSizeMake(ncB, 3, 2) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            m4Bar(m);
+
+            [m->e setComputePipelineState:P->a_comb_b2];
+            m4Buf(m, P8->OP, 0, 0); m4Buf(m, P8->MP, 0, 1); m4Buf(m, P8->LP, 0, 2);
+            m4Buf(m, P->qkv_or_qg, 0, 3); m4Buf(m, P->on, 0, 4);
+            m4Bytes(m, &apA, sizeof(apA), 5); m4Bytes(m, &t_offA, 4, 6);
+            [m->e dispatchThreadgroups:MTLSizeMake(16, 48, 2) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+
+            m4Buf(m, P->OP, 0, 0); m4Buf(m, P->MP, 0, 1); m4Buf(m, P->LP, 0, 2);
+            m4Buf(m, P->qkv_or_qg, 0, 3); m4Buf(m, P->on, 0, 4);
+            m4Bytes(m, &apB, sizeof(apB), 5); m4Bytes(m, &t_offB, 4, 6);
+            [m->e dispatchThreadgroups:MTLSizeMake(16, 48, 2) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+            m4Bar(m);
+        }
+
+        [m->e setComputePipelineState:P->dec_fwk];
+        m4Buf(m, P->on, 0, 0); m4Buf(m, L->rot_out, 0, 1); m4Buf(m, P->orot, 0, 2);
+        [m->e dispatchThreadgroups:MTLSizeMake(3, 4, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m4Bar(m);
+
+        m4Dense1(m, P, 0, L->o.lrb, P->orot, L->o.R_LR, 3072, 6);
+        m4Bar(m);
+        m4Dense2(m, P, 0, P->tr32[0], P->tr16[0], L->o.R_LR, 6, 1);
+        m4Bar(m);
+        m4VQ2x16(m, P, 0, &L->o, P->orot, P->dummy, out_f16, 1);
     }
 }
 
@@ -2975,6 +3301,337 @@ static void flushPendingCommit(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank6
     PipeT *P_cm = (g_pend_cm.T_cm == 8 && P8) ? P8 : P;
     @autoreleasepool { commitRank64(q, P_cm, R, g_pend_cm.p0, &g_pend_cm.tp); }
     g_pend_cm.valid = 0;
+}
+
+static uint32_t chooseSlotLmax(uint32_t need) {
+    static const uint32_t ladder[] = { 8192u, 16384u, 32768u, 65536u, 98304u, 131072u, 196608u };
+    if (need == 0u) need = 8192u;
+    for (size_t k = 0; k < sizeof(ladder) / sizeof(ladder[0]); k++) {
+        if (ladder[k] >= need) {
+            uint32_t pick = ladder[k];
+            if (pick > g_max_slot_lmax) pick = g_max_slot_lmax;
+            return pick;
+        }
+    }
+    return g_max_slot_lmax;
+}
+
+static void copyKvRangeLayer(id<MTLBuffer> sK8, id<MTLBuffer> sKS, id<MTLBuffer> sV8, id<MTLBuffer> sVS, id<MTLBuffer> sVf, uint32_t sL,
+                             id<MTLBuffer> dK8, id<MTLBuffer> dKS, id<MTLBuffer> dV8, id<MTLBuffer> dVS, id<MTLBuffer> dVf, uint32_t dL,
+                             uint32_t nrows) {
+    if (nrows == 0u) return;
+    const uint8_t *sk8 = (const uint8_t *)sK8.contents; uint8_t *dk8 = (uint8_t *)dK8.contents;
+    for (uint32_t r = 0u; r < 512u; r++) {
+        memcpy(dk8 + (size_t)r * dL, sk8 + (size_t)r * sL, nrows);
+    }
+    const uint16_t *sks = (const uint16_t *)sKS.contents; uint16_t *dks = (uint16_t *)dKS.contents;
+    const uint16_t *svs = (const uint16_t *)sVS.contents; uint16_t *dvs = (uint16_t *)dVS.contents;
+    const uint8_t  *sv8 = (const uint8_t *)sV8.contents;  uint8_t  *dv8 = (uint8_t *)dV8.contents;
+    for (uint32_t h = 0u; h < 2u; h++) {
+        memcpy(dks + (size_t)h * dL, sks + (size_t)h * sL, (size_t)nrows * 2u);
+        memcpy(dvs + (size_t)h * dL, svs + (size_t)h * sL, (size_t)nrows * 2u);
+        memcpy(dv8 + (size_t)h * dL * 256u, sv8 + (size_t)h * sL * 256u, (size_t)nrows * 256u);
+    }
+    const uint8_t *svf = (const uint8_t *)sVf.contents; uint8_t *dvf = (uint8_t *)dVf.contents;
+    for (uint32_t b = 0u; b < 8u; b++) {
+        memcpy(dvf + (size_t)b * dL * 64u, svf + (size_t)b * sL * 64u, (size_t)nrows * 64u);
+    }
+}
+
+static int ensureSlotKv(id<MTLDevice> dev, Rank64 *R, int s, uint32_t need_ctx, uint32_t keep_rows) {
+    if (s < 0 || s >= g_num_slots) return -1;
+    Tp2Slot *S = &g_slots[s];
+    if (S->Lmax >= need_ctx && S->Lmax > 0u) return 0;
+    uint32_t new_Lmax = chooseSlotLmax(need_ctx);
+    if (new_Lmax < need_ctx) return -1;
+    waitM4PendingCommitCPU();
+    uint32_t old_Lmax = S->Lmax;
+    uint32_t copy_n = (old_Lmax > 0u && keep_rows > 0u) ? (keep_rows < old_Lmax ? keep_rows : old_Lmax) : 0u;
+    double t0 = now_us();
+    id<MTLBuffer> nK8[TP2_NLAYERS], nKS[TP2_NLAYERS], nV8[TP2_NLAYERS], nVS[TP2_NLAYERS], nVf[TP2_NLAYERS];
+    int attn_idx[TP2_NLAYERS], n_attn = 0;
+    for (int i = 0; i < R->n_layers; i++) {
+        if (!R->L[i].is_attn) continue;
+        attn_idx[n_attn++] = i;
+        nK8[i] = allocBuf(dev, (size_t)2 * 256u * new_Lmax);
+        nKS[i] = allocBuf(dev, (size_t)2 * new_Lmax * 2u);
+        nV8[i] = allocBuf(dev, (size_t)2 * new_Lmax * 256u);
+        nVS[i] = allocBuf(dev, (size_t)2 * new_Lmax * 2u);
+        nVf[i] = allocBuf(dev, (size_t)2 * new_Lmax * 256u);
+    }
+    if (copy_n > 0u) {
+        const int *ai_p = attn_idx;
+        id<MTLBuffer> __strong *nK8p = nK8, *nKSp = nKS, *nV8p = nV8, *nVSp = nVS, *nVfp = nVf;
+        dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_apply((size_t)n_attn, par_q, ^(size_t k) {
+            int i = ai_p[k];
+            copyKvRangeLayer(S->K8[i], S->KS[i], S->V8[i], S->VS[i], S->Vf[i], old_Lmax,
+                             nK8p[i], nKSp[i], nV8p[i], nVSp[i], nVfp[i], new_Lmax, copy_n);
+        });
+    }
+    if (@available(macOS 26.0, *)) {
+        if (g_m4.ready && g_m4.rs) {
+            for (int k = 0; k < n_attn; k++) {
+                int i = attn_idx[k];
+                m4RemoveBuf(g_m4.rs, S->K8[i]); m4RemoveBuf(g_m4.rs, S->KS[i]);
+                m4RemoveBuf(g_m4.rs, S->V8[i]); m4RemoveBuf(g_m4.rs, S->VS[i]); m4RemoveBuf(g_m4.rs, S->Vf[i]);
+                m4AddBuf(g_m4.rs, nK8[i]); m4AddBuf(g_m4.rs, nKS[i]);
+                m4AddBuf(g_m4.rs, nV8[i]); m4AddBuf(g_m4.rs, nVS[i]); m4AddBuf(g_m4.rs, nVf[i]);
+            }
+            [g_m4.rs commit];
+        }
+    }
+    for (int k = 0; k < n_attn; k++) {
+        int i = attn_idx[k];
+        S->K8[i] = nK8[i]; S->KS[i] = nKS[i]; S->V8[i] = nV8[i]; S->VS[i] = nVS[i]; S->Vf[i] = nVf[i];
+        if (s == g_active_slot) {
+            R->L[i].K8 = nK8[i]; R->L[i].KS = nKS[i]; R->L[i].V8 = nV8[i]; R->L[i].VS = nVS[i]; R->L[i].Vf = nVf[i];
+        }
+    }
+    S->Lmax = new_Lmax;
+    if (s == g_active_slot) R->Lmax = new_Lmax;
+    printf("SLOT R%d s=%d KV %u -> %u (keep=%u) in %.1f ms\n",
+           R->rank, s, old_Lmax, new_Lmax, copy_n, (now_us() - t0) / 1e3);
+    fflush(stdout);
+    return 0;
+}
+
+static int freeSlotKv(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, int s) {
+    if (s < 0 || s >= g_num_slots) return -1;
+    flushPendingCommit(q, P, P8, R);
+    Tp2Slot *S = &g_slots[s];
+    if (@available(macOS 26.0, *)) {
+        if (g_m4.ready && g_m4.rs) {
+            for (int i = 0; i < R->n_layers; i++) {
+                if (!R->L[i].is_attn) continue;
+                m4RemoveBuf(g_m4.rs, S->K8[i]); m4RemoveBuf(g_m4.rs, S->KS[i]);
+                m4RemoveBuf(g_m4.rs, S->V8[i]); m4RemoveBuf(g_m4.rs, S->VS[i]); m4RemoveBuf(g_m4.rs, S->Vf[i]);
+            }
+            [g_m4.rs commit];
+        }
+    }
+    uint32_t old_Lmax = S->Lmax;
+    for (int i = 0; i < R->n_layers; i++) {
+        if (!R->L[i].is_attn) {
+            if (S->gdn_CS[i]) memset(S->gdn_CS[i].contents, 0, S->gdn_CS[i].length);
+            if (S->gdn_S[i])  memset(S->gdn_S[i].contents, 0, S->gdn_S[i].length);
+        } else {
+            S->K8[i] = nil; S->KS[i] = nil; S->V8[i] = nil; S->VS[i] = nil; S->Vf[i] = nil;
+            if (s == g_active_slot) {
+                R->L[i].K8 = nil; R->L[i].KS = nil; R->L[i].V8 = nil; R->L[i].VS = nil; R->L[i].Vf = nil;
+            }
+        }
+    }
+    S->Lmax = 0u;
+    if (s == g_active_slot) R->Lmax = 0u;
+    if (g_gd.ready) {
+        for (int k = 0; k < 2048; k++) S->d_slot_pos[k] = -1;
+        if (s == g_active_slot) {
+            for (int k = 0; k < 2048; k++) g_gd.slot_pos[k] = -1;
+        }
+        if (g_gd.pre_kv_slot[0] == s) g_gd.pre_kv_slot[0] = -1;
+        if (g_gd.pre_kv_slot[1] == s) g_gd.pre_kv_slot[1] = -1;
+    }
+    if (old_Lmax > 0u) {
+        printf("SLOT R%d s=%d freed KV (%u -> 0)\n", R->rank, s, old_Lmax);
+        fflush(stdout);
+    }
+    return 0;
+}
+
+static int selectSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R,
+                      int s, uint32_t need_ctx, uint32_t keep_rows) {
+    if (s < 0 || s >= g_num_slots) return -1;
+    if (s != g_active_slot) {
+        flushPendingCommit(q, P, P8, R);
+        Tp2Slot *oldS = &g_slots[g_active_slot];
+        oldS->last_T = R->last_T;
+        if (g_gd.ready) memcpy(oldS->d_slot_pos, g_gd.slot_pos, sizeof(oldS->d_slot_pos));
+        g_active_slot = s;
+        Tp2Slot *newS = &g_slots[s];
+        R->Lmax = newS->Lmax;
+        R->last_T = newS->last_T;
+        for (int i = 0; i < R->n_layers; i++) {
+            if (!R->L[i].is_attn) {
+                R->L[i].CS       = newS->gdn_CS[i];
+                R->L[i].S        = newS->gdn_S[i];
+                R->L[i].pend_qkv = newS->gdn_pqkv[i];
+                R->L[i].pend_kh  = newS->gdn_pkh[i];
+                R->L[i].pend_dec = newS->gdn_pdec[i];
+                R->L[i].pend_U   = newS->gdn_pU[i];
+            } else {
+                R->L[i].K8 = newS->K8[i]; R->L[i].KS = newS->KS[i];
+                R->L[i].V8 = newS->V8[i]; R->L[i].VS = newS->VS[i]; R->L[i].Vf = newS->Vf[i];
+            }
+        }
+        if (g_gd.ready) {
+            for (int l = 0; l < 5; l++) {
+                g_gd.L[l].ring_K = newS->d_ring_K[l];
+                g_gd.L[l].ring_V = newS->d_ring_V[l];
+            }
+            g_gd.last_taps_rank = newS->d_last_taps;
+            memcpy(g_gd.slot_pos, newS->d_slot_pos, sizeof(g_gd.slot_pos));
+        }
+    }
+    if (need_ctx > 0u) {
+        if (ensureSlotKv(dev, R, s, need_ctx, keep_rows) != 0) return -2;
+    }
+    return 0;
+}
+
+static int saveSysSnap(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, int s, uint32_t pos) {
+    if (s < 0 || s >= g_num_slots) return -1;
+    if (s == g_active_slot) flushPendingCommit(q, P, P8, R);
+    Tp2Slot *S = &g_slots[s];
+    for (int i = 0; i < R->n_layers; i++) {
+        if (R->L[i].is_attn) continue;
+        if (!g_sys_snap.gdn_CS[i]) {
+            g_sys_snap.gdn_CS[i] = (uint8_t *)malloc(TP2_GDN_CS_BYTES);
+            g_sys_snap.gdn_S[i]  = (uint8_t *)malloc(TP2_GDN_S_BYTES);
+        }
+        memcpy(g_sys_snap.gdn_CS[i], S->gdn_CS[i].contents, TP2_GDN_CS_BYTES);
+        memcpy(g_sys_snap.gdn_S[i],  S->gdn_S[i].contents,  TP2_GDN_S_BYTES);
+    }
+    if (g_gd.ready) {
+        const size_t ring_b = (size_t)4 * 2056u * 128u * 2u;
+        for (int l = 0; l < 5; l++) {
+            if (!g_sys_snap.d_ring_K[l]) {
+                g_sys_snap.d_ring_K[l] = (uint8_t *)malloc(ring_b);
+                g_sys_snap.d_ring_V[l] = (uint8_t *)malloc(ring_b);
+            }
+            memcpy(g_sys_snap.d_ring_K[l], S->d_ring_K[l].contents, ring_b);
+            memcpy(g_sys_snap.d_ring_V[l], S->d_ring_V[l].contents, ring_b);
+        }
+        if (s == g_active_slot) memcpy(g_sys_snap.d_slot_pos, g_gd.slot_pos, sizeof(g_sys_snap.d_slot_pos));
+        else                    memcpy(g_sys_snap.d_slot_pos, S->d_slot_pos, sizeof(g_sys_snap.d_slot_pos));
+        g_sys_snap.has_draft = 1;
+    }
+    g_sys_snap.pos = pos;
+    g_sys_snap.valid = 1;
+    printf("SLOT R%d saved local 'system' snapshot from s=%d at pos=%u\n", R->rank, s, pos);
+    fflush(stdout);
+    return 0;
+}
+
+static int cloneSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R,
+                     int src, int dst, uint32_t n_tokens, uint32_t need_ctx, int use_sys) {
+    if (src < 0 || src >= g_num_slots || dst < 0 || dst >= g_num_slots || src == dst) return -1;
+    flushPendingCommit(q, P, P8, R);
+    Tp2Slot *Src = &g_slots[src];
+    Tp2Slot *Dst = &g_slots[dst];
+    if (Src->Lmax < n_tokens) return -2;
+    if (use_sys && (!g_sys_snap.valid || g_sys_snap.pos != n_tokens)) return -3;
+    uint32_t req_ctx = (need_ctx > n_tokens) ? need_ctx : n_tokens;
+    if (ensureSlotKv(dev, R, dst, req_ctx, 0u) != 0) return -4;
+
+    double t0 = now_us();
+    // Parallel KV copy [0..n_tokens) across all 16 Attn layers
+    int attn_idx[TP2_NLAYERS], n_attn = 0;
+    for (int i = 0; i < R->n_layers; i++) if (R->L[i].is_attn) attn_idx[n_attn++] = i;
+    const int *ai_p = attn_idx;
+    uint32_t sL = Src->Lmax, dL = Dst->Lmax;
+    dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_apply((size_t)n_attn, par_q, ^(size_t k) {
+        int i = ai_p[k];
+        copyKvRangeLayer(Src->K8[i], Src->KS[i], Src->V8[i], Src->VS[i], Src->Vf[i], sL,
+                         Dst->K8[i], Dst->KS[i], Dst->V8[i], Dst->VS[i], Dst->Vf[i], dL, n_tokens);
+    });
+    // Copy GDN (from g_sys_snap if use_sys else from Src)
+    for (int i = 0; i < R->n_layers; i++) {
+        if (R->L[i].is_attn) continue;
+        if (use_sys) {
+            memcpy(Dst->gdn_CS[i].contents, g_sys_snap.gdn_CS[i], TP2_GDN_CS_BYTES);
+            memcpy(Dst->gdn_S[i].contents,  g_sys_snap.gdn_S[i],  TP2_GDN_S_BYTES);
+        } else {
+            memcpy(Dst->gdn_CS[i].contents, Src->gdn_CS[i].contents, TP2_GDN_CS_BYTES);
+            memcpy(Dst->gdn_S[i].contents,  Src->gdn_S[i].contents,  TP2_GDN_S_BYTES);
+        }
+    }
+    // Copy GPU drafter ring
+    if (g_gd.ready) {
+        const size_t ring_b = (size_t)4 * 2056u * 128u * 2u;
+        if (use_sys && g_sys_snap.has_draft) {
+            for (int l = 0; l < 5; l++) {
+                memcpy(Dst->d_ring_K[l].contents, g_sys_snap.d_ring_K[l], ring_b);
+                memcpy(Dst->d_ring_V[l].contents, g_sys_snap.d_ring_V[l], ring_b);
+            }
+            memcpy(Dst->d_slot_pos, g_sys_snap.d_slot_pos, sizeof(Dst->d_slot_pos));
+        } else {
+            if (src == g_active_slot) memcpy(Src->d_slot_pos, g_gd.slot_pos, sizeof(Src->d_slot_pos));
+            for (int l = 0; l < 5; l++) {
+                memcpy(Dst->d_ring_K[l].contents, Src->d_ring_K[l].contents, ring_b);
+                memcpy(Dst->d_ring_V[l].contents, Src->d_ring_V[l].contents, ring_b);
+            }
+            memcpy(Dst->d_slot_pos, Src->d_slot_pos, sizeof(Dst->d_slot_pos));
+        }
+        if (dst == g_active_slot) memcpy(g_gd.slot_pos, Dst->d_slot_pos, sizeof(g_gd.slot_pos));
+        if (g_gd.pre_kv_slot[0] == dst) g_gd.pre_kv_slot[0] = -1;
+        if (g_gd.pre_kv_slot[1] == dst) g_gd.pre_kv_slot[1] = -1;
+    }
+    printf("SLOT R%d clone s=%d -> s=%d (%u tok, use_sys=%d, dL=%u) in %.2f ms\n",
+           R->rank, src, dst, n_tokens, use_sys, dL, (now_us() - t0) / 1e3);
+    fflush(stdout);
+    return 0;
+}
+
+static void commitSlotPairM4(id<MTLCommandQueue> q, PipeT *P8, Rank64 *R,
+                             int sa, uint32_t p0A, const TreeGDNPrm *tpA, int doA,
+                             int sb, uint32_t p0B, const TreeGDNPrm *tpB, int doB) {
+    if (@available(macOS 26.0, *)) {
+        if (g_m4.ready && P8) {
+            waitM4PendingCommitCPU();
+            [g_m4.alloc[2] reset];
+            [g_m4.cb[2] beginCommandBufferWithAllocator:g_m4.alloc[2]];
+            {
+                id<MTL4ComputeCommandEncoder> e = [g_m4.cb[2] computeCommandEncoder];
+                [e setArgumentTable:g_m4.at[2]];
+                M4Enc m = {e, g_m4.at[2], (uint8_t *)g_m4.cbuf[2].contents, g_m4.cbuf[2].gpuAddress, 0u};
+                for (int b = 0; b < 2; b++) {
+                    if ((b == 0 && !doA) || (b == 1 && !doB)) continue;
+                    Tp2Slot *S = (b == 0) ? &g_slots[sa] : &g_slots[sb];
+                    const TreeGDNPrm *tp = (b == 0) ? tpA : tpB;
+                    uint32_t p0_cm = (b == 0) ? p0A : p0B;
+                    uint32_t lm_cm = S->Lmax;
+                    uint32_t o_tp = (m.coff + 15u) & ~15u; memcpy(m.cp + o_tp, tp, sizeof(*tp)); m.coff = o_tp + (uint32_t)sizeof(*tp);
+                    uint32_t o_p0 = (m.coff + 15u) & ~15u; memcpy(m.cp + o_p0, &p0_cm, 4); m.coff = o_p0 + 4u;
+                    uint32_t o_lm = (m.coff + 15u) & ~15u; memcpy(m.cp + o_lm, &lm_cm, 4); m.coff = o_lm + 4u;
+                    uint64_t gpu_tp = m.cgpu + (uint64_t)o_tp, gpu_p0 = m.cgpu + (uint64_t)o_p0, gpu_lm = m.cgpu + (uint64_t)o_lm;
+                    for (int i = 0; i < R->n_layers; i++) {
+                        if (!R->L[i].is_attn) {
+                            [m.e setComputePipelineState:P8->g_conv_c];
+                            m4Buf(&m, S->gdn_pqkv[i], 0, 0); m4Buf(&m, S->gdn_CS[i], 0, 1);
+                            [m.at setAddress:gpu_tp atIndex:2];
+                            [m.e dispatchThreadgroups:MTLSizeMake((5120u + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                            [m.e setComputePipelineState:P8->g_rec_c];
+                            m4Buf(&m, S->gdn_pkh[i], 0, 0); m4Buf(&m, S->gdn_pdec[i], 0, 1);
+                            m4Buf(&m, S->gdn_pU[i], 0, 2); m4Buf(&m, S->gdn_S[i], 0, 3);
+                            [m.at setAddress:gpu_tp atIndex:4];
+                            [m.e dispatchThreadgroups:MTLSizeMake(24, 4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [m.e setComputePipelineState:P8->a_comp];
+                            m4Buf(&m, S->K8[i], 0, 0); m4Buf(&m, S->KS[i], 0, 1);
+                            m4Buf(&m, S->V8[i], 0, 2); m4Buf(&m, S->VS[i], 0, 3);
+                            [m.at setAddress:gpu_tp atIndex:4];
+                            [m.at setAddress:gpu_p0 atIndex:5];
+                            [m.at setAddress:gpu_lm atIndex:6];
+                            m4Buf(&m, S->Vf[i], 0, 7);
+                            [m.e dispatchThreadgroups:MTLSizeMake(256, 2, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        }
+                    }
+                }
+                [e endEncoding];
+            }
+            [g_m4.cb[2] endCommandBuffer];
+            uint64_t ev_cm = ++P8->spin_val;
+            id<MTL4CommandBuffer> cbcm = g_m4.cb[2];
+            [g_m4.q4 commit:&cbcm count:1];
+            [g_m4.q4 signalEvent:P8->spin_ev value:ev_cm];
+            while (P8->spin_ev.signaledValue < ev_cm) {}
+            return;
+        }
+    }
+    (void)q;
 }
 
 typedef struct { float val; uint32_t tok; } BestTok;
@@ -3622,7 +4279,8 @@ static void extractKvRank(LayerGPU *L, uint32_t Lmax, uint32_t p0, uint32_t nrow
     }
 }
 
-static void runHeadWithPreDraftKv(PipeT *Pd, Tp2Shm *shm, uint64_t *seq, id<MTLBuffer> mix_send, int T, void *h_bind);
+static void runHeadWithPreDraftKv(PipeT *Pd, Tp2Shm *shm, uint64_t *seq, id<MTLBuffer> mix_send, int T, void *h_bind,
+                                  const uint16_t *taps0, const uint16_t *taps1, int slot0, int slot1);
 
 // ---- Core 64-Layer Verify Step (shared by Rank 0 and Rank 1; supports dynamic T=8 / T=16!) -------------------------
 static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
@@ -3632,6 +4290,8 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
     if (g_gd.ready) {
         waitPreKvCPU(P8 ? P8 : P_all);
         g_gd.pre_kv_valid = 0;
+        g_gd.pre_kv_slot[0] = -1;
+        g_gd.pre_kv_slot[1] = -1;
     }
     int T = T_run;
     R->last_T = T;
@@ -4266,7 +4926,9 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
     }
 
     if (g_pre_kv && g_gd.ready && g_m4.ready && g_ane_started && (T == 8 || T == 16)) {
-        runHeadWithPreDraftKv(P8 ? P8 : P_all, shm, seq, mix_send, T, h_bind);
+        const uint16_t *t0p = g_gd.last_taps_rank;
+        const uint16_t *t1p = (T == 16) ? (g_gd.last_taps_rank + 8u * 12800u) : NULL;
+        runHeadWithPreDraftKv(P8 ? P8 : P_all, shm, seq, mix_send, T, h_bind, t0p, t1p, g_active_slot, (T == 16) ? g_active_slot : -1);
     } else {
         if (CAI.run(1, &h_bind, NULL, err, sizeof err) != 0) die("ANE head: %s", err);
     }
@@ -4359,6 +5021,280 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
     }
 }
 
+// ---- Batched B=2 x T=8 (=T=16) Verify across two resident slots (Metal 4 + pure_gpu_ffn / ANE T=16 + EXCH16!) ------
+static void runVerifyBatch2(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
+                            id<MTLBuffer> xbuf, id<MTLBuffer> mix_send, Tp2CtrlShm *ctrl,
+                            const Tp2Req *req, Tp2Resp *resp) {
+    if (@available(macOS 26.0, *)) {
+        kaTouch();
+        if (g_gd.ready) {
+            waitPreKvCPU(P8 ? P8 : P);
+            g_gd.pre_kv_valid = 0;
+            g_gd.pre_kv_slot[0] = -1;
+            g_gd.pre_kv_slot[1] = -1;
+        }
+        int sa = (int)(req->layer & 0xFFu);
+        int sb = (int)((req->layer >> 8) & 0xFFu);
+        Tp2Slot *SA = &g_slots[sa];
+        Tp2Slot *SB = &g_slots[sb];
+        uint32_t p0A = req->p0;
+        uint32_t p0B = req->count;
+        // Both slots populate T=8 pend_* layouts, so future commits MUST use P8 (T=8)!
+        SA->last_T = 8;
+        SB->last_T = 8;
+        if (g_active_slot == sa || g_active_slot == sb) R->last_T = 8;
+
+        if (g_pend_cm.valid) flushPendingCommit(q, P, P8, R);
+
+        int use_exch16 = R->has_dyn_t8;
+        uint32_t msgBytes = (uint32_t)(TP2_HID * 16 * 2);
+        uint32_t dummy_cp[16] = {0};
+        TreeGDNPrm tpA, tpB; AttnPrm apA, apB;
+        buildTreePrm(&tpA, &apA, req->parent,     dummy_cp, 1, 8);
+        buildTreePrm(&tpB, &apB, req->parent + 8, dummy_cp, 1, 8);
+        fillRoPEForDepths((float *)P->cs.contents,               p0A, req->depth,     8);
+        fillRoPEForDepths((float *)P->cs.contents + 8 * 64 * 2,  p0B, req->depth + 8, 8);
+
+        void *hx_buf   = R->head_x;
+        void *hy_buf   = R->head_y;
+        void *h_bind   = R->head_bind;
+        int64_t hx_st  = R->head_xst;
+        int64_t hy_st  = R->head_yst;
+        const _Float16 *hy_f16 = (const _Float16 *)CAI.buf_addr(hy_buf);
+
+        char err[2048] = {0};
+        double t0 = now_us();
+        int next_tap = 0;
+        float *dec_inv_p = (float *)P->dec_inv.contents;
+        computeRmsInvDec((const _Float16 *)xbuf.contents, dec_inv_p, 16);
+        int pure_gpu = R->pure_gpu_ffn;
+
+        atomic_store_explicit(&g_gpu_busy, 1, memory_order_release);
+
+        [g_m4.alloc[0] reset];
+        [g_m4.cb[0] beginCommandBufferWithAllocator:g_m4.alloc[0]];
+        {
+            id<MTL4ComputeCommandEncoder> e0 = [g_m4.cb[0] computeCommandEncoder];
+            [e0 setArgumentTable:g_m4.at[0]];
+            M4Enc m0 = {e0, g_m4.at[0], (uint8_t *)g_m4.cbuf[0].contents, g_m4.cbuf[0].gpuAddress, 0u};
+            encodeHalfMixerBatch2M4(&m0, P, P8, &R->L[0], 0, SA, SB, xbuf, mix_send,
+                                    p0A, &tpA, &apA, p0B, &tpB, &apB);
+            [e0 endEncoding];
+        }
+        [g_m4.cb[0] endCommandBuffer];
+
+        if (g_m4.cm_need_gpu_wait && g_m4.cm_ev_val > 0 && g_m4.cm_ev_obj != nil) {
+            [g_m4.q4 waitForEvent:g_m4.cm_ev_obj value:g_m4.cm_ev_val];
+            g_m4.cm_need_gpu_wait = 0;
+        }
+
+        uint64_t ev_m = ++P->spin_val;
+        id<MTL4CommandBuffer> cbm0 = g_m4.cb[0];
+        [g_m4.q4 commit:&cbm0 count:1];
+        [g_m4.q4 signalEvent:P->spin_ev value:ev_m];
+
+        for (int i = 0; i < R->n_layers; i++) {
+            [g_m4.alloc[1] reset];
+            [g_m4.cb[1] beginCommandBufferWithAllocator:g_m4.alloc[1]];
+            {
+                id<MTL4ComputeCommandEncoder> ef = [g_m4.cb[1] computeCommandEncoder];
+                [ef setArgumentTable:g_m4.at[1]];
+                M4Enc mf = {ef, g_m4.at[1], (uint8_t *)g_m4.cbuf[1].contents, g_m4.cbuf[1].gpuAddress, 0u};
+                encodeGpuFFNSliceM4(&mf, P, &R->L[i], xbuf, pure_gpu ? mix_send : P->ffn_y16);
+                [ef endEncoding];
+            }
+            [g_m4.cb[1] endCommandBuffer];
+
+            while (P->spin_ev.signaledValue < ev_m) {}
+
+            uint64_t s1 = use_exch16 ? shmStartExchange16(shm, seq, msgBytes) : shmStartExchange(shm, seq, msgBytes);
+            uint64_t ev_f = ++P->spin_val;
+            id<MTL4CommandBuffer> cbf4 = g_m4.cb[1];
+            if (use_exch16) {
+                uint32_t sp1 = shmWaitExchange16(shm, s1);
+                const _Float16 *r1_lo = (const _Float16 *)shm->recv_buf[sp1 & 0xffu];
+                const _Float16 *r1_hi = (const _Float16 *)shm->recv_buf[(sp1 >> 8) & 0xffu];
+                if (pure_gpu) {
+                    add3InPlaceInvSplit16((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r1_lo, r1_hi, dec_inv_p);
+                } else {
+                    add3AndPackANEInvSplit16((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf,
+                                             r1_lo, r1_hi, (_Float16 *)CAI.buf_addr(R->ane_x[i]), R->ane_xst[i], dec_inv_p);
+                }
+                [g_m4.q4 commit:&cbf4 count:1];
+                [g_m4.q4 signalEvent:P->spin_ev value:ev_f];
+                shmRelease(shm, s1);
+            } else {
+                uint32_t sl1 = shmWaitExchange(shm, s1);
+                const _Float16 *r1_p = (const _Float16 *)shm->recv_buf[sl1];
+                if (pure_gpu) {
+                    add3InPlaceInv((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r1_p, dec_inv_p, 16);
+                } else {
+                    add3AndPackANEInv((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf,
+                                      r1_p, (_Float16 *)CAI.buf_addr(R->ane_x[i]), R->ane_xst[i], dec_inv_p, 16);
+                }
+                [g_m4.q4 commit:&cbf4 count:1];
+                [g_m4.q4 signalEvent:P->spin_ev value:ev_f];
+                shmRelease(shm, s1);
+            }
+
+            uint64_t ane_seq = 0;
+            if (!pure_gpu) {
+                if (g_ane_started) ane_seq = aneEnqueuePrepacked(R->ane_bind[i], i);
+                else if (CAI.run(1, &R->ane_bind[i], NULL, err, sizeof err) != 0) die("ANE B2 L%d: %s", i, err);
+            }
+            if (i + 1 < R->n_layers) {
+                [g_m4.alloc[0] reset];
+                [g_m4.cb[0] beginCommandBufferWithAllocator:g_m4.alloc[0]];
+                {
+                    id<MTL4ComputeCommandEncoder> en = [g_m4.cb[0] computeCommandEncoder];
+                    [en setArgumentTable:g_m4.at[0]];
+                    M4Enc mn = {en, g_m4.at[0], (uint8_t *)g_m4.cbuf[0].contents, g_m4.cbuf[0].gpuAddress, 0u};
+                    encodeHalfMixerBatch2M4(&mn, P, P8, &R->L[i + 1], i + 1, SA, SB, xbuf, mix_send,
+                                            p0A, &tpA, &apA, p0B, &tpB, &apB);
+                    [en endEncoding];
+                }
+                [g_m4.cb[0] endCommandBuffer];
+            }
+            while (P->spin_ev.signaledValue < ev_f) {}
+            if (ane_seq > 0) aneWaitSeq(ane_seq, NULL, NULL);
+
+            if (!pure_gpu) {
+                sumAneAndGpuFFN((const _Float16 *)CAI.buf_addr(R->ane_y[i]), R->ane_yst[i],
+                                (const _Float16 *)P->ffn_y16.contents, (_Float16 *)shm->send_buf, 16);
+            }
+            uint64_t s2 = use_exch16 ? shmStartExchange16(shm, seq, msgBytes) : shmStartExchange(shm, seq, msgBytes);
+            if (use_exch16) {
+                uint32_t sp2 = shmWaitExchange16(shm, s2);
+                const _Float16 *r2_lo = (const _Float16 *)shm->recv_buf[sp2 & 0xffu];
+                const _Float16 *r2_hi = (const _Float16 *)shm->recv_buf[(sp2 >> 8) & 0xffu];
+                if (i + 1 < R->n_layers) {
+                    add3InPlaceInvSplit16((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r2_lo, r2_hi, dec_inv_p);
+                    ev_m = ++P->spin_val;
+                    id<MTL4CommandBuffer> cbm = g_m4.cb[0];
+                    [g_m4.q4 commit:&cbm count:1];
+                    [g_m4.q4 signalEvent:P->spin_ev value:ev_m];
+                } else {
+                    add3AndPackANESplit16((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r2_lo, r2_hi,
+                                          (_Float16 *)CAI.buf_addr(hx_buf), hx_st);
+                }
+                shmRelease(shm, s2);
+            } else {
+                uint32_t sl2 = shmWaitExchange(shm, s2);
+                const _Float16 *r_ptr2 = (const _Float16 *)shm->recv_buf[sl2];
+                if (i + 1 < R->n_layers) {
+                    add3InPlaceInv((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r_ptr2, dec_inv_p, 16);
+                    ev_m = ++P->spin_val;
+                    id<MTL4CommandBuffer> cbm = g_m4.cb[0];
+                    [g_m4.q4 commit:&cbm count:1];
+                    [g_m4.q4 signalEvent:P->spin_ev value:ev_m];
+                } else {
+                    add3AndPackANE((_Float16 *)xbuf.contents, (const _Float16 *)shm->send_buf, r_ptr2,
+                                   (_Float16 *)CAI.buf_addr(hx_buf), hx_st, 16);
+                }
+                shmRelease(shm, s2);
+            }
+            if (next_tap < TP2_NTAPS && i == TAP_LAYERS[next_tap]) {
+                if (ctrl) captureTap((const uint16_t *)xbuf.contents, ctrl->taps, next_tap, 16);
+                if (g_gd.ready) {
+                    captureTapRankRange((const uint16_t *)xbuf.contents, next_tap, 16, 0, 8, SA->d_last_taps);
+                    captureTapRankRange((const uint16_t *)xbuf.contents, next_tap, 16, 8, 8, SB->d_last_taps);
+                }
+                next_tap++;
+            }
+        }
+        atomic_store_explicit(&g_gpu_busy, 0, memory_order_release);
+        double t_lay = now_us();
+
+        // Overlap BOTH slotA (ch=0) and slotB (ch=1) drafter fc + 5L K/V behind 2-ANE head_T16!
+        if (g_pre_kv && g_gd.ready && g_m4.ready && g_ane_started) {
+            runHeadWithPreDraftKv(P8, shm, seq, mix_send, 16, h_bind, SA->d_last_taps, SB->d_last_taps, sa, sb);
+        } else {
+            if (CAI.run(1, &h_bind, NULL, err, sizeof err) != 0) die("ANE head B2: %s", err);
+        }
+
+        BestTok best[TP2_MAX_T];
+        uint32_t topk_req = (req->flags & TP2_VFLAG_TOPK_RDMA)
+            ? ((req->flags >> TP2_VFLAG_TOPK_SHIFT) & TP2_VFLAG_TOPK_MASK) : 0u;
+        size_t topk_bytes = (size_t)16 * (size_t)topk_req * sizeof(BestTok);
+        if (topk_req >= 1u && topk_req <= 1024u && topk_bytes <= (size_t)msgBytes) {
+            BestTok *loc_tk = (BestTok *)shm->send_buf;
+            localHeadTopKBuf(hy_f16, hy_st, R->rank, 16, (int)topk_req, loc_tk);
+            const BestTok *peer_tk;
+            if (use_exch16 && topk_bytes > 81920u) {
+                uint32_t sph = shmExchange16(shm, seq, msgBytes);
+                memcpy(shm->recv16_buf, shm->recv_buf[sph & 0xffu], 81920u);
+                memcpy(shm->recv16_buf + 81920u, shm->recv_buf[(sph >> 8) & 0xffu], 81920u);
+                peer_tk = (const BestTok *)shm->recv16_buf;
+            } else {
+                uint32_t slh = shmExchange(shm, seq, use_exch16 ? 81920u : msgBytes);
+                peer_tk = (const BestTok *)shm->recv_buf[slh];
+            }
+            if (R->rank == 0 && ctrl) {
+                uint32_t *out_ids  = (uint32_t *)ctrl->xfer;
+                float    *out_vals = (float *)(ctrl->xfer + (size_t)16 * (size_t)topk_req * sizeof(uint32_t));
+                for (int t = 0; t < 16; t++) {
+                    mergeTopKRow(loc_tk + (size_t)t * topk_req, peer_tk + (size_t)t * topk_req,
+                                 (int)topk_req, out_ids + (size_t)t * topk_req, out_vals + (size_t)t * topk_req,
+                                 &best[t]);
+                }
+            } else {
+                for (int t = 0; t < 16; t++) {
+                    BestTok a = loc_tk[(size_t)t * topk_req], b = peer_tk[(size_t)t * topk_req];
+                    best[t] = (b.val > a.val || (b.val == a.val && b.tok < a.tok)) ? b : a;
+                }
+            }
+            shmRelease(shm, *seq);
+        } else {
+            localHeadArgmaxBuf(hy_f16, hy_st, R->rank, 16, best);
+            memcpy(shm->send_buf, best, (size_t)16 * sizeof(BestTok));
+            uint32_t slh = shmExchange(shm, seq, use_exch16 ? 81920u : msgBytes);
+            const BestTok *peer_b = (const BestTok *)shm->recv_buf[slh];
+            for (int t = 0; t < 16; t++) if (peer_b[t].val > best[t].val) best[t] = peer_b[t];
+            shmRelease(shm, *seq);
+        }
+
+        if (req->flags & TP2_VFLAG_LOGITS) {
+            const uint16_t *hy = (const uint16_t *)CAI.buf_addr(hy_buf);
+            uint32_t half_bytes = (uint32_t)((size_t)16 * TP2_V_HALF * 2);
+            if (R->rank == 0) {
+                for (int t = 0; t < 16; t++) {
+                    memcpy(ctrl->logits + (size_t)t * TP2_VOCAB, hy + (size_t)t * hy_st, (size_t)TP2_V_HALF * 2);
+                }
+                uint64_t s = ++(*seq);
+                atomic_store_explicit(&shm->cmd_op, HELPER_OP_TCP_RECV, memory_order_relaxed);
+                atomic_store_explicit(&shm->cmd_bytes, half_bytes, memory_order_relaxed);
+                atomic_store_explicit(&shm->cmd_seq, s, memory_order_release);
+                while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {}
+                const uint16_t *r1_lg = (const uint16_t *)shm->bulk_buf;
+                for (int t = 0; t < 16; t++) {
+                    memcpy(ctrl->logits + (size_t)t * TP2_VOCAB + TP2_V_HALF, r1_lg + (size_t)t * TP2_V_HALF, (size_t)TP2_V_HALF * 2);
+                }
+            } else {
+                uint16_t *dst = (uint16_t *)shm->bulk_buf;
+                for (int t = 0; t < 16; t++) {
+                    memcpy(dst + (size_t)t * TP2_V_HALF, hy + (size_t)t * hy_st, (size_t)TP2_V_HALF * 2);
+                }
+                uint64_t s = ++(*seq);
+                atomic_store_explicit(&shm->cmd_op, HELPER_OP_TCP_SEND, memory_order_relaxed);
+                atomic_store_explicit(&shm->cmd_bytes, half_bytes, memory_order_relaxed);
+                atomic_store_explicit(&shm->cmd_seq, s, memory_order_release);
+                while (atomic_load_explicit(&shm->ack_seq, memory_order_acquire) < s) {}
+            }
+        }
+
+        double t_end = now_us();
+        if (resp) {
+            resp->status = 0;
+            resp->T = 16u;
+            resp->Lmax = R->Lmax;
+            for (int t = 0; t < 16; t++) { resp->argmax[t] = best[t].tok; resp->maxval[t] = best[t].val; }
+            resp->ms_layers = (float)((t_lay - t0) / 1e3);
+            resp->ms_head   = (float)((t_end - t_lay) / 1e3);
+            resp->ms_total  = (float)((t_end - t0) / 1e3);
+        }
+    }
+}
+
 // Distributed 2-ANE shared draft head (head_T8 on R0 [0..124K) || R1 [124K..248K)) + GCD NEON top-K + RDMA merge!
 static void runDraftHead8(Rank64 *R, Tp2Shm *shm, uint64_t *seq, Tp2CtrlShm *ctrl,
                           const Tp2Req *req, Tp2Resp *resp) {
@@ -4430,7 +5366,9 @@ static void copyRankKvToRing(DLayer *L, const uint16_t *src_k, const uint16_t *s
 static void runDraftSync(Rank64 *R, Tp2Shm *shm, uint64_t *seq, Tp2CtrlShm *ctrl,
                          const Tp2Req *req, Tp2Resp *resp) {
     double t0 = now_us();
-    g_gd.pre_kv_valid = 0;
+    if (g_gd.pre_kv_slot[0] == g_active_slot) g_gd.pre_kv_slot[0] = -1;
+    if (g_gd.pre_kv_slot[1] == g_active_slot) g_gd.pre_kv_slot[1] = -1;
+    if (g_gd.pre_kv_slot[0] < 0 && g_gd.pre_kv_slot[1] < 0) g_gd.pre_kv_valid = 0;
     uint32_t ack = 0xA5A50001u;
     if ((req->flags & 1u) != 0u) {
         resetGpuDrafter(&g_gd);
@@ -4555,17 +5493,18 @@ static API_AVAILABLE(macos(26.0)) void encodeDraftCtxKvIdxM4(M4Enc *m, PipeT *Pd
     m4Bar(m);
 }
 
-// Overlap drafter fc + RDMA + d_rms + 5L K/V projections behind runVerify64's 2-ANE head_T8 (2.5 ms) / head_T16 (3.8 ms)!
-static void runHeadWithPreDraftKv(PipeT *Pd, Tp2Shm *shm, uint64_t *seq, id<MTLBuffer> mix_send, int T, void *h_bind) {
+// Overlap drafter fc + RDMA + d_rms + 5L K/V projections behind runVerify64 / runVerifyBatch2's 2-ANE head!
+static void runHeadWithPreDraftKv(PipeT *Pd, Tp2Shm *shm, uint64_t *seq, id<MTLBuffer> mix_send, int T, void *h_bind,
+                                  const uint16_t *taps0, const uint16_t *taps1, int slot0, int slot1) {
     if (@available(macOS 26.0, *)) {
         uint64_t h_seq = aneEnqueuePrepacked(h_bind, -1);
         const uint32_t fcMsgBytes = (uint32_t)(TP2_HID * 8u * 2u);
         const NSUInteger kv_stride = 512u * 8u * 4u;
         const NSUInteger ch_stride = 5u * kv_stride;
-        int n_ch = (T == 16) ? 2 : 1;
+        int n_ch = (T == 16 && taps1 != NULL) ? 2 : 1;
         uint64_t prev_kv_ev = 0;
         for (int ch = 0; ch < n_ch; ch++) {
-            const uint16_t *tbase = g_gd.last_taps_rank + (size_t)(ch * 8) * 12800u;
+            const uint16_t *tbase = (ch == 0) ? taps0 : taps1;
             uint16_t *fdst = (uint16_t *)g_gd.feat16.contents;
             dispatch_queue_t par_q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
             dispatch_apply(4, par_q, ^(size_t sl) {
@@ -4632,6 +5571,8 @@ static void runHeadWithPreDraftKv(PipeT *Pd, Tp2Shm *shm, uint64_t *seq, id<MTLB
         }
         g_gd.pre_kv_ev = prev_kv_ev;
         g_gd.pre_kv_valid = T;
+        g_gd.pre_kv_slot[0] = slot0;
+        g_gd.pre_kv_slot[1] = (n_ch == 2) ? slot1 : -1;
         aneWaitSeq(h_seq, NULL, NULL);
     }
 }
@@ -4779,15 +5720,29 @@ static void runDraftStep(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, 
             }
         }
 
-        // Check if head_T8/T16 already precomputed fc + 5L K/V for all T verified rows!
+        // Check if head_T8/T16 already precomputed fc + 5L K/V for the active slot's verified rows!
         waitPreKvCPU(Pd);
-        int use_pre_kv = (!do_xfer && n_rows > 0 && g_gd.pre_kv_valid > 0);
-        if (use_pre_kv) {
-            for (int j = 0; j < n_rows; j++) {
-                if (req->commit_path[j] >= (uint32_t)g_gd.pre_kv_valid) { use_pre_kv = 0; break; }
+        int use_pre_kv = 0;
+        uint32_t pre_base_off = 0u;
+        uint32_t pre_max_idx = 0u;
+        if (!do_xfer && n_rows > 0 && g_gd.pre_kv_valid > 0) {
+            if (g_gd.pre_kv_slot[0] == g_active_slot && g_gd.pre_kv_slot[1] == g_active_slot) {
+                use_pre_kv = 1; pre_base_off = 0u; pre_max_idx = 16u;
+                g_gd.pre_kv_slot[0] = -1; g_gd.pre_kv_slot[1] = -1;
+            } else if (g_gd.pre_kv_slot[0] == g_active_slot) {
+                use_pre_kv = 1; pre_base_off = 0u; pre_max_idx = 8u;
+                g_gd.pre_kv_slot[0] = -1;
+            } else if (g_gd.pre_kv_slot[1] == g_active_slot) {
+                use_pre_kv = 1; pre_base_off = 8u; pre_max_idx = 8u;
+                g_gd.pre_kv_slot[1] = -1;
             }
+            if (use_pre_kv) {
+                for (int j = 0; j < n_rows; j++) {
+                    if (req->commit_path[j] >= pre_max_idx) { use_pre_kv = 0; break; }
+                }
+            }
+            if (g_gd.pre_kv_slot[0] < 0 && g_gd.pre_kv_slot[1] < 0) g_gd.pre_kv_valid = 0;
         }
-        g_gd.pre_kv_valid = 0;
 
         int64_t ctx_pos[16] = {0};
         uint32_t slots[16]  = {0};
@@ -4798,7 +5753,7 @@ static void runDraftStep(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, 
 
         if (use_pre_kv) {
             for (int j = 0; j < n_rows; j++) {
-                src_idx[j] = req->commit_path[j];
+                src_idx[j] = pre_base_off + req->commit_path[j];
                 ctx_pos[j] = (int64_t)req->layer + (int64_t)j;
                 slots[j]   = (uint32_t)(ctx_pos[j] % 2048);
                 g_gd.slot_pos[slots[j]] = ctx_pos[j];
@@ -6688,11 +7643,11 @@ static int sock_send_exact(int fd, const void *buf, size_t n) {
 }
 
 // ---- Rank 1 Daemon Loop --------------------------------------------------------------------------------------------
-static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64, PipeT *P128, PipeT *P256, PipeT *P512, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
+static void runRank1Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64, PipeT *P128, PipeT *P256, PipeT *P512, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
                          id<MTLBuffer> xbuf, id<MTLBuffer> mix_send, id<MTLBuffer> xbuf64, id<MTLBuffer> mix_send64,
                          Pf128Bufs *pf128, Pf256Bufs *pf256) {
-    printf("WORKER R1: ready (T=%d dyn_t8=%d emb_ids=%d pf64=%d pf128=%d pf256=%d pf384=%d pf768=%d pf1024=%d pf2048=%d pf4096=%d tgpu=%d topk_rdma=1 prof=%d), waiting for commands from R0 via helper...\n",
-           R->T, R->has_dyn_t8, R->emb_fp16 != NULL, R->has_pf64, R->has_pf64, R->has_pf64, R->has_pf64_2, R->has_pf64_2, R->has_pf64_4, R->has_pf64_8, R->has_pf64_8,
+    printf("WORKER R1: ready (T=%d slots=%d dyn_t8=%d emb_ids=%d pf64=%d pf128=%d pf256=%d pf384=%d pf768=%d pf1024=%d pf2048=%d pf4096=%d tgpu=%d topk_rdma=1 prof=%d), waiting for commands from R0 via helper...\n",
+           R->T, g_num_slots, R->has_dyn_t8, R->emb_fp16 != NULL, R->has_pf64, R->has_pf64, R->has_pf64, R->has_pf64_2, R->has_pf64_2, R->has_pf64_4, R->has_pf64_8, R->has_pf64_8,
            P512 ? 512 : (P256 ? 256 : ((P128 && g_pf_tgpu == 128) ? 128 : 64)), g_prof); fflush(stdout);
     uint32_t ack = 0xA5A50001u;
     while (!g_sig_stop) {
@@ -6707,8 +7662,10 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
         } else if (req.op == TP2_OP_PING) {
             int has_dh = (R->has_dyn_t8 && R->head_bind8 != NULL) || (R->T == 8 && R->head_bind != NULL);
             int has_gd = 0;
+            int has_b2 = 0;
             if (@available(macOS 26.0, *)) {
                 has_gd = (g_gd.ready && g_m4.ready && (P8 != NULL || P->T == 8) && has_dh);
+                has_b2 = (g_num_slots > 1 && R->T == 16 && P8 != NULL && g_m4.ready && R->head_bind != NULL);
             }
             uint32_t pack = ack | (R->has_pf64 ? 0x100u : 0u) | 0x200u | 0x400u | 0x800u
                           | (R->has_pf64_2 ? 0x3000u : 0u) | (R->has_pf64_4 ? 0x4000u : 0u)
@@ -6717,7 +7674,9 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
                           | (R->emb_fp16 ? 0x04u : 0u)
                           | (R->has_pf64_8 ? 0x08u : 0u)
                           | (has_dh ? 0x10u : 0u)
-                          | (has_gd ? 0x20u : 0u);
+                          | (has_gd ? 0x20u : 0u)
+                          | (g_num_slots > 1 ? 0x40u : 0u)
+                          | (has_b2 ? 0x80u : 0u);
             shmSendBulk(shm, seq, &pack, sizeof pack);
         } else if (req.op == TP2_OP_RESET) {
             waitM4PendingCommitCPU();
@@ -6849,6 +7808,50 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
             runDraftSync(R, shm, seq, NULL, &req, NULL);
         } else if (req.op == TP2_OP_DRAFT_STEP) {
             runDraftStep(q, P, P8, R, shm, seq, mix_send, NULL, &req, NULL);
+        } else if (req.op == TP2_OP_SET_SLOT) {
+            int rc = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0);
+            uint32_t out_ack = (rc == 0) ? ack : (uint32_t)rc;
+            shmSendBulk(shm, seq, &out_ack, sizeof out_ack);
+        } else if (req.op == TP2_OP_CLONE_SLOT) {
+            int src = (int)req.layer;
+            int dst = (int)(req.flags & 0xFFu);
+            int use_sys = (req.flags & TP2_CLONE_USE_SYS) ? 1 : 0;
+            int rc = cloneSlot(dev, q, P, P8, R, src, dst, req.count, req.p0, use_sys);
+            uint32_t out_ack = (rc == 0) ? ack : (uint32_t)rc;
+            shmSendBulk(shm, seq, &out_ack, sizeof out_ack);
+        } else if (req.op == TP2_OP_FREE_SLOT) {
+            int rc = freeSlotKv(q, P, P8, R, (int)req.layer);
+            uint32_t out_ack = (rc == 0) ? ack : (uint32_t)rc;
+            shmSendBulk(shm, seq, &out_ack, sizeof out_ack);
+        } else if (req.op == TP2_OP_SAVE_SYS) {
+            int rc = saveSysSnap(q, P, P8, R, (int)req.layer, req.count);
+            uint32_t out_ack = (rc == 0) ? ack : (uint32_t)rc;
+            shmSendBulk(shm, seq, &out_ack, sizeof out_ack);
+        } else if (req.op == TP2_OP_VERIFY_BATCH2) {
+            if ((req.flags & TP2_VFLAG_EMB_IDS) && R->emb_fp16) {
+                gatherEmbIdsToXDec(R->emb_fp16, req.commit_path, 16, (uint16_t *)xbuf.contents);
+            } else if (R->has_dyn_t8) {
+                uint32_t sp = shmExchange16(shm, seq, (uint32_t)(TP2_HID * 16 * 2));
+                memcpy(xbuf.contents, shm->recv_buf[sp & 0xffu], 81920u);
+                memcpy((uint8_t *)xbuf.contents + 81920u, shm->recv_buf[(sp >> 8) & 0xffu], 81920u);
+                shmRelease(shm, *seq);
+            } else {
+                uint32_t sl = shmExchange(shm, seq, (uint32_t)(TP2_HID * 16 * 2));
+                memcpy(xbuf.contents, shm->recv_buf[sl], (size_t)TP2_HID * 16u * 2u);
+                shmRelease(shm, *seq);
+            }
+            runVerifyBatch2(q, P, P8, R, shm, seq, xbuf, mix_send, NULL, &req, NULL);
+        } else if (req.op == TP2_OP_COMMIT_BATCH2) {
+            kaTouch();
+            flushPendingCommit(q, P, P8, R);
+            int sa = (int)(req.layer & 0xFFu), sb = (int)((req.layer >> 8) & 0xFFu);
+            int lenA = (int)(req.flags & 0xFFu), lenB = (int)((req.flags >> 8) & 0xFFu);
+            TreeGDNPrm tpA, tpB; AttnPrm apA, apB;
+            int32_t dummy_p[16] = {-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
+            if (lenA > 0) buildTreePrm(&tpA, &apA, dummy_p, req.commit_path,     lenA, 8);
+            if (lenB > 0) buildTreePrm(&tpB, &apB, dummy_p, req.commit_path + 8, lenB, 8);
+            @autoreleasepool { commitSlotPairM4(q, P8, R, sa, req.p0, &tpA, lenA > 0, sb, req.count, &tpB, lenB > 0); }
+            shmSendBulk(shm, seq, &ack, sizeof ack);
         } else {
             fprintf(stderr, "WORKER R1: unknown op %u\n", req.op);
             break;
@@ -6858,7 +7861,7 @@ static void runRank1Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
 }
 
 // ---- Rank 0 Daemon Loop (Unix Socket + Control SHM) ----------------------------------------------------------------
-static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64, PipeT *P128, PipeT *P256, PipeT *P512, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
+static void runRank0Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64, PipeT *P128, PipeT *P256, PipeT *P512, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
                          id<MTLBuffer> xbuf, id<MTLBuffer> mix_send, id<MTLBuffer> xbuf64, id<MTLBuffer> mix_send64,
                          Pf128Bufs *pf128, Pf256Bufs *pf256, const char *sockPath, const char *ctrlShmName) {
     shm_unlink(ctrlShmName);
@@ -6918,12 +7921,17 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
                 int r1_pf4096 = (ack & 0x08u) != 0;
                 int r1_draft_head = (ack & 0x10u) != 0;
                 int r1_gpu_draft = (ack & 0x20u) != 0;
+                int r1_multi_slot = (ack & 0x40u) != 0;
+                int r1_batch2 = (ack & 0x80u) != 0;
                 int r0_draft_head = (R->has_dyn_t8 && R->head_bind8 != NULL) || (R->T == 8 && R->head_bind != NULL);
                 int r0_gpu_draft = 0;
+                int r0_batch2 = 0;
                 if (@available(macOS 26.0, *)) {
                     r0_gpu_draft = (g_gd.ready && g_m4.ready && (P8 != NULL || P->T == 8) && r0_draft_head);
+                    r0_batch2 = (g_num_slots > 1 && R->T == 16 && P8 != NULL && g_m4.ready && R->head_bind != NULL);
                 }
                 resp.status = ((ack & 0xFFFF0001u) == 0xA5A50001u) ? 0 : -1;
+                resp.Lmax = g_max_slot_lmax;
                 uint32_t caps = 0;
                 if (R->has_pf64 && r1_pf64) caps |= TP2_CAP_PF64;
                 if (R->has_pf64 && r1_pf64 && r1_pf128) caps |= TP2_CAP_PF128;
@@ -6937,6 +7945,8 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
                 if (R->emb_fp16 && r1_emb_ids) caps |= TP2_CAP_EMB_IDS;
                 if (r0_draft_head && r1_draft_head) caps |= TP2_CAP_DRAFT_HEAD;
                 if (r0_gpu_draft && r1_gpu_draft) caps |= TP2_CAP_GPU_DRAFT;
+                if (g_num_slots > 1 && r1_multi_slot) caps |= TP2_CAP_MULTI_SLOT;
+                if (r0_batch2 && r1_batch2) caps |= TP2_CAP_BATCH2;
                 if (r1_topk) caps |= TP2_CAP_TOPK_RDMA;
                 resp.reserved = caps;
             } else if (req.op == TP2_OP_RESET) {
@@ -7162,6 +8172,101 @@ static void runRank0Loop(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P64,
                     shmSendBulk(shm, seq, &req, sizeof req);
                     runDraftStep(q, P, P8, R, shm, seq, mix_send, ctrl, &req, &resp);
                 }
+            } else if (req.op == TP2_OP_SET_SLOT) {
+                if (req.layer >= (uint32_t)g_num_slots || req.count > g_max_slot_lmax) {
+                    resp.status = -20;
+                } else {
+                    double ts0 = now_us();
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    int rc0 = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0);
+                    shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
+                    resp.status = (rc0 == 0 && ack == 0xA5A50001u) ? 0 : -21;
+                    resp.Lmax = R->Lmax;
+                    resp.ms_total = (float)((now_us() - ts0) / 1e3);
+                }
+            } else if (req.op == TP2_OP_CLONE_SLOT) {
+                int src = (int)req.layer;
+                int dst = (int)(req.flags & 0xFFu);
+                int use_sys = (req.flags & TP2_CLONE_USE_SYS) ? 1 : 0;
+                if (src < 0 || src >= g_num_slots || dst < 0 || dst >= g_num_slots || src == dst ||
+                    req.count > g_slots[src].Lmax || req.p0 > g_max_slot_lmax) {
+                    resp.status = -22;
+                } else {
+                    double tc0 = now_us();
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    int rc0 = cloneSlot(dev, q, P, P8, R, src, dst, req.count, req.p0, use_sys);
+                    shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
+                    resp.status = (rc0 == 0 && ack == 0xA5A50001u) ? 0 : -23;
+                    resp.Lmax = g_slots[dst].Lmax;
+                    resp.ms_total = (float)((now_us() - tc0) / 1e3);
+                }
+            } else if (req.op == TP2_OP_FREE_SLOT) {
+                if (req.layer >= (uint32_t)g_num_slots) {
+                    resp.status = -24;
+                } else {
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    int rc0 = freeSlotKv(q, P, P8, R, (int)req.layer);
+                    shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
+                    resp.status = (rc0 == 0 && ack == 0xA5A50001u) ? 0 : -25;
+                    resp.Lmax = R->Lmax;
+                }
+            } else if (req.op == TP2_OP_SAVE_SYS) {
+                if (req.layer >= (uint32_t)g_num_slots) {
+                    resp.status = -26;
+                } else {
+                    double ts0 = now_us();
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    int rc0 = saveSysSnap(q, P, P8, R, (int)req.layer, req.count);
+                    shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
+                    resp.status = (rc0 == 0 && ack == 0xA5A50001u) ? 0 : -27;
+                    resp.ms_total = (float)((now_us() - ts0) / 1e3);
+                }
+            } else if (req.op == TP2_OP_VERIFY_BATCH2) {
+                int sa = (int)(req.layer & 0xFFu), sb = (int)((req.layer >> 8) & 0xFFu);
+                int r0_b2 = 0;
+                if (@available(macOS 26.0, *)) r0_b2 = (g_num_slots > 1 && R->T == 16 && P8 != NULL && g_m4.ready && R->head_bind != NULL);
+                if (!r0_b2 || sa >= g_num_slots || sb >= g_num_slots || sa == sb ||
+                    g_slots[sa].Lmax == 0u || g_slots[sb].Lmax == 0u ||
+                    req.p0 + 8u > g_slots[sa].Lmax || req.count + 8u > g_slots[sb].Lmax) {
+                    resp.status = -28;
+                } else {
+                    int by_ids = ((req.flags & TP2_VFLAG_EMB_IDS) != 0) && (R->emb_fp16 != NULL);
+                    if (!by_ids) req.flags &= ~TP2_VFLAG_EMB_IDS;
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    if (by_ids) {
+                        gatherEmbIdsToXDec(R->emb_fp16, req.commit_path, 16, (uint16_t *)xbuf.contents);
+                    } else {
+                        uint32_t emb_b = (uint32_t)(TP2_HID * 16 * 2);
+                        int use_ex16 = R->has_dyn_t8;
+                        memcpy(shm->send_buf, ctrl->emb, emb_b);
+                        uint64_t se = use_ex16 ? shmStartExchange16(shm, seq, emb_b) : shmStartExchange(shm, seq, emb_b);
+                        memcpy(xbuf.contents, ctrl->emb, emb_b);
+                        if (use_ex16) (void)shmWaitExchange16(shm, se);
+                        else          (void)shmWaitExchange(shm, se);
+                        shmRelease(shm, se);
+                    }
+                    runVerifyBatch2(q, P, P8, R, shm, seq, xbuf, mix_send, ctrl, &req, &resp);
+                }
+            } else if (req.op == TP2_OP_COMMIT_BATCH2) {
+                int sa = (int)(req.layer & 0xFFu), sb = (int)((req.layer >> 8) & 0xFFu);
+                int lenA = (int)(req.flags & 0xFFu), lenB = (int)((req.flags >> 8) & 0xFFu);
+                if (sa >= g_num_slots || sb >= g_num_slots || sa == sb || lenA > 8 || lenB > 8 ||
+                    (lenA > 0 && req.p0 + 8u > g_slots[sa].Lmax) || (lenB > 0 && req.count + 8u > g_slots[sb].Lmax)) {
+                    resp.status = -29;
+                } else {
+                    kaTouch();
+                    double tc0 = now_us();
+                    flushPendingCommit(q, P, P8, R);
+                    shmSendBulk(shm, seq, &req, sizeof req);
+                    TreeGDNPrm tpA, tpB; AttnPrm apA, apB;
+                    int32_t dummy_p[16] = {-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
+                    if (lenA > 0) buildTreePrm(&tpA, &apA, dummy_p, req.commit_path,     lenA, 8);
+                    if (lenB > 0) buildTreePrm(&tpB, &apB, dummy_p, req.commit_path + 8, lenB, 8);
+                    @autoreleasepool { commitSlotPairM4(q, P8, R, sa, req.p0, &tpA, lenA > 0, sb, req.count, &tpB, lenB > 0); }
+                    shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
+                    resp.ms_commit = (float)((now_us() - tc0) / 1e3);
+                    resp.status = 0;
+                }
             } else if (req.op == TP2_OP_QUIT) {
                 shmSendBulk(shm, seq, &req, sizeof req);
                 shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
@@ -7211,7 +8316,7 @@ int main(int argc, char **argv) {
         return any_err;
     }
 
-    int rank = -1, T = 8, n_layers = TP2_NLAYERS, allow_pf64 = 1;
+    int rank = -1, T = 8, n_layers = TP2_NLAYERS, allow_pf64 = 1, num_slots = 1;
     uint32_t Lmax = 98304;
     const char *metalPath = NULL, *modelDir = NULL, *shmName = NULL, *drafterDir = NULL;
     const char *sockPath = "/tmp/tp2_worker_r0.sock";
@@ -7225,6 +8330,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--drafter") && i + 1 < argc) drafterDir = argv[++i];
         else if (!strcmp(argv[i], "--shm") && i + 1 < argc) shmName = argv[++i];
         else if (!strcmp(argv[i], "--T") && i + 1 < argc) T = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--slots") && i + 1 < argc) num_slots = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--layers") && i + 1 < argc) n_layers = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--Lmax") && i + 1 < argc) Lmax = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sock") && i + 1 < argc) sockPath = argv[++i];
@@ -7236,7 +8342,10 @@ int main(int argc, char **argv) {
     if (rank != 0 && rank != 1) die("need --rank 0|1");
     if (!metalPath || !modelDir || !shmName) die("need --metal, --model, --shm");
     if (T != 8 && T != 16) die("--T must be 8 or 16");
+    if (num_slots < 1 || num_slots > (int)TP2_MAX_SLOTS) die("--slots must be 1..%u", TP2_MAX_SLOTS);
     if (n_layers <= 0 || n_layers > TP2_NLAYERS || (n_layers % 8) != 0) die("--layers must be 8,16,...,64");
+    g_num_slots = num_slots;
+    g_max_slot_lmax = Lmax;
 
     // Wait for tp2_rdma_helper POSIX SHM
     int sfd = -1;
@@ -7263,7 +8372,8 @@ int main(int argc, char **argv) {
     printMem("worker_before_load");
     PipeT P; initPipeT(dev, metalSrc, T, &P);
     Rank64 *R = calloc(1, sizeof(Rank64));
-    loadRank64(dev, @(modelDir), rank, T, n_layers, Lmax, allow_pf64, P.dummy, R);
+    uint32_t init_Lmax = (g_num_slots > 1 && Lmax > 8192u) ? 8192u : Lmax;
+    loadRank64(dev, @(modelDir), rank, T, n_layers, init_Lmax, allow_pf64, P.dummy, R);
     if (R->T != T) {
         T = R->T;
         initPipeT(dev, metalSrc, T, &P);
@@ -7408,6 +8518,7 @@ int main(int argc, char **argv) {
         loadGpuDrafter(dev, @(drafterDir), rank, &g_gd);
         if (!g_ane_started) aneWorkerStart();
     }
+    initSlots(dev, R);
     printMem("worker_after_load");
 
     id<MTLBuffer> mix_send = [dev newBufferWithBytesNoCopy:shm->send_buf length:SHM_SLOT_BYTES
@@ -7423,8 +8534,8 @@ int main(int argc, char **argv) {
     pthread_t kat; pthread_create(&kat, NULL, kaThread, &ka);
 
     if (benchPfCsv) runBenchPF256(q, P64p, P128p, R, shm, &seq, pf256p, benchPfCsv);
-    else if (rank == 0) runRank0Loop(q, &P, P8p, P64p, P128p, P256p, P512p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p, sockPath, ctrlShmName);
-    else runRank1Loop(q, &P, P8p, P64p, P128p, P256p, P512p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p);
+    else if (rank == 0) runRank0Loop(dev, q, &P, P8p, P64p, P128p, P256p, P512p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p, sockPath, ctrlShmName);
+    else runRank1Loop(dev, q, &P, P8p, P64p, P128p, P256p, P512p, R, shm, &seq, xbuf, mix_send, xbuf64, mix_send64, pf128p, pf256p);
 
     shmQuit(shm, &seq);
     aneWorkerStop();

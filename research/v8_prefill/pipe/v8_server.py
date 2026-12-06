@@ -822,7 +822,7 @@ def main():
                    help="minimum batched decode cycles between chunked prefill steps when other slots are decoding (default 3)")
     p.add_argument("--prefill-duty", type=float, default=float(os.environ.get("V8_PREFILL_DUTY", "0.4")),
                    help="wall-time fraction allocated to chunked prefill while other slots decode (default 0.4 = 40%% prefill / 60%% decode)")
-    p.add_argument("--batch-backend", choices=("auto", "dec_batch", "gpu_ane", "interleaved"),
+    p.add_argument("--batch-backend", choices=("auto", "tp2", "dec_batch", "gpu_ane", "interleaved"),
                    default=os.environ.get("V8_BATCH_BACKEND", "auto"),
                    help="decode backend when >=2 slots are active: dec_batch (Tier B2 fused ANE dec + GPU KV8 attn), "
                         "gpu_ane (Tier A batched GPU mixer + ANE FFN), interleaved (per-slot), or auto")
@@ -884,7 +884,16 @@ def main():
     if v.max_batch > 1:
         from batch_scheduler import BatchScheduler, make_batched_handler
         batch_backend = None
-        if not tp2_only and v.batch_backend in ("auto", "dec_batch"):
+        if tp2_only and v.batch_backend in ("auto", "tp2"):
+            try:
+                sys.path.insert(0, str(PIPE / "tp2"))
+                from tp2_batch_backend import Tp2BatchBackend
+                batch_backend = Tp2BatchBackend(engine, log=S.log)
+            except Exception as exc:  # noqa: BLE001
+                if v.batch_backend == "tp2":
+                    raise
+                S.log(f"[batch] Tp2BatchBackend unavailable ({type(exc).__name__}: {exc}); using interleaved")
+        if batch_backend is None and not tp2_only and v.batch_backend in ("auto", "dec_batch"):
             try:
                 from v8_dec_batch import V8DecBatch
                 batch_backend = V8DecBatch.try_create(
@@ -915,7 +924,7 @@ def main():
                     raise
                 S.log(f"[batch] gpu_ane backend unavailable ({type(exc).__name__}: {exc}); using interleaved")
         batch_drafter = None
-        if batch_backend is not None and engine.drafter is not None:
+        if batch_backend is not None and not tp2_only and engine.drafter is not None:
             try:
                 from v8_batch_drafter import V8BatchDrafter
                 batch_drafter = V8BatchDrafter.try_create(

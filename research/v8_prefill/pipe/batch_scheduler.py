@@ -222,11 +222,25 @@ class BatchScheduler:
         if prefilling:
             if had_decoding_before:
                 slot = prefilling[0]
-                rem_tok = (
-                    len(slot.request.ids) - slot.request.prefill_cursor
-                    if slot.request.prefill_initialized
-                    else len(slot.request.ids)
-                )
+                if slot.request.prefill_initialized:
+                    rem_tok = len(slot.request.ids) - slot.request.prefill_cursor
+                else:
+                    ids_p = slot.request.ids
+                    # Subtract reusable warm prefix (own slot or shared 'system' snapshot) so short
+                    # multi-turn / shared-system joins aren't artificially paced behind a 10K prefix!
+                    reusable = 0
+                    for cand in self.pool.slots:
+                        if not cand.initialized:
+                            continue
+                        if cand is slot and len(cand.fed) > reusable and len(ids_p) > len(cand.fed) and ids_p[: len(cand.fed)] == cand.fed:
+                            reusable = len(cand.fed)
+                        for sk in ("system", "sysk"):
+                            ds = cand.snaps.get(sk)
+                            if ds and "ids" in ds:
+                                ns = len(ds["ids"])
+                                if ns > reusable and len(ids_p) > ns and ids_p[:ns] == ds["ids"]:
+                                    reusable = ns
+                    rem_tok = len(ids_p) - reusable
                 # Run a prefill chunk immediately for tiny continuations (<=128 tok); otherwise pace by
                 # both `decode_steps_per_prefill` AND wall-time `prefill_duty` (default 40% prefill / 60% decode)
                 # so active decoders keep smooth throughput even behind 20K-64K prompts.
@@ -357,7 +371,8 @@ class BatchScheduler:
     def _try_clone_system_snapshot(self, slot: SlotState, ids: list[int]) -> tuple[int, str] | None:
         """Clone a matching 'system'/'sysk' snapshot + KV rows from another warm slot into `slot`."""
         eng = self.engine
-        if not hasattr(eng, "_kv_rows"):
+        is_tp2_local = bool(getattr(eng.model, "is_tp2_only", False) and getattr(eng.model, "has_multi_slot", False))
+        if not is_tp2_local and not hasattr(eng, "_kv_rows"):
             return None
         best_donor: SlotState | None = None
         best_snap: dict | None = None
@@ -377,6 +392,46 @@ class BatchScheduler:
                 best_donor, best_snap, best_n = donor, ds, ns
         if best_donor is None or best_snap is None:
             return None
+        # Fast path for 2-Mac TP2 multi-slot: local GPU clone of KV[0..ns) + local 'system' GDN + drafter ring!
+        if (
+            getattr(eng.model, "is_tp2_only", False)
+            and getattr(eng.model, "has_multi_slot", False)
+            and best_snap.get("tp2_sys_saved")
+            and getattr(eng.model, "_tp2_sys_pos", 0) == best_n
+        ):
+            try:
+                self._sync_slot_to_bridge(best_donor)
+                need_ctx = len(ids) + 192
+                rung = max(int(slot.allocated_ctx or 0), self.pool._rung_for(need_ctx) or need_ctx)
+                dst_lmax, dt_ms = eng.model.tp2_clone_slot(
+                    best_donor.slot_id, slot.slot_id, best_n, need_ctx=rung, use_sys=True
+                )
+                slot.ctx = dst_lmax
+                slot.allocated_ctx = dst_lmax
+                self.pool.activate(slot)
+                eng.model.Lmax = dst_lmax
+                eng.model.ctx = dst_lmax
+                eng.model.pos = best_n
+                eng.model.hi = best_n
+                eng.model.pending = 0
+                eng.fed = list(ids[:best_n])
+                eng.snaps["system"] = dict(best_snap)
+                if "dr" in best_snap and hasattr(eng, "_ring_restore"):
+                    eng._ring_restore(best_snap["dr"])
+                tp2 = getattr(eng, "tp2", None)
+                if tp2 is not None:
+                    tp2._deferred_commit = None
+                    tp2._gpu_draft_pos = best_n
+                    tp2._gpu_ring_gen = tp2._d_ring_gen
+                self.pool._save_active()
+                self.log(
+                    f"[batch] slot {slot.slot_id}: TP2 local cloned 'system' ({best_n} tok) "
+                    f"from slot {best_donor.slot_id} in {dt_ms:.1f} ms"
+                )
+                return best_n, f"shared 'system' TP2 (slot {best_donor.slot_id})"
+            except Exception as exc:  # noqa: BLE001
+                self.pool.activate(slot)
+                self.log(f"[batch] slot {slot.slot_id}: TP2 'system' clone failed ({type(exc).__name__}: {exc}); fallback")
         t0 = time.perf_counter()
         try:
             if "kv" in best_snap:
@@ -561,6 +616,17 @@ class BatchScheduler:
                 for c, k in req.prefill_cuts:
                     if c == next_cut and k != "turn" and k not in req.prefill_done_cuts:
                         eng._snapshot(k, ids[:c])
+                        if (
+                            k == "system"
+                            and getattr(eng.model, "is_tp2_only", False)
+                            and getattr(eng.model, "has_multi_slot", False)
+                            and c >= 256
+                            and c >= int(getattr(eng.model, "_tp2_sys_pos", 0))
+                        ):
+                            eng.model.tp2_save_sys(slot.slot_id, c)
+                            eng.model._tp2_sys_pos = c
+                            if "system" in eng.snaps:
+                                eng.snaps["system"]["tp2_sys_saved"] = True
                         req.prefill_done_cuts.add(k)
 
         req.prefill_cursor = i
@@ -652,7 +718,8 @@ class BatchScheduler:
         eng.min_p = float(req.min_p or 0.0)
 
         # Ensure slot KV room for the upcoming verify / step call
-        need = eng.model.pos + (8 if eng.drafter is not None else 1)
+        step_pad = int(getattr(eng.model, "T", 8)) if eng.drafter is not None else 1
+        need = eng.model.pos + max(step_pad, 8 if eng.drafter is not None else 1)
         if not self.pool.ensure_capacity(slot, need):
             req.finish = "length"
             self._finish_slot(slot, keep_cache=True)
@@ -739,6 +806,10 @@ class BatchScheduler:
             for slot in ready:
                 if slot.state == "decoding":
                     self._step_decode_single_safe(slot)
+            return
+
+        if hasattr(self.batch_backend, "step_decode"):
+            self.batch_backend.step_decode(ready, self)
             return
 
         # 1. Draft per slot (DFlash2 tree8 when available + enabled, else chain8: 8 verify rows per slot)

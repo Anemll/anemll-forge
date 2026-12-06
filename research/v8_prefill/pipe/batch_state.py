@@ -83,6 +83,12 @@ class SlotState:
     dec_last: int = 0
     dec_slot: int = -1
 
+    # TP2 per-slot GPU drafter & deferred commit state
+    tp2_deferred_commit: Any = None
+    tp2_gpu_draft_pos: int = -1
+    tp2_d_ring_gen: int = 0
+    tp2_gpu_ring_gen: int = -1
+
     # Active request pointer (set while state != "idle")
     request: Any = None
 
@@ -125,6 +131,8 @@ class SlotPool:
         self.active_slot: SlotState | None = None
         self._last_v8_slot_id: int | None = None
         self._installed_fit = False
+        self._is_tp2_multi = bool(getattr(self.mb, "is_tp2_only", False) and getattr(self.mb, "has_multi_slot", False))
+        self.engine._batch_pool = self
 
         # Slot 0 adopts the already-initialized live buffers from CoreAIQwenBridge / CoreAIDrafter.
         self._adopt_slot0()
@@ -170,6 +178,12 @@ class SlotPool:
         s0.tm_memo = getattr(self.engine, "_tm_memo", None)
         s0.dec_last = getattr(self.engine, "_dec_last", 0)
         s0.dec_slot = getattr(self.engine, "_dec_slot", -1)
+        tp2 = getattr(self.engine, "tp2", None)
+        if tp2 is not None:
+            s0.tp2_deferred_commit = getattr(tp2, "_deferred_commit", None)
+            s0.tp2_gpu_draft_pos = int(getattr(tp2, "_gpu_draft_pos", -1))
+            s0.tp2_d_ring_gen = int(getattr(tp2, "_d_ring_gen", 0))
+            s0.tp2_gpu_ring_gen = int(getattr(tp2, "_gpu_ring_gen", -1))
         s0.initialized = True
         self.active_slot = s0
 
@@ -216,6 +230,10 @@ class SlotPool:
             slot.ctx = target_ctx
             slot.allocated_ctx = 0
             self._alloc_slot_kv(slot, target_ctx)
+        elif self._is_tp2_multi:
+            slot.ctx = 0
+            slot.allocated_ctx = 0
+            self._alloc_slot_kv(slot, target_ctx)
         else:
             # Generic / mock model fallback (e.g. unit tests or non-bridge backends)
             slot.ctx = target_ctx
@@ -247,7 +265,9 @@ class SlotPool:
         if d is None:
             return
         if hasattr(d, "model") and hasattr(d, "din") and hasattr(d, "dout"):
-            B = self.mb.B
+            B = getattr(self.mb, "B", None)
+            if B is None:
+                import coreai_bridge as B  # noqa: PLC0415
             fd = d.model.function("draft")
             din = dict(d.din)
             ring = []
@@ -275,6 +295,14 @@ class SlotPool:
     def _alloc_slot_kv(self, slot: SlotState, target_ctx: int) -> None:
         """Allocate or grow KV8 segment buffers for `slot` up to `target_ctx` (copies nothing on grow)."""
         mb = self.mb
+        if self._is_tp2_multi:
+            prev_id = int(getattr(mb, "active_slot_id", 0))
+            lmax = mb.tp2_set_slot(slot.slot_id, need_ctx=int(target_ctx), keep_rows=int(slot.pos))
+            if prev_id != slot.slot_id and self.active_slot is not slot:
+                mb.tp2_set_slot(prev_id)
+            slot.ctx = lmax
+            slot.allocated_ctx = lmax
+            return
         if not (hasattr(mb, "chunks") and mb.chunks and "fns" in mb.chunks[0]):
             slot.ctx = target_ctx
             slot.allocated_ctx = target_ctx
@@ -337,7 +365,15 @@ class SlotPool:
         if self.active_slot is slot:
             self._save_active()
             self.active_slot = None
-        if hasattr(self.mb, "chunks") and self.mb.chunks and "fns" in self.mb.chunks[0]:
+        if self._is_tp2_multi:
+            try:
+                self.mb.tp2_free_slot(slot.slot_id)
+            except Exception:  # noqa: BLE001
+                pass
+            slot.tp2_deferred_commit = None
+            slot.tp2_gpu_draft_pos = -1
+            slot.tp2_gpu_ring_gen = -1
+        elif hasattr(self.mb, "chunks") and self.mb.chunks and "fns" in self.mb.chunks[0]:
             slot.kv = [{} for _ in self.mb.chunks]
             slot.mask = None
         else:
@@ -495,10 +531,22 @@ class SlotPool:
         s.tm_memo = getattr(eng, "_tm_memo", None)
         s.dec_last = getattr(eng, "_dec_last", 0)
         s.dec_slot = getattr(eng, "_dec_slot", -1)
+        tp2 = getattr(eng, "tp2", None)
+        if tp2 is not None:
+            s.tp2_deferred_commit = getattr(tp2, "_deferred_commit", None)
+            s.tp2_gpu_draft_pos = int(getattr(tp2, "_gpu_draft_pos", -1))
+            s.tp2_d_ring_gen = int(getattr(tp2, "_d_ring_gen", 0))
+            s.tp2_gpu_ring_gen = int(getattr(tp2, "_gpu_ring_gen", -1))
 
     def _load_slot_into_engine(self, s: SlotState) -> None:
         mb = self.mb
         eng = self.engine
+        if self._is_tp2_multi:
+            need = int(s.allocated_ctx) if s.allocated_ctx > 0 else 0
+            lmax = mb.tp2_set_slot(s.slot_id, need_ctx=need, keep_rows=int(s.pos))
+            if lmax > 0:
+                s.ctx = lmax
+                s.allocated_ctx = lmax
         mb.ctx = s.ctx
         mb.pos = s.pos
         mb.pending = s.pending
@@ -551,6 +599,12 @@ class SlotPool:
         eng._dec_last = s.dec_last
         eng._dec_slot = s.dec_slot
         eng._batch_active_slot_id = s.slot_id
+        tp2 = getattr(eng, "tp2", None)
+        if tp2 is not None:
+            tp2._deferred_commit = s.tp2_deferred_commit
+            tp2._gpu_draft_pos = s.tp2_gpu_draft_pos
+            tp2._d_ring_gen = s.tp2_d_ring_gen
+            tp2._gpu_ring_gen = s.tp2_gpu_ring_gen
         self.active_slot = s
 
     def activate(self, slot: SlotState) -> None:

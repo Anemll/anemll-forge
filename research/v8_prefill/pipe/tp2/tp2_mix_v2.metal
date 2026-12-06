@@ -4635,3 +4635,185 @@ kernel void draft_i8_vec16_2r(device const int8_t *w8 [[buffer(0)]],
 }
 
 #endif // T_VAL == 8
+
+#if T_VAL == 16
+// ---- Continuous Batching B=2 (2 slots x 8 rows = T=16) Metal 4 wrapper kernels ----
+// Runs weight-bound projections ONCE at T=16, while keeping per-slot GDN & KV8 state in native T=8 layout!
+
+kernel void gdn_conv_qkv_dec_b2(device const float *qkv16 [[buffer(0)]],
+                                device const float *CS [[buffer(1)]],
+                                device const float *cw [[buffer(2)]],
+                                device float *qh8 [[buffer(3)]],
+                                device float *kh8 [[buffer(4)]],
+                                device float *vh8 [[buffer(5)]],
+                                device float *qkh8 [[buffer(6)]],
+                                device float *pend_qkv8 [[buffer(7)]],
+                                constant TreeGDNPrm &tp [[buffer(8)]],
+                                constant uint &t_off [[buffer(9)]],
+                                uint h [[threadgroup_position_in_grid]],
+                                uint d [[thread_index_in_threadgroup]],
+                                uint sl [[thread_index_in_simdgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[4];
+    uint c = h * 128u + d;
+    float w0 = cw[0 * 5120 + c], w1 = cw[1 * 5120 + c], w2 = cw[2 * 5120 + c], w3 = cw[3 * 5120 + c];
+    float r[11];
+    r[0] = CS[0 * 5120 + c]; r[1] = CS[1 * 5120 + c]; r[2] = CS[2 * 5120 + c];
+    for (uint t = 0; t < 8u; t++) {
+        float vq = qkv16[c * 16u + t_off + t];
+        r[3u + t] = vq;
+        pend_qkv8[c * 8u + t] = vq;
+    }
+    if (h >= 16u) {
+        uint v_idx = h - 16u;
+        for (uint t = 0; t < 8u; t++) {
+            uint b = t * 4u;
+            float v = silu_f(r[tp.tap[b]] * w0 + r[tp.tap[b + 1]] * w1 + r[tp.tap[b + 2]] * w2 + r[tp.tap[b + 3]] * w3);
+            vh8[(v_idx * 8u + t) * 128u + d] = v;
+        }
+        return;
+    }
+    for (uint t = 0; t < 8u; t++) {
+        uint b = t * 4u;
+        float v = silu_f(r[tp.tap[b]] * w0 + r[tp.tap[b + 1]] * w1 + r[tp.tap[b + 2]] * w2 + r[tp.tap[b + 3]] * w3);
+        float s = simd_sum(v * v);
+        if (sl == 0u) part[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt(part[0] + part[1] + part[2] + part[3] + 1e-6f);
+        if (h < 8u) {
+            float qv = v * inv * 0.08838834764831845f;
+            qh8[(h * 8u + t) * 128u + d] = qv;
+            qkh8[(h * 16u + 8u + t) * 128u + d] = qv;
+        } else {
+            float kv = v * inv;
+            uint kh_i = h - 8u;
+            kh8[(kh_i * 8u + t) * 128u + d] = kv;
+            qkh8[(kh_i * 16u + t) * 128u + d] = kv;
+        }
+    }
+}
+
+kernel void gdn_split_gates_b2(device const float *beta16 [[buffer(0)]],
+                               device const float *dec16 [[buffer(1)]],
+                               device float *beta8 [[buffer(2)]],
+                               device float *dec8 [[buffer(3)]],
+                               constant uint &t_off [[buffer(4)]],
+                               uint2 p [[thread_position_in_grid]]) {
+    uint h = p.x, t = p.y;
+    if (h >= 24u || t >= 8u) return;
+    beta8[h * 8u + t] = beta16[h * 16u + t_off + t];
+    dec8[h * 8u + t]  = dec16[h * 16u + t_off + t];
+}
+
+kernel void gdn_pack_o_b2(device const float *o8 [[buffer(0)]],
+                          device float *o16 [[buffer(1)]],
+                          constant uint &t_off [[buffer(2)]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint d [[thread_index_in_threadgroup]]) {
+    uint h = tg.x, t = tg.y;
+    if (h >= 24u || t >= 8u || d >= 128u) return;
+    o16[(h * 16u + t_off + t) * 128u + d] = o8[(h * 8u + t) * 128u + d];
+}
+
+struct AttnPrepB2Prm {
+    uint p0, Lmax, t_off;
+    float eps;
+};
+
+kernel void attn_prepT_i8_b2(device const float *qg16 [[buffer(0)]],
+                             device const float *kp16 [[buffer(1)]],
+                             device const float *vp16 [[buffer(2)]],
+                             device const float *qn [[buffer(3)]],
+                             device const float *kn [[buffer(4)]],
+                             device const float *cs16 [[buffer(5)]],
+                             device int8_t *Q8 [[buffer(6)]],
+                             device float *QS [[buffer(7)]],
+                             device int8_t *K8 [[buffer(8)]],
+                             device half *KS [[buffer(9)]],
+                             device int8_t *V8 [[buffer(10)]],
+                             device half *VS [[buffer(11)]],
+                             constant AttnPrepB2Prm &prm [[buffer(12)]],
+                             device uchar *Vf [[buffer(13)]],
+                             uint2 g [[threadgroup_position_in_grid]],
+                             uint d [[thread_index_in_threadgroup]],
+                             uint sl [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[8], buf[256], mx[8];
+    uint h = g.x, t = g.y;
+    uint t16 = prm.t_off + t;
+    uint p0 = prm.p0, Lmax = prm.Lmax;
+    if (h >= 14u) {
+        uint vh = h - 14u;
+        float v = vp16[(vh * 256u + d) * 16u + t16];
+        float am = simd_max(fabs(v));
+        if (sl == 0u) mx[sg] = am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float m = 0.0f;
+        for (uint i = 0u; i < 8u; i++) m = max(m, mx[i]);
+        half sc = half(max(m / 127.0f, 1e-6f));
+        int8_t code = int8_t(clamp(rint(v / float(sc)), -127.0f, 127.0f));
+        V8[(vh * Lmax + p0 + t) * 256u + d] = code;
+        Vf[f8idx(vh, d, Lmax, p0 + t)] = f2e4m3(float(half(v)));
+        if (d == 0u) VS[vh * Lmax + p0 + t] = sc;
+        return;
+    }
+    float v = (h < 12u) ? qg16[(h * 512u + d) * 16u + t16] : kp16[((h - 12u) * 256u + d) * 16u + t16];
+    float s = simd_sum(v * v);
+    if (sl == 0u) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0u; i < 8u; i++) tot += part[i];
+    v = v * rsqrt(tot / 256.0f + prm.eps) * (h < 12u ? qn[d] : kn[d]);
+    buf[d] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 64u) {
+        float c = cs16[(t16 * 64u + d) * 2u], sn = cs16[(t16 * 64u + d) * 2u + 1u];
+        float rot = (d < 32u) ? -buf[d + 32u] : buf[d - 32u];
+        v = buf[d] * c + rot * sn;
+    }
+    float am = simd_max(fabs(v));
+    if (sl == 0u) mx[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = 0.0f;
+    for (uint i = 0u; i < 8u; i++) m = max(m, mx[i]);
+    if (h < 12u) {
+        float sq = m > 0.0f ? m / 127.0f : 1.0f;
+        Q8[(h * 8u + t) * 256u + d] = int8_t(clamp(rint(v / sq), -127.0f, 127.0f));
+        if (d == 0u) QS[h * 8u + t] = sq * 0.0625f;
+    } else {
+        uint kh = h - 12u;
+        half sc = half(max(m / 127.0f, 1e-6f));
+        int8_t code = int8_t(clamp(rint(v / float(sc)), -127.0f, 127.0f));
+        K8[(kh * 256u + d) * Lmax + (p0 + t)] = code;
+        if (d == 0u) KS[kh * Lmax + (p0 + t)] = sc;
+    }
+}
+
+kernel void attn_combine_gateT_b2(device const float *OP8 [[buffer(0)]],
+                                  device const float *MP8 [[buffer(1)]],
+                                  device const float *LP8 [[buffer(2)]],
+                                  device const float *qg16 [[buffer(3)]],
+                                  device float *on16 [[buffer(4)]],
+                                  constant AttnPrm &p [[buffer(5)]],
+                                  constant uint &t_off [[buffer(6)]],
+                                  uint3 gid [[thread_position_in_grid]]) {
+    constexpr uint QROWS = 48u, QSP = 3u;
+    uint d = gid.x, j = gid.y, gh = gid.z;
+    if (d >= 256u || j >= QROWS || gh >= 2u) return;
+    uint qi = j >> 4, r = j & 15u;
+    uint h = gh * 6u + (j >> 3), t = j & 7u;
+    float Mx = -INFINITY;
+    for (uint c = 0u; c < p.nc; c++) Mx = max(Mx, MP8[((gh * p.nc + c) * QSP + qi) * 16u + r]);
+    float num = 0.0f, den = 0.0f;
+    for (uint c = 0u; c < p.nc; c++) {
+        uint s = (gh * p.nc + c) * QSP + qi;
+        float mc = MP8[s * 16u + r];
+        if (mc == -INFINITY) continue;
+        float w = exp(mc - Mx);
+        num += w * OP8[(s * 16u + r) * 256u + d];
+        den += w * LP8[s * 16u + r];
+    }
+    float gv = qg16[(h * 512u + 256u + d) * 16u + t_off + t];
+    on16[(h * 256u + d) * 16u + t_off + t] = (num / den) / (1.0f + exp(-gv));
+}
+#endif // T_VAL == 16

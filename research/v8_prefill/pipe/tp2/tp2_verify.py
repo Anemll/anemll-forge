@@ -61,6 +61,14 @@ TP2_OP_PREFILL2048 = 16
 TP2_OP_DRAFT_HEAD = 17
 TP2_OP_DRAFT_SYNC = 18
 TP2_OP_DRAFT_STEP = 19
+TP2_OP_SET_SLOT = 20
+TP2_OP_CLONE_SLOT = 21
+TP2_OP_FREE_SLOT = 22
+TP2_OP_SAVE_SYS = 23
+TP2_OP_VERIFY_BATCH2 = 24
+TP2_OP_COMMIT_BATCH2 = 25
+
+TP2_CLONE_USE_SYS = 0x100
 
 TP2_CAP_PF64 = 1 << 0
 TP2_CAP_PF128 = 1 << 1
@@ -75,6 +83,8 @@ TP2_CAP_EMB_IDS = 1 << 9
 TP2_CAP_PF4096 = 1 << 10
 TP2_CAP_DRAFT_HEAD = 1 << 11
 TP2_CAP_GPU_DRAFT = 1 << 12
+TP2_CAP_MULTI_SLOT = 1 << 13
+TP2_CAP_BATCH2 = 1 << 14
 TP2_DFLAG_COMMIT = 1 << 0
 TP2_DFLAG_XFER_TAPS = 1 << 1
 TP2_DFLAG_INGEST_ONLY = 1 << 2
@@ -185,6 +195,8 @@ class Tp2Client:
         self.has_topk_rdma = False
         self.has_draft_head = False
         self.has_gpu_draft = False
+        self.has_multi_slot = False
+        self.has_batch2 = False
         self._pending_commit = False
         self._last_commit_ms = 0.0
 
@@ -220,6 +232,8 @@ class Tp2Client:
         self.has_topk_rdma = info["has_topk_rdma"]
         self.has_draft_head = info["has_draft_head"]
         self.has_gpu_draft = info["has_gpu_draft"]
+        self.has_multi_slot = info["has_multi_slot"]
+        self.has_batch2 = info["has_batch2"]
         return info
 
     def close(self) -> None:
@@ -298,7 +312,105 @@ class Tp2Client:
             "has_topk_rdma": bool(caps & TP2_CAP_TOPK_RDMA),
             "has_draft_head": bool(caps & TP2_CAP_DRAFT_HEAD),
             "has_gpu_draft": bool(caps & TP2_CAP_GPU_DRAFT),
+            "has_multi_slot": bool(caps & TP2_CAP_MULTI_SLOT),
+            "has_batch2": bool(caps & TP2_CAP_BATCH2),
         }
+
+    def set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0) -> int:
+        """Switch active resident slot on both Macs (optionally growing its KV to >= need_ctx). Returns slot Lmax."""
+        u = self._rpc(TP2_OP_SET_SLOT, layer=int(slot_id), p0=int(keep_rows), count=int(need_ctx))
+        return int(u[2])
+
+    def clone_slot(self, src_slot: int, dst_slot: int, n_tokens: int, need_ctx: int = 0, use_sys: bool = True) -> tuple[int, float]:
+        """Local GPU clone of KV[0..n_tokens) + GDN + drafter ring on both Macs. Returns (dst_Lmax, ms_total)."""
+        flags = (int(dst_slot) & 0xFF) | (TP2_CLONE_USE_SYS if use_sys else 0)
+        u = self._rpc(TP2_OP_CLONE_SLOT, layer=int(src_slot), p0=int(need_ctx), count=int(n_tokens), flags=flags)
+        return int(u[2]), float(u[38])
+
+    def free_slot(self, slot_id: int) -> None:
+        """Release KV buffers for an idle resident slot on both Macs."""
+        self._rpc(TP2_OP_FREE_SLOT, layer=int(slot_id))
+
+    def save_sys(self, slot_id: int, pos: int) -> float:
+        """Save local 48L GDN + 5L drafter 'system' snapshot on both Macs. Returns ms_total."""
+        u = self._rpc(TP2_OP_SAVE_SYS, layer=int(slot_id), count=int(pos))
+        return float(u[38])
+
+    def verify_batch2(
+        self,
+        slot_a: int,
+        p0_a: int,
+        parent_a,
+        depth_a,
+        tok_a,
+        slot_b: int,
+        p0_b: int,
+        parent_b,
+        depth_b,
+        tok_b,
+        emb_ht: np.ndarray | None = None,
+        want_logits: bool = False,
+        want_topk: int = 0,
+    ) -> dict:
+        """Run one batched B=2 x T=8 (=T=16) 64-layer TP2 verify across two resident slots."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
+        flags = 0
+        use_ids = bool(tok_a is not None and tok_b is not None and self.has_emb_ids and emb_ht is None)
+        if use_ids:
+            flags |= TP2_VFLAG_EMB_IDS
+        elif emb_ht is not None:
+            assert emb_ht.shape == (TP2_HID, 16), emb_ht.shape
+            self.emb.ravel()[: TP2_HID * 16].reshape(TP2_HID, 16)[:] = emb_ht
+        use_topk = bool(want_topk and 1 <= want_topk <= 1024 and self.has_topk_rdma and not want_logits)
+        if want_logits:
+            flags |= TP2_VFLAG_LOGITS
+        elif use_topk:
+            flags |= TP2_VFLAG_TOPK_RDMA | (int(want_topk) << TP2_VFLAG_TOPK_SHIFT)
+        par = [int(v) for v in parent_a[:8]] + [int(v) for v in parent_b[:8]]
+        dep = [int(v) for v in depth_a[:8]] + [int(v) for v in depth_b[:8]]
+        cpa = ([int(v) for v in tok_a[:8]] + [int(v) for v in tok_b[:8]]) if use_ids else [0] * 16
+        layer = (int(slot_a) & 0xFF) | ((int(slot_b) & 0xFF) << 8)
+        u = self._rpc(
+            TP2_OP_VERIFY_BATCH2,
+            layer=layer,
+            p0=int(p0_a),
+            count=int(p0_b),
+            flags=flags,
+            parent=par,
+            depth=dep,
+            commit_path=cpa,
+        )
+        argmax = np.array(u[4:20], dtype=np.int64)
+        maxval = np.array(u[20:36], dtype=np.float32)
+        topk_ids = topk_vals = None
+        if use_topk:
+            k = int(want_topk)
+            n_ids_b = 16 * k * 4
+            topk_ids = self.xfer[:n_ids_b].view(np.uint32).reshape(16, k)
+            topk_vals = self.xfer[n_ids_b : 2 * n_ids_b].view(np.float32).reshape(16, k)
+        return {
+            "argmax": argmax,
+            "maxval": maxval,
+            "logits": self.logits[:16] if want_logits else None,
+            "topk_ids": topk_ids,
+            "topk_vals": topk_vals,
+            "taps": self.taps[:16],
+            "ms_layers": float(u[36]),
+            "ms_head": float(u[37]),
+            "ms_total": float(u[38]),
+        }
+
+    def commit_batch2(self, slot_a: int, p0_a: int, path_a, slot_b: int, p0_b: int, path_b) -> float:
+        """Commit accepted paths for two resident slots in a single Metal 4 CB."""
+        pa = list(path_a) if path_a else []
+        pb = list(path_b) if path_b else []
+        cpa = [int(v) for v in pa] + [0] * (8 - len(pa)) + [int(v) for v in pb] + [0] * (8 - len(pb))
+        layer = (int(slot_a) & 0xFF) | ((int(slot_b) & 0xFF) << 8)
+        flags = (len(pa) & 0xFF) | ((len(pb) & 0xFF) << 8)
+        u = self._rpc(TP2_OP_COMMIT_BATCH2, layer=layer, p0=int(p0_a), count=int(p0_b), flags=flags, commit_path=cpa)
+        return float(u[39])
 
     def draft_sync_ring(self, ring, slot_pos: np.ndarray) -> float:
         """Sync Python CoreAIDrafter KV ring (slot_pos + 5L K/V) to TP2 Metal 4 GPU drafter on both Macs."""
