@@ -70,7 +70,7 @@ class V8Engine(S.Engine):
     # ---- drafter ring in the 'system' snapshot (DRAFT_RING_SNAP) ----
     def _ring_save(self, key):
         d, sn = self.drafter, self.snaps.get(key)
-        if RING_SNAP == "off" or d is None or key not in RING_KEYS or sn is None or "draft" not in sn:
+        if RING_SNAP == "off" or d is None or key not in RING_KEYS or sn is None or "draft" not in sn or getattr(d, "is_batch_only_shim", False):
             return
         sl = np.nonzero(sn["draft"][0] >= 0)[0]
         sn["draft_ring"] = (sl, [(k_[:, sl].copy(), v_[:, sl].copy()) for k_, v_ in d.ring])
@@ -81,7 +81,7 @@ class V8Engine(S.Engine):
 
     def _ring_restore(self, snap, cur):
         d, rs = self.drafter, snap.get("draft_ring")
-        if d is None or rs is None or cur is None:
+        if d is None or rs is None or cur is None or getattr(d, "is_batch_only_shim", False):
             return
         sl, kv = rs
         sp = snap["draft"][0]

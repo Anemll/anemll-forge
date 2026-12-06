@@ -742,6 +742,7 @@ class LightDrafterShim:
         self.pending: list[Any] = []
         self.filled = 0
         self.slot_pos = np.full(self.W, -1, np.int64)
+        self.ring: list[Any] = []
         self.is_batch_only_shim = True
 
     def reset(self) -> None:

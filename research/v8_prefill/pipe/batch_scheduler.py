@@ -15,6 +15,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from typing import Any
@@ -126,6 +127,8 @@ class BatchScheduler:
         self.total_batch_cycles = 0
         self.total_single_cycles = 0
         self.last_batch_size = 0
+        self.total_decode_tokens = 0
+        self._agg_samples: deque[tuple[float, int]] = deque()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -195,6 +198,7 @@ class BatchScheduler:
         active = self.pool.active_slots()
         if not active:
             self.engine.decode_live = None
+            self._agg_samples.clear()
             return admitted > 0
 
         prefilling = [s for s in active if s.state == "prefilling"]
@@ -903,6 +907,7 @@ class BatchScheduler:
                 req.finish, req.done = "stop", True
                 break
             req.out.append(nxt)
+            self.total_decode_tokens += 1
             req.seen[nxt] = 1.0
             delta = req.detok.add(nxt)
             req.text += delta
@@ -980,16 +985,27 @@ class BatchScheduler:
         decoding = [s for s in self.pool.slots if s.state == "decoding" and s.request is not None]
         if not decoding:
             self.engine.decode_live = None
+            self._agg_samples.clear()
             return
         now = time.perf_counter()
         toks = sum(len(s.request.out) for s in decoding)
         secs = max(now - min(s.request.t_decode_start for s in decoding), 1e-9)
+        self._agg_samples.append((now, self.total_decode_tokens))
+        cutoff = now - 5.0
+        while len(self._agg_samples) > 2 and self._agg_samples[1][0] <= cutoff:
+            self._agg_samples.popleft()
+        span = now - self._agg_samples[0][0]
+        if len(self._agg_samples) >= 2 and span >= 0.5:
+            agg_tps = max(0, self.total_decode_tokens - self._agg_samples[0][1]) / span
+        else:
+            agg_tps = toks / secs
         self.engine.decode_live = {
             "active": True,
             "batch_size": len(decoding),
             "tokens": toks,
             "seconds": secs,
             "tokens_per_second": toks / secs,
+            "agg_tokens_per_second": agg_tps,
         }
 
 
