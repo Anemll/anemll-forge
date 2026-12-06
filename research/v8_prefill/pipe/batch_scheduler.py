@@ -96,8 +96,9 @@ class BatchScheduler:
         max_batch: int = 2,
         kv_pool_tokens: int | None = None,
         slot_max_ctx: int | None = None,
-        prefill_chunk: int = 512,
+        prefill_chunk: int = 1024,
         decode_steps_per_prefill: int = 3,
+        prefill_duty: float = 0.4,
         batch_backend: Any = None,
         batch_drafter: Any = None,
         log=None,
@@ -114,7 +115,9 @@ class BatchScheduler:
         )
         self.prefill_chunk = max(64, int(prefill_chunk))
         self.decode_steps_per_prefill = max(1, int(decode_steps_per_prefill))
+        self.prefill_duty = min(1.0, max(0.05, float(prefill_duty)))
         self._dec_since_prefill = self.decode_steps_per_prefill
+        self._prefill_not_before = 0.0
         self.batch_backend = batch_backend
         self.batch_drafter = batch_drafter
 
@@ -174,6 +177,7 @@ class BatchScheduler:
             "queued": queued,
             "prefill_chunk": self.prefill_chunk,
             "decode_steps_per_prefill": self.decode_steps_per_prefill,
+            "prefill_duty": self.prefill_duty,
             "total_requests": self.total_requests,
             "batch_cycles": self.total_batch_cycles,
             "single_cycles": self.total_single_cycles,
@@ -223,14 +227,22 @@ class BatchScheduler:
                     if slot.request.prefill_initialized
                     else len(slot.request.ids)
                 )
-                # Run a prefill chunk immediately for tiny continuations (<=128 tok), or once every
-                # `decode_steps_per_prefill` decode cycles so active decoders never stall behind large prefills.
-                if self._dec_since_prefill >= self.decode_steps_per_prefill or rem_tok <= 128:
+                # Run a prefill chunk immediately for tiny continuations (<=128 tok); otherwise pace by
+                # both `decode_steps_per_prefill` AND wall-time `prefill_duty` (default 40% prefill / 60% decode)
+                # so active decoders keep smooth throughput even behind 20K-64K prompts.
+                now_pf = time.perf_counter()
+                time_ok = self.prefill_duty >= 1.0 or now_pf >= self._prefill_not_before
+                if (self._dec_since_prefill >= self.decode_steps_per_prefill and time_ok) or rem_tok <= 128:
                     self._dec_since_prefill = 0
+                    t_pf0 = time.perf_counter()
                     try:
                         self._step_prefill(slot, slot.request, self.prefill_chunk)
                     except Exception as exc:  # noqa: BLE001
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
+                    dt_pf = time.perf_counter() - t_pf0
+                    if self.prefill_duty < 1.0 and rem_tok > 128:
+                        dec_budget = min(dt_pf * (1.0 - self.prefill_duty) / self.prefill_duty, 8.0)
+                        self._prefill_not_before = time.perf_counter() + dec_budget
             else:
                 prefilled_slots = 0
                 while prefilling and prefilled_slots < self.pool.max_batch:
@@ -249,6 +261,7 @@ class BatchScheduler:
                     prefilling = [s for s in self.pool.active_slots() if s.state == "prefilling"]
         else:
             self._dec_since_prefill = self.decode_steps_per_prefill
+            self._prefill_not_before = 0.0
 
         # Refresh decoding list (prefilling slots may have just transitioned to decoding)
         decoding = [s for s in self.pool.active_slots() if s.state == "decoding"]
@@ -278,6 +291,7 @@ class BatchScheduler:
             self._dec_since_prefill += 1
         else:
             self._dec_since_prefill = self.decode_steps_per_prefill
+            self._prefill_not_before = 0.0
 
         self._update_live_health()
         return True

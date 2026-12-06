@@ -803,8 +803,8 @@ def main():
     p.add_argument("--v8-min", type=int, default=256, help="V8 for new spans of at least this many tokens")
     p.add_argument("--v8-kv8", type=int, default=1, help="1: the GPU's attention on the ANE's INT8 KV cache (KV8)")
     p.add_argument("--v8-attproj-from", type=int, default=None, help="attention projections on the ANE from this position")
-    p.add_argument("--v8-k8v16", type=int, default=None, help="1 (with --v8-kv8 1): the GPU keeps an fp16 copy of V for its "
-                   "PV (+32 KB / token GPU memory, the KV8 core's 5-6%% at 64K+ back; default 1, or 0 in --batch-only)")
+    p.add_argument("--v8-k8v16", type=int, default=1, help="1 (with --v8-kv8 1): the GPU keeps a fast e4m3/fp16 copy of V "
+                   "for its PV (essential for fast 16K+ prefill; default 1)")
     p.add_argument("--v8-streams", type=int, default=8)
     p.add_argument("--v8-dylib", default="libgpu_v8_srv3.dylib")
     p.add_argument("--v8-gpu-manifest", type=Path, default=PIPE / "w_shared2r/manifest_best.json")
@@ -816,10 +816,12 @@ def main():
                    help="total dynamic KV8 token budget across all slots (0 = engine ctx)")
     p.add_argument("--slot-max-ctx", type=int, default=int(os.environ.get("V8_SLOT_MAX_CTX", "0")),
                    help="max context tokens per slot when --max-batch > 1 (0 = min(ctx, kv_pool_tokens))")
-    p.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("V8_PREFILL_CHUNK", "512")),
+    p.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("V8_PREFILL_CHUNK", "1024")),
                    help="chunk size (tokens) for interleaving prefill with active decoders when --max-batch > 1")
     p.add_argument("--decode-steps-per-prefill", type=int, default=int(os.environ.get("V8_DECODE_STEPS_PER_PREFILL", "3")),
-                   help="batched decode cycles between chunked prefill steps when other slots are decoding (default 3)")
+                   help="minimum batched decode cycles between chunked prefill steps when other slots are decoding (default 3)")
+    p.add_argument("--prefill-duty", type=float, default=float(os.environ.get("V8_PREFILL_DUTY", "0.4")),
+                   help="wall-time fraction allocated to chunked prefill while other slots decode (default 0.4 = 40%% prefill / 60%% decode)")
     p.add_argument("--batch-backend", choices=("auto", "dec_batch", "gpu_ane", "interleaved"),
                    default=os.environ.get("V8_BATCH_BACKEND", "auto"),
                    help="decode backend when >=2 slots are active: dec_batch (Tier B2 fused ANE dec + GPU KV8 attn), "
@@ -932,7 +934,7 @@ def main():
             n_pf = batch_backend.expose_prefill_entries(engine.model)
             engine.model.bind_dec(batch_backend, lambda: None)
             t_v8 = time.time()
-            k8v16_b = bool(0 if v.v8_k8v16 is None else v.v8_k8v16)
+            k8v16_b = bool(v.v8_k8v16)
             engine.v8 = V8Prefill(
                 engine.model,
                 Path(v.batch_build),
@@ -958,6 +960,7 @@ def main():
             slot_max_ctx=v.slot_max_ctx or None,
             prefill_chunk=v.prefill_chunk,
             decode_steps_per_prefill=v.decode_steps_per_prefill,
+            prefill_duty=v.prefill_duty,
             batch_backend=batch_backend,
             batch_drafter=batch_drafter,
             log=S.log,
