@@ -41,5 +41,9 @@ if [ $what = served ] || [ $what = all ]; then
 fi
 if [ $what = batch ] || [ $what = all ]; then
   build gpu_v8_batch.swift gpuv8batch libgpu_v8_batch.dylib
-  api $O/libgpu_v8_batch.dylib v8b_init v8b_wrap v8b_unwrap v8b_kv8_clear v8b_kv8_seg v8b_state_in v8b_state_out v8b_commit_slot v8b_commit_batch_async v8b_mix_layer
+  api $O/libgpu_v8_batch.dylib v8b_init v8b_wrap v8b_unwrap v8b_kv8_clear v8b_kv8_seg v8b_state_in v8b_state_out v8b_commit_slot v8b_commit_batch_async v8b_commit_batch_tree_async v8b_mix_layer v8b_mix_layer_tree v8b_lm_head_init v8b_lm_head
+fi
+if [ $what = drafter ] || [ $what = batch ] || [ $what = all ]; then
+  build gpu_drafter_batch.swift gpudrafterbatch libgpu_drafter_batch.dylib
+  api $O/libgpu_drafter_batch.dylib df_init df_reset_slot df_rewind_slot df_add_context_batch df_propose_batch df_ctx_feat_ptr df_noise_ptr df_hp_ptr df_top_vals_ptr df_top_ids_ptr
 fi

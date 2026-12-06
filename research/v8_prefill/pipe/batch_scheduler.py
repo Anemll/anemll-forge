@@ -97,6 +97,7 @@ class BatchScheduler:
         slot_max_ctx: int | None = None,
         prefill_chunk: int = 512,
         batch_backend: Any = None,
+        batch_drafter: Any = None,
         log=None,
     ):
         self.engine = engine
@@ -111,6 +112,7 @@ class BatchScheduler:
         )
         self.prefill_chunk = max(64, int(prefill_chunk))
         self.batch_backend = batch_backend
+        self.batch_drafter = batch_drafter
 
         self._q_lock = threading.Lock()
         self._q_cv = threading.Condition(self._q_lock)
@@ -331,10 +333,14 @@ class BatchScheduler:
         elif best is not None:
             eng._restore(best)
             reused, how = len(eng.fed), f"restore '{key}'"
+            if self.batch_drafter is not None:
+                self.batch_drafter.rewind_slot(slot.slot_id, reused)
         else:
             eng.model.reset()
             if eng.drafter is not None:
                 eng.drafter.reset()
+            if self.batch_drafter is not None:
+                self.batch_drafter.reset_slot(slot.slot_id)
             eng.fed, reused, how, cold = [], 0, "cold", True
             if hasattr(eng, "_cold_scrub"):
                 eng._cold_scrub()
@@ -359,11 +365,26 @@ class BatchScheduler:
         req.prefill_done_cuts = set()
         if eng.drafter is not None:
             ends = [c for c, _ in cuts] + [c // 128 * 128 for c, _ in cuts if c >= 128] + [len(ids)]
-            req.prefill_ingest = (
+            base_ingest = (
                 self.S.DraftIngestWindows(eng.drafter, ends)
                 if hasattr(self.S, "DraftIngestWindows") and os.environ.get("DRAFT_INGEST", "window") != "all"
                 else eng.drafter.add_context
             )
+            if self.batch_drafter is not None:
+                sid_cap = slot.slot_id
+                bd_cap = self.batch_drafter
+
+                class _DualIngest:
+                    def __call__(self, feats, pos, **kw):
+                        bd_cap.queue_context(sid_cap, feats, pos)
+                        return base_ingest(feats, pos, **kw)
+
+                    def wants(self, a, n):
+                        return base_ingest.wants(a, n) if hasattr(base_ingest, "wants") else True
+
+                req.prefill_ingest = _DualIngest()
+            else:
+                req.prefill_ingest = base_ingest
         else:
             req.prefill_ingest = None
         req.prefill_initialized = True
@@ -542,6 +563,14 @@ class BatchScheduler:
             new, committed = eng.draft_cycle(req.anchor, req.samp, req.rng, req.seen, req.out, req.dry_cfg)
             req.cycles = eng.cycles
             eng.fed.extend(committed)
+            if self.batch_drafter is not None and getattr(eng.drafter, "pending", None):
+                p_items = eng.drafter.pending[-len(committed) :]
+                if p_items:
+                    self.batch_drafter.queue_context(
+                        slot.slot_id,
+                        np.stack([f_ for f_, _ in p_items], axis=0),
+                        [p_ for _, p_ in p_items],
+                    )
         else:
             t0 = time.perf_counter()
             logits = eng.model.step(req.anchor)
@@ -586,7 +615,10 @@ class BatchScheduler:
                         p0 = eng.model.pos
                         logits = eng.model.prefill_block([req.anchor], logits=True)
                         if eng.drafter is not None:
-                            eng.drafter.add_context(eng.model.features_prefill(1), np.array([p0]), flush=False)
+                            fp1 = eng.model.features_prefill(1)
+                            eng.drafter.add_context(fp1, np.array([p0]), flush=False)
+                            if self.batch_drafter is not None:
+                                self.batch_drafter.queue_context(slot.slot_id, fp1, [p0])
                         eng.fed.append(req.anchor)
                         eng.min_p = float(req.min_p or 0.0)
                         nxt = eng.sample(logits, req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
@@ -625,26 +657,19 @@ class BatchScheduler:
         tree_meta: list[tuple[np.ndarray, np.ndarray] | None] = []  # (parent, tok) if tree used for this slot
         any_tree = False
 
-        for slot in ready:
-            req = slot.request
-            self.pool.activate(slot)
-            p = eng.model.pos
-            positions.append(p)
-            if eng.drafter is not None:
-                d = eng.drafter
-                path0, info = d.propose(req.anchor, p)
-                drafts = [int(t) for t in path0]
+        if self.batch_drafter is not None and eng.drafter is not None:
+            positions = [int(s.pos) for s in ready]
+            batch_res = self.batch_drafter.propose_batch(
+                [s.slot_id for s in ready],
+                [s.request.anchor for s in ready],
+                positions,
+            )
+            for idx, slot in enumerate(ready):
+                req = slot.request
+                drafts, cand, unary, hp = batch_res[idx]
                 used_tree = False
                 if can_tree and tv_mod is not None and (req.temp <= 0 or tv_mod.SAMPLED) and tv_mod.POLICY != "cap":
                     try:
-                        f = info._make_logits
-                        cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
-                        raw, rr = cl["raw"], cl.get("r")
-                        cand = info["cand"].numpy()
-                        unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
-                            1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
-                        )
-                        hp = info["hp"].numpy().astype(np.float32)
                         parent, tok, depth, _prob, ctok, _cprob = tv_mod.build_tree(
                             req.anchor, cand, unary, hp, tr.pc, tr.sc
                         )
@@ -663,11 +688,50 @@ class BatchScheduler:
                     blocks.append([req.anchor] + drafts)
                     trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
                     tree_meta.append(None)
-            else:
-                drafts_per_slot.append([])
-                blocks.append([req.anchor])
-                trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
-                tree_meta.append(None)
+        else:
+            for slot in ready:
+                req = slot.request
+                self.pool.activate(slot)
+                p = eng.model.pos
+                positions.append(p)
+                if eng.drafter is not None:
+                    d = eng.drafter
+                    path0, info = d.propose(req.anchor, p)
+                    drafts = [int(t) for t in path0]
+                    used_tree = False
+                    if can_tree and tv_mod is not None and (req.temp <= 0 or tv_mod.SAMPLED) and tv_mod.POLICY != "cap":
+                        try:
+                            f = info._make_logits
+                            cl = dict(zip(f.__code__.co_freevars, (c.cell_contents for c in f.__closure__)))
+                            raw, rr = cl["raw"], cl.get("r")
+                            cand = info["cand"].numpy()
+                            unary = np.take_along_axis(raw, cand, 1).astype(np.float32) * (
+                                1.0 if rr is None else np.asarray(rr, np.float32)[:, None]
+                            )
+                            hp = info["hp"].numpy().astype(np.float32)
+                            parent, tok, depth, _prob, ctok, _cprob = tv_mod.build_tree(
+                                req.anchor, cand, unary, hp, tr.pc, tr.sc
+                            )
+                            if len(tok) == 8 and (tv_mod.POLICY == "always" or not tv_mod.is_chain(parent, tok, ctok)):
+                                _, _, lo, hi = tv_mod.masks(parent)
+                                blocks.append([int(t) for t in tok])
+                                drafts_per_slot.append(drafts)
+                                trees_spec.append((parent.tolist(), depth.tolist(), int(lo), int(hi)))
+                                tree_meta.append((parent, tok))
+                                used_tree = True
+                                any_tree = True
+                        except Exception:  # noqa: BLE001
+                            used_tree = False
+                    if not used_tree:
+                        drafts_per_slot.append(drafts)
+                        blocks.append([req.anchor] + drafts)
+                        trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
+                        tree_meta.append(None)
+                else:
+                    drafts_per_slot.append([])
+                    blocks.append([req.anchor])
+                    trees_spec.append(([-1, 0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7], 0, 0))
+                    tree_meta.append(None)
         dt_draft = time.perf_counter() - t_draft0
 
         # Ensure live slot state is saved before batch backend inspects all slots
@@ -790,13 +854,16 @@ class BatchScheduler:
             if self.pool.active_slot is slot:
                 eng.fed = list(slot.fed)
             if eng.drafter is not None and feats_list is not None and feats_list[idx] is not None:
-                self.pool.activate(slot)
                 feats_sel = feats_list[idx][path_rows]
+                pos_arr = np.arange(p0, p0 + n_acc)
+                if self.batch_drafter is not None:
+                    self.batch_drafter.queue_context(slot.slot_id, feats_sel, pos_arr)
+                self.pool.activate(slot)
                 lazy = hasattr(eng.drafter, "flush")
                 if lazy:
-                    eng.drafter.add_context(feats_sel, np.arange(p0, p0 + n_acc), flush=False)
+                    eng.drafter.add_context(feats_sel, pos_arr, flush=False)
                 else:
-                    eng.drafter.add_context(feats_sel, np.arange(p0, p0 + n_acc))
+                    eng.drafter.add_context(feats_sel, pos_arr)
         self.pool._save_active()
         dt_ctx = time.perf_counter() - t_ctx0
 

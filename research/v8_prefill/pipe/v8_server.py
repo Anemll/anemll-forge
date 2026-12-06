@@ -822,6 +822,19 @@ def main():
                 if v.batch_backend == "gpu_ane":
                     raise
                 S.log(f"[batch] gpu_ane backend unavailable ({type(exc).__name__}: {exc}); using interleaved")
+        batch_drafter = None
+        if batch_backend is not None and engine.drafter is not None:
+            try:
+                from v8_batch_drafter import V8BatchDrafter
+                batch_drafter = V8BatchDrafter.try_create(
+                    v.v8_gpu_manifest,
+                    PIPE / "engine",
+                    engine,
+                    max_batch=v.max_batch,
+                    log=S.log,
+                )
+            except Exception as exc:  # noqa: BLE001
+                S.log(f"[batch] GPU drafter unavailable ({type(exc).__name__}: {exc}); using ANE drafter")
         scheduler = BatchScheduler(
             engine,
             S,
@@ -830,6 +843,7 @@ def main():
             slot_max_ctx=v.slot_max_ctx or None,
             prefill_chunk=v.prefill_chunk,
             batch_backend=batch_backend,
+            batch_drafter=batch_drafter,
             log=S.log,
         )
         scheduler.start()
