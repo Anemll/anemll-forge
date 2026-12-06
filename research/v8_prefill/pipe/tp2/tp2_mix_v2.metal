@@ -1926,6 +1926,28 @@ kernel void lut4_mmT_lr_sg1_c(device const uint4 *idx32 [[buffer(0)]],
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(T_VAL, int(R_LR)));
         opl.run(tLra, tTr, cT);
     }
+#if T_VAL == 32
+    if (write_f16 == 2u) {
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (!cT.is_valid_element(i)) continue;
+            auto ix = cT.get_multidimensional_index(i);
+            ws[ix[1] * 32u + ix[0]] = half(cT[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        half mx_h = half(0.0f);
+        for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
+        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+        float sc_f = float(sc_h);
+        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        y16[tg * 32u + lane] = sc_h;
+        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+        for (uint r = 0u; r < 32u; r++) {
+            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        }
+        return;
+    }
+#endif
     if (write_f16) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
@@ -2086,6 +2108,28 @@ kernel void vq2x64_mmT_lr_sg1_tl1(device const Pack16x6 *idx32 [[buffer(0)]],
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(T_VAL, int(R_LR)));
         opl.run(tLra, tTr, cT);
     }
+#if T_VAL == 32
+    if (write_f16 == 2u) {
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (!cT.is_valid_element(i)) continue;
+            auto ix = cT.get_multidimensional_index(i);
+            ws[ix[1] * 32u + ix[0]] = half(cT[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        half mx_h = half(0.0f);
+        for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
+        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+        float sc_f = float(sc_h);
+        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        y16[tg * 32u + lane] = sc_h;
+        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+        for (uint r = 0u; r < 32u; r++) {
+            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        }
+        return;
+    }
+#endif
     if (write_f16) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
@@ -2243,6 +2287,28 @@ kernel void vq2x16_mmT_lr_sg1_tl1(device const uint2 *idx_tiled [[buffer(0)]],
         tensor<device half, dextents<int32_t, 2>, tensor_inline> tTr((device half *)tr16, dextents<int32_t, 2>(T_VAL, int(R_LR)));
         opl.run(tLra, tTr, cT);
     }
+#if T_VAL == 32
+    if (write_f16 == 2u) {
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (!cT.is_valid_element(i)) continue;
+            auto ix = cT.get_multidimensional_index(i);
+            ws[ix[1] * 32u + ix[0]] = half(cT[i]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        half mx_h = half(0.0f);
+        for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
+        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+        float sc_f = float(sc_h);
+        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        y16[tg * 32u + lane] = sc_h;
+        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+        for (uint r = 0u; r < 32u; r++) {
+            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        }
+        return;
+    }
+#endif
     if (write_f16) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
@@ -2947,6 +3013,208 @@ kernel void gdn_recT_qkh_2sg(device const float *qkh [[buffer(0)]],
         o[(h * T + t) * 128u + i] = out;
     }
 }
+
+// Batched multi-slot variant of gdn_recT_qkh_2sg (compiled at T_VAL==8):
+// Reads betaT/decT directly from [24, T_out] at t_off, writes dec_pend[24, 8] and oT[24, T_out, 128] directly!
+// Eliminates ALL g_split_gates_b2 + g_pack_o_b2 dispatches and 48 GPU barriers per verify!
+kernel void gdn_recT_qkh_2sg_b2(device const float *qkh [[buffer(0)]],
+                                device const float *v [[buffer(1)]],
+                                device const float *decT [[buffer(2)]],
+                                device const float *betaT [[buffer(3)]],
+                                device const half *S [[buffer(4)]],
+                                device float *oT [[buffer(5)]],
+                                device float *U_pend [[buffer(6)]],
+                                constant TreeGDNPrm &tp [[buffer(7)]],
+                                device float *dec_pend [[buffer(8)]],
+                                constant uint2 &t_info [[buffer(9)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float ds[T_VAL], bs[T_VAL], cum_root[T_VAL];
+    threadgroup float kq_raw[2 * T_VAL * T_VAL];
+    threadgroup float dot_out[64 * 2 * T_VAL];
+    threadgroup half qkh16[2 * T_VAL * 128];
+    uint h = tg.x, row0 = tg.y * 64u, kh = h / 3u;
+    uint T_out = t_info.x, t_off = t_info.y;
+    if (tid < T) {
+        float dv = decT[h * T_out + t_off + tid];
+        ds[tid] = dv;
+        bs[tid] = betaT[h * T_out + t_off + tid];
+        if (tg.y == 0u) dec_pend[h * T + tid] = dv;
+    }
+
+    device float *qkh_h = (device float *)qkh + (ulong)(kh * 2u * T) * 128u;
+    for (uint k = tid; k < 2u * T * 128u; k += 64u) qkh16[k] = half(qkh_h[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto dmS = matmul2d_descriptor(64, 2 * T_VAL, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<dmS, execution_simdgroups<2>> opS;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tS((device half *)S + (ulong)(h * 128u + row0) * 128u, dextents<int32_t, 2>(128, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQKH16(qkh16, dextents<int32_t, 2>(128, 2 * T_VAL));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tDot(dot_out, dextents<int32_t, 2>(2 * T_VAL, 64));
+    opS.run(tS, tQKH16, tDot);
+
+    constexpr auto dmG = matmul2d_descriptor(2 * T_VAL, T_VAL, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<dmG, execution_simdgroups<2>> opG;
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tQKH(qkh_h, dextents<int32_t, 2>(128, 2 * T_VAL));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tK(qkh_h, dextents<int32_t, 2>(128, T_VAL));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tG(kq_raw, dextents<int32_t, 2>(T_VAL, 2 * T_VAL));
+    opG.run(tQKH, tK, tG);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < T) {
+        uint t = tid;
+        float c_row[T_VAL];
+        for (uint a = 0; a < T; a++) c_row[a] = 0.0f;
+        float prod = 1.0f; int cur = int(t);
+        while (cur >= 0) { c_row[cur] = prod; prod *= ds[cur]; cur = tp.parent[cur]; }
+        cum_root[t] = prod * (1.0f / 64.0f);
+        for (uint a = 0; a < T; a++) {
+            float c_ta = c_row[a];
+            kq_raw[t * T + a] = (a < t) ? (c_ta * kq_raw[t * T + a]) : 0.0f;
+            kq_raw[(T + t) * T + a] = (a <= t) ? (c_ta * kq_raw[(T + t) * T + a]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint i = row0 + tid;
+    float u[T_VAL];
+    threadgroup const float *kd = dot_out + tid * (2u * T);
+    threadgroup const float *qd = kd + T;
+    for (uint t = 0; t < T; t++) {
+        float pred = cum_root[t] * kd[t];
+        threadgroup const float *kk_row = kq_raw + t * T;
+        for (uint a = 0; a < t; a++) pred = fma(kk_row[a], u[a], pred);
+        float ut = bs[t] * (v[(h * T + t) * 128u + i] - pred);
+        u[t] = ut; U_pend[(h * T + t) * 128u + i] = ut;
+        float out = cum_root[t] * qd[t];
+        threadgroup const float *qk_row = kq_raw + (T + t) * T;
+        for (uint a = 0; a <= t; a++) out = fma(qk_row[a], u[a], out);
+        oT[(h * T_out + t_off + t) * 128u + i] = out;
+    }
+}
+
+#if T_VAL == 8
+// Fused GDN state commit + direct multi-slot recurrence:
+// Reads S_old ONCE (eliminating 151 MB/cycle redundant DRAM read + 192 g_rec_c dispatches + 48 barriers!),
+// updates S_new in coalesced 8-lane bursts to DRAM + on-chip S_tg[64*128], then runs opS directly from S_tg!
+kernel void gdn_commit_and_recT_qkh_2sg_b2(device const float *qkh [[buffer(0)]],
+                                           device const float *v [[buffer(1)]],
+                                           device const float *decT [[buffer(2)]],
+                                           device const float *betaT [[buffer(3)]],
+                                           device half *S [[buffer(4)]],
+                                           device float *oT [[buffer(5)]],
+                                           device float *U_pend [[buffer(6)]],
+                                           constant TreeGDNPrm &tp [[buffer(7)]],
+                                           device float *dec_pend [[buffer(8)]],
+                                           constant uint2 &t_info [[buffer(9)]],
+                                           device const float *cm_k [[buffer(10)]],
+                                           device const float *cm_dec [[buffer(11)]],
+                                           constant TreeGDNPrm &cm_tp [[buffer(12)]],
+                                           uint2 tg [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float scratch[64 * 2 * T_VAL];    //  4,096 B (kt[T_VAL][128] before opS; dot_out after!)
+    threadgroup half qkh16[2 * T_VAL * 128];      //  4,096 B
+    threadgroup float kq_raw[2 * T_VAL * T_VAL];  //    512 B
+    threadgroup float ds[T_VAL], bs[T_VAL], cum_root[T_VAL], wt[T_VAL];
+    threadgroup float g_end;
+
+    uint h = tg.x, row0 = tg.y * 64u, kh = h / 3u;
+    uint T_out = t_info.x, t_off = t_info.y;
+    uint k1 = cm_tp.commit_len;
+
+    for (uint m = 0u; m < k1; m++) {
+        uint row = cm_tp.commit_path[m];
+        ulong base = (ulong)(kh * T + row) * 128ul;
+        scratch[m * 128u + tid]       = cm_k[base + tid];
+        scratch[m * 128u + tid + 64u] = cm_k[base + tid + 64u];
+    }
+    if (tid == 0u) {
+        float d = 1.0f;
+        for (int m = int(k1) - 1; m >= 0; m--) {
+            wt[m] = d;
+            d *= cm_dec[h * T + cm_tp.commit_path[m]];
+        }
+        g_end = d;
+    }
+    if (tid < T) {
+        float dv = decT[h * T_out + t_off + tid];
+        ds[tid] = dv;
+        bs[tid] = betaT[h * T_out + t_off + tid];
+        if (tg.y == 0u) dec_pend[h * T + tid] = dv;
+    }
+    device float *qkh_h = (device float *)qkh + (ulong)(kh * 2u * T) * 128u;
+    for (uint k = tid; k < 2u * T * 128u; k += 64u) qkh16[k] = half(qkh_h[k]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Coalesced 8-threads-per-row in-place update of S (16 KB/TG stays L1-hot for opS; only 8.8 KB TG mem -> 3 TGs/core!)
+    float ge = g_end * (1.0f / 64.0f);
+    uint rb = tid >> 3, l = tid & 7u, sg_rb = (tid & 31u) >> 3;
+    for (uint pass = 0u; pass < 8u; pass++) {
+        uint r = pass * 8u + rb;
+        uint i_row = row0 + r;
+        float uw_l = (l < k1) ? (wt[l] * U_pend[(h * T + cm_tp.commit_path[l]) * 128u + i_row]) : 0.0f;
+        device half4 *Srow = (device half4 *)(S + (ulong)(h * 128u + i_row) * 128u);
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            uint idx4 = j * 8u + l;
+            float4 sv = float4(Srow[idx4]) * ge;
+            for (uint m = 0u; m < k1; m++) {
+                float uwm = simd_shuffle(uw_l, (sg_rb << 3) | m);
+                float4 kv = *(threadgroup const float4 *)(scratch + m * 128u + idx4 * 4u);
+                sv += uwm * kv;
+            }
+            Srow[idx4] = half4(sv * 64.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+    constexpr auto dmS = matmul2d_descriptor(64, 2 * T_VAL, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<dmS, execution_simdgroups<2>> opS;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tS(S + (ulong)(h * 128u + row0) * 128u, dextents<int32_t, 2>(128, 64));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQKH16(qkh16, dextents<int32_t, 2>(128, 2 * T_VAL));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tDot(scratch, dextents<int32_t, 2>(2 * T_VAL, 64));
+    opS.run(tS, tQKH16, tDot);
+
+    constexpr auto dmG = matmul2d_descriptor(2 * T_VAL, T_VAL, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<dmG, execution_simdgroups<2>> opG;
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tQKH(qkh_h, dextents<int32_t, 2>(128, 2 * T_VAL));
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tK(qkh_h, dextents<int32_t, 2>(128, T_VAL));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tG(kq_raw, dextents<int32_t, 2>(T_VAL, 2 * T_VAL));
+    opG.run(tQKH, tK, tG);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < T) {
+        uint t = tid;
+        float c_row[T_VAL];
+        for (uint a = 0; a < T; a++) c_row[a] = 0.0f;
+        float prod = 1.0f; int cur = int(t);
+        while (cur >= 0) { c_row[cur] = prod; prod *= ds[cur]; cur = tp.parent[cur]; }
+        cum_root[t] = prod * (1.0f / 64.0f);
+        for (uint a = 0; a < T; a++) {
+            float c_ta = c_row[a];
+            kq_raw[t * T + a] = (a < t) ? (c_ta * kq_raw[t * T + a]) : 0.0f;
+            kq_raw[(T + t) * T + a] = (a <= t) ? (c_ta * kq_raw[(T + t) * T + a]) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint i = row0 + tid;
+    float u[T_VAL];
+    threadgroup const float *kd = scratch + tid * (2u * T);
+    threadgroup const float *qd = kd + T;
+    for (uint t = 0; t < T; t++) {
+        float pred = cum_root[t] * kd[t];
+        threadgroup const float *kk_row = kq_raw + t * T;
+        for (uint a = 0; a < t; a++) pred = fma(kk_row[a], u[a], pred);
+        float ut = bs[t] * (v[(h * T + t) * 128u + i] - pred);
+        u[t] = ut; U_pend[(h * T + t) * 128u + i] = ut;
+        float out = cum_root[t] * qd[t];
+        threadgroup const float *qk_row = kq_raw + (T + t) * T;
+        for (uint a = 0; a <= t; a++) out = fma(qk_row[a], u[a], out);
+        oT[(h * T_out + t_off + t) * 128u + i] = out;
+    }
+}
+#endif
 #endif
 
 // Single-pass accepted-path GDN state commit on FP16 S_x64 (halves DRAM traffic: 151 -> 75.5 MB/cycle!)

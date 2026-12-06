@@ -187,6 +187,8 @@ int main(int argc, char **argv) {
     struct ibv_mr *smr = NULL, *rmr = NULL, *smr64 = NULL, *rmr64 = NULL, *rmr32 = NULL;
     struct ibv_qp *qp = NULL, *qp64 = NULL, *qp32 = NULL;
     uint32_t pf_chunk = SHM_PF_BYTES;
+    int t32_q8 = (!getenv("TP2_RDMA_Q8") || atoi(getenv("TP2_RDMA_Q8")) != 0);
+    uint32_t t32_bytes = t32_q8 ? (uint32_t)SHM_T32_Q8_BYTES : (uint32_t)SHM_T32_BYTES;
 
     if (!tcp_only) {
         int ndev = 0;
@@ -216,13 +218,13 @@ int main(int argc, char **argv) {
             pf_chunk = 131072u; // 128 KB exact divisor of 655,360 B (5 chunks)
         }
         init_uc_qp(pd, cq64, &pa, tcp_fd, &qp64, rmr64, shm->pf_recv_buf, SHM_PF_BYTES, pf_chunk);
-        init_uc_qp(pd, cq32, &pa, tcp_fd, &qp32, rmr32, shm->t32_recv_buf, SHM_T32_BYTES, SHM_T32_BYTES);
+        init_uc_qp(pd, cq32, &pa, tcp_fd, &qp32, rmr32, shm->t32_recv_buf, SHM_T32_BYTES, t32_bytes);
     }
     tcp_barrier(tcp_fd);
 
     printf("HELPER: %s READY (dev=%s shm=%s msg=%u B t32=%u B pf64=%u B [chunk=%u B] bulk=%u B)\n",
            tcp_only ? "TCP-LOOPBACK" : "RDMA 3xQP RTS", devname, shm_name, msg,
-           (uint32_t)SHM_T32_BYTES, (uint32_t)SHM_PF_BYTES, pf_chunk, (uint32_t)SHM_BULK_BYTES);
+           t32_bytes, (uint32_t)SHM_PF_BYTES, pf_chunk, (uint32_t)SHM_BULK_BYTES);
     fflush(stdout);
     atomic_store_explicit(&shm->ready, 1, memory_order_release);
 
@@ -334,9 +336,9 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        if (op == HELPER_OP_RDMA_EXCH32) {
+        if (op == HELPER_OP_RDMA_EXCH32 || op == HELPER_OP_RDMA_EXCH32_Q8) {
             uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
-            if (bytes != SHM_T32_BYTES) die("RDMA_EXCH32 bytes %u != SHM_T32_BYTES %u", bytes, (uint32_t)SHM_T32_BYTES);
+            if (bytes != t32_bytes) die("RDMA_EXCH32 bytes %u != configured t32_bytes %u", bytes, t32_bytes);
             if (tcp_only) {
                 if (!peer) {
                     send_exact(tcp_fd, shm->pf_send_buf, bytes);
@@ -353,7 +355,7 @@ int main(int argc, char **argv) {
                 }
                 continue;
             }
-            struct ibv_sge sge = {.addr = (uintptr_t)shm->pf_send_buf, .length = SHM_T32_BYTES, .lkey = smr64->lkey};
+            struct ibv_sge sge = {.addr = (uintptr_t)shm->pf_send_buf, .length = t32_bytes, .lkey = smr64->lkey};
             struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
                                      .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
             if (ibv_post_send(qp32, &wr, &bad)) die("ibv_post_send(qp32): %s", strerror(errno));
@@ -383,7 +385,7 @@ int main(int argc, char **argv) {
             while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
                 if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [exch32]");
             }
-            post_recv_buf(qp32, rmr32, shm->t32_recv_buf[slot], slot, SHM_T32_BYTES);
+            post_recv_buf(qp32, rmr32, shm->t32_recv_buf[slot], slot, t32_bytes);
             continue;
         }
         if (op == HELPER_OP_RDMA_EXCH64) {

@@ -18,6 +18,7 @@
 #define RDMA_SEND_ID     0xffffffffULL
 #define SHM_SLOT_BYTES   262144                // 256 KB (16 KB aligned; holds up to T=16 160 KB)
 #define SHM_T32_BYTES    327680                // 320 KB (20 x 16 KB pages; exact T=32 hidden exchange for B=4!)
+#define SHM_T32_Q8_BYTES 174080                // 170 KB (160x32 fp16 scales + 5120x32 int8; 47% smaller RDMA!)
 #define SHM_PF_BYTES     655360                // 640 KB (40 x 16 KB pages; exact T=64 hidden exchange)
 #define SHM_PF256_BYTES  (4 * SHM_PF_BYTES)    // 2.56 MB (exact T=256 quad hidden exchange, 4x640KB pipelined!)
 #define SHM_BULK_BYTES   (4 * 1024 * 1024)     // 4 MiB reliable TCP bulk staging buffer
@@ -33,7 +34,8 @@
 #define HELPER_OP_TCP_RECV_IDLE  7u  // idle wait for next RPC command on Rank 1 (loops on EAGAIN)
 #define HELPER_OP_RDMA_EXCH256   8u  // pipelined 2.56 MB (4x640 KB back-to-back) RDMA exchange for PF1024/PF2048/PF4096
 #define HELPER_OP_RDMA_EXCH16    9u  // pipelined 160 KB (2x80 KB back-to-back on qp) for dynamic T=16 verify alongside T=8!
-#define HELPER_OP_RDMA_EXCH32   10u  // single-WR 320 KB (T=32) RDMA exchange on qp64 for B=4 verify & B=4 drafter!
+#define HELPER_OP_RDMA_EXCH32   10u  // single-WR 320 KB (T=32) RDMA exchange on qp32 for B=4 verify & B=4 drafter!
+#define HELPER_OP_RDMA_EXCH32_Q8 11u // single-WR 170 KB (T=32 block-32 INT8) RDMA exchange on qp32q!
 
 typedef struct {
     _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf / pf_send_buf
@@ -52,7 +54,7 @@ typedef struct {
     uint8_t bulk_buf[SHM_BULK_BYTES];
     uint8_t pf_send_buf[SHM_PF256_BYTES];          // first 640 KB used by EXCH64, full 2.56 MB used by EXCH256 (1 single MR!)
     uint8_t pf_recv_buf[RDMA_RING][SHM_PF_BYTES];
-    uint8_t t32_recv_buf[RDMA_RING][SHM_T32_BYTES]; // dedicated 320 KB (T=32) zero-copy RDMA RX ring (1.28 MB)!
+    uint8_t t32_recv_buf[RDMA_RING][SHM_T32_BYTES]; // dedicated 320 KB (T=32 FP16 or 170 KB INT8) zero-copy RDMA RX ring!
     uint8_t pf256_recv_buf[SHM_PF256_BYTES];       // host-only SHM staging buf 0 (0 pinned RDMA MR bytes!)
     uint8_t pf256_recv_buf2[SHM_PF256_BYTES];      // host-only SHM staging buf 1 for overlapped _hf=0/_hf=1 EXCH256!
     uint8_t recv16_buf[SHM_SLOT_BYTES];            // host-only SHM staging for dynamic T=16 EXCH16 (2x80 KB, 0 MR bytes!)
