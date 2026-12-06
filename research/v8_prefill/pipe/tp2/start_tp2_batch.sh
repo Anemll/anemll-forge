@@ -23,7 +23,10 @@ MSG_BYTES=81920  # T=8 base msg; T=16 & B=2 use pipelined EXCH16 (2 x 81920 B)
 M6_RDMA="${M6_RDMA:-rdma_en7}"
 M6B_RDMA="${M6B_RDMA:-rdma_en2}"
 M6B_IP="${M6B_IP:-10.1.12.62}"
-M6B_SSH=(ssh -o HostKeyAlias=m6b.local -o BatchMode=yes "$M6B_IP")
+M6B_HOST="${M6B_HOST:-m6b.local}"
+M6B_SSH=(ssh -o HostKeyAlias="$M6B_HOST" -o BatchMode=yes "$M6B_IP")
+TP2_PROFILE="${TP2_PROFILE:-0}"
+TP2_T32_MODE="${TP2_T32_MODE:-1}"
 
 M6_MODEL="${M6_MODEL:-/Users/anemll/tp2deploy/model64_c1_gpu8k/tp0}"
 M6_DRAFTER="${M6_DRAFTER:-/Users/anemll/tp2deploy/drafter_tp2_bal/tp0}"
@@ -104,6 +107,8 @@ wdir = os.path.expanduser('~/tp2/worker')
 os.makedirs(f'{wdir}/logs', exist_ok=True)
 env = dict(os.environ)
 env['TP2_HELPER_TIMEOUT_S'] = '0'
+env['TP2_PROFILE'] = '$TP2_PROFILE'
+env['TP2_T32_MODE'] = '$TP2_T32_MODE'
 env['MPSGRAPH_ANE_BONDED_COMPILE_MODE'] = '2'
 env['CAI_DYLIB'] = os.path.expanduser('~/tp2_mlp/src/build/libcoreai_bridge.dylib')
 hlog = open(f'{wdir}/logs/helper_r1_batch.log', 'w')
@@ -129,6 +134,8 @@ python3 - <<PY
 import os, subprocess
 env = dict(os.environ)
 env['TP2_HELPER_TIMEOUT_S'] = '0'
+env['TP2_PROFILE'] = '$TP2_PROFILE'
+env['TP2_T32_MODE'] = '$TP2_T32_MODE'
 env['MPSGRAPH_ANE_BONDED_COMPILE_MODE'] = '2'
 env['CAI_DYLIB'] = '$M6_CAI'
 hlog = open('$LOG_M6/helper_r0.log', 'w')

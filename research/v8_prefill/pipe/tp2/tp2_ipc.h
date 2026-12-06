@@ -17,6 +17,7 @@
 #define RDMA_RING        4
 #define RDMA_SEND_ID     0xffffffffULL
 #define SHM_SLOT_BYTES   262144                // 256 KB (16 KB aligned; holds up to T=16 160 KB)
+#define SHM_T32_BYTES    327680                // 320 KB (20 x 16 KB pages; exact T=32 hidden exchange for B=4!)
 #define SHM_PF_BYTES     655360                // 640 KB (40 x 16 KB pages; exact T=64 hidden exchange)
 #define SHM_PF256_BYTES  (4 * SHM_PF_BYTES)    // 2.56 MB (exact T=256 quad hidden exchange, 4x640KB pipelined!)
 #define SHM_BULK_BYTES   (4 * 1024 * 1024)     // 4 MiB reliable TCP bulk staging buffer
@@ -32,6 +33,7 @@
 #define HELPER_OP_TCP_RECV_IDLE  7u  // idle wait for next RPC command on Rank 1 (loops on EAGAIN)
 #define HELPER_OP_RDMA_EXCH256   8u  // pipelined 2.56 MB (4x640 KB back-to-back) RDMA exchange for PF1024/PF2048/PF4096
 #define HELPER_OP_RDMA_EXCH16    9u  // pipelined 160 KB (2x80 KB back-to-back on qp) for dynamic T=16 verify alongside T=8!
+#define HELPER_OP_RDMA_EXCH32   10u  // single-WR 320 KB (T=32) RDMA exchange on qp64 for B=4 verify & B=4 drafter!
 
 typedef struct {
     _Atomic uint64_t cmd_seq;       // compute increments after filling send_buf / bulk_buf / pf_send_buf
@@ -50,6 +52,7 @@ typedef struct {
     uint8_t bulk_buf[SHM_BULK_BYTES];
     uint8_t pf_send_buf[SHM_PF256_BYTES];          // first 640 KB used by EXCH64, full 2.56 MB used by EXCH256 (1 single MR!)
     uint8_t pf_recv_buf[RDMA_RING][SHM_PF_BYTES];
+    uint8_t t32_recv_buf[RDMA_RING][SHM_T32_BYTES]; // dedicated 320 KB (T=32) zero-copy RDMA RX ring (1.28 MB)!
     uint8_t pf256_recv_buf[SHM_PF256_BYTES];       // host-only SHM staging buf 0 (0 pinned RDMA MR bytes!)
     uint8_t pf256_recv_buf2[SHM_PF256_BYTES];      // host-only SHM staging buf 1 for overlapped _hf=0/_hf=1 EXCH256!
     uint8_t recv16_buf[SHM_SLOT_BYTES];            // host-only SHM staging for dynamic T=16 EXCH16 (2x80 KB, 0 MR bytes!)
@@ -81,6 +84,8 @@ typedef struct {
 #define TP2_OP_SAVE_SYS      23u      // Save local 48L GDN + 5L drafter 'system' snapshot (layer=slot_id, count=pos)
 #define TP2_OP_VERIFY_BATCH2 24u      // True batched B=2 x T=8 (=T=16) verify across two resident slots (layer=slotA|(slotB<<8), p0=p0A, count=p0B)
 #define TP2_OP_COMMIT_BATCH2 25u      // Commit both slotA and slotB in one RPC (layer=slotA|(slotB<<8), p0=p0A, count=p0B, flags=lenA|(lenB<<8))
+#define TP2_OP_VERIFY_BATCH4 26u      // True batched B=2..4 x T=8 (=T=32) verify in ONE 64L pass (hdr in ctrl->xfer, argmax+topk in ctrl->xfer)
+#define TP2_OP_DRAFT_BATCH   27u      // Batched B=2 (T=16) or B=3..4 (T=32) 5L GPU drafter + fused COMMIT_BATCH + packed head_T16!
 
 #define TP2_MAX_SLOTS 4u
 #define TP2_CLONE_USE_SYS    0x100u
@@ -101,6 +106,8 @@ typedef struct {
 #define TP2_CAP_GPU_DRAFT  (1u << 12)
 #define TP2_CAP_MULTI_SLOT (1u << 13)
 #define TP2_CAP_BATCH2     (1u << 14)
+#define TP2_CAP_BATCH4     (1u << 15)
+#define TP2_CAP_DRAFT_BATCH (1u << 16)
 
 // TP2_OP_DRAFT_STEP flags:
 #define TP2_DFLAG_COMMIT      (1u << 0)  // Fuse commitRank64 + ingest accepted last_taps[commit_path] before drafting!
@@ -155,6 +162,23 @@ typedef struct {
     float    ms_total;
     float    ms_commit;
 } Tp2Resp;
+
+typedef struct {
+    uint32_t token_ids[32];    // 4 slots x 8 token IDs
+    int32_t  parent[32];       // 4 slots x 8 parents
+    int32_t  depth[32];        // 4 slots x 8 depths
+    uint32_t p0[4];            // 4 slot positions
+    uint32_t slot_ids[4];      // 4 resident slot IDs
+} Tp2Batch4VerifyHdr;
+
+typedef struct {
+    uint32_t slot_ids[4];      // 4 resident slot IDs
+    uint32_t p0[4];            // draft start position per slot
+    uint32_t commit_p0[4];     // previous verify p0 per slot (for commit + ctx taps)
+    uint32_t n_rows[4];        // accepted rows per slot (0..8)
+    int32_t  anc_id[4];        // anchor token ID per slot
+    uint32_t commit_path[4][8];// accepted row indices (0..7) per slot
+} Tp2BatchDraftHdr;
 
 // Control POSIX SHM shared between Python v8_server.py and local tp2_worker (Rank 0).
 // Exact byte offsets (all 64-byte aligned, no padding ambiguity in Python ctypes/mmap):

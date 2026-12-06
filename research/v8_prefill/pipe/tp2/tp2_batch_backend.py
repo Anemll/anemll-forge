@@ -37,10 +37,12 @@ class Tp2BatchBackend:
             )
         self.log = log
         self.prof = os.environ.get("V8B_PROF") == "1"
+        self.has_batch4 = bool(getattr(self.cli, "has_batch4", False))
+        self.has_draft_batch = bool(getattr(self.cli, "has_draft_batch", False))
         self.log(
-            f"[batch] Tp2BatchBackend ready (T={self.cli.T}, batch2=1, "
-            f"gpu_draft={int(self.tp2._can_gpu_draft())}, emb_ids={int(self.cli.has_emb_ids)}, "
-            f"topk_rdma={int(self.cli.has_topk_rdma)})"
+            f"[batch] Tp2BatchBackend ready (T={self.cli.T}, batch2=1, batch4={int(self.has_batch4)}, "
+            f"draft_batch={int(self.has_draft_batch)}, gpu_draft={int(self.tp2._can_gpu_draft())}, "
+            f"emb_ids={int(self.cli.has_emb_ids)}, topk_rdma={int(self.cli.has_topk_rdma)})"
         )
 
     def can_batch_slots(self, slots: list[Any]) -> bool:
@@ -232,14 +234,200 @@ class Tp2BatchBackend:
         committed = [int(req.anchor)] + acc_toks
         return new_toks, committed, path
 
+    def _ensure_slot_gpu_ring_synced(self, slot: Any, pool: Any) -> None:
+        """Ensure slot's TP2 GPU drafter KV ring is synced before calling batched draft_batch()."""
+        eng = self.engine
+        tp2 = self.tp2
+        d = eng.drafter
+        if d is None:
+            return
+        if pool.active_slot is slot:
+            need_sync = (tp2._d_ring_gen != tp2._gpu_ring_gen) or (tp2._gpu_draft_pos != int(slot.pos))
+        else:
+            need_sync = (slot.tp2_d_ring_gen != slot.tp2_gpu_ring_gen) or (slot.tp2_gpu_draft_pos != int(slot.pos))
+        if not need_sync:
+            return
+        pool.activate(slot)
+        p = int(self.mb.pos)
+        lazy = hasattr(d, "flush")
+        if tp2._d_ring_gen != tp2._gpu_ring_gen:
+            tp2._flush_deferred_commit(ingest_taps=False)
+            if lazy:
+                d.flush()
+            self.cli.draft_sync_ring(d.ring, d.slot_pos)
+            tp2._gpu_ring_gen = tp2._d_ring_gen
+        else:
+            tp2._flush_deferred_commit(ingest_taps=True)
+        xfer_rows = list(d.pending) if lazy else []
+        if lazy:
+            d.pending = []
+        while len(xfer_rows) > 0:
+            chunk = xfer_rows[:8]
+            self.cli.draft_step(0, p, xfer_rows=chunk, ingest_only=True)
+            xfer_rows = xfer_rows[8:]
+        tp2._gpu_draft_pos = p
+        pool._save_active()
+
+    def _draft_group_t8(
+        self, group: list[Any], pool: Any
+    ) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+        """Draft T=8 trees for 2..4 slots in ONE batched GPU drafter pass (falling back to per-slot)."""
+        eng = self.engine
+        tp2 = self.tp2
+        use_gd = tp2._can_gpu_draft()
+        B = len(group)
+        if use_gd and self.has_draft_batch and eng.drafter is not None and 2 <= B <= 4:
+            for sl in group:
+                self._ensure_slot_gpu_ring_synced(sl, pool)
+            slot_ids: list[int] = []
+            p0s: list[int] = []
+            anc_ids: list[int] = []
+            cm_p0s: list[int] = []
+            cm_paths: list[list[int] | None] = []
+            for sl in group:
+                rq = sl.request
+                slot_ids.append(sl.slot_id)
+                p0s.append(int(sl.pos))
+                anc_ids.append(int(rq.anchor))
+                cm = tp2._deferred_commit if (pool.active_slot is sl and tp2._deferred_commit is not None) else sl.tp2_deferred_commit
+                sl.tp2_deferred_commit = None
+                if pool.active_slot is sl:
+                    tp2._deferred_commit = None
+                if cm is not None:
+                    cm_p0s.append(int(cm[0]))
+                    cm_paths.append(list(cm[1]))
+                else:
+                    cm_p0s.append(0)
+                    cm_paths.append(None)
+            ids_tk, vals_tk, r_out, hp_out, dprof = self.cli.draft_batch(
+                slot_ids, p0s, anc_ids, cm_p0s, cm_paths, top_k=16
+            )
+            tp2.req["commit_ms"] += dprof["cm_ms"]
+            pars, toks, deps = [], [], []
+            for b, sl in enumerate(group):
+                par, tok, dep, _ = tp2.fast.build_tree_from_gpu_draft(
+                    anc_ids[b], ids_tk[b], vals_tk[b], r_out[b], hp_out[b],
+                    7, tp2.topc, tp2.tau, top_k=16, use_tree=tp2.use_tree,
+                )
+                pars.append(par[:8])
+                toks.append(tok[:8])
+                deps.append(dep[:8])
+                sl.tp2_gpu_draft_pos = p0s[b]
+                if pool.active_slot is sl:
+                    tp2._gpu_draft_pos = p0s[b]
+            return pars, toks, deps
+
+        pars, toks, deps = [], [], []
+        for sl in group:
+            par, tok, dep, _ = self._draft_slot_t8(sl, sl.request, pool)
+            pars.append(par)
+            toks.append(tok)
+            deps.append(dep)
+        return pars, toks, deps
+
     def step_decode(self, ready: list[Any], scheduler: Any) -> None:
-        """Execute one continuous-batching decode round across `ready` (B >= 2) using B=2 TP2 pairs."""
+        """Execute one continuous-batching decode round across `ready` (B=2..4).
+
+        - B=3..4 with `has_batch4` (and greedy or RDMA top-K): ONE `VERIFY_BATCH4` (T=32) + ONE `DRAFT_BATCH` (T=32)!
+        - B=2 (or full-logits fallback): `VERIFY_BATCH2` (T=16) + ONE `DRAFT_BATCH` (T=16)!
+        """
         pool = scheduler.pool
         eng = self.engine
         mb = self.mb
         tp2 = self.tp2
         use_gd = tp2._can_gpu_draft()
         B_total = len(ready)
+
+        # Fast path: single-pass B=3..4 (T=32) verify + batched B=3..4 drafter!
+        if 3 <= B_total <= 4 and self.has_batch4 and use_gd:
+            reqs = [sl.request for sl in ready]
+            sampled_reqs = [r for r in reqs if r.temp > 0]
+            can_b4 = True
+            want_tk = 0
+            if sampled_reqs:
+                can_rdma_tk = (
+                    tp2.use_topk_rdma
+                    and self.cli.has_topk_rdma
+                    and tp2.fast is not None
+                    and all(r.top_k and 0 < int(r.top_k) <= 1024 for r in sampled_reqs)
+                )
+                if can_rdma_tk:
+                    want_tk = max(int(r.top_k) for r in sampled_reqs)
+                else:
+                    can_b4 = False
+            if can_b4:
+                t_d0 = time.perf_counter()
+                pars, toks, deps = self._draft_group_t8(ready, pool)
+                dt_draft = time.perf_counter() - t_d0
+
+                p0s = [int(sl.pos) for sl in ready]
+                sids = [sl.slot_id for sl in ready]
+                t_v0 = time.perf_counter()
+                out = self.cli.verify_batch4(sids, p0s, pars, deps, toks, want_topk=want_tk)
+                dt_ver = time.perf_counter() - t_v0
+
+                t_s0 = time.perf_counter()
+                am = out["argmax"]
+                tk_ids = out.get("topk_ids")
+                tk_vals = out.get("topk_vals")
+                accepted = []
+                for b, sl in enumerate(ready):
+                    o0, o1 = b * 8, (b + 1) * 8
+                    accepted.append(
+                        self._accept_slot(
+                            sl, reqs[b], pars[b], toks[b],
+                            am[o0:o1],
+                            tk_ids[o0:o1] if tk_ids is not None else None,
+                            tk_vals[o0:o1] if tk_vals is not None else None,
+                            None,
+                            scheduler,
+                        )
+                    )
+                dt_samp = time.perf_counter() - t_s0
+
+                t_c0 = time.perf_counter()
+                k1s = []
+                for b, sl in enumerate(ready):
+                    new_t, com_t, path_t = accepted[b]
+                    k1 = len(path_t)
+                    k1s.append(k1)
+                    sl.tp2_deferred_commit = (p0s[b], path_t)
+                    sl.tp2_gpu_draft_pos = p0s[b] + k1
+                    sl.pos = p0s[b] + k1
+                    sl.hi = max(int(sl.hi), sl.pos)
+                    sl.pending = 0
+                    sl.fed.extend(com_t)
+                    if pool.active_slot is sl:
+                        mb.pos = sl.pos
+                        mb.hi = max(int(mb.hi), sl.hi)
+                        mb.pending = 0
+                        eng.fed = list(sl.fed)
+                        tp2._deferred_commit = sl.tp2_deferred_commit
+                        tp2._gpu_draft_pos = sl.tp2_gpu_draft_pos
+                dt_ctx = time.perf_counter() - t_c0
+
+                scheduler.total_batch_cycles += 1
+                scheduler.last_batch_size = B_total
+                if self.prof:
+                    self.log(
+                        f"[tp2-batch4] cyc={scheduler.total_batch_cycles} slots={sids} "
+                        f"draft={dt_draft*1e3:.1f}ms ver={dt_ver*1e3:.1f}ms (lay={out['ms_layers']:.1f} head={out['ms_head']:.1f}) "
+                        f"samp={dt_samp*1e3:.1f}ms ctx={dt_ctx*1e3:.1f}ms acc={k1s}"
+                    )
+                inv_b = 1.0 / float(B_total)
+                for b, sl in enumerate(ready):
+                    rq = reqs[b]
+                    nw = accepted[b][0]
+                    rq.cycles += 1
+                    rq.tm["draft"] += dt_draft * inv_b
+                    rq.tm["verify"] += dt_ver * inv_b
+                    rq.tm["sample"] += dt_samp * inv_b
+                    rq.tm["ctx"] += dt_ctx * inv_b
+                    scheduler._emit_tokens(sl, rq, nw)
+                    if not rq.done:
+                        rq.anchor = nw[-1]
+                return
+
         i = 0
         while i + 1 < len(ready):
             slot_a, slot_b = ready[i], ready[i + 1]
@@ -247,8 +435,10 @@ class Tp2BatchBackend:
             req_a, req_b = slot_a.request, slot_b.request
 
             t_d0 = time.perf_counter()
-            par_a, tok_a, dep_a, _ = self._draft_slot_t8(slot_a, req_a, pool)
-            par_b, tok_b, dep_b, _ = self._draft_slot_t8(slot_b, req_b, pool)
+            pars, toks, deps = self._draft_group_t8([slot_a, slot_b], pool)
+            par_a, par_b = pars[0], pars[1]
+            tok_a, tok_b = toks[0], toks[1]
+            dep_a, dep_b = deps[0], deps[1]
             dt_draft = time.perf_counter() - t_d0
 
             p_a = int(slot_a.pos)

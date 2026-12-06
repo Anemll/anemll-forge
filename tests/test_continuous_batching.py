@@ -884,6 +884,162 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertIn(("save_sys", 0, 300), ops_log)
         self.assertTrue(any(op[0] == "clone_slot" and op[1] == 0 and op[2] == 1 and op[3] == 300 for op in ops_log))
 
+    def test_tp2_batch4_and_draft_batch_dispatch(self):
+        """Verify Tp2BatchBackend dispatches single-pass VERIFY_BATCH4 (B=3..4) and DRAFT_BATCH (B=2..4)."""
+        tp2_dir = str(Path(__file__).resolve().parents[1] / "research" / "v8_prefill" / "pipe" / "tp2")
+        if tp2_dir not in sys.path:
+            sys.path.insert(0, tp2_dir)
+        from tp2_batch_backend import Tp2BatchBackend
+
+        class _FakeTp2Cli4:
+            T = 16
+            Lmax = 32768
+            has_multi_slot = True
+            has_batch2 = True
+            has_batch4 = True
+            has_draft_batch = True
+            has_emb_ids = True
+            has_topk_rdma = True
+            has_gpu_draft = True
+
+            def __init__(self):
+                self.slot_lmax = {0: 8192}
+                self.active_slot = 0
+                self.verify_b4_bs: list[int] = []
+                self.draft_batch_bs: list[int] = []
+                self.commit_batch_calls = 0
+
+            def set_slot(self, sid, need_ctx=0, keep_rows=0):
+                self.active_slot = sid
+                cur = self.slot_lmax.get(sid, 0)
+                if need_ctx > cur:
+                    cur = 8192
+                    self.slot_lmax[sid] = cur
+                return cur
+
+            def free_slot(self, sid):
+                self.slot_lmax[sid] = 0
+
+            def save_sys(self, sid, pos):
+                return 0.5
+
+            def clone_slot(self, src, dst, n_tokens, need_ctx=0, use_sys=True):
+                return self.set_slot(dst, max(need_ctx, n_tokens), 0), 1.0
+
+            def draft_sync_ring(self, ring, slot_pos):
+                return 0.5
+
+            def draft_step(self, anchor, p0, anchor_emb=None, commit_p0=0, commit_path=None, xfer_rows=None, top_k=16, ingest_only=False):
+                if ingest_only:
+                    return None, None, None, None, {"cm_ms": 0.1, "gpu_ms": 0.1, "head_ms": 0.0, "tot_ms": 0.2}
+                ids = np.tile(np.arange(1, 1 + top_k, dtype=np.uint32), (7, 1))
+                vals = np.zeros((7, top_k), dtype=np.float32)
+                return ids, vals, np.ones(8, dtype=np.float32), np.zeros((7, 256), dtype=np.float16), {"tot_ms": 5.0}
+
+            def draft_batch(self, slot_ids, p0s, anc_ids, cm_p0s, cm_paths, top_k=16):
+                B = len(slot_ids)
+                self.draft_batch_bs.append(B)
+                ids = np.tile(np.arange(1, 1 + top_k, dtype=np.uint32), (B, 7, 1))
+                vals = np.zeros((B, 7, top_k), dtype=np.float32)
+                r_out = np.ones((B, 8), dtype=np.float32)
+                hp_out = np.zeros((B, 7, 256), dtype=np.float16)
+                return ids, vals, r_out, hp_out, {"cm_ms": 0.0, "gpu_ms": 6.0, "head_ms": 7.0, "tot_ms": 13.0}
+
+            def verify_batch4(self, slot_ids, p0s, parents, depths, tok_ids, want_topk=0):
+                B = len(slot_ids)
+                self.verify_b4_bs.append(B)
+                am = np.zeros(32, dtype=np.int64)
+                for b in range(B):
+                    tk = tok_ids[b]
+                    am[b * 8 + 0] = int(tk[1])
+                    am[b * 8 + 1] = int(tk[2])
+                    am[b * 8 + 2] = (int(tk[2]) + 3) % 40 + 5
+                return {
+                    "argmax": am,
+                    "maxval": np.ones(32, dtype=np.float32),
+                    "logits": None,
+                    "topk_ids": None,
+                    "topk_vals": None,
+                    "taps": None,
+                    "ms_layers": 79.0,
+                    "ms_head": 5.6,
+                    "ms_total": 84.6,
+                }
+
+            def verify_batch2(self, sa, p0a, para, depa, toka, sb, p0b, parb, depb, tokb, emb_ht=None, want_logits=False, want_topk=0):
+                am = np.zeros(16, dtype=np.int64)
+                for off, tk in ((0, toka), (8, tokb)):
+                    am[off + 0] = int(tk[1])
+                    am[off + 1] = int(tk[2])
+                    am[off + 2] = (int(tk[2]) + 3) % 40 + 5
+                return {"argmax": am, "maxval": np.ones(16, dtype=np.float32), "logits": None, "topk_ids": None, "topk_vals": None, "taps": None, "ms_layers": 65.0, "ms_head": 3.0, "ms_total": 68.0}
+
+            def commit_batch(self, sa, p0a, patha, sb, p0b, pathb):
+                self.commit_batch_calls += 1
+                return 0.2
+
+            def commit(self, p0, path):
+                return 0.1
+
+        eng = FakeEngine(with_drafter=True)
+        cli = _FakeTp2Cli4()
+        mb = eng.model
+        mb.is_tp2_only = True
+        mb.has_multi_slot = True
+        mb.cli = cli
+        mb.T = 16
+        mb.ladder = [8192, 16384, 32768]
+        mb.ctx = 8192
+        mb.Lmax = 8192
+        mb.active_slot_id = 0
+        mb.emb = np.zeros((64, 8), dtype=np.float16)
+        mb.cap = lambda c: int(c) - 64
+        mb.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0: (
+            setattr(mb, "active_slot_id", sid) or cli.set_slot(sid, need_ctx, keep_rows)
+        )
+        mb.tp2_free_slot = lambda sid: cli.free_slot(sid)
+        mb.tp2_save_sys = lambda sid, pos: cli.save_sys(sid, pos)
+        mb.tp2_clone_slot = lambda src, dst, n_tok, need_ctx=0, use_sys=True: cli.clone_slot(src, dst, n_tok, need_ctx, use_sys)
+
+        class _FakeFast4:
+            can_drafter = True
+            def build_tree_from_gpu_draft(self, anchor, ids_tk, vals_tk, r_out, hp_out, n, topc, tau, top_k=16, use_tree=True):
+                tok = np.array([anchor] + [((anchor + j) % 40) + 5 for j in range(1, 8)], dtype=np.int64)
+                return np.arange(-1, 7, dtype=np.int64), tok, np.arange(8, dtype=np.int64), False
+
+        class _FakeTp2Verifier4:
+            use_tree = True
+            use_topk_rdma = True
+            topc = 4
+            tau = 1.5
+            fast = _FakeFast4()
+            _deferred_commit = None
+            _gpu_draft_pos = -1
+            _d_ring_gen = 0
+            _gpu_ring_gen = 0
+            req = {"commit_ms": 0.0}
+            def _can_gpu_draft(self):
+                return True
+            def _flush_deferred_commit(self, ingest_taps=True):
+                self._deferred_commit = None
+
+        eng.tp2 = _FakeTp2Verifier4()
+        eng.user_hdr = [1, 2]
+        backend = Tp2BatchBackend(eng, log=lambda m: None)
+        sched = BatchScheduler(eng, S, max_batch=4, kv_pool_tokens=65536, prefill_chunk=512, batch_backend=backend, log=lambda m: None)
+
+        reqs = [_make_req(f"b4_r{i}", [7] * 32 + [1, 2, 10 + i, 20 + i], max_tokens=40) for i in range(4)]
+        for r in reqs:
+            sched.submit(r)
+        for _ in range(200):
+            if not sched.step_once():
+                break
+        for r in reqs:
+            _, res = _drain(r)
+            self.assertEqual(res["tokens"], 40)
+        self.assertIn(4, cli.verify_b4_bs)
+        self.assertIn(4, cli.draft_batch_bs)
+
 
 if __name__ == "__main__":
     unittest.main()

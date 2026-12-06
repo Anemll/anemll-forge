@@ -67,6 +67,8 @@ TP2_OP_FREE_SLOT = 22
 TP2_OP_SAVE_SYS = 23
 TP2_OP_VERIFY_BATCH2 = 24
 TP2_OP_COMMIT_BATCH2 = 25
+TP2_OP_VERIFY_BATCH4 = 26
+TP2_OP_DRAFT_BATCH = 27
 
 TP2_CLONE_USE_SYS = 0x100
 
@@ -85,6 +87,8 @@ TP2_CAP_DRAFT_HEAD = 1 << 11
 TP2_CAP_GPU_DRAFT = 1 << 12
 TP2_CAP_MULTI_SLOT = 1 << 13
 TP2_CAP_BATCH2 = 1 << 14
+TP2_CAP_BATCH4 = 1 << 15
+TP2_CAP_DRAFT_BATCH = 1 << 16
 TP2_DFLAG_COMMIT = 1 << 0
 TP2_DFLAG_XFER_TAPS = 1 << 1
 TP2_DFLAG_INGEST_ONLY = 1 << 2
@@ -197,6 +201,8 @@ class Tp2Client:
         self.has_gpu_draft = False
         self.has_multi_slot = False
         self.has_batch2 = False
+        self.has_batch4 = False
+        self.has_draft_batch = False
         self._pending_commit = False
         self._last_commit_ms = 0.0
 
@@ -234,6 +240,8 @@ class Tp2Client:
         self.has_gpu_draft = info["has_gpu_draft"]
         self.has_multi_slot = info["has_multi_slot"]
         self.has_batch2 = info["has_batch2"]
+        self.has_batch4 = info["has_batch4"]
+        self.has_draft_batch = info["has_draft_batch"]
         return info
 
     def close(self) -> None:
@@ -314,6 +322,8 @@ class Tp2Client:
             "has_gpu_draft": bool(caps & TP2_CAP_GPU_DRAFT),
             "has_multi_slot": bool(caps & TP2_CAP_MULTI_SLOT),
             "has_batch2": bool(caps & TP2_CAP_BATCH2),
+            "has_batch4": bool(caps & TP2_CAP_BATCH4),
+            "has_draft_batch": bool(caps & TP2_CAP_DRAFT_BATCH),
         }
 
     def set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0) -> int:
@@ -411,6 +421,121 @@ class Tp2Client:
         flags = (len(pa) & 0xFF) | ((len(pb) & 0xFF) << 8)
         u = self._rpc(TP2_OP_COMMIT_BATCH2, layer=layer, p0=int(p0_a), count=int(p0_b), flags=flags, commit_path=cpa)
         return float(u[39])
+
+    _B4_VERIFY_HDR = struct.Struct("<32I32i32i4I4I")
+    _B4_DRAFT_HDR = struct.Struct("<16I4i32I")
+
+    def verify_batch4(
+        self,
+        slot_ids: list[int],
+        p0s: list[int],
+        parents: list,
+        depths: list,
+        toks: list,
+        want_topk: int = 0,
+    ) -> dict:
+        """Run one batched B=2..4 x T=8 (=T=32) 64-layer TP2 verify across up to 4 resident slots."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
+        B = len(slot_ids)
+        assert 2 <= B <= 4, B
+        flags = TP2_VFLAG_EMB_IDS
+        use_topk = bool(want_topk and 1 <= want_topk <= 1024 and self.has_topk_rdma)
+        if use_topk:
+            flags |= TP2_VFLAG_TOPK_RDMA | (int(want_topk) << TP2_VFLAG_TOPK_SHIFT)
+        tok32 = [0] * 32
+        par32 = [0] * 32
+        dep32 = [0] * 32
+        p0_4 = [0] * 4
+        sid_4 = [0] * 4
+        for b in range(4):
+            bi = b if b < B else 0
+            sid_4[b] = int(slot_ids[bi])
+            p0_4[b] = int(p0s[bi])
+            for j in range(8):
+                tok32[b * 8 + j] = int(toks[bi][j])
+                par32[b * 8 + j] = int(parents[bi][j])
+                dep32[b * 8 + j] = int(depths[bi][j])
+        hdr = self._B4_VERIFY_HDR.pack(*tok32, *par32, *dep32, *p0_4, *sid_4)
+        self.xfer[: len(hdr)] = np.frombuffer(hdr, dtype=np.uint8)
+        u = self._rpc(TP2_OP_VERIFY_BATCH4, count=B, flags=flags)
+        n_tok = B * 8
+        argmax = self.xfer[:128].view(np.uint32)[:n_tok].astype(np.int64, copy=True)
+        maxval = self.xfer[128:256].view(np.float32)[:n_tok].copy()
+        topk_ids = topk_vals = None
+        if use_topk:
+            k = int(want_topk)
+            n_ids_b = 32 * k * 4
+            topk_ids = self.xfer[256 : 256 + n_ids_b].view(np.uint32).reshape(32, k)[:n_tok].copy()
+            topk_vals = self.xfer[256 + n_ids_b : 256 + 2 * n_ids_b].view(np.float32).reshape(32, k)[:n_tok].copy()
+        return {
+            "argmax": argmax,
+            "maxval": maxval,
+            "logits": None,
+            "topk_ids": topk_ids,
+            "topk_vals": topk_vals,
+            "ms_layers": float(u[36]),
+            "ms_head": float(u[37]),
+            "ms_total": float(u[38]),
+        }
+
+    def draft_batch(
+        self,
+        slot_ids: list[int],
+        p0s: list[int],
+        anc_ids: list[int],
+        commit_p0s: list[int],
+        commit_paths: list[list[int] | None],
+        top_k: int = 16,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+        """Run batched B=2 (T=16) or B=3..4 (T=32) 5L TP2 GPU drafter + fused COMMIT_BATCH + packed head_T16."""
+        assert self.sock is not None, "Tp2Client not connected"
+        if self._pending_commit:
+            self.wait_commit()
+        B = len(slot_ids)
+        assert 2 <= B <= 4, B
+        k = max(1, min(32, int(top_k)))
+        flags = (k << TP2_DFLAG_TOPK_SHIFT)
+        any_cm = any(cp is not None and len(cp) > 0 for cp in commit_paths)
+        if any_cm:
+            flags |= TP2_DFLAG_COMMIT
+        sid_4 = [0] * 4
+        p0_4 = [0] * 4
+        cp0_4 = [0] * 4
+        nr_4 = [0] * 4
+        anc_4 = [0] * 4
+        cpath32 = [0] * 32
+        for b in range(B):
+            sid_4[b] = int(slot_ids[b])
+            p0_4[b] = int(p0s[b])
+            cp0_4[b] = int(commit_p0s[b])
+            anc_4[b] = int(anc_ids[b])
+            cp = list(commit_paths[b]) if commit_paths[b] else []
+            nr_4[b] = min(8, len(cp))
+            for j in range(nr_4[b]):
+                cpath32[b * 8 + j] = int(cp[j])
+        hdr = self._B4_DRAFT_HDR.pack(*sid_4, *p0_4, *cp0_4, *nr_4, *anc_4, *cpath32)
+        self.xfer[: len(hdr)] = np.frombuffer(hdr, dtype=np.uint8)
+        u = self._rpc(TP2_OP_DRAFT_BATCH, count=B, flags=flags)
+        tot_rows = B * 7
+        ids_b = tot_rows * k * 4
+        xf = self.xfer
+        ids_tk = xf[:ids_b].view(np.uint32).reshape(B, 7, k).astype(np.int32, copy=True)
+        vals_tk = xf[ids_b : 2 * ids_b].view(np.float32).reshape(B, 7, k).copy()
+        r_off = 2 * ids_b
+        r_b = B * 8 * 4
+        r_out = xf[r_off : r_off + r_b].view(np.float32).reshape(B, 8).copy()
+        hp_off = r_off + r_b
+        hp_b = B * 7 * 256 * 2
+        hp_out = xf[hp_off : hp_off + hp_b].view(np.float16).reshape(B, 7, 256).copy()
+        prof = {
+            "lay_ms": float(u[36]),
+            "head_ms": float(u[37]),
+            "tot_ms": float(u[38]),
+            "cm_ms": float(u[39]),
+        }
+        return ids_tk, vals_tk, r_out, hp_out, prof
 
     def draft_sync_ring(self, ring, slot_pos: np.ndarray) -> float:
         """Sync Python CoreAIDrafter KV ring (slot_pos + 5L K/V) to TP2 Metal 4 GPU drafter on both Macs."""

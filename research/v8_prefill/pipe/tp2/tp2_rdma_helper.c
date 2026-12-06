@@ -183,9 +183,9 @@ int main(int argc, char **argv) {
 
     struct ibv_context *ctx = NULL;
     struct ibv_pd *pd = NULL;
-    struct ibv_cq *cq = NULL, *cq64 = NULL;
-    struct ibv_mr *smr = NULL, *rmr = NULL, *smr64 = NULL, *rmr64 = NULL;
-    struct ibv_qp *qp = NULL, *qp64 = NULL;
+    struct ibv_cq *cq = NULL, *cq64 = NULL, *cq32 = NULL;
+    struct ibv_mr *smr = NULL, *rmr = NULL, *smr64 = NULL, *rmr64 = NULL, *rmr32 = NULL;
+    struct ibv_qp *qp = NULL, *qp64 = NULL, *qp32 = NULL;
     uint32_t pf_chunk = SHM_PF_BYTES;
 
     if (!tcp_only) {
@@ -202,29 +202,33 @@ int main(int argc, char **argv) {
         pd = ibv_alloc_pd(ctx);
         cq = ibv_create_cq(ctx, 32, NULL, NULL, 0);
         cq64 = ibv_create_cq(ctx, 32, NULL, NULL, 0);
+        cq32 = ibv_create_cq(ctx, 32, NULL, NULL, 0);
 
         smr = ibv_reg_mr(pd, shm->send_buf, SHM_SLOT_BYTES, IBV_ACCESS_LOCAL_WRITE);
         rmr = ibv_reg_mr(pd, shm->recv_buf, sizeof(shm->recv_buf), IBV_ACCESS_LOCAL_WRITE);
         smr64 = ibv_reg_mr(pd, shm->pf_send_buf, SHM_PF256_BYTES, IBV_ACCESS_LOCAL_WRITE);
         rmr64 = ibv_reg_mr(pd, shm->pf_recv_buf, sizeof(shm->pf_recv_buf), IBV_ACCESS_LOCAL_WRITE);
-        if (!smr || !rmr || !smr64 || !rmr64) die("ibv_reg_mr on shm failed: %s", strerror(errno));
+        rmr32 = ibv_reg_mr(pd, shm->t32_recv_buf, sizeof(shm->t32_recv_buf), IBV_ACCESS_LOCAL_WRITE);
+        if (!smr || !rmr || !smr64 || !rmr64 || !rmr32) die("ibv_reg_mr on shm failed: %s", strerror(errno));
 
         init_uc_qp(pd, cq, &pa, tcp_fd, &qp, rmr, shm->recv_buf, SHM_SLOT_BYTES, msg);
         if (pa.max_msg_sz > 0 && SHM_PF_BYTES > pa.max_msg_sz) {
             pf_chunk = 131072u; // 128 KB exact divisor of 655,360 B (5 chunks)
         }
         init_uc_qp(pd, cq64, &pa, tcp_fd, &qp64, rmr64, shm->pf_recv_buf, SHM_PF_BYTES, pf_chunk);
+        init_uc_qp(pd, cq32, &pa, tcp_fd, &qp32, rmr32, shm->t32_recv_buf, SHM_T32_BYTES, SHM_T32_BYTES);
     }
     tcp_barrier(tcp_fd);
 
-    printf("HELPER: %s READY (dev=%s shm=%s msg=%u B pf64=%u B [chunk=%u B] bulk=%u B)\n",
-           tcp_only ? "TCP-LOOPBACK" : "RDMA 2xQP RTS", devname, shm_name, msg,
-           (uint32_t)SHM_PF_BYTES, pf_chunk, (uint32_t)SHM_BULK_BYTES);
+    printf("HELPER: %s READY (dev=%s shm=%s msg=%u B t32=%u B pf64=%u B [chunk=%u B] bulk=%u B)\n",
+           tcp_only ? "TCP-LOOPBACK" : "RDMA 3xQP RTS", devname, shm_name, msg,
+           (uint32_t)SHM_T32_BYTES, (uint32_t)SHM_PF_BYTES, pf_chunk, (uint32_t)SHM_BULK_BYTES);
     fflush(stdout);
     atomic_store_explicit(&shm->ready, 1, memory_order_release);
 
     int pend[RDMA_RING], ph = 0, pn = 0;
     int pend64[RDMA_RING], ph64 = 0, pn64 = 0;
+    int pend32[RDMA_RING], ph32 = 0, pn32 = 0;
     uint64_t seen = 0;
     int idle_timeout_s = getenv("TP2_HELPER_TIMEOUT_S") ? atoi(getenv("TP2_HELPER_TIMEOUT_S")) : 180;
     double last_active = now_us();
@@ -328,6 +332,58 @@ int main(int argc, char **argv) {
             while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
                 if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [pf256]");
             }
+            continue;
+        }
+        if (op == HELPER_OP_RDMA_EXCH32) {
+            uint32_t bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
+            if (bytes != SHM_T32_BYTES) die("RDMA_EXCH32 bytes %u != SHM_T32_BYTES %u", bytes, (uint32_t)SHM_T32_BYTES);
+            if (tcp_only) {
+                if (!peer) {
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                    recv_exact(tcp_fd, shm->t32_recv_buf[0], bytes);
+                } else {
+                    recv_exact(tcp_fd, shm->t32_recv_buf[0], bytes);
+                    send_exact(tcp_fd, shm->pf_send_buf, bytes);
+                }
+                atomic_store_explicit(&shm->recv_slot, 0, memory_order_relaxed);
+                atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+                double tw = now_us();
+                while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                    if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [exch32]");
+                }
+                continue;
+            }
+            struct ibv_sge sge = {.addr = (uintptr_t)shm->pf_send_buf, .length = SHM_T32_BYTES, .lkey = smr64->lkey};
+            struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
+                                     .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED}, *bad;
+            if (ibv_post_send(qp32, &wr, &bad)) die("ibv_post_send(qp32): %s", strerror(errno));
+            int sent = 0;
+            double t0 = now_us();
+            while (!sent || !pn32) {
+                struct ibv_wc wc[8];
+                int n = ibv_poll_cq(cq32, 8, wc);
+                if (n < 0) die("ibv_poll_cq(qp32)");
+                for (int i = 0; i < n; i++) {
+                    if (wc[i].status != IBV_WC_SUCCESS) {
+                        die("RDMA32 wc err: %s (wr_id=0x%llx opcode=%d byte_len=%u)",
+                            ibv_wc_status_str(wc[i].status), (unsigned long long)wc[i].wr_id,
+                            (int)wc[i].opcode, wc[i].byte_len);
+                    }
+                    if (wc[i].wr_id == RDMA_SEND_ID) { sent = 1; continue; }
+                    pend32[(ph32 + pn32++) % RDMA_RING] = (int)wc[i].wr_id;
+                }
+                if (!n && now_us() - t0 > 5e6) die("RDMA32 exchange timeout (5s)");
+            }
+            int slot = pend32[ph32];
+            ph32 = (ph32 + 1) % RDMA_RING;
+            pn32--;
+            atomic_store_explicit(&shm->recv_slot, (uint32_t)slot, memory_order_relaxed);
+            atomic_store_explicit(&shm->ack_seq, seq, memory_order_release);
+            double tw = now_us();
+            while (atomic_load_explicit(&shm->rel_seq, memory_order_acquire) < seq) {
+                if (now_us() - tw > 5e6) die("compute rel_seq timeout (5s) [exch32]");
+            }
+            post_recv_buf(qp32, rmr32, shm->t32_recv_buf[slot], slot, SHM_T32_BYTES);
             continue;
         }
         if (op == HELPER_OP_RDMA_EXCH64) {
