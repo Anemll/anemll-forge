@@ -613,6 +613,128 @@ class ContinuousBatchingTests(unittest.TestCase):
         np.testing.assert_allclose(rec.astype(np.float32), s_ref.astype(np.float32), atol=5e-3, rtol=1e-2)
         self.assertEqual(float(np.max(np.abs(pend))), 0.0)
 
+    def test_decode_steps_per_prefill_ratio_and_system_snapshot_clone(self):
+        """Verify decode_steps_per_prefill paces big prefills and cross-slot 'system' snapshot clone reuses prefix."""
+        eng = FakeEngine(with_drafter=False)
+        # Attach minimal _kv_rows + kv-aware _restore to FakeEngine to exercise cross-slot system cloning.
+        kv_store: dict[int, np.ndarray] = {}
+        orig_restore = eng._restore
+
+        def _kv_rows(n, put=None):
+            sid = sched.pool.active_slot.slot_id
+            if put is None:
+                return {"k": kv_store.get(sid, np.zeros(n, np.float32))[:n].copy()}
+            kv_store[sid] = put["k"].copy()
+            return {}
+
+        def _restore_with_kv(snap):
+            orig_restore(snap)
+            if "kv" in snap:
+                _kv_rows(len(snap["ids"]), put=snap["kv"])
+                eng.snaps["system"] = {k: v for k, v in snap.items() if k != "kv"}
+
+        eng._kv_rows = _kv_rows
+        eng._restore = _restore_with_kv
+
+        sched = BatchScheduler(
+            eng, S, max_batch=2, kv_pool_tokens=32768, prefill_chunk=64, decode_steps_per_prefill=3, log=lambda m: None
+        )
+        # 1) Slot 0 runs a short request and saves a 'system' snapshot of prefix [10, 11, 12, 13]
+        sys_prefix = [10, 11, 12, 13]
+        r0 = _make_req("r0", sys_prefix + [20, 21], max_tokens=20)
+        sched.submit(r0)
+        sched.step_once()  # slot 0 prefills + emits 1st token
+        s0 = sched.pool.slots[0]
+        sched.pool.activate(s0)
+        eng.snaps["system"] = {"ids": list(sys_prefix), **eng.model.snapshot()}
+        kv_store[0] = np.full(16, 42.0, np.float32)
+        sched.pool._save_active()
+
+        # 2) Submit slot 1 with same sys_prefix + 320 new tokens while slot 0 is actively decoding
+        r1 = _make_req("r1", sys_prefix + list(range(100, 420)), max_tokens=4)
+        sched.submit(r1)
+        prefill_steps = 0
+        decode_steps_during_pf = 0
+        for _ in range(40):
+            s1_before = sched.pool.slots[1].request.prefill_cursor if sched.pool.slots[1].request else -1
+            s0_before = len(r0.out)
+            sched.step_once()
+            if sched.pool.slots[1].state == "prefilling":
+                if r1.prefill_cursor > s1_before:
+                    prefill_steps += 1
+                if len(r0.out) > s0_before:
+                    decode_steps_during_pf += 1
+            elif r1.prefill_initialized and r1.prefill_cursor >= len(r1.ids):
+                break
+        # Cross-slot clone must have reused the 4-token system prefix!
+        self.assertEqual(r1.prefill_reused, 4)
+        # Active decoder (slot 0) must advance multiple decode cycles per chunked prefill step (>= 2x)
+        self.assertGreaterEqual(decode_steps_during_pf, prefill_steps * 2)
+
+    def test_v8_chunked_prefill_stops_on_128_boundary(self):
+        """Verify intermediate V8 chunks stop at 128-aligned span_end instead of falling through to bridge."""
+        eng = FakeEngine(with_drafter=False)
+        v8_calls: list[tuple[int, int]] = []
+        bridge_calls: list[int] = []
+
+        class _FakeV8:
+            def can_start(self, i, n):
+                return i % 128 == 0 and n >= 128
+
+            def sync_from_bridge(self):
+                pass
+
+            def rewind(self, n):
+                pass
+
+        eng.v8 = _FakeV8()
+        eng.v8min = 256
+        eng._v8_start = lambda i, end: ((i + 127) // 128) * 128
+        eng._v8_pairs = lambda rem: (rem // 128, 0)
+        orig_feed = eng._feed
+
+        def _feed_blocks(ids_, ingest):
+            bridge_calls.append(len(ids_))
+            out = orig_feed(ids_, ingest)
+            eng.model.pending = 0
+            return out
+
+        def _feed_spy(ids_, ingest=None, **kw):
+            bridge_calls.append(len(ids_))
+            return orig_feed(ids_, ingest)
+
+        def _v8_seg(ids, i, end, cuts, ingest, done):
+            v8_calls.append((i, end))
+            eng.fed.extend(ids[i:end])
+            eng.model.pos += end - i
+            return end, np.zeros(64, dtype=np.float32)
+
+        eng._feed_blocks = _feed_blocks
+        eng._feed = _feed_spy
+        eng._v8_segments = _v8_seg
+
+        sched = BatchScheduler(eng, S, max_batch=2, kv_pool_tokens=32768, prefill_chunk=512, log=lambda m: None)
+        s0 = sched.pool.acquire([1] * 2000, 2200)
+        sched.pool.activate(s0)
+        # Seed slot 0 at unaligned cached position 200 (200 % 128 = 72 -> 56 tokens to 256)
+        eng.fed = [1] * 200
+        eng.model.pos = 200
+        sched.pool._save_active()
+
+        req = _make_req("r_align", [1] * 2000, max_tokens=2)
+        s0.request = req
+        req.slot_id = 0
+        # Chunk 1: aligns 200->256 via 1 bridge call (56 tok), then V8 256->640 (384 tok), STOPS at 640!
+        sched._step_prefill(s0, req, 512)
+        self.assertEqual(req.prefill_cursor, 640)
+        self.assertEqual(bridge_calls, [56])
+        self.assertEqual(v8_calls, [(256, 640)])
+        # Chunk 2: starts aligned at 640 -> pure 512 V8 tokens (640->1152), ZERO bridge calls!
+        sched._step_prefill(s0, req, 512)
+        self.assertEqual(req.prefill_cursor, 1152)
+        self.assertEqual(bridge_calls, [56])
+        self.assertEqual(v8_calls, [(256, 640), (640, 1152)])
+
 
 if __name__ == "__main__":
     unittest.main()

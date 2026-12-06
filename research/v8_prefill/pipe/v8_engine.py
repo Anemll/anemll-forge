@@ -111,10 +111,13 @@ class V8Prefill:
             log(f"v8: attention projections on the ANE from position {attproj_from}")
         self.seg_ctx = None
         self.gpu_pos = 0
-        h = mb.head   # the build's head (h8), for the logits after a span's last token
-        self.hx = h.buffer("input", "x")
-        self.hout = {n_: h.buffer("output", n_) for n_ in h.output_names}
-        self.hplan = B.Plan([h.bind({"x": self.hx}, self.hout)])
+        h = getattr(mb, "head", None)   # the build's head (h8), or None when using mb.lm_head_single (GPU head)
+        if h is not None:
+            self.hx = h.buffer("input", "x")
+            self.hout = {n_: h.buffer("output", n_) for n_ in h.output_names}
+            self.hplan = B.Plan([h.bind({"x": self.hx}, self.hout)])
+        else:
+            self.hx = self.hout = self.hplan = None
         self.cbuf, self.rbuf = np.empty((3, 10240), np.float16), np.empty((48, 128, 128), np.float16)
         # the bridge's DeltaNet state buffers (both sets), wrapped once: the handover / sync run on the GPU
         self.sth = None
@@ -141,7 +144,9 @@ class V8Prefill:
     # ---- the bridge <-> GPU state ----
     def _where(self, i):
         ci = i // 4
-        return ci, i - self.man["chunks"][ci]["layers"][0]
+        if "chunks" in self.man and ci < len(self.man["chunks"]):
+            return ci, i - self.man["chunks"][ci]["layers"][0]
+        return ci, i - 4 * ci
 
     def _register_segments(self):
         """KV8: every attention layer's INT8 KV segments of the bridge's current context -> the GPU engine."""
@@ -468,9 +473,12 @@ class V8Prefill:
             if ingest is not None and k in feats and all(L in feats[k] for L in self.taps):
                 m = min(TP, n - k * TP)   # real rows of the block
                 ingest(np.concatenate([feats[k][L][:m] for L in self.taps], axis=1), np.arange(p0 + k * TP, p0 + k * TP + m))
-        hx = self.hx.np; hx[:] = 0; hx[0, :, 0, 0] = last["h"]
-        self.hplan.run()
-        logits = np.array(self.hout["logits"].np[0], np.float32)
+        if self.hplan is not None:
+            hx = self.hx.np; hx[:] = 0; hx[0, :, 0, 0] = last["h"]
+            self.hplan.run()
+            logits = np.array(self.hout["logits"].np[0], np.float32)
+        else:
+            logits = np.asarray(mb.lm_head_single(last["h"]), np.float32)
         return {"tokens": n, "padded": n_pad - n, "seconds": t1 - t0, "post_s": time.perf_counter() - t1,
                 "setup_s": t0 - t_in, "fill_s": t_f, "fill_rows": (p0 - f0) if self.k8v16 and p0 > 0 else 0,
                 "tok_s": n / (t1 - t0), "logits": logits}

@@ -390,6 +390,14 @@ class V8DecBatch:
             self.hx = h.buffer("input", "x")
             self.hout = {n_: h.buffer("output", n_) for n_ in h.output_names}
             self.hplan = CB.Plan([h.bind({"x": self.hx}, self.hout)])
+            self._single_hx = None
+            self._single_h = -1
+            self._single_stride = 0
+        else:
+            self._single_hx = CB.Buffer((1, 5120, 1, ROWS_PER_SLOT), dtype="float16")
+            self._single_h = g.v8b_wrap(self._single_hx.address, self._single_hx.nbytes)
+            assert self._single_h >= 0
+            self._single_stride = int(self._single_hx.strides[1])
 
         # Lazy per-bucket ANE plans + buffers
         self._buckets: dict[int, _Bucket] = {}
@@ -407,6 +415,37 @@ class V8DecBatch:
             f"[batch] V8DecBatch ready ({bdir.name} loaded in {load_s:.2f}s, "
             f"buckets={self.batch_sizes}, max_slots={self.max_batch}, tree8={self.supports_tree}, head={head_str})"
         )
+
+    def expose_prefill_entries(self, model: Any) -> int:
+        """Bind shared-weight V8Prefill entries (ffn_L/ffn2_L/ffnq2_L/offn2_L) from our loaded ANE models."""
+        n_bound = 0
+        for f, (m, info) in enumerate(zip(self.models, self.pkg_infos)):
+            entries = set(info.get("entries", []))
+            for gi in (0, 1):
+                ci = 2 * f + gi
+                fns = model.chunks[ci]["fns"]
+                l0 = 4 * ci
+                for L in range(l0, l0 + 4):
+                    for pre in ("ffn_L", "ffn2_L", "ffnq2_L", "offn2_L"):
+                        nm = f"{pre}{L}"
+                        if nm in entries:
+                            fns[nm] = m.function(nm)
+                            n_bound += 1
+        return n_bound
+
+    def lm_head_single(self, h_vec: np.ndarray) -> np.ndarray:
+        """Run the GPU LM head on a single 5120-d fp16 hidden vector (used by V8Prefill end-of-span logits)."""
+        if self.gpu_head_out is not None and self._single_hx is not None:
+            self._single_hx.np[:] = 0
+            self._single_hx.np[0, :, 0, 0] = h_vec
+            dt = self.g.v8b_lm_head_strided(1, self._single_h, self._single_stride)
+            if dt < 0:
+                raise RuntimeError(f"v8b_lm_head_strided(single) failed with {dt}")
+            return np.array(self.gpu_head_out[0], dtype=np.float32)
+        self.hx.np[:] = 0
+        self.hx.np[0, :, 0, 0] = h_vec
+        self.hplan.run()
+        return np.array(self.hout["logits"].np[0], dtype=np.float32)
 
     @classmethod
     def try_create(cls, engine, batch_build_dir, gpu_manifest, engine_dir, max_batch=4, log=print):
@@ -860,10 +899,21 @@ class BatchOnlyModel:
         self.mask = (mbuf, mbuf.np)
         self.kv: list[dict[str, Any]] = [{} for _ in range(N_GROUPS)]
         self._alloc_kv(8192, keep=0)
+        self.head = None
         self._dec: V8DecBatch | None = None
         self._active_slot_fn = None
         self._last_feats: np.ndarray | None = None
         self.stats = {"calls": 0, "resize": []}
+
+    def has_prefill(self) -> bool:
+        return False
+
+    def tp(self) -> int:
+        return self.TP
+
+    def lm_head_single(self, h_vec: np.ndarray) -> np.ndarray:
+        assert self._dec is not None, "BatchOnlyModel.bind_dec() must be called before lm_head_single()"
+        return self._dec.lm_head_single(h_vec)
 
     def cap(self, c: int) -> int:
         return int(c)
@@ -925,20 +975,22 @@ class BatchOnlyModel:
         slot = self._active_slot_fn() if self._active_slot_fn else None
         if slot is not None and self._dec is not None:
             self._dec.sync_slot_to_bridge(slot)
-        gdn = []
+        states = []
         for ch in self.chunks:
             st = ch["stw"][self.par]
-            gdn.append({k: v.copy() for k, v in st.items()})
-        return {"pos": int(self.pos if upto is None else upto), "par": self.par, "gdn": gdn}
+            states.append({k: v.copy() for k, v in st.items()})
+        return {"pos": int(self.pos if upto is None else upto), "pending": 0, "ctx": self.ctx, "states": states}
 
     def restore(self, snap: dict[str, Any]) -> None:
         slot = self._active_slot_fn() if self._active_slot_fn else None
         if slot is not None and self._dec is not None:
             self._dec.sync_slot_to_bridge(slot)
-        self.par = int(snap["par"])
+        if "par" in snap:
+            self.par = int(snap["par"])
         self.pos = int(snap["pos"])
         self.pending = 0
-        for ch, g in zip(self.chunks, snap["gdn"]):
+        saved = snap.get("states") or snap["gdn"]
+        for ch, g in zip(self.chunks, saved):
             st = ch["stw"][self.par]
             for k, v in g.items():
                 st[k][:] = v

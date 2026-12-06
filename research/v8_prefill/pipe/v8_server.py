@@ -240,8 +240,9 @@ class V8Engine(S.Engine):
                 from pp2_engine import V8PrefillPP2 as V8Prefill  # noqa: F811
             self.v8min, self.v8err = v.v8_min, 0
             t = time.time()
+            k8v16 = bool(1 if v.v8_k8v16 is None else v.v8_k8v16)
             self.v8 = V8Prefill(self.model, Path(a.model_dir), v.v8_gpu_manifest, PIPE / "engine", dylib=v.v8_dylib,
-                                streams=v.v8_streams, kv8=bool(v.v8_kv8), k8v16=bool(v.v8_k8v16), attproj_from=v.v8_attproj_from,
+                                streams=v.v8_streams, kv8=bool(v.v8_kv8), k8v16=k8v16, attproj_from=v.v8_attproj_from,
                                 lmax=max(self.model.ladder), log=S.log)
             S.log(f"v8: prefill engine ready in {time.time() - t:.0f}s (V8 for new spans >= {self.v8min} tokens)")
             self.dec8 = None
@@ -802,8 +803,8 @@ def main():
     p.add_argument("--v8-min", type=int, default=256, help="V8 for new spans of at least this many tokens")
     p.add_argument("--v8-kv8", type=int, default=1, help="1: the GPU's attention on the ANE's INT8 KV cache (KV8)")
     p.add_argument("--v8-attproj-from", type=int, default=None, help="attention projections on the ANE from this position")
-    p.add_argument("--v8-k8v16", type=int, default=1, help="1 (with --v8-kv8 1): the GPU keeps an fp16 copy of V for its "
-                   "PV (+32 KB / token GPU memory, the KV8 core's 5-6%% at 64K+ back)")
+    p.add_argument("--v8-k8v16", type=int, default=None, help="1 (with --v8-kv8 1): the GPU keeps an fp16 copy of V for its "
+                   "PV (+32 KB / token GPU memory, the KV8 core's 5-6%% at 64K+ back; default 1, or 0 in --batch-only)")
     p.add_argument("--v8-streams", type=int, default=8)
     p.add_argument("--v8-dylib", default="libgpu_v8_srv3.dylib")
     p.add_argument("--v8-gpu-manifest", type=Path, default=PIPE / "w_shared2r/manifest_best.json")
@@ -817,6 +818,8 @@ def main():
                    help="max context tokens per slot when --max-batch > 1 (0 = min(ctx, kv_pool_tokens))")
     p.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("V8_PREFILL_CHUNK", "512")),
                    help="chunk size (tokens) for interleaving prefill with active decoders when --max-batch > 1")
+    p.add_argument("--decode-steps-per-prefill", type=int, default=int(os.environ.get("V8_DECODE_STEPS_PER_PREFILL", "3")),
+                   help="batched decode cycles between chunked prefill steps when other slots are decoding (default 3)")
     p.add_argument("--batch-backend", choices=("auto", "dec_batch", "gpu_ane", "interleaved"),
                    default=os.environ.get("V8_BATCH_BACKEND", "auto"),
                    help="decode backend when >=2 slots are active: dec_batch (Tier B2 fused ANE dec + GPU KV8 attn), "
@@ -922,6 +925,31 @@ def main():
                 )
             except Exception as exc:  # noqa: BLE001
                 S.log(f"[batch] GPU drafter unavailable ({type(exc).__name__}: {exc}); using ANE drafter")
+        # Unified single-build V8Prefill + V8DecBatch: when m6-batch-pf-c1 has include_prefill=True,
+        # attach V8Prefill BEFORE BatchScheduler creates SlotPool so SlotPool wraps per-slot v8_sth!
+        if batch_only and batch_backend is not None and batch_backend.man.get("include_prefill"):
+            from v8_engine import V8Prefill
+            n_pf = batch_backend.expose_prefill_entries(engine.model)
+            engine.model.bind_dec(batch_backend, lambda: None)
+            t_v8 = time.time()
+            k8v16_b = bool(0 if v.v8_k8v16 is None else v.v8_k8v16)
+            engine.v8 = V8Prefill(
+                engine.model,
+                Path(v.batch_build),
+                v.v8_gpu_manifest,
+                PIPE / "engine",
+                dylib=v.v8_dylib,
+                streams=v.v8_streams,
+                kv8=bool(v.v8_kv8),
+                k8v16=k8v16_b,
+                attproj_from=v.v8_attproj_from,
+                lmax=max(engine.model.ladder),
+                log=S.log,
+            )
+            S.log(
+                f"v8: unified prefill engine ready in {time.time() - t_v8:.1f}s "
+                f"({n_pf} shared ANE entries, V8 for new spans >= {engine.v8min} tokens)"
+            )
         scheduler = BatchScheduler(
             engine,
             S,
@@ -929,6 +957,7 @@ def main():
             kv_pool_tokens=v.kv_pool_tokens or None,
             slot_max_ctx=v.slot_max_ctx or None,
             prefill_chunk=v.prefill_chunk,
+            decode_steps_per_prefill=v.decode_steps_per_prefill,
             batch_backend=batch_backend,
             batch_drafter=batch_drafter,
             log=S.log,

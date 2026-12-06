@@ -97,6 +97,7 @@ class BatchScheduler:
         kv_pool_tokens: int | None = None,
         slot_max_ctx: int | None = None,
         prefill_chunk: int = 512,
+        decode_steps_per_prefill: int = 3,
         batch_backend: Any = None,
         batch_drafter: Any = None,
         log=None,
@@ -112,6 +113,8 @@ class BatchScheduler:
             log=self.log,
         )
         self.prefill_chunk = max(64, int(prefill_chunk))
+        self.decode_steps_per_prefill = max(1, int(decode_steps_per_prefill))
+        self._dec_since_prefill = self.decode_steps_per_prefill
         self.batch_backend = batch_backend
         self.batch_drafter = batch_drafter
 
@@ -170,6 +173,7 @@ class BatchScheduler:
             "backend": type(self.batch_backend).__name__ if self.batch_backend is not None else "interleaved",
             "queued": queued,
             "prefill_chunk": self.prefill_chunk,
+            "decode_steps_per_prefill": self.decode_steps_per_prefill,
             "total_requests": self.total_requests,
             "batch_cycles": self.total_batch_cycles,
             "single_cycles": self.total_single_cycles,
@@ -214,10 +218,19 @@ class BatchScheduler:
         if prefilling:
             if had_decoding_before:
                 slot = prefilling[0]
-                try:
-                    self._step_prefill(slot, slot.request, self.prefill_chunk)
-                except Exception as exc:  # noqa: BLE001
-                    self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
+                rem_tok = (
+                    len(slot.request.ids) - slot.request.prefill_cursor
+                    if slot.request.prefill_initialized
+                    else len(slot.request.ids)
+                )
+                # Run a prefill chunk immediately for tiny continuations (<=128 tok), or once every
+                # `decode_steps_per_prefill` decode cycles so active decoders never stall behind large prefills.
+                if self._dec_since_prefill >= self.decode_steps_per_prefill or rem_tok <= 128:
+                    self._dec_since_prefill = 0
+                    try:
+                        self._step_prefill(slot, slot.request, self.prefill_chunk)
+                    except Exception as exc:  # noqa: BLE001
+                        self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
             else:
                 prefilled_slots = 0
                 while prefilling and prefilled_slots < self.pool.max_batch:
@@ -234,6 +247,8 @@ class BatchScheduler:
                     # Pick up sibling requests that arrived over HTTP during this slot's prefill
                     self._admit_pending()
                     prefilling = [s for s in self.pool.active_slots() if s.state == "prefilling"]
+        else:
+            self._dec_since_prefill = self.decode_steps_per_prefill
 
         # Refresh decoding list (prefilling slots may have just transitioned to decoding)
         decoding = [s for s in self.pool.active_slots() if s.state == "decoding"]
@@ -258,6 +273,11 @@ class BatchScheduler:
             for slot in list(decoding):
                 if slot.state == "decoding":
                     self._step_decode_single_safe(slot)
+
+        if any(s.state == "prefilling" for s in self.pool.active_slots()):
+            self._dec_since_prefill += 1
+        else:
+            self._dec_since_prefill = self.decode_steps_per_prefill
 
         self._update_live_health()
         return True
@@ -289,7 +309,7 @@ class BatchScheduler:
         if not pending_snapshot:
             return 0
 
-        room_pad = 8 if self.engine.drafter is not None else 1
+        room_pad = 192 if getattr(self.engine, "v8", None) is not None else (8 if self.engine.drafter is not None else 1)
         for req in pending_snapshot:
             if req.cancel_event.is_set():
                 continue
@@ -320,6 +340,53 @@ class BatchScheduler:
             if self.pool.active_slot is slot:
                 self.engine.model.pending = slot.pending
 
+    def _try_clone_system_snapshot(self, slot: SlotState, ids: list[int]) -> tuple[int, str] | None:
+        """Clone a matching 'system'/'sysk' snapshot + KV rows from another warm slot into `slot`."""
+        eng = self.engine
+        if not hasattr(eng, "_kv_rows"):
+            return None
+        best_donor: SlotState | None = None
+        best_snap: dict | None = None
+        best_n = 0
+        for donor in self.pool.slots:
+            if donor is slot or not donor.initialized or not donor.snaps:
+                continue
+            for sk in ("system", "sysk"):
+                ds = donor.snaps.get(sk)
+                if not ds or "ids" not in ds:
+                    continue
+                ns = len(ds["ids"])
+                if ns <= best_n or len(ids) <= ns or ids[:ns] != ds["ids"]:
+                    continue
+                if "kv" not in ds and (len(donor.fed) < ns or donor.fed[:ns] != ds["ids"]):
+                    continue
+                best_donor, best_snap, best_n = donor, ds, ns
+        if best_donor is None or best_snap is None:
+            return None
+        t0 = time.perf_counter()
+        try:
+            if "kv" in best_snap:
+                kv_copy = best_snap["kv"]
+            else:
+                self.pool.activate(best_donor)
+                kv_copy = eng._kv_rows(best_n)
+                self.pool.activate(slot)
+            if not kv_copy:
+                return None
+            donor_snap = {**best_snap, "kv": kv_copy}
+            eng._restore(donor_snap)
+            if len(eng.fed) != best_n:
+                return None
+            dt_ms = 1e3 * (time.perf_counter() - t0)
+            self.log(
+                f"[batch] slot {slot.slot_id}: cloned 'system' ({best_n} tok) from slot {best_donor.slot_id} in {dt_ms:.0f} ms"
+            )
+            return best_n, f"shared 'system' (slot {best_donor.slot_id})"
+        except Exception as exc:  # noqa: BLE001
+            self.pool.activate(slot)
+            self.log(f"[batch] slot {slot.slot_id}: shared 'system' clone failed ({type(exc).__name__}: {exc}); cold start")
+            return None
+
     def _init_slot_prefill(self, slot: SlotState, req: BatchRequest) -> None:
         eng = self.engine
         self._sync_slot_to_bridge(slot)
@@ -345,14 +412,22 @@ class BatchScheduler:
             if self.batch_drafter is not None:
                 self.batch_drafter.rewind_slot(slot.slot_id, reused)
         else:
-            eng.model.reset()
-            if eng.drafter is not None:
-                eng.drafter.reset()
-            if self.batch_drafter is not None:
-                self.batch_drafter.reset_slot(slot.slot_id)
-            eng.fed, reused, how, cold = [], 0, "cold", True
-            if hasattr(eng, "_cold_scrub"):
-                eng._cold_scrub()
+            # Cross-slot 'system' prefix sharing: if another warm slot already holds a matching
+            # 'system'/'sysk' snapshot + KV rows, clone it into this slot (~40 ms) instead of cold prefill.
+            shared = self._try_clone_system_snapshot(slot, ids)
+            if shared is not None:
+                reused, how = shared
+                if self.batch_drafter is not None:
+                    self.batch_drafter.reset_slot(slot.slot_id)
+            else:
+                eng.model.reset()
+                if eng.drafter is not None:
+                    eng.drafter.reset()
+                if self.batch_drafter is not None:
+                    self.batch_drafter.reset_slot(slot.slot_id)
+                eng.fed, reused, how, cold = [], 0, "cold", True
+                if hasattr(eng, "_cold_scrub"):
+                    eng._cold_scrub()
 
         if getattr(eng, "v8", None) is not None:
             eng.v8.rewind(reused)
@@ -442,10 +517,15 @@ class BatchScheduler:
                                 span_end = i + pairs * A2
                         if span_end > i and v8.can_start(i, span_end - i):
                             if not (req.prefill_cold and i == 0):
+                                self._sync_slot_to_bridge(slot)
                                 v8.sync_from_bridge()
                             i, lg = eng._v8_segments(ids, i, span_end, req.prefill_cuts, req.prefill_ingest, req.prefill_done_cuts)
                             if lg is not None:
                                 req.last_logits = lg
+                            if span_end < end:
+                                # Stop intermediate chunks on the 128-token V8 boundary so we never fall
+                                # through to the slow bridge and every subsequent chunk starts aligned.
+                                target_end = i
             except Exception as exc:  # noqa: BLE001
                 eng.v8err = getattr(eng, "v8err", 0) + 1
                 self.log(f"[batch] slot {slot.slot_id}: v8 prefill chunk failed ({exc}); bridge fallback from {len(eng.fed)}")

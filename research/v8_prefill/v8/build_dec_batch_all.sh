@@ -87,6 +87,7 @@ man = {
     "include_tree": all(x.get("include_tree", False) for x in files),
     "include_prefill": all(x.get("include_prefill", False) for x in files),
     "n_layers": 64,
+    "chunks": [{"layers": [4 * ci, 4 * ci + 3]} for ci in range(16)],
     "packages": files,
 }
 (out / "manifest.json").write_text(json.dumps(man, indent=2))
