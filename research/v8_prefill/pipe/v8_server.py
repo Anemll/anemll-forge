@@ -831,6 +831,10 @@ def main():
                    help="path to m6-batch-c1 build directory for dec_batch backend")
     p.add_argument("--batch-only", action="store_true", default=os.environ.get("BATCH_ONLY") == "1",
                    help="single-build Tier B2 mode: load ONLY m6-batch-c1 + GPU drafter/head (saves ~13 GB wired RAM)")
+    p.add_argument("--power-peer", default=os.environ.get("TP2_PEER_HOST", ""),
+                   help="optional TP2 peer host/IP for cluster total power (Watts) in /health (env TP2_PEER_HOST)")
+    p.add_argument("--no-power-monitor", action="store_true", default=os.environ.get("V8_NO_POWER_MONITOR") == "1",
+                   help="disable background AppleSMC cluster power monitor in /health")
     v, rest = p.parse_known_args()
     sys.argv = [sys.argv[0]] + rest
     print(f"[{time.strftime('%H:%M:%S')}] drafter ring snapshot: {RING_SNAP} (DRAFT_RING_SNAP; 'system' keys {RING_KEYS})"
@@ -881,6 +885,20 @@ def main():
     if os.environ.get("STREAM_PACE") == "1":   # 22 Nov 2026 (stream_pace.py): a cycle's tokens spread over the next cycle
         import stream_pace
         stream_pace.install(engine, S.log)
+    engine.power_monitor = None
+    if not v.no_power_monitor:
+        try:
+            from power_monitor import ClusterPowerMonitor
+            peer_host = (v.power_peer or "").strip() if (tp2_only or os.environ.get("TP2_VERIFY") == "1" or v.power_peer) else ""
+            engine.power_monitor = ClusterPowerMonitor(
+                peer_host=peer_host or None,
+                peer_alias=os.environ.get("TP2_PEER_ALIAS") or None,
+                peer_name=os.environ.get("TP2_PEER_NAME") or None,
+                local_name=os.environ.get("TP2_LOCAL_NAME") or None,
+                log=S.log,
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            S.log(f"[power] ClusterPowerMonitor unavailable ({type(exc).__name__}: {exc})")
     if v.max_batch > 1:
         from batch_scheduler import BatchScheduler, make_batched_handler
         batch_backend = None

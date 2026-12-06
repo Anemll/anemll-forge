@@ -1239,6 +1239,7 @@ def make_batched_handler(engine: Any, scheduler: BatchScheduler, server_mod: Any
                     "prefill": getattr(engine, "prefill_stats", None),
                     "decode": getattr(engine, "decode_stats", None),
                     "decode_live": getattr(engine, "decode_live", None),
+                    "power": engine.power_monitor.snapshot() if getattr(engine, "power_monitor", None) else None,
                     "batch": scheduler.status(),
                 })
             else:

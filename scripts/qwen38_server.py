@@ -1026,7 +1026,8 @@ def make_handler(engine):
                                  "active_context_entry": getattr(engine.model, "ctx", engine.ctx),
                                  "prefill": getattr(engine, "prefill_stats", None),
                                  "decode": getattr(engine, "decode_stats", None),
-                                 "decode_live": getattr(engine, "decode_live", None)})
+                                 "decode_live": getattr(engine, "decode_live", None),
+                                 "power": engine.power_monitor.snapshot() if getattr(engine, "power_monitor", None) else None})
             else:
                 self._json(404, {"error": {"message": "not found"}})
 
