@@ -745,6 +745,18 @@ def main():
     p.add_argument("--v8-gpu-manifest", type=Path, default=PIPE / "w_shared2r/manifest_best.json")
     p.add_argument("--v8-dec8", type=int, default=0, help="1: decode verify split (an 8-layer dec8 build, "
                    "v8/build_dec8_chunk.py): ANE parts around a GPU attention where it is faster (env V8_DEC8)")
+    p.add_argument("--max-batch", type=int, default=int(os.environ.get("V8_MAX_BATCH", "1")),
+                   help="max concurrent client slots (1 = single-client default; 2..4 = continuous batching)")
+    p.add_argument("--kv-pool-tokens", type=int, default=int(os.environ.get("V8_KV_POOL_TOKENS", "0")),
+                   help="total dynamic KV8 token budget across all slots (0 = engine ctx)")
+    p.add_argument("--slot-max-ctx", type=int, default=int(os.environ.get("V8_SLOT_MAX_CTX", "0")),
+                   help="max context tokens per slot when --max-batch > 1 (0 = min(ctx, kv_pool_tokens))")
+    p.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("V8_PREFILL_CHUNK", "512")),
+                   help="chunk size (tokens) for interleaving prefill with active decoders when --max-batch > 1")
+    p.add_argument("--batch-backend", choices=("auto", "interleaved", "gpu_ane"),
+                   default=os.environ.get("V8_BATCH_BACKEND", "auto"),
+                   help="decode backend when >=2 slots are active: gpu_ane (batched GPU mixer + ANE FFN), "
+                        "interleaved (per-slot fast path), or auto (gpu_ane when dylib is built, else interleaved)")
     v, rest = p.parse_known_args()
     sys.argv = [sys.argv[0]] + rest
     print(f"[{time.strftime('%H:%M:%S')}] drafter ring snapshot: {RING_SNAP} (DRAFT_RING_SNAP; 'system' keys {RING_KEYS})"
@@ -792,9 +804,43 @@ def main():
     if os.environ.get("STREAM_PACE") == "1":   # 22 Nov 2026 (stream_pace.py): a cycle's tokens spread over the next cycle
         import stream_pace
         stream_pace.install(engine, S.log)
-    server = S.ThreadingHTTPServer((a.host, a.port), S.make_handler(engine))
+    if v.max_batch > 1:
+        from batch_scheduler import BatchScheduler, make_batched_handler
+        batch_backend = None
+        if not tp2_only and v.batch_backend in ("auto", "gpu_ane"):
+            try:
+                from v8_batch_decode import V8BatchDecode
+                batch_backend = V8BatchDecode.try_create(
+                    engine,
+                    Path(a.model_dir),
+                    v.v8_gpu_manifest,
+                    PIPE / "engine",
+                    max_batch=v.max_batch,
+                    log=S.log,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if v.batch_backend == "gpu_ane":
+                    raise
+                S.log(f"[batch] gpu_ane backend unavailable ({type(exc).__name__}: {exc}); using interleaved")
+        scheduler = BatchScheduler(
+            engine,
+            S,
+            max_batch=v.max_batch,
+            kv_pool_tokens=v.kv_pool_tokens or None,
+            slot_max_ctx=v.slot_max_ctx or None,
+            prefill_chunk=v.prefill_chunk,
+            batch_backend=batch_backend,
+            log=S.log,
+        )
+        scheduler.start()
+        handler_cls = make_batched_handler(engine, scheduler, S)
+        batch_tag = f", max_batch={v.max_batch} ({scheduler.status()['backend']})"
+    else:
+        handler_cls = S.make_handler(engine)
+        batch_tag = ""
+    server = S.ThreadingHTTPServer((a.host, a.port), handler_cls)
     print(f"[{S.MODEL_ID}] serving OpenAI API on http://{a.host}:{a.port}/v1 ({'TP2-ONLY prefill+decode' if tp2_only else 'V8 prefill'}, "
-          f"{'speculative ON' if a.draft else 'speculative OFF'}, ctx {a.ctx})", flush=True)
+          f"{'speculative ON' if a.draft else 'speculative OFF'}, ctx {a.ctx}{batch_tag})", flush=True)
     server.serve_forever()
 
 

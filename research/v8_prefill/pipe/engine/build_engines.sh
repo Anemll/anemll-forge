@@ -39,3 +39,7 @@ if [ $what = served ] || [ $what = all ]; then
   build dec_gpu_tree.pre_unwrap.swift dec_gpu_tree libdec_gpu_tree_rebuilt.dylib
   api $O/libdec_gpu_tree_rebuilt.dylib dec_init dec_wrap dec_seg dec_clear dec_set_tree
 fi
+if [ $what = batch ] || [ $what = all ]; then
+  build gpu_v8_batch.swift gpuv8batch libgpu_v8_batch.dylib
+  api $O/libgpu_v8_batch.dylib v8b_init v8b_wrap v8b_unwrap v8b_kv8_clear v8b_kv8_seg v8b_state_in v8b_state_out v8b_commit_slot v8b_commit_batch_async v8b_mix_layer
+fi

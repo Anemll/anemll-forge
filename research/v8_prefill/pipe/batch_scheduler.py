@@ -1,0 +1,1079 @@
+"""Continuous batching scheduler and concurrent OpenAI HTTP handler (Phase 1A / 1B / 2 / 3).
+
+Supports up to `max_batch` (default 2, up to 4) concurrent clients with:
+- Dynamic join / leave at every cycle (no global `engine.lock` blocking HTTP handlers).
+- Prefix-cache-aware slot acquisition and warm idle slot retention across multi-turn chats.
+- Chunked prefill interleaving so a joining long prompt never stalls active decoding clients.
+- Seamless single-client fast path when `active_decoding == 1`, and pluggable `batch_backend`
+  (Step 1B GPU-mixer + ANE-FFN, Phase 2 TP2, Phase 3 ANE-only) when `active_decoding >= 2`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler
+from typing import Any
+
+import numpy as np
+
+from batch_state import SlotPool, SlotState
+
+
+@dataclass
+class BatchRequest:
+    rid: str
+    created: int
+    ids: list[int]
+    max_tokens: int
+    temp: float
+    top_p: float
+    top_k: int
+    stop: list[str]
+    seed: int | None
+    presence: float
+    dry: float | None
+    think_budget: int
+    min_p: float
+    thinking: bool
+    tools: Any
+    stream: bool
+    include_usage: bool
+
+    # Coordination with HTTP handler thread
+    events: queue.Queue = field(default_factory=queue.Queue)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+    # Lifecycle & prefill state (owned exclusively by scheduler thread once admitted)
+    slot_id: int = -1
+    t_enqueued: float = field(default_factory=time.perf_counter)
+    t_admitted: float = 0.0
+    t_prefill_start: float = 0.0
+    t_decode_start: float = 0.0
+    prefill_initialized: bool = False
+    prefill_cursor: int = 0
+    prefill_reused: int = 0
+    prefill_cold: bool = False
+    prefill_cuts: list = field(default_factory=list)
+    prefill_done_cuts: set = field(default_factory=set)
+    prefill_ingest: Any = None
+    last_logits: Any = None
+
+    # Decode & sampling state (owned exclusively by scheduler thread)
+    rng: Any = None
+    seen: Any = None
+    samp: tuple = ()
+    dry_cfg: tuple = ()
+    out: list[int] = field(default_factory=list)
+    text: str = ""
+    detok: Any = None
+    stop_w: int = 0
+    finish: str = "length"
+    stopped: bool = False
+    done: bool = False
+    anchor: int = -1
+    cycles: int = 0
+    acc_hist: list[int] = field(default_factory=lambda: [0] * 8)
+    tm: dict[str, float] = field(default_factory=lambda: dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0))
+    think_forced: int = 0
+    think_n: int | None = None
+    loop: int = 0
+    next_check: int = 64
+
+
+class BatchScheduler:
+    """Single-threaded engine driver serving up to `max_batch` concurrent client slots."""
+
+    def __init__(
+        self,
+        engine: Any,
+        server_mod: Any,
+        max_batch: int = 2,
+        kv_pool_tokens: int | None = None,
+        slot_max_ctx: int | None = None,
+        prefill_chunk: int = 512,
+        batch_backend: Any = None,
+        log=None,
+    ):
+        self.engine = engine
+        self.S = server_mod
+        self.log = log or getattr(server_mod, "log", print)
+        self.pool = SlotPool(
+            engine,
+            max_batch=max_batch,
+            kv_pool_tokens=kv_pool_tokens,
+            slot_max_ctx=slot_max_ctx,
+            log=self.log,
+        )
+        self.prefill_chunk = max(64, int(prefill_chunk))
+        self.batch_backend = batch_backend
+
+        self._q_lock = threading.Lock()
+        self._q_cv = threading.Condition(self._q_lock)
+        self._pending: list[BatchRequest] = []
+        self._render_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        # Aggregate telemetry for /health
+        self.total_requests = 0
+        self.total_batch_cycles = 0
+        self.total_single_cycles = 0
+        self.last_batch_size = 0
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="batch-scheduler", daemon=True)
+        self._thread.start()
+        backend_name = type(self.batch_backend).__name__ if self.batch_backend is not None else "interleaved"
+        self.log(
+            f"[batch] scheduler started: max_batch={self.pool.max_batch}, backend={backend_name}, "
+            f"kv_pool={self.pool.kv_pool_tokens}, slot_max_ctx={self.pool.slot_max_ctx}, "
+            f"prefill_chunk={self.prefill_chunk}"
+        )
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        with self._q_cv:
+            self._q_cv.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+
+    def render_prompt(self, messages, tools, kw) -> list[int]:
+        """Thread-safe prompt rendering using the engine's tokenizer (without mutating model state)."""
+        with self._render_lock:
+            return self.S.Engine.render(self.engine, messages, tools, kw)
+
+    def submit(self, req: BatchRequest) -> None:
+        with self._q_cv:
+            self._pending.append(req)
+            self.total_requests += 1
+            self._q_cv.notify_all()
+
+    def status(self) -> dict:
+        with self._q_lock:
+            queued = len(self._pending)
+        st = self.pool.status()
+        st.update({
+            "backend": type(self.batch_backend).__name__ if self.batch_backend is not None else "interleaved",
+            "queued": queued,
+            "prefill_chunk": self.prefill_chunk,
+            "total_requests": self.total_requests,
+            "batch_cycles": self.total_batch_cycles,
+            "single_cycles": self.total_single_cycles,
+            "last_batch_size": self.last_batch_size,
+        })
+        return st
+
+    # ---- Scheduler main loop ----
+    def _run_loop(self) -> None:
+        while not self._stop_event.is_set():
+            did_work = self.step_once()
+            if not did_work:
+                with self._q_cv:
+                    if not self._pending and not self.pool.active_slots() and not self._stop_event.is_set():
+                        self._q_cv.wait(timeout=0.05)
+
+    def step_once(self) -> bool:
+        """Execute one scheduling quantum: cancel check -> admit -> prefill chunk -> decode step.
+        Returns True if any work was performed (exposed for deterministic unit testing)."""
+        # 1. Reap cancelled requests from queue and active slots
+        self._reap_cancelled()
+
+        # 2. Admit queued requests into available slots
+        admitted = self._admit_pending()
+
+        active = self.pool.active_slots()
+        if not active:
+            self.engine.decode_live = None
+            return admitted > 0
+
+        prefilling = [s for s in active if s.state == "prefilling"]
+        decoding = [s for s in active if s.state == "decoding"]
+        had_decoding_before = bool(decoding)
+
+        # 3. Advance prefill:
+        #    - When slots are already decoding, advance at most ONE chunk (prefill_chunk) so active
+        #      decoders never stall behind a long prompt.
+        #    - When NO slots were decoding yet (cold wave / burst arrival), coalesce any ready short
+        #      prompts (<= prefill_chunk) before entering decode so all arriving clients join the first
+        #      batched decode cycle together with zero single-client stagger or flush overhead.
+        if prefilling:
+            if had_decoding_before:
+                slot = prefilling[0]
+                try:
+                    self._step_prefill(slot, slot.request, self.prefill_chunk)
+                except Exception as exc:  # noqa: BLE001
+                    self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
+            else:
+                prefilled_slots = 0
+                while prefilling and prefilled_slots < self.pool.max_batch:
+                    slot = prefilling[0]
+                    # First slot in an empty-decode wave runs unchunked at full V8 speed; additional
+                    # burst-arrival slots coalesce only if their prompt fits within one prefill_chunk.
+                    if prefilled_slots > 0 and len(slot.request.ids) > self.prefill_chunk:
+                        break
+                    try:
+                        self._step_prefill(slot, slot.request, None)
+                    except Exception as exc:  # noqa: BLE001
+                        self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
+                    prefilled_slots += 1
+                    # Pick up sibling requests that arrived over HTTP during this slot's prefill
+                    self._admit_pending()
+                    prefilling = [s for s in self.pool.active_slots() if s.state == "prefilling"]
+
+        # Refresh decoding list (prefilling slots may have just transitioned to decoding)
+        decoding = [s for s in self.pool.active_slots() if s.state == "decoding"]
+        if not decoding:
+            return True
+
+        # 4. Run one decode cycle across all currently decoding slots
+        if len(decoding) >= 2 and self.batch_backend is not None:
+            try:
+                self._step_decode_batch(decoding)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[batch] batched decode error ({type(exc).__name__}: {exc}); falling back to interleaved")
+                for slot in list(decoding):
+                    if slot.state == "decoding":
+                        self._step_decode_single_safe(slot)
+        else:
+            for slot in list(decoding):
+                if slot.state == "decoding":
+                    self._step_decode_single_safe(slot)
+
+        self._update_live_health()
+        return True
+
+    def _reap_cancelled(self) -> None:
+        with self._q_lock:
+            kept = []
+            for req in self._pending:
+                if req.cancel_event.is_set():
+                    req.finish = "stop"
+                    req.stopped = True
+                    req.done = True
+                    req.events.put(("done", self._build_result(req)))
+                else:
+                    kept.append(req)
+            self._pending = kept
+
+        for slot in self.pool.active_slots():
+            req = slot.request
+            if req is not None and req.cancel_event.is_set():
+                req.finish = "stop"
+                req.stopped = True
+                self._finish_slot(slot, keep_cache=True)
+
+    def _admit_pending(self) -> int:
+        admitted = 0
+        with self._q_lock:
+            pending_snapshot = list(self._pending)
+        if not pending_snapshot:
+            return 0
+
+        room_pad = 8 if self.engine.drafter is not None else 1
+        for req in pending_snapshot:
+            if req.cancel_event.is_set():
+                continue
+            need_initial = len(req.ids) + room_pad
+            if need_initial > self.pool.slot_max_ctx:
+                with self._q_lock:
+                    if req in self._pending:
+                        self._pending.remove(req)
+                req.events.put(("error", f"prompt ({len(req.ids)} tok) exceeds slot_max_ctx ({self.pool.slot_max_ctx})"))
+                continue
+            slot = self.pool.acquire(req.ids, need_initial)
+            if slot is None:
+                # Wait until an active slot completes or frees KV budget
+                break
+            with self._q_lock:
+                if req in self._pending:
+                    self._pending.remove(req)
+            slot.request = req
+            req.slot_id = slot.slot_id
+            req.t_admitted = time.perf_counter()
+            admitted += 1
+        return admitted
+
+    # ---- Chunked Prefill ----
+    def _sync_slot_to_bridge(self, slot: SlotState) -> None:
+        if self.batch_backend is not None and hasattr(self.batch_backend, "sync_slot_to_bridge"):
+            self.batch_backend.sync_slot_to_bridge(slot)
+            if self.pool.active_slot is slot:
+                self.engine.model.pending = slot.pending
+
+    def _init_slot_prefill(self, slot: SlotState, req: BatchRequest) -> None:
+        eng = self.engine
+        self._sync_slot_to_bridge(slot)
+        self.pool.activate(slot)
+        ids = req.ids
+        n = len(eng.fed)
+
+        best = max(
+            (s_ for s_ in eng.snaps.values() if len(ids) > len(s_["ids"]) and ids[: len(s_["ids"])] == s_["ids"]),
+            key=lambda s_: len(s_["ids"]),
+            default=None,
+        )
+        key = next((k for k, v in eng.snaps.items() if v is best), None)
+        if key != "sysk" and hasattr(eng, "_save_sysk"):
+            eng._save_sysk(ids)
+
+        cold = False
+        if n and len(ids) > n and ids[:n] == eng.fed and (best is None or n >= len(best["ids"])):
+            reused, how = n, "continue"
+        elif best is not None:
+            eng._restore(best)
+            reused, how = len(eng.fed), f"restore '{key}'"
+        else:
+            eng.model.reset()
+            if eng.drafter is not None:
+                eng.drafter.reset()
+            eng.fed, reused, how, cold = [], 0, "cold", True
+            if hasattr(eng, "_cold_scrub"):
+                eng._cold_scrub()
+
+        if getattr(eng, "v8", None) is not None:
+            eng.v8.rewind(reused)
+
+        req.t_prefill_start = time.perf_counter()
+        req.prefill_reused = reused
+        req.prefill_cursor = reused
+        req.prefill_cold = cold
+
+        turn_cut = max((i for i, t in enumerate(ids) if t == eng.im_start), default=0)
+        h = eng.user_hdr
+        sys_cut = next((i for i in range(len(ids) - len(h) + 1) if ids[i : i + len(h)] == h), 0)
+        cuts = []
+        if sys_cut > reused and ("system" not in eng.snaps or eng.snaps["system"]["ids"] != ids[:sys_cut]):
+            cuts.append((sys_cut, "system"))
+        if turn_cut > reused:
+            cuts.append((turn_cut, "turn"))
+        req.prefill_cuts = sorted(cuts)
+        req.prefill_done_cuts = set()
+        if eng.drafter is not None:
+            ends = [c for c, _ in cuts] + [c // 128 * 128 for c, _ in cuts if c >= 128] + [len(ids)]
+            req.prefill_ingest = (
+                self.S.DraftIngestWindows(eng.drafter, ends)
+                if hasattr(self.S, "DraftIngestWindows") and os.environ.get("DRAFT_INGEST", "window") != "all"
+                else eng.drafter.add_context
+            )
+        else:
+            req.prefill_ingest = None
+        req.prefill_initialized = True
+        self.log(
+            f"[batch] slot {slot.slot_id} req {req.rid[:14]}: prompt {len(ids)} tok | "
+            f"cache {how} (reused {reused}) | prefilling {len(ids) - reused} tok"
+        )
+
+    def _step_prefill(self, slot: SlotState, req: BatchRequest, chunk_limit: int | None) -> None:
+        eng = self.engine
+        self.pool.activate(slot)
+        if not req.prefill_initialized:
+            self._init_slot_prefill(slot, req)
+
+        ids = req.ids
+        end = len(ids)
+        i = req.prefill_cursor
+        if i >= end:
+            self._complete_prefill(slot, req)
+            return
+
+        target_end = end if chunk_limit is None else min(end, i + chunk_limit)
+        v8 = getattr(eng, "v8", None)
+        v8min = getattr(eng, "v8min", 256)
+        A2 = 128
+
+        # When unchunked and V8 is available, align cleanly and run V8 over the span.
+        # When chunked, align chunk end to 128 when V8 handles it so the next chunk starts aligned!
+        if v8 is not None and (target_end - i) >= v8min and hasattr(eng, "_v8_start"):
+            try:
+                v8_i = 0 if (req.prefill_cold and i == 0) else eng._v8_start(i, target_end)
+                v8_rest_min = int(os.environ.get("V8_REST_MIN", "128"))
+                if v8_i < target_end and (target_end - v8_i) >= v8_rest_min:
+                    if v8_i > i:
+                        req.last_logits = eng._feed_blocks(ids[i:v8_i], req.prefill_ingest)
+                        eng.fed.extend(ids[i:v8_i])
+                        i = v8_i
+                    if not eng.model.pending:
+                        # For intermediate chunks (target_end < end), end on a 128-token boundary so no padding is needed!
+                        span_end = target_end
+                        if span_end < end:
+                            span_end = i + ((span_end - i) // A2) * A2
+                        else:
+                            pairs, tcalls = eng._v8_pairs(end - i)
+                            if tcalls:
+                                span_end = i + pairs * A2
+                        if span_end > i and v8.can_start(i, span_end - i):
+                            if not (req.prefill_cold and i == 0):
+                                v8.sync_from_bridge()
+                            i, lg = eng._v8_segments(ids, i, span_end, req.prefill_cuts, req.prefill_ingest, req.prefill_done_cuts)
+                            if lg is not None:
+                                req.last_logits = lg
+            except Exception as exc:  # noqa: BLE001
+                eng.v8err = getattr(eng, "v8err", 0) + 1
+                self.log(f"[batch] slot {slot.slot_id}: v8 prefill chunk failed ({exc}); bridge fallback from {len(eng.fed)}")
+                i = len(eng.fed)
+                v8.gpu_pos = None
+
+        # Finish any remainder of this chunk [i, target_end) via the bridge
+        while i < target_end:
+            next_cut = next((c for c, k in req.prefill_cuts if k != "turn" and k not in req.prefill_done_cuts and i < c <= target_end), None)
+            j = min(target_end, next_cut) if next_cut is not None else target_end
+            is_final = j == end
+            kw = {"logits": is_final} if eng._feed_logits_kw() else {}
+            lg = eng._feed(ids[i:j], req.prefill_ingest, **kw)
+            if lg is not None:
+                req.last_logits = lg
+            eng.fed.extend(ids[i:j])
+            i = j
+            if next_cut is not None and i == next_cut:
+                for c, k in req.prefill_cuts:
+                    if c == next_cut and k != "turn" and k not in req.prefill_done_cuts:
+                        eng._snapshot(k, ids[:c])
+                        req.prefill_done_cuts.add(k)
+
+        req.prefill_cursor = i
+        if i >= end:
+            self._complete_prefill(slot, req)
+
+    def _complete_prefill(self, slot: SlotState, req: BatchRequest) -> None:
+        eng = self.engine
+        self.pool.activate(slot)
+        eng._snapshot("gen", req.ids)
+        if hasattr(eng, "_dec_last"):
+            eng._dec_last = len(req.ids)
+        if hasattr(eng, "_prune"):
+            eng._prune()
+
+        dt = time.perf_counter() - req.t_prefill_start
+        new_tok = len(req.ids) - req.prefill_reused
+        eng.prefill_stats = {
+            "tokens": new_tok,
+            "seconds": dt,
+            "tokens_per_second": new_tok / max(dt, 1e-9),
+            "cached_tokens": req.prefill_reused,
+            "logits_finite": bool(np.isfinite(req.last_logits).all()) if req.last_logits is not None else None,
+        }
+        self.log(
+            f"[batch] slot {slot.slot_id} req {req.rid[:14]}: prefill done ({new_tok} tok in {dt:.2f}s, "
+            f"{new_tok / max(dt, 1e-9):.0f} tok/s) -> decoding"
+        )
+
+        # Initialize per-request decode state & sample first token (anchor)
+        logits = req.last_logits
+        req.rng = np.random.default_rng(req.seed)
+        req.seen = np.zeros(len(logits), np.float64)
+        req.samp = (req.temp, req.top_p, req.top_k, req.presence)
+        dry_mult = eng.a.dry if req.dry is None else float(req.dry)
+        req.dry_cfg = (dry_mult, eng.a.dry_base, eng.a.dry_allowed)
+        req.detok = self.S.IncrementalDetokenizer(eng.tok)
+        req.stop = [s_ for s_ in (req.stop or []) if s_]
+        req.stop_w = max((len(s_) for s_ in req.stop), default=1) - 1
+        req.t_decode_start = time.perf_counter()
+
+        eng.min_p = float(req.min_p or 0.0)
+        first_tok = eng.sample(logits, req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
+        slot.state = "decoding"
+        self._emit_tokens(slot, req, [first_tok])
+        if not req.done:
+            req.anchor = first_tok
+
+    # ---- Decode Steps ----
+    def _maybe_close_thinking(self, slot: SlotState, req: BatchRequest) -> bool:
+        """If thinking budget reached without </think>, inject THINK_STOP on this slot and emit it.
+        Returns True if thinking was closed on this step (so caller skips normal verify for this slot)."""
+        eng = self.engine
+        if not (req.think_budget and not req.think_forced and len(req.out) >= req.think_budget and "</think>" not in req.text):
+            return False
+        self._sync_slot_to_bridge(slot)
+        self.pool.activate(slot)
+        req.think_forced = len(req.out)
+        seq = [req.anchor] + eng.think_stop
+        logits = eng._feed(seq)
+        eng.fed.extend(seq)
+        req.out.extend(eng.think_stop)
+        req.seen[eng.think_stop] = 1.0
+        delta = "".join(req.detok.add(t) for t in eng.think_stop)
+        req.text += delta
+        self.log(f"[batch] slot {slot.slot_id}: reasoning budget {req.think_budget} reached at {req.think_forced} tok")
+        if delta:
+            req.events.put(("delta", delta))
+        eng.min_p = float(req.min_p or 0.0)
+        nxt = eng.sample(logits, req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
+        self._emit_tokens(slot, req, [nxt])
+        if not req.done:
+            req.anchor = nxt
+        return True
+
+    def _step_decode_single_safe(self, slot: SlotState) -> None:
+        req = slot.request
+        try:
+            self._step_decode_single(slot, req)
+        except Exception as exc:  # noqa: BLE001
+            self._fail_slot(slot, f"decode error: {type(exc).__name__}: {exc}")
+
+    def _step_decode_single(self, slot: SlotState, req: BatchRequest) -> None:
+        eng = self.engine
+        if self._maybe_close_thinking(slot, req):
+            return
+        self._sync_slot_to_bridge(slot)
+        self.pool.activate(slot)
+        eng.min_p = float(req.min_p or 0.0)
+
+        # Ensure slot KV room for the upcoming verify / step call
+        need = eng.model.pos + (8 if eng.drafter is not None else 1)
+        if not self.pool.ensure_capacity(slot, need):
+            req.finish = "length"
+            self._finish_slot(slot, keep_cache=True)
+            return
+
+        if eng.drafter is not None:
+            # Mirror per-request counters onto engine for compatibility with Engine.draft_cycle
+            eng.cycles = req.cycles
+            eng.acc_hist = req.acc_hist
+            eng.tm = req.tm
+            new, committed = eng.draft_cycle(req.anchor, req.samp, req.rng, req.seen, req.out, req.dry_cfg)
+            req.cycles = eng.cycles
+            eng.fed.extend(committed)
+        else:
+            t0 = time.perf_counter()
+            logits = eng.model.step(req.anchor)
+            req.tm["verify"] += time.perf_counter() - t0
+            req.cycles += 1
+            eng.fed.append(req.anchor)
+            nxt = eng.sample(logits, req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
+            new = [nxt]
+
+        self.pool._save_active()
+        self.total_single_cycles += 1
+        self.last_batch_size = 1
+        self._emit_tokens(slot, req, new)
+        if not req.done:
+            req.anchor = new[-1]
+
+    def _step_decode_batch(self, decoding: list[SlotState]) -> None:
+        """True batched decode step across B >= 2 active slots via `self.batch_backend`."""
+        self.pool._save_active()
+        eng = self.engine
+        ready: list[SlotState] = []
+        for slot in decoding:
+            req = slot.request
+            if self._maybe_close_thinking(slot, req):
+                continue
+            need = slot.pos + (8 if eng.drafter is not None else 1)
+            if not self.pool.ensure_capacity(slot, need):
+                req.finish = "length"
+                self._finish_slot(slot, keep_cache=True)
+                continue
+            ready.append(slot)
+
+        # If any slot transitioned from single-client bridge decode with lazy-committed `pending > 0`,
+        # flush it once via `prefill_block([anchor])` so its GDN state is exact (`pending == 0`) for GPU sync.
+        if hasattr(self.batch_backend, "can_batch_slots") and not self.batch_backend.can_batch_slots(ready):
+            flushed_any = False
+            for slot in list(ready):
+                if not self.batch_backend.can_batch_slots([slot]):
+                    req = slot.request
+                    self.pool.activate(slot)
+                    if hasattr(eng.model, "has_prefill") and eng.model.has_prefill():
+                        p0 = eng.model.pos
+                        logits = eng.model.prefill_block([req.anchor], logits=True)
+                        if eng.drafter is not None:
+                            eng.drafter.add_context(eng.model.features_prefill(1), np.array([p0]), flush=False)
+                        eng.fed.append(req.anchor)
+                        eng.min_p = float(req.min_p or 0.0)
+                        nxt = eng.sample(logits, req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
+                        req.cycles += 1
+                        self._emit_tokens(slot, req, [nxt])
+                        if not req.done:
+                            req.anchor = nxt
+                        flushed_any = True
+            if flushed_any:
+                # Re-sync active slot state and let remaining ready slots step on next cycle
+                self.pool._save_active()
+                return
+
+        if len(ready) < 2:
+            for slot in ready:
+                if slot.state == "decoding":
+                    self._step_decode_single_safe(slot)
+            return
+
+        # 1. Draft per slot (DFlash2 chain: 7 drafts -> 8 verify rows per slot)
+        t_draft0 = time.perf_counter()
+        blocks: list[list[int]] = []
+        drafts_per_slot: list[list[int]] = []
+        positions: list[int] = []
+        for slot in ready:
+            req = slot.request
+            self.pool.activate(slot)
+            p = eng.model.pos
+            positions.append(p)
+            if eng.drafter is not None:
+                d = eng.drafter
+                drafts = [int(t) for t in d.propose(req.anchor, p)[0]]
+                drafts_per_slot.append(drafts)
+                blocks.append([req.anchor] + drafts)
+            else:
+                drafts_per_slot.append([])
+                blocks.append([req.anchor])
+        dt_draft = time.perf_counter() - t_draft0
+
+        # Ensure live slot state is saved before batch backend inspects all slots
+        self.pool._save_active()
+
+        # 2. ONE batched forward pass (GPU batched mixer + ANE FFN) across all `ready` slots!
+        t_ver0 = time.perf_counter()
+        logits_list, feats_list = self.batch_backend.verify_batch(ready, blocks)
+        dt_ver = time.perf_counter() - t_ver0
+
+        # 3. Speculative accept + sample per slot
+        t_samp0 = time.perf_counter()
+        accepted_counts: list[int] = []
+        emitted_per_slot: list[tuple[list[int], list[int]]] = []
+        for idx, slot in enumerate(ready):
+            req = slot.request
+            lg = logits_list[idx]
+            drafts = drafts_per_slot[idx]
+            eng.min_p = float(req.min_p or 0.0)
+            if drafts:
+                k, nxt = 0, None
+                while k < len(drafts):
+                    temp, top_p, top_k, presence = req.samp
+                    h = req.out + drafts[:k]
+                    dk = drafts[k]
+                    dist = eng.dist(lg[k], temp, top_p, top_k, req.seen, presence, h, req.dry_cfg)
+                    if dist is None:
+                        top = self.S.argmax(lg[k])
+                        ok = top == dk
+                    else:
+                        hit = np.where(dist[0] == dk)[0]
+                        ok = bool(len(hit)) and req.rng.random() < float(dist[1][hit[0]])
+                    if not ok:
+                        if dist is None:
+                            nxt = top
+                        else:
+                            ids_, pr = dist
+                            if len(hit):
+                                pr = pr.copy()
+                                pr[hit[0]] = 0.0
+                                pr /= pr.sum()
+                            nxt = int(ids_[req.rng.choice(len(ids_), p=pr)])
+                        break
+                    if dk in eng.stops:
+                        nxt = dk
+                        break
+                    req.seen[dk] = 1.0
+                    k += 1
+                if nxt is None:
+                    nxt = eng.sample(lg[len(drafts)], *req.samp[:3], req.rng, req.seen, req.samp[3], req.out + drafts, req.dry_cfg)
+                req.acc_hist[k] += 1
+                accepted_counts.append(k + 1)
+                emitted_per_slot.append((drafts[:k] + [nxt], [req.anchor] + drafts[:k]))
+            else:
+                nxt = eng.sample(lg[0], req.temp, req.top_p, req.top_k, req.rng, req.seen, req.presence, req.out, req.dry_cfg)
+                accepted_counts.append(1)
+                emitted_per_slot.append(([nxt], [req.anchor]))
+        dt_samp = time.perf_counter() - t_samp0
+
+        # 4. Commit accepted tokens into batch backend & drafter ring per slot
+        t_ctx0 = time.perf_counter()
+        self.batch_backend.accept_batch(ready, accepted_counts)
+        if self.pool.active_slot is not None and self.pool.active_slot in ready:
+            s_act = self.pool.active_slot
+            eng.model.pos = s_act.pos
+            eng.model.pending = s_act.pending
+            eng.model.hi = max(eng.model.hi, s_act.hi)
+        for idx, slot in enumerate(ready):
+            req = slot.request
+            new, committed = emitted_per_slot[idx]
+            n_acc = accepted_counts[idx]
+            p0 = positions[idx]
+            slot.fed.extend(committed)
+            if self.pool.active_slot is slot:
+                eng.fed = list(slot.fed)
+            if eng.drafter is not None and feats_list is not None and feats_list[idx] is not None:
+                self.pool.activate(slot)
+                lazy = hasattr(eng.drafter, "flush")
+                if lazy:
+                    eng.drafter.add_context(feats_list[idx][:n_acc], np.arange(p0, p0 + n_acc), flush=False)
+                else:
+                    eng.drafter.add_context(feats_list[idx][:n_acc], np.arange(p0, p0 + n_acc))
+        self.pool._save_active()
+        dt_ctx = time.perf_counter() - t_ctx0
+
+        # 5. Update telemetry and stream deltas to every client concurrently
+        B = len(ready)
+        self.total_batch_cycles += 1
+        self.last_batch_size = B
+        for idx, slot in enumerate(ready):
+            req = slot.request
+            req.cycles += 1
+            req.tm["draft"] += dt_draft / B
+            req.tm["verify"] += dt_ver / B
+            req.tm["sample"] += dt_samp / B
+            req.tm["ctx"] += dt_ctx / B
+            new, _ = emitted_per_slot[idx]
+            self._emit_tokens(slot, req, new)
+            if not req.done:
+                req.anchor = new[-1]
+
+    # ---- Token emission, stop detection, loop guard, completion ----
+    def _emit_tokens(self, slot: SlotState, req: BatchRequest, tokens: list[int]) -> None:
+        eng = self.engine
+        for nxt in tokens:
+            if nxt in eng.stops:
+                req.finish, req.done = "stop", True
+                break
+            req.out.append(nxt)
+            req.seen[nxt] = 1.0
+            delta = req.detok.add(nxt)
+            req.text += delta
+            if req.stop and delta and any(s_ in req.text[-(len(delta) + req.stop_w) :] for s_ in req.stop):
+                req.text = req.text[: min(req.text.index(s_) for s_ in req.stop if s_ in req.text)]
+                req.finish, req.done, req.stopped = "stop", True, True
+                break
+            if delta:
+                req.events.put(("delta", delta))
+            if len(req.out) >= req.max_tokens:
+                req.finish, req.done = "length", True
+                break
+
+        if not req.done and len(req.out) >= req.next_check:
+            req.next_check = len(req.out) + 32
+            per = self.S.loop_period(req.out, eng.a.loop_guard, eng.a.loop_span)
+            if per:
+                req.loop, req.finish, req.done = per, "stop", True
+
+        if req.done:
+            self._finish_slot(slot, keep_cache=True)
+
+    def _build_result(self, req: BatchRequest) -> dict:
+        dt = max(time.perf_counter() - req.t_decode_start, 1e-9) if req.t_decode_start else 0.0
+        eng = self.engine
+        think_close = getattr(eng, "think_close", -1)
+        req.think_n = req.out.index(think_close) if think_close in req.out else None
+        return {
+            "text": req.text,
+            "finish": req.finish,
+            "tokens": len(req.out),
+            "reused": req.prefill_reused,
+            "decode_seconds": dt,
+            "cycles": req.cycles,
+            "acc_hist": list(req.acc_hist),
+            "tm": dict(req.tm),
+            "loop": req.loop,
+            "think_forced": req.think_forced,
+            "think_n": req.think_n,
+            "slot_id": req.slot_id,
+        }
+
+    def _finish_slot(self, slot: SlotState, keep_cache: bool = True) -> None:
+        self._sync_slot_to_bridge(slot)
+        req = slot.request
+        if req is None:
+            self.pool.release(slot, keep_cache=keep_cache)
+            return
+        if not req.stopped and req.detok is not None:
+            rest = req.detok.final()
+            if rest:
+                req.text += rest
+                req.events.put(("delta", rest))
+        res = self._build_result(req)
+        self.engine.decode_stats = {
+            "tokens": res["tokens"],
+            "seconds": res["decode_seconds"],
+            "tokens_per_second": res["tokens"] / max(res["decode_seconds"], 1e-9),
+            "cycles": res["cycles"],
+            "tokens_per_call": res["tokens"] / res["cycles"] if res["cycles"] else None,
+            "finish_reason": res["finish"],
+            "slot_id": slot.slot_id,
+        }
+        req.events.put(("done", res))
+        self.pool.release(slot, keep_cache=keep_cache)
+
+    def _fail_slot(self, slot: SlotState, message: str) -> None:
+        req = slot.request
+        self.log(f"[batch] slot {slot.slot_id} failed: {message}")
+        if req is not None:
+            req.events.put(("error", message))
+        self.pool.release(slot, keep_cache=False)
+
+    def _update_live_health(self) -> None:
+        decoding = [s for s in self.pool.slots if s.state == "decoding" and s.request is not None]
+        if not decoding:
+            self.engine.decode_live = None
+            return
+        now = time.perf_counter()
+        toks = sum(len(s.request.out) for s in decoding)
+        secs = max(now - min(s.request.t_decode_start for s in decoding), 1e-9)
+        self.engine.decode_live = {
+            "active": True,
+            "batch_size": len(decoding),
+            "tokens": toks,
+            "seconds": secs,
+            "tokens_per_second": toks / secs,
+        }
+
+
+def make_batched_handler(engine: Any, scheduler: BatchScheduler, server_mod: Any):
+    """OpenAI-compatible HTTP handler supporting concurrent streaming across `max_batch` clients."""
+    S = server_mod
+    cors = {o.strip() for o in (engine.a.cors_origin or "").split(",") if o.strip()}
+
+    class BatchedHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _cors(self):
+            if not cors or self.command not in ("GET", "OPTIONS") or self.path.split("?")[0].rstrip("/") not in S.CORS_PATHS:
+                return False
+            origin = self.headers.get("Origin")
+            if "*" in cors:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            elif origin in cors:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            else:
+                return False
+            return True
+
+        def _json(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self._cors()
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            ok = self.headers.get("Access-Control-Request-Method", "GET") == "GET"
+            self.send_response(204 if ok else 403)
+            if ok and self._cors():
+                self.send_header("Access-Control-Allow-Methods", "GET")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path in ("/v1/models", "/models"):
+                self._json(200, {"object": "list", "data": [{"id": S.MODEL_ID, "object": "model", "owned_by": "anemll",
+                                                             "max_model_len": scheduler.pool.slot_max_ctx}]})
+            elif path in ("/health", "/v1/health"):
+                self._json(200, {
+                    "status": "ok",
+                    "model": S.MODEL_ID,
+                    "context": engine.ctx,
+                    "position": engine.model.pos,
+                    "kv_cache_dtype": getattr(engine.model, "kv_cache_dtype", "fp16"),
+                    "kv_cache_formats": list(getattr(engine.model, "kv_cache_formats", ("fp16",))),
+                    "model_release": getattr(engine.model, "release", None),
+                    "model_build": str(engine.model.root) if hasattr(engine.model, "root") else None,
+                    "target_graph": getattr(engine.model, "graph", None),
+                    "soc_generation": getattr(getattr(engine.model, "soc", None), "generation", None),
+                    "soc_class": getattr(getattr(engine.model, "soc", None), "klass", None),
+                    "ane_bonded_compile_mode": getattr(engine.model, "bonded_compile_mode", None),
+                    "active_context_entry": getattr(engine.model, "ctx", engine.ctx),
+                    "prefill": getattr(engine, "prefill_stats", None),
+                    "decode": getattr(engine, "decode_stats", None),
+                    "decode_live": getattr(engine, "decode_live", None),
+                    "batch": scheduler.status(),
+                })
+            else:
+                self._json(404, {"error": {"message": "not found"}})
+
+        def do_POST(self):
+            if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+                return self._json(404, {"error": {"message": "not found"}})
+            try:
+                req_json = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except json.JSONDecodeError as e:
+                return self._json(400, {"error": {"message": f"bad json: {e}"}})
+
+            kw = dict(req_json.get("chat_template_kwargs") or {})
+            kw.setdefault("enable_thinking", engine.a.think)
+            effort = req_json.get("reasoning_effort") or kw.get("reasoning_effort")
+            if effort:
+                kw["reasoning_effort"] = {"minimal": "low", "low": "low", "medium": "medium"}.get(effort, "xhigh")
+            if not engine.a.summary_think and kw["enable_thinking"] and S.is_summary_request(req_json.get("messages")):
+                kw["enable_thinking"] = False
+                kw.pop("reasoning_effort", None)
+
+            thinking = bool(kw["enable_thinking"])
+            tools = req_json.get("tools") if req_json.get("tool_choice") != "none" else None
+            stop = req_json.get("stop")
+            stop = [stop] if isinstance(stop, str) else (stop or [])
+            temp = req_json.get("temperature")
+            temp = (1.0 if thinking else 0.7) if temp is None else float(temp)
+            top_p = req_json.get("top_p")
+            top_p = (0.95 if thinking else 0.8) if top_p is None else float(top_p)
+            top_k = int(req_json.get("top_k") or 20)
+            min_p = req_json.get("min_p")
+            min_p = (engine.a.min_p if thinking else 0.0) if min_p is None else float(min_p)
+            presence = req_json.get("presence_penalty")
+            presence = (engine.a.presence if thinking else engine.a.presence_nothink) if presence is None else float(presence)
+            dry = req_json.get("dry_multiplier")
+            stream = bool(req_json.get("stream"))
+            include_usage = bool((req_json.get("stream_options") or {}).get("include_usage"))
+            rid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
+
+            try:
+                ids = scheduler.render_prompt(req_json.get("messages", []), tools, kw)
+            except Exception as e:  # noqa: BLE001
+                return self._json(400, {"error": {"message": f"template error: {e}"}})
+
+            room = scheduler.pool.slot_max_ctx - len(ids) - (8 if engine.drafter is not None else 1)
+            if room <= 0:
+                return self._json(400, {"error": {"message": f"prompt is {len(ids)} tokens; slot context is {scheduler.pool.slot_max_ctx}",
+                                                  "code": "context_length_exceeded"}})
+            max_tokens = min(req_json.get("max_completion_tokens") or req_json.get("max_tokens") or engine.a.max_tokens, room)
+            budget = (
+                int(req_json["thinking_budget"])
+                if thinking and req_json.get("thinking_budget") is not None
+                else engine.think_budget(thinking, kw.get("reasoning_effort"), max_tokens)
+            )
+
+            breq = BatchRequest(
+                rid=rid,
+                created=created,
+                ids=ids,
+                max_tokens=max_tokens,
+                temp=temp,
+                top_p=top_p,
+                top_k=top_k,
+                stop=stop,
+                seed=req_json.get("seed"),
+                presence=presence,
+                dry=dry,
+                think_budget=budget,
+                min_p=min_p,
+                thinking=thinking,
+                tools=tools,
+                stream=stream,
+                include_usage=include_usage,
+            )
+            t0 = time.perf_counter()
+            scheduler.submit(breq)
+
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def emit(delta, finish=None, usage=None):
+                    chunk = {
+                        "id": rid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": S.MODEL_ID,
+                        "choices": [] if usage else [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    }
+                    if usage:
+                        chunk["usage"] = usage
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+
+                splitter = S.StreamSplitter(thinking, tools)
+                try:
+                    emit({"role": "assistant", "content": ""})
+                    res = None
+                    while True:
+                        kind, payload = breq.events.get()
+                        if kind == "delta":
+                            out = splitter.feed(payload)
+                            if out:
+                                emit(out)
+                        elif kind == "done":
+                            res = payload
+                            break
+                        elif kind == "error":
+                            emit({"content": f"\n[server error: {payload}]"}, finish="stop")
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            return
+                    tail = splitter.feed("", final=True)
+                    if tail:
+                        emit(tail)
+                    finish = res["finish"]
+                    if splitter.calls:
+                        finish = "tool_calls"
+                    else:
+                        _, _, calls = S.split_output(res["text"], thinking)
+                        if calls:
+                            emit({"tool_calls": [
+                                {"index": i, "id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+                                 "function": {"name": fn, "arguments": json.dumps(S.typed_args(fn, p, tools))}}
+                                for i, (fn, p) in enumerate(calls)
+                            ]})
+                            finish = "tool_calls"
+                    emit({}, finish=finish)
+                    if include_usage:
+                        emit({}, usage={
+                            "prompt_tokens": len(ids),
+                            "completion_tokens": res["tokens"],
+                            "total_tokens": len(ids) + res["tokens"],
+                            "prompt_tokens_details": {"cached_tokens": res["reused"]},
+                        })
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    breq.cancel_event.set()
+                    return
+            else:
+                res = None
+                while True:
+                    kind, payload = breq.events.get()
+                    if kind == "done":
+                        res = payload
+                        break
+                    if kind == "error":
+                        return self._json(500, {"error": {"message": payload}})
+                reasoning, content, calls = S.split_output(res["text"], thinking)
+                finish = res["finish"]
+                msg = {"role": "assistant", "content": content or (None if calls else "")}
+                if reasoning:
+                    msg["reasoning_content"] = reasoning
+                if calls:
+                    msg["tool_calls"] = [
+                        {"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+                         "function": {"name": fn, "arguments": json.dumps(S.typed_args(fn, p, tools))}}
+                        for fn, p in calls
+                    ]
+                    finish = "tool_calls"
+                self._json(200, {
+                    "id": rid,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": S.MODEL_ID,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                    "usage": {
+                        "prompt_tokens": len(ids),
+                        "completion_tokens": res["tokens"],
+                        "total_tokens": len(ids) + res["tokens"],
+                        "prompt_tokens_details": {"cached_tokens": res["reused"]},
+                    },
+                })
+
+            dt_total = time.perf_counter() - t0
+            dt_dec = res["decode_seconds"]
+            n_tok = res["tokens"]
+            reused = res["reused"]
+            S.log(
+                f"[batch] slot {res['slot_id']} done: prompt {len(ids)} (cached {reused}) | "
+                f"gen {n_tok} in {dt_dec:.2f}s ({n_tok / max(dt_dec, 1e-9):.1f} tok/s, total {dt_total:.2f}s) | {res['finish']}"
+            )
+
+    return BatchedHandler
