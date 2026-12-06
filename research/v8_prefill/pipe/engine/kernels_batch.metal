@@ -466,6 +466,119 @@ kernel void to_half_strided(
     out64[c * 64 + t] = half(inT[i]);
 }
 
+// 6b. Arbitrary-stride fp16 [C][stride] (ANE dvb_B{S} IOSurface) -> packed fp32 [C][T], zeroing t >= validT.
+kernel void from_half_stride_param(
+    device const half *x [[buffer(0)]],
+    device float *outT [[buffer(1)]],
+    constant uint &stride [[buffer(2)]],
+    constant uint &validT [[buffer(3)]],
+    uint i [[thread_position_in_grid]]
+) {
+    uint c = i / T, t = i % T;
+    outT[i] = t < validT ? float(x[c * stride + t]) : 0.0f;
+}
+
+// 6c. Batched ANE-split attention prep & combine (for V8DecBatch: ANE dva/dvba/dvb + GPU KV8 attention).
+// ANE output strides in halves: q/g [24][S*8][256], kt/vt [4][S*8][256], o [1][6144][1][S*8].
+struct DecSlotStrides {
+    uint qh, qt, kh, kt, vh, vt, gh, gt, oc, t_off;
+};
+
+// Grid: (32 heads: 24 q + 4 k + 4 v, 8 rows) x 256 threads per slot.
+kernel void dec_prep_ane_slot(
+    device const half *qh [[buffer(0)]],
+    device const half *kt [[buffer(1)]],
+    device const half *vt [[buffer(2)]],
+    device int8_t *Q8 [[buffer(3)]],
+    device float *QS [[buffer(4)]],
+    device int8_t *K0 [[buffer(5)]], device int8_t *K1 [[buffer(6)]],
+    device int8_t *K2 [[buffer(7)]], device int8_t *K3 [[buffer(8)]],
+    device int8_t *K4 [[buffer(9)]],
+    device half *KS0 [[buffer(10)]], device half *KS1 [[buffer(11)]],
+    device half *KS2 [[buffer(12)]], device half *KS3 [[buffer(13)]],
+    device half *KS4 [[buffer(14)]],
+    device int8_t *V0 [[buffer(15)]], device int8_t *V1 [[buffer(16)]],
+    device int8_t *V2 [[buffer(17)]], device int8_t *V3 [[buffer(18)]],
+    device int8_t *V4 [[buffer(19)]],
+    device half *VS0 [[buffer(20)]], device half *VS1 [[buffer(21)]],
+    device half *VS2 [[buffer(22)]], device half *VS3 [[buffer(23)]],
+    device half *VS4 [[buffer(24)]],
+    constant BatchSlotAttnPrm &p [[buffer(25)]],
+    constant DecSlotStrides &st [[buffer(26)]],
+    uint2 g [[threadgroup_position_in_grid]],
+    uint d [[thread_index_in_threadgroup]],
+    uint sl [[thread_index_in_simdgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float part[8];
+    uint h = g.x, t = g.y, rt = st.t_off + t;
+    float v = h < 24
+        ? float(qh[h * st.qh + rt * st.qt + d])
+        : h < 28
+            ? float(kt[(h - 24) * st.kh + rt * st.kt + d])
+            : float(vt[(h - 28) * st.vh + rt * st.vt + d]);
+    float am = simd_max(fabs(v));
+    if (sl == 0) part[sgi] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = part[0];
+    for (uint i = 1; i < 8; i++) m = max(m, part[i]);
+    if (h < 24) {
+        float sq = m > 0.0f ? m / 127.0f : 1.0f;
+        Q8[(h * 8 + t) * 256 + d] = int8_t(clamp(rint(v / sq), -127.0f, 127.0f));
+        if (d == 0) QS[h * 8 + t] = sq * 0.0625f;
+        return;
+    }
+    uint pos = p.p0 + t, sg = 0;
+    for (uint i = 1; i < 5; ++i) if (p.rows[i] && pos >= p.start[i]) sg = i;
+    uint R = p.rows[sg], r = pos - p.start[sg];
+    half sc = half(max(m / 127.0f, 1e-6f));
+    int8_t code = int8_t(clamp(rint(precise::divide(v, float(sc))), -127.0f, 127.0f));
+    if (h < 28) {
+        uint kh = h - 24;
+        device int8_t *K = sg == 0 ? K0 : sg == 1 ? K1 : sg == 2 ? K2 : sg == 3 ? K3 : K4;
+        device half *KS = sg == 0 ? KS0 : sg == 1 ? KS1 : sg == 2 ? KS2 : sg == 3 ? KS3 : KS4;
+        K[kh * 256 * R + d * R + r] = code;
+        if (d == 0) KS[kh * R + r] = sc;
+    } else {
+        uint vh = h - 28;
+        device int8_t *V = sg == 0 ? V0 : sg == 1 ? V1 : sg == 2 ? V2 : sg == 3 ? V3 : V4;
+        device half *VS = sg == 0 ? VS0 : sg == 1 ? VS1 : sg == 2 ? VS2 : sg == 3 ? VS3 : VS4;
+        V[(vh * R + r) * 256 + d] = code;
+        if (d == 0) VS[vh * R + r] = sc;
+    }
+}
+
+// Merge dec_attn_r4 chunks for one slot, multiply by sigmoid(gate) from ANE gt, write into ANE o IOSurface.
+// Grid: (256, 48, 4) threads (256/tg).
+kernel void dec_combine_gate_ane_slot(
+    device const float *OP [[buffer(0)]],
+    device const float *MP [[buffer(1)]],
+    device const float *LP [[buffer(2)]],
+    device half *o [[buffer(3)]],
+    constant BatchSlotAttnPrm &p [[buffer(4)]],
+    device const half *gt [[buffer(5)]],
+    constant DecSlotStrides &st [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const uint M = 16, QSP = 3;
+    uint d = gid.x, j = gid.y, gh = gid.z;
+    uint qi = j / M, r = j % M, h = gh * 6 + j / 8, t = j % 8;
+    float Mx = -INFINITY;
+    for (uint c = 0; c < p.nc; ++c) Mx = max(Mx, MP[((gh * p.nc + c) * QSP + qi) * M + r]);
+    float num = 0.0f, den = 0.0f;
+    for (uint c = 0; c < p.nc; ++c) {
+        uint s = (gh * p.nc + c) * QSP + qi;
+        float mc = MP[s * M + r];
+        if (mc == -INFINITY) continue;
+        float w = exp(mc - Mx);
+        num += w * OP[(s * M + r) * 256 + d];
+        den += w * LP[s * M + r];
+    }
+    uint rt = st.t_off + t;
+    float gv = float(gt[h * st.gh + rt * st.gt + d]);
+    o[(h * 256 + d) * st.oc + rt] = half((num / den) / (1.0f + exp(-gv)));
+}
+
 // 7. Per-1024-channel-block INT8 activation quantization generalized for T in {16, 32, 64}.
 // Grid: (C / 1024, T / min(T, 32)), 256 threads.
 kernel void quant8_blk_t(

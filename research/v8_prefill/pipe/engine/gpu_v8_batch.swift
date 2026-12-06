@@ -74,6 +74,10 @@ struct BatchKvCompactPrm {
     var rows: (UInt32, UInt32, UInt32, UInt32, UInt32)
 }
 
+struct DecSlotStrides {
+    var qh, qt, kh, kt, vh, vt, gh, gt, oc, t_off: UInt32
+}
+
 struct DecDPrm {
     var n, p0, ck, nc: UInt32
     var start: (UInt32, UInt32, UInt32, UInt32, UInt32)
@@ -167,6 +171,12 @@ private final class BL {
     var bufs: [String: MTLBuffer] = [:]
     var gdn: LayerGDN? = nil
     var segsBySlot: [[BSeg]] = []
+
+    init(decOnlyLayer layerId: Int, nSlots: Int) {
+        self.m = BLayer(i: layerId, kind: "attention", ln1: "", ln2: "", rot: [:], mats: [:], dense: [:],
+                        conv_w: nil, neg_a: nil, dt: nil, normw: nil, qn: nil, kn: nil)
+        self.segsBySlot = Array(repeating: [], count: nSlots)
+    }
 
     init(_ m: BLayer, _ d: MTLDevice, _ nSlots: Int, _ baseDir: String) {
         self.m = m
@@ -396,10 +406,13 @@ private func run(_ e: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ 
         else if var prm = v as? BatchSlotAttnPrm { e.setBytes(&prm, length: MemoryLayout<BatchSlotAttnPrm>.size, index: idx) }
         else if var dprm = v as? DecDPrm { e.setBytes(&dprm, length: MemoryLayout<DecDPrm>.size, index: idx) }
         else if var kprm = v as? BatchKvCompactPrm { e.setBytes(&kprm, length: MemoryLayout<BatchKvCompactPrm>.size, index: idx) }
+        else if var dst = v as? DecSlotStrides { e.setBytes(&dst, length: MemoryLayout<DecSlotStrides>.size, index: idx) }
         else if let arr = v as? [BatchSlotMeta] {
             arr.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: idx) }
         } else if let arr = v as? [BatchCommitMeta] {
             arr.withUnsafeBytes { e.setBytes($0.baseAddress!, length: $0.count, index: idx) }
+        } else {
+            preconditionFailure("run(): unsupported const type \(type(of: v)) at buffer(\(idx))")
         }
     }
     if groups { e.dispatchThreadgroups(grid, threadsPerThreadgroup: tg) }
@@ -483,6 +496,63 @@ private func rotate(_ e: MTLComputeCommandEncoder, _ T: Int, _ l: BL, _ key: Str
     }
 }
 
+private var epsVal: Float = 1e-6
+
+@_cdecl("v8b_init_dec_only")
+public func v8b_init_dec_only(_ nSlots: Int32, _ lmaxIn: Int32, _ kernelsDir: UnsafePointer<CChar>, _ eps: Float) -> Int32 {
+    guard let d = MTLCreateSystemDefaultDevice() else { return -1 }
+    dev = d
+    cmdQ = dev.makeCommandQueue()!
+    kaQueue = dev.makeCommandQueue()!
+    kaBuf = dev.makeBuffer(length: 4096, options: .storageModePrivate)!
+    let kaSrc = """
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void ka_spin(device float *o [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+        float a = float(i) * 1e-6f, b = 1.0001f, c = 0.9999f;
+        for (uint j = 0; j < n; j++) { a = fma(a, b, c); b = fma(b, c, a); }
+        if (a == 1234.5f) o[i & 1023] = b;
+    }
+    """
+    let kaLib = try! dev.makeLibrary(source: kaSrc, options: MTLCompileOptions())
+    kaPSO = try! dev.makeComputePipelineState(function: kaLib.makeFunction(name: "ka_spin")!)
+    unwrappedPlaceholder = dev.makeBuffer(length: 16, options: .storageModeShared)!
+    maxSlots = Int(nSlots)
+    Lmax = max(Int(lmaxIn), 131072)
+    epsVal = eps > 0 ? eps : 1e-6
+    if ProcessInfo.processInfo.environment["V8B_KA_HOLD_MS"] == nil {
+        kaHoldMs = 0.0  // Avoid ka_spin contending with GPU drafter / LM head in V8DecBatch mode
+    }
+
+    do {
+        let kdir = String(cString: kernelsDir)
+        kMainSrc = try String(contentsOfFile: kdir + "/kernels.metal", encoding: .utf8)
+        kBatchSrc = try String(contentsOfFile: kdir + "/kernels_batch.metal", encoding: .utf8)
+        let kDec = try String(contentsOfFile: kdir + "/dec_kernels_tree.metal", encoding: .utf8)
+
+        let opts = MTLCompileOptions()
+        opts.languageVersion = .version4_1
+        libDec = try dev.makeLibrary(source: kDec, options: opts)
+        let afn = libDec.makeFunction(name: "dec_attn_r4") ?? libDec.makeFunction(name: "dec_attn")!
+        decAttnPSO = try dev.makeComputePipelineState(function: afn)
+
+        _ = getLibMix(16)
+        if maxSlots > 2 { _ = getLibMix(32) }
+        if maxSlots > 4 || forceT == 64 { _ = getLibMix(64) }
+    } catch {
+        print("v8b_init_dec_only error: \(error)")
+        return -2
+    }
+
+    layers = (0..<16).map { BL(decOnlyLayer: $0 * 4 + 3, nSlots: maxSlots) }
+    layerIndex = Dictionary(uniqueKeysWithValues: layers.enumerated().map { ($1.m.i, $0) })
+    attnScratch = (0..<maxSlots).map { _ in SlotAttnScratch(dev, lmax: Lmax) }
+    X = pbuf(HID * TMAX * 4); H32 = pbuf(HID * TMAX * 4); H16 = pbuf(HID * TMAX * 2)
+    RP = pbuf(16 * TMAX * 4)
+    X8A = pbuf(HID * TMAX); XSA = pbuf((HID / 1024) * TMAX * 4)
+    return Int32(layers.count)
+}
+
 @_cdecl("v8b_init")
 public func v8b_init(
     _ manifestPath: UnsafePointer<CChar>,
@@ -512,6 +582,7 @@ public func v8b_init(
     do {
         let mpath = String(cString: manifestPath)
         man = try JSONDecoder().decode(BManifest.self, from: Data(contentsOf: URL(fileURLWithPath: mpath)))
+        epsVal = man.eps
         Lmax = max(Int(lmaxIn), man.Lmax)
 
         let kdir = String(cString: kernelsDir)
@@ -1221,7 +1292,7 @@ public func v8b_lm_head(_ nSlots: Int32, _ inH: Int32) -> Double {
         run(e, pso(T, "from_half_strided"), [wrapped[Int(inH)], X], grid: sz(HID * T), tg: sz(256), groups: false)
     }
     run(e, pso(T, "rms_partial"), [X, RP], grid: sz(HID / 320), tg: sz(256))
-    run(e, pso(T, "rms_apply"), [X, nw, H32, H16, RP], [(UInt32(HID), 5), (man.eps, 6)],
+    run(e, pso(T, "rms_apply"), [X, nw, H32, H16, RP], [(UInt32(HID), 5), (epsVal, 6)],
         grid: sz(HID * T), tg: sz(256), groups: false)
 
     if !useHeadI8 {
@@ -1236,4 +1307,191 @@ public func v8b_lm_head(_ nSlots: Int32, _ inH: Int32) -> Double {
     cb.commit()
     cb.waitUntilCompleted()
     return cb.error != nil ? -3 : (cb.gpuEndTime - cb.gpuStartTime) * 1e3
+}
+
+/// Run batched GPU LM head on arbitrary-stride fp16 [5120][rowStride] ANE IOSurface (dvb_B{S} output y).
+@_cdecl("v8b_lm_head_strided")
+public func v8b_lm_head_strided(_ nSlots: Int32, _ inH: Int32, _ rowStride: Int32) -> Double {
+    guard let w4 = headW4, let nw = headNormW, let lut = headLut, let sc = headScale, let out = headOut else { return -1 }
+    let B = Int(nSlots)
+    guard B >= 1 && B <= maxSlots && B * 8 <= TMAX else { return -2 }
+    let T = selectT(B)
+    let cb = cmdQ.makeCommandBuffer()!
+    let e = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
+
+    run(e, pso(T, "from_half_stride_param"), [wrapped[Int(inH)], X],
+        [(UInt32(rowStride), 2), (UInt32(B * 8), 3)], grid: sz(HID * T), tg: sz(256), groups: false)
+    run(e, pso(T, "rms_partial"), [X, RP], grid: sz(HID / 320), tg: sz(256))
+    run(e, pso(T, "rms_apply"), [X, nw, H32, H16, RP], [(UInt32(HID), 5), (epsVal, 6)],
+        grid: sz(HID * T), tg: sz(256), groups: false)
+
+    if !useHeadI8 {
+        run(e, pso(T, "lm_head_lut4_f16"), [w4, H16, sc, lut, out],
+            [(UInt32(headV), 5), (UInt32(headK), 6)], grid: sz(headV / 32), tg: sz(128), bar: false)
+    } else {
+        dispatchQuant8(e, T, H16, X8A, XSA, C: HID, bar: true)
+        run(e, pso(T, "lm_head_lut4_i8"), [w4, X8A, XSA, sc, lut, out],
+            [(UInt32(headV), 6), (UInt32(headK), 7)], grid: sz(headV / 32), tg: sz(128), bar: false)
+    }
+    e.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    return cb.error != nil ? -3 : (cb.gpuEndTime - cb.gpuStartTime) * 1e3
+}
+
+/// Batched GPU KV8 attention for ANE-split fused decode (V8DecBatch):
+///   dec_prep_ane_slot (ANE q/kt/vt -> INT8 Q8 + KV8Slot) -> dec_attn_r4 (chain8/tree8) -> dec_combine_gate_ane_slot (ANE o).
+@_cdecl("v8b_dec_attn_batch")
+public func v8b_dec_attn_batch(
+    _ layerId: Int32,
+    _ nSlots: Int32,
+    _ slotIds: UnsafePointer<Int32>,
+    _ p0s: UnsafePointer<Int32>,
+    _ am0Ptr: UnsafePointer<UInt32>?,
+    _ am1Ptr: UnsafePointer<UInt32>?,
+    _ hQ: Int32,
+    _ hG: Int32,
+    _ hKT: Int32,
+    _ hVT: Int32,
+    _ hO: Int32,
+    _ strides9: UnsafePointer<UInt32>
+) -> Double {
+    let B = Int(nSlots)
+    guard B >= 1 && B <= maxSlots, let idx = layerIndex[Int(layerId)], layers[idx].m.kind != "gdn" else { return -1 }
+    let l = layers[idx]
+    let bQ = wrapped[Int(hQ)], bG = wrapped[Int(hG)], bKT = wrapped[Int(hKT)], bVT = wrapped[Int(hVT)], bO = wrapped[Int(hO)]
+    let s9 = (0..<9).map { strides9[$0] }
+
+    var slotParams: [(BatchSlotAttnPrm, DecDPrm, DecSlotStrides, [BSeg], SlotAttnScratch)] = []
+    slotParams.reserveCapacity(B)
+    for b in 0..<B {
+        let sid = Int(slotIds[b])
+        let p0 = Int(p0s[b])
+        let segs = l.segsBySlot[sid]
+        guard !segs.isEmpty else { return -2 }
+        let n = p0 + 8
+        guard let last = segs.last, n <= last.start + last.rows else { return -3 }
+        var s5 = [UInt32](repeating: 0, count: 5), r5 = [UInt32](repeating: 0, count: 5)
+        for (i, seg) in segs.enumerated() { s5[i] = UInt32(seg.start); r5[i] = UInt32(seg.rows) }
+        let nc = UInt32((n - segs[0].start + CK - 1) / CK)
+        let sb = (0..<5).map { segs[min($0, segs.count - 1)] }
+        let sc = attnScratch[sid]
+        let aprm = BatchSlotAttnPrm(
+            n: UInt32(n), p0: UInt32(p0), ck: UInt32(CK), nc: nc,
+            start: (s5[0], s5[1], s5[2], s5[3], s5[4]),
+            rows: (r5[0], r5[1], r5[2], r5[3], r5[4]),
+            row0: UInt32(b * 8), depth_packed0: 0, depth_packed1: 0, pad: 0
+        )
+        let dprm = DecDPrm(
+            n: UInt32(n), p0: UInt32(p0), ck: UInt32(CK), nc: nc,
+            start: (s5[0], s5[1], s5[2], s5[3], s5[4]),
+            rows: (r5[0], r5[1], r5[2], r5[3], r5[4]),
+            am0: am0Ptr != nil ? am0Ptr![b] : 0,
+            am1: am1Ptr != nil ? am1Ptr![b] : 0
+        )
+        let st = DecSlotStrides(
+            qh: s9[0], qt: s9[1], kh: s9[2], kt: s9[3],
+            vh: s9[4], vt: s9[5], gh: s9[6], gt: s9[7],
+            oc: s9[8], t_off: UInt32(b * 8)
+        )
+        slotParams.append((aprm, dprm, st, sb, sc))
+    }
+
+    let cb = cmdQ.makeCommandBuffer()!
+    let e = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
+    let pPrep = pso(16, "dec_prep_ane_slot")
+    let pComb = pso(16, "dec_combine_gate_ane_slot")
+
+    for (aprm, _, st, sb, sc) in slotParams {
+        var prepBufs: [MTLBuffer?] = [bQ, bKT, bVT, sc.Q8, sc.QS]
+        for i in 0..<5 { prepBufs.append(sb[i].k) }
+        for i in 0..<5 { prepBufs.append(sb[i].ks) }
+        for i in 0..<5 { prepBufs.append(sb[i].v) }
+        for i in 0..<5 { prepBufs.append(sb[i].vs) }
+        run(e, pPrep, prepBufs, [(aprm, 25), (st, 26)], grid: sz(32, 8), tg: sz(256), bar: false)
+    }
+    e.memoryBarrier(scope: .buffers)
+
+    for (_, dprm, _, sb, sc) in slotParams {
+        var attnBufs: [MTLBuffer?] = [sc.Q8, sc.QS]
+        for i in 0..<5 { attnBufs.append(sb[i].k) }
+        for i in 0..<5 { attnBufs.append(sb[i].ks) }
+        for i in 0..<5 { attnBufs.append(sb[i].v) }
+        for i in 0..<5 { attnBufs.append(sb[i].vs) }
+        attnBufs.append(sc.OP); attnBufs.append(sc.MP); attnBufs.append(sc.LP)
+        run(e, decAttnPSO, attnBufs, [(dprm, 25)], grid: sz(Int(dprm.nc), 3, 4), tg: sz(128), bar: false)
+    }
+    e.memoryBarrier(scope: .buffers)
+
+    for (aprm, _, st, _, sc) in slotParams {
+        run(e, pComb, [sc.OP, sc.MP, sc.LP, bO, nil, bG], [(aprm, 4), (st, 6)],
+            grid: sz(256, 48, 4), tg: sz(256), groups: false, bar: false)
+    }
+    e.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    if kaHoldMs > 0 { kaHold(kaHoldMs) }
+    return cb.error != nil ? -4 : (cb.gpuEndTime - cb.gpuStartTime) * 1e3
+}
+
+/// Compact non-contiguous accepted tree8 KV8 rows in-place across all 16 attention layers for B slots.
+@_cdecl("v8b_kv8_compact_batch")
+public func v8b_kv8_compact_batch(
+    _ nSlots: Int32,
+    _ slotIds: UnsafePointer<Int32>,
+    _ p0s: UnsafePointer<Int32>,
+    _ kAccepted: UnsafePointer<Int32>,
+    _ pathsFlat: UnsafePointer<Int32>,
+    _ nAtt: Int32,
+    _ attLayers: UnsafePointer<Int32>
+) -> Int32 {
+    let B = Int(nSlots)
+    guard B >= 1 && B <= maxSlots else { return -1 }
+    var compactSlots: [(Int, Int, Int, UInt32, UInt32)] = []
+    for b in 0..<B {
+        let sid = Int(slotIds[b])
+        let kVal = Int(kAccepted[b])
+        var pArr = [Int](repeating: 0, count: 8)
+        var nonContig = false
+        for j in 0..<8 {
+            let r = Int(pathsFlat[b * 8 + j])
+            pArr[j] = r
+            if j < kVal && r != j { nonContig = true }
+        }
+        if nonContig && kVal > 1 {
+            let (pp0, pp1) = packU8_8(pArr)
+            compactSlots.append((sid, Int(p0s[b]), kVal, pp0, pp1))
+        }
+    }
+    if compactSlots.isEmpty || nAtt <= 0 { return 0 }
+
+    let cb = cmdQ.makeCommandBuffer()!
+    let ce = cb.makeComputeCommandEncoder(dispatchType: .concurrent)!
+    let pCompact = pso(16, "kv8_compact_slot")
+    for i in 0..<Int(nAtt) {
+        guard let idx = layerIndex[Int(attLayers[i])], layers[idx].m.kind != "gdn" else { ce.endEncoding(); return -2 }
+        let l = layers[idx]
+        for (sid, p0, kVal, pp0, pp1) in compactSlots {
+            let segs = l.segsBySlot[sid]
+            guard !segs.isEmpty else { ce.endEncoding(); return -3 }
+            var s5 = [UInt32](repeating: 0, count: 5), r5 = [UInt32](repeating: 0, count: 5)
+            for (si, seg) in segs.enumerated() { s5[si] = UInt32(seg.start); r5[si] = UInt32(seg.rows) }
+            let sb = (0..<5).map { segs[min($0, segs.count - 1)] }
+            let kprm = BatchKvCompactPrm(
+                p0: UInt32(p0), k: UInt32(kVal), path_packed0: pp0, path_packed1: pp1,
+                start: (s5[0], s5[1], s5[2], s5[3], s5[4]),
+                rows: (r5[0], r5[1], r5[2], r5[3], r5[4])
+            )
+            var bufs: [MTLBuffer?] = []
+            for j in 0..<5 { bufs.append(sb[j].k) }
+            for j in 0..<5 { bufs.append(sb[j].ks) }
+            for j in 0..<5 { bufs.append(sb[j].v) }
+            for j in 0..<5 { bufs.append(sb[j].vs) }
+            run(ce, pCompact, bufs, [(kprm, 20)], grid: sz(4), tg: sz(256), bar: false)
+        }
+    }
+    ce.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    return cb.error != nil ? -4 : 0
 }

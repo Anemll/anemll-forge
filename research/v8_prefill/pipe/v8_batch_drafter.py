@@ -125,7 +125,8 @@ class V8BatchDrafter:
         """Auto-detect packed GPU drafter + lm_head in `gpu_manifest.parent` and instantiate if present."""
         if os.environ.get("V8B_GPU_DRAFTER", "1") == "0" or engine.drafter is None:
             return None
-        tdir = Path(gpu_manifest).parent
+        fdir = os.environ.get("V8B_GPU_FAST_DIR", "")
+        tdir = Path(fdir) if fdir and (Path(fdir) / "drafter_gpu" / "manifest.json").is_file() else Path(gpu_manifest).parent
         ddir = tdir / "drafter_gpu"
         if not ((ddir / "manifest.json").is_file() and (tdir / "lm_head_4b.bin").is_file()):
             return None

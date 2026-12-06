@@ -237,10 +237,15 @@ class BatchScheduler:
             return True
 
         # 4. Run one decode cycle across all currently decoding slots
-        if len(decoding) >= 2 and self.batch_backend is not None:
+        use_batch = self.batch_backend is not None and (
+            len(decoding) >= 2 or getattr(self.batch_backend, "handle_single", False)
+        )
+        if use_batch:
             try:
                 self._step_decode_batch(decoding)
             except Exception as exc:  # noqa: BLE001
+                if getattr(self.batch_backend, "handle_single", False):
+                    raise
                 self.log(f"[batch] batched decode error ({type(exc).__name__}: {exc}); falling back to interleaved")
                 for slot in list(decoding):
                     if slot.state == "decoding":
@@ -632,7 +637,7 @@ class BatchScheduler:
                 self.pool._save_active()
                 return
 
-        if len(ready) < 2:
+        if len(ready) < 2 and not getattr(self.batch_backend, "handle_single", False):
             for slot in ready:
                 if slot.state == "decoding":
                     self._step_decode_single_safe(slot)
@@ -858,12 +863,13 @@ class BatchScheduler:
                 pos_arr = np.arange(p0, p0 + n_acc)
                 if self.batch_drafter is not None:
                     self.batch_drafter.queue_context(slot.slot_id, feats_sel, pos_arr)
-                self.pool.activate(slot)
-                lazy = hasattr(eng.drafter, "flush")
-                if lazy:
-                    eng.drafter.add_context(feats_sel, pos_arr, flush=False)
-                else:
-                    eng.drafter.add_context(feats_sel, pos_arr)
+                if not getattr(eng.drafter, "is_batch_only_shim", False):
+                    self.pool.activate(slot)
+                    lazy = hasattr(eng.drafter, "flush")
+                    if lazy:
+                        eng.drafter.add_context(feats_sel, pos_arr, flush=False)
+                    else:
+                        eng.drafter.add_context(feats_sel, pos_arr)
         self.pool._save_active()
         dt_ctx = time.perf_counter() - t_ctx0
 
@@ -871,6 +877,12 @@ class BatchScheduler:
         B = len(ready)
         self.total_batch_cycles += 1
         self.last_batch_size = B
+        if os.environ.get("V8B_PROF") == "1":
+            self.log(
+                f"[batch-prof] cyc={self.total_batch_cycles} B={B} "
+                f"draft={dt_draft*1e3:.1f}ms ver={dt_ver*1e3:.1f}ms samp={dt_samp*1e3:.1f}ms "
+                f"ctx={dt_ctx*1e3:.1f}ms acc={accepted_counts}"
+            )
         for idx, slot in enumerate(ready):
             req = slot.request
             req.cycles += 1

@@ -165,9 +165,73 @@ class V8Engine(S.Engine):
         print(f"[{S.MODEL_ID}] TP2_ONLY loaded (0 target chunks, 0 V8 GPU tables)"
               f"{' + DFlash2 ' + Path(a.draft).name if a.draft else ''} (ctx {self.ctx}) in {time.time() - t:.1f}s", flush=True)
 
+    def _init_batch_only(self, a, v):
+        """Single-build Tier B2 mode (--batch-only / BATCH_ONLY=1): loads ONLY m6-batch-c1 (10 GB ANE) +
+        V8BatchDrafter + GPU LM head (~12 GB total wired memory, eliminating the 21.3 GB IOGPU cliff)."""
+        import threading as _threading
+        from types import SimpleNamespace
+        from transformers import AutoTokenizer
+        from hf_release import coreai_bridge_environment
+        from v8_dec_batch import BatchOnlyModel, LightDrafterShim
+
+        t = time.time()
+        os.environ.update(coreai_bridge_environment())
+        if os.environ["COREAI_BRIDGE_DIR"] not in sys.path:
+            sys.path.insert(0, os.environ["COREAI_BRIDGE_DIR"])
+        hf = Path(os.path.expanduser(a.hf))
+        mdir = Path(os.path.expanduser(a.model_dir))
+        self.runtime = a.runtime
+        self.model = BatchOnlyModel(hf, Path(v.batch_build), ctx=a.ctx, log=S.log)
+        self.v2 = True
+        self.drafter, self.cycles, self.verify_end = None, 0, 0.0
+        self.tm = dict.fromkeys(("draft", "verify", "sample", "ctx", "host"), 0.0)
+        self.acc_hist = [0] * 8
+        self.tree = None
+        if not a.plain:
+            import dflash2_ane_drafter as D
+            import rot1_runtime
+            from hf_release import drafter_paths
+
+            _dpath, ddir = drafter_paths(mdir, a.draft, a.drafter)
+            cb = D.load_codebooks(ddir)
+            pc = cb["candidate_selector.predecessor_codebook"]
+            sc = cb["candidate_selector.successor_codebook"]
+            unrot = rot1_runtime.unrotate_for(mdir)
+            self.drafter = LightDrafterShim(pc, sc, unrot=unrot)
+            if os.environ.get("TREE", "1") == "1":
+                import torch as _torch
+                self.tree = SimpleNamespace(
+                    pc=lambda t_: pc[int(t_)].float().numpy(),
+                    sc=lambda c_: sc[_torch.as_tensor(np.asarray(c_, np.int64))].float().numpy(),
+                )
+        self.ngram = None
+        self.tokens = None
+        self.tok = AutoTokenizer.from_pretrained(str(hf))
+        self.a = a
+        self.ctx = min(a.ctx, self.model.cap(self.model.ladder[-1]))
+        self.stops = {self.tok.convert_tokens_to_ids(t_) for t_ in ("<|im_end|>", "<|endoftext|>")} | {248044}
+        self.budgets = {} if str(a.think_budget) in ("0", "off", "") else \
+            {k: int(v_) for k, v_ in (kv.split("=") for kv in a.think_budget.split(","))}
+        self.think_stop = self.tok.encode(S.THINK_STOP, add_special_tokens=False)
+        self.think_close = self.tok.convert_tokens_to_ids("</think>")
+        self.think_forced, self.think_n = 0, None
+        self.min_p = 0.0
+        self.breakers = frozenset(i for i, t_ in enumerate(self.tok.convert_ids_to_tokens(list(range(len(self.tok)))))
+                                  if t_ and any(c in t_ for c in "\u010a:\"*"))
+        self.im_start = self.tok.convert_tokens_to_ids("<|im_start|>")
+        self.gdn_states = []
+        self.fed, self.snaps = [], {}
+        self.user_hdr = self.tok.encode("<|im_start|>user", add_special_tokens=False)
+        self.lock = _threading.Lock()
+        self.v8, self.dec8, self.v8min, self.v8err = None, None, v.v8_min, 0
+        print(f"[{S.MODEL_ID}] BATCH_ONLY single-build loaded ({Path(v.batch_build).name}, ctx {self.ctx}) "
+              f"in {time.time() - t:.2f}s", flush=True)
+
     def __init__(self, a, v):
         if os.environ.get("TP2_ONLY") == "1":
             self._init_tp2_only(a, v)
+        elif getattr(v, "batch_only", False) or os.environ.get("BATCH_ONLY") == "1":
+            self._init_batch_only(a, v)
         else:
             super().__init__(a)
             from v8_engine import V8Prefill
@@ -753,10 +817,15 @@ def main():
                    help="max context tokens per slot when --max-batch > 1 (0 = min(ctx, kv_pool_tokens))")
     p.add_argument("--prefill-chunk", type=int, default=int(os.environ.get("V8_PREFILL_CHUNK", "512")),
                    help="chunk size (tokens) for interleaving prefill with active decoders when --max-batch > 1")
-    p.add_argument("--batch-backend", choices=("auto", "interleaved", "gpu_ane"),
+    p.add_argument("--batch-backend", choices=("auto", "dec_batch", "gpu_ane", "interleaved"),
                    default=os.environ.get("V8_BATCH_BACKEND", "auto"),
-                   help="decode backend when >=2 slots are active: gpu_ane (batched GPU mixer + ANE FFN), "
-                        "interleaved (per-slot fast path), or auto (gpu_ane when dylib is built, else interleaved)")
+                   help="decode backend when >=2 slots are active: dec_batch (Tier B2 fused ANE dec + GPU KV8 attn), "
+                        "gpu_ane (Tier A batched GPU mixer + ANE FFN), interleaved (per-slot), or auto")
+    p.add_argument("--batch-build", type=Path,
+                   default=Path(os.environ.get("V8_BATCH_BUILD", "/Volumes/SSD4TB/anemll-forge-research/m6-batch-c1")),
+                   help="path to m6-batch-c1 build directory for dec_batch backend")
+    p.add_argument("--batch-only", action="store_true", default=os.environ.get("BATCH_ONLY") == "1",
+                   help="single-build Tier B2 mode: load ONLY m6-batch-c1 + GPU drafter/head (saves ~13 GB wired RAM)")
     v, rest = p.parse_known_args()
     sys.argv = [sys.argv[0]] + rest
     print(f"[{time.strftime('%H:%M:%S')}] drafter ring snapshot: {RING_SNAP} (DRAFT_RING_SNAP; 'system' keys {RING_KEYS})"
@@ -774,15 +843,18 @@ def main():
                     "out": "server", "mode": "v8_server"}, "v8srv-%d-%d" % (os.getpid(), int(time.time())))
     dev = DJ.m6_device()
     tp2_only = os.environ.get("TP2_ONLY") == "1"
-    pkg_files = ([man["head"]["file"]] if tp2_only else [c["file"] for c in man["chunks"]] + [man["head"]["file"]]) + (
-        [a.draft] if a.draft else []
+    batch_only = bool(v.batch_only)
+    if batch_only and v.max_batch < 2:
+        v.max_batch = 4
+    pkg_files = ([man["head"]["file"]] if tp2_only else [] if batch_only else [c["file"] for c in man["chunks"]] + [man["head"]["file"]]) + (
+        [a.draft] if (a.draft and not batch_only) else []
     )
-    pkg = {"path": str(a.model_dir),
-           "label": f"{'TP2-ONLY' if tp2_only else 'V8'} server (port {a.port}): {'head+drafter' if tp2_only else 'target build + drafter'}",
+    pkg = {"path": str(v.batch_build if batch_only else a.model_dir),
+           "label": f"{'TP2-ONLY' if tp2_only else 'BATCH-ONLY' if batch_only else 'V8'} server (port {a.port})",
            "files": pkg_files}
     aid = J.attempt(dev, pkg, functions=["all"], request={"compute": "ane"})
     t0 = time.time()
-    if v.v8_dec8 and not tp2_only:
+    if v.v8_dec8 and not tp2_only and not batch_only:
         from dec_split import patch_runtime
         patch_runtime()   # one Model per 8-layer package, the entries through the manifest's aliases
     try:
@@ -790,7 +862,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         J.result(dev, aid, pkg, "failed", error=f"{type(e).__name__}: {e}"); raise
     J.result(dev, aid, pkg, "ok", model_load_s=time.time() - t0)
-    if os.environ.get("TREE") == "1" and not tp2_only:   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
+    if os.environ.get("TREE") == "1" and not tp2_only and not batch_only:   # tree verify (20 Nov 2026, tree_verify.py): a dec8t build's t8 / tdva / tdvba entries
         import tree_verify
         tree_verify.install(engine, S.log)
         if os.environ.get("DUAL_PEER"):   # two-Mac dual-branch tree verify (branch RDMA, pipe/dual); off unless set
@@ -807,7 +879,22 @@ def main():
     if v.max_batch > 1:
         from batch_scheduler import BatchScheduler, make_batched_handler
         batch_backend = None
-        if not tp2_only and v.batch_backend in ("auto", "gpu_ane"):
+        if not tp2_only and v.batch_backend in ("auto", "dec_batch"):
+            try:
+                from v8_dec_batch import V8DecBatch
+                batch_backend = V8DecBatch.try_create(
+                    engine,
+                    v.batch_build,
+                    v.v8_gpu_manifest,
+                    PIPE / "engine",
+                    max_batch=v.max_batch,
+                    log=S.log,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if v.batch_backend == "dec_batch":
+                    raise
+                S.log(f"[batch] dec_batch backend unavailable ({type(exc).__name__}: {exc}); trying gpu_ane")
+        if batch_backend is None and not tp2_only and v.batch_backend in ("auto", "gpu_ane"):
             try:
                 from v8_batch_decode import V8BatchDecode
                 batch_backend = V8BatchDecode.try_create(
@@ -846,6 +933,9 @@ def main():
             batch_drafter=batch_drafter,
             log=S.log,
         )
+        if batch_only and batch_backend is not None:
+            batch_backend.handle_single = True
+            engine.model.bind_dec(batch_backend, lambda: scheduler.pool.active_slot or scheduler.pool.slots[0])
         scheduler.start()
         handler_cls = make_batched_handler(engine, scheduler, S)
         batch_tag = f", max_batch={v.max_batch} ({scheduler.status()['backend']})"

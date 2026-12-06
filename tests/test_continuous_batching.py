@@ -561,6 +561,58 @@ class ContinuousBatchingTests(unittest.TestCase):
             exp_text, _, _, _, _ = e.generate(prompt, max_tok, 0.0, 1.0, 20, [], 42, lambda d: None, 0.0, 0.0, 0, 0.0)
             self.assertEqual(got, exp_text)
 
+    def test_dec_batch_lazy_tree_commit_parity(self):
+        """Verify V8DecBatch lazy commit + _flush_lazy_numpy matches exact sequential GDN recurrence on a tree path."""
+        from v8_dec_batch import _flush_lazy_numpy, _make_lazy_mats, _tree_masks
+
+        rng = np.random.default_rng(7)
+        # Branched tree: 0 -> 1 -> 3, 0 -> 2 -> 5 -> 7, 1 -> 4, 2 -> 6
+        parent = [-1, 0, 0, 1, 1, 2, 2, 5]
+        path = [0, 2, 5, 7]
+        anc, _ctap = _tree_masks(parent)
+        l_inc = anc.astype(np.float64)
+        l_str = l_inc - np.eye(8)
+
+        nv, dk, dv = 48, 128, 128
+        kh = rng.standard_normal((nv, 8, dk)) * 0.1
+        vh = rng.standard_normal((nv, 8, dv)) * 0.1
+        beta = rng.uniform(0.05, 0.5, size=(nv, 8, 1))
+        g = -rng.uniform(0.01, 0.3, size=(nv, 8, 1))
+        s0 = rng.standard_normal((nv, dk, dv)) * 0.05
+
+        # Build WY/UT pending tape along tree anc
+        cum = np.matmul(g.reshape(nv, 1, 8), l_inc.T).reshape(nv, 8, 1)
+        pair = np.exp(np.minimum(cum - cum.reshape(nv, 1, 8), 0.0)) * l_inc
+        kb, vb = kh * beta, vh * beta
+        n = np.matmul(kb, kh.transpose(0, 2, 1)) * (pair * l_str)
+        inv = np.linalg.inv(np.eye(8)[None, :, :] + n)
+        rhs = np.concatenate([vb, kb * np.exp(cum)], axis=-1)
+        x = np.matmul(inv, rhs)
+        u, wk = x[..., :dv], x[..., dv:]
+        crow = np.zeros((nv, 1, dv), np.float64)
+        crow[:, 0, :8] = cum.reshape(nv, 8)
+        pend = np.concatenate([kh, u, wk, crow], axis=1).astype(np.float16)
+
+        # Sequential ground-truth recurrence along accepted tree path [0, 2, 5, 7]
+        s_ref = s0.copy()
+        for r in path:
+            s_ref = s_ref * np.exp(g[:, r : r + 1, :])
+            pred = np.matmul(kh[:, r : r + 1, :], s_ref)  # (nv, 1, dv)
+            delta = (vh[:, r : r + 1, :] - pred) * beta[:, r : r + 1, :]
+            s_ref = s_ref + np.matmul(kh[:, r : r + 1, :].transpose(0, 2, 1), delta)
+
+        # Flush via V8DecBatch's lazy commit
+        conv = rng.standard_normal((11, 10240)).astype(np.float16)
+        conv_ref = conv[[3 + 2, 3 + 5, 3 + 7]].copy()
+        rec = s0.astype(np.float16).copy()
+        csel, cm, cl, has_p = _make_lazy_mats(path)
+        self.assertTrue(has_p)
+        _flush_lazy_numpy(conv, rec, pend, csel, cm, cl)
+
+        np.testing.assert_allclose(conv[:3], conv_ref, atol=1e-3)
+        np.testing.assert_allclose(rec.astype(np.float32), s_ref.astype(np.float32), atol=5e-3, rtol=1e-2)
+        self.assertEqual(float(np.max(np.abs(pend))), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
