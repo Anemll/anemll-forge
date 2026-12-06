@@ -628,6 +628,11 @@ class SlotPool:
                     "pos": s.pos,
                     "ctx": s.allocated_ctx,
                     "fed": len(s.fed),
+                    **(
+                        {"prompt_len": len(s.request.ids), "prefill_pos": s.request.prefill_cursor}
+                        if s.state == "prefilling" and s.request is not None
+                        else {}
+                    ),
                 }
                 for s in self.slots
             ],
