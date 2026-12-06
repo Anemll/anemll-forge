@@ -293,7 +293,7 @@ int main(int argc, char **argv) {
                 uint32_t max_inflight = 3u;
                 double t0 = now_us();
                 while (sent_done < n_chunks || recv_done < n_chunks) {
-                    while (next_send < n_chunks && (next_send - recv_done) < max_inflight) {
+                    while (next_send < n_chunks && ((int32_t)next_send - (int32_t)recv_done) < (int32_t)max_inflight) {
                         uint32_t off = next_send * pf_chunk;
                         struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
                         struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
@@ -388,7 +388,7 @@ int main(int argc, char **argv) {
                 static uint8_t tmp_chunk[SHM_PF_BYTES];
                 double t0 = now_us();
                 while (sent_done < n_chunks || recv_done < n_chunks) {
-                    while (next_send < n_chunks && (next_send - recv_done) < (uint32_t)RDMA_RING) {
+                    while (next_send < n_chunks && ((int32_t)next_send - (int32_t)recv_done) < (int32_t)RDMA_RING) {
                         uint32_t off = next_send * pf_chunk;
                         struct ibv_sge sge = {.addr = (uintptr_t)(shm->pf_send_buf + off), .length = pf_chunk, .lkey = smr64->lkey};
                         struct ibv_send_wr wr = {.wr_id = RDMA_SEND_ID, .sg_list = &sge, .num_sge = 1,
