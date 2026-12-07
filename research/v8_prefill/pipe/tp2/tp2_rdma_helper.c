@@ -285,7 +285,9 @@ int main(int argc, char **argv) {
             uint32_t raw_bytes = atomic_load_explicit(&shm->cmd_bytes, memory_order_relaxed);
             uint32_t buf_idx = raw_bytes & 1u;
             uint32_t bytes = raw_bytes & ~1u;
-            if (bytes != SHM_PF256_BYTES) die("RDMA_EXCH256 bytes %u != SHM_PF256_BYTES %u", bytes, (uint32_t)SHM_PF256_BYTES);
+            if (bytes == 0u || bytes > SHM_PF256_BYTES || (bytes % pf_chunk) != 0u) {
+                die("RDMA_EXCH256 bytes %u invalid (pf_chunk=%u max=%u)", bytes, pf_chunk, (uint32_t)SHM_PF256_BYTES);
+            }
             uint8_t *dst_buf = buf_idx ? shm->pf256_recv_buf2 : shm->pf256_recv_buf;
             if (tcp_only) {
                 if (!peer) {
@@ -297,7 +299,7 @@ int main(int argc, char **argv) {
                 }
             } else {
                 // Continuous back-to-back pipelined streaming (window=3 out of RDMA_RING=4 -> 1 spare RX WR always posted!)
-                uint32_t n_chunks = SHM_PF256_BYTES / pf_chunk;
+                uint32_t n_chunks = bytes / pf_chunk;
                 uint32_t next_send = 0, sent_done = 0, recv_done = 0;
                 uint32_t max_inflight = 3u;
                 double t0 = now_us();

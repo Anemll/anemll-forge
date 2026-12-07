@@ -44,6 +44,7 @@ class BatchRequest:
     tools: Any
     stream: bool
     include_usage: bool
+    is_summary: bool = False
 
     # Coordination with HTTP handler thread
     events: queue.Queue = field(default_factory=queue.Queue)
@@ -257,16 +258,26 @@ class BatchScheduler:
             if had_decoding_before:
                 slot, rem_tok = self._pick_prefill_slot(prefilling)
                 # Run a prefill chunk immediately for tiny continuations (<=128 tok); otherwise pace by
-                # both `decode_steps_per_prefill` AND wall-time `prefill_duty` (scaling up to 70% when
-                # 2-3 slots are waiting to prefill so they join batched C=3/C=4 decode promptly).
-                eff_duty = min(0.70, self.prefill_duty + 0.15 * max(0, len(prefilling) - 1)) if self.prefill_duty < 1.0 else 1.0
+                # both `decode_steps_per_prefill` AND fair wall-time `prefill_duty` scaled by (n_pf, n_dec):
+                #   1pf/3dec -> 0.20 (80% decode, 1024-tok ~0.9s chunks so 3 decoders stay smooth!)
+                #   1pf/2dec -> 0.25 (75% decode, 1024-tok chunks)
+                #   1pf/1dec -> 0.40 (60% decode), 2pf/2dec -> 0.40
+                #   2pf/1dec -> 0.57, 3pf/1dec -> 0.67 (2048-tok NP8=4/D=2 chunks for peak prefill)
+                n_pf, n_dec = len(prefilling), len(decoding)
+                if self.prefill_duty < 1.0:
+                    eff_duty = max(0.20, min(0.70, n_pf / (n_pf + 1.5 * n_dec)))
+                else:
+                    eff_duty = 1.0
                 now_pf = time.perf_counter()
                 time_ok = eff_duty >= 1.0 or now_pf >= self._prefill_not_before
                 if (self._dec_since_prefill >= self.decode_steps_per_prefill and time_ok) or rem_tok <= 128:
                     self._dec_since_prefill = 0
                     t_pf0 = time.perf_counter()
+                    step_chunk = self.prefill_chunk
+                    if step_chunk >= 1024:
+                        step_chunk = 1024 if (n_dec >= 2 and n_pf == 1) else max(step_chunk, 2048)
                     try:
-                        self._step_prefill(slot, slot.request, self.prefill_chunk)
+                        self._step_prefill(slot, slot.request, step_chunk)
                     except Exception as exc:  # noqa: BLE001
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     dt_pf = time.perf_counter() - t_pf0
@@ -390,19 +401,69 @@ class BatchScheduler:
             if self.pool.active_slot is slot:
                 self.engine.model.pending = slot.pending
 
+    _SYS_DYNAMIC_MARKERS = (
+        "Current date:",
+        "Current date and time:",
+        "Current time:",
+        "Current working directory:",
+        "Today's date:",
+        "\nDate:",
+        "\nWorking directory:",
+        "\n<env>",
+        "\nSession ",
+    )
+
+    def _find_static_sys_cut(self, ids: list[int], sys_cut: int) -> int:
+        """Find token boundary right before dynamic date/cwd/env lines inside ids[:sys_cut] so multiple
+        sessions with different timestamps or working directories share the static system prefix."""
+        if sys_cut < 512:
+            return 0
+        tok = getattr(self.engine, "tok", None)
+        if tok is None or not hasattr(tok, "decode"):
+            return 0
+        win_start = max(0, sys_cut - 4096)
+        try:
+            tail = tok.decode(ids[win_start:sys_cut], skip_special_tokens=False)
+        except Exception:
+            return 0
+        pos_char = -1
+        for m in self._SYS_DYNAMIC_MARKERS:
+            idx = tail.find(m)
+            if idx > 0 and (pos_char < 0 or idx < pos_char):
+                pos_char = idx
+        if pos_char <= 0:
+            return 0
+        # Snap to preceding newline if one immediately precedes the marker
+        if pos_char > 0 and tail[pos_char - 1] == "\n":
+            pos_char -= 1
+        target_prefix = tail[:pos_char]
+        lo, hi = win_start, sys_cut
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            try:
+                s = tok.decode(ids[win_start:mid], skip_special_tokens=False)
+            except Exception:
+                return 0
+            if len(s) <= len(target_prefix) and target_prefix.startswith(s):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo if 256 <= lo <= sys_cut - 8 else 0
+
     def _try_clone_system_snapshot(self, slot: SlotState, ids: list[int]) -> tuple[int, str] | None:
-        """Clone a matching 'system'/'sysk' snapshot + KV rows from another warm slot into `slot`."""
+        """Clone a matching 'system'/'sys_static'/'sysk' snapshot + KV rows from another warm slot into `slot`."""
         eng = self.engine
         is_tp2_local = bool(getattr(eng.model, "is_tp2_only", False) and getattr(eng.model, "has_multi_slot", False))
         if not is_tp2_local and not hasattr(eng, "_kv_rows"):
             return None
         best_donor: SlotState | None = None
         best_snap: dict | None = None
+        best_key: str = "system"
         best_n = 0
         for donor in self.pool.slots:
             if donor is slot or not donor.initialized or not donor.snaps:
                 continue
-            for sk in ("system", "sysk"):
+            for sk in ("system", "sys_static", "sysk"):
                 ds = donor.snaps.get(sk)
                 if not ds or "ids" not in ds:
                     continue
@@ -411,15 +472,19 @@ class BatchScheduler:
                     continue
                 if "kv" not in ds and (len(donor.fed) < ns or donor.fed[:ns] != ds["ids"]):
                     continue
-                best_donor, best_snap, best_n = donor, ds, ns
+                best_donor, best_snap, best_key, best_n = donor, ds, sk, ns
         if best_donor is None or best_snap is None:
             return None
-        # Fast path for 2-Mac TP2 multi-slot: local GPU clone of KV[0..ns) + local 'system' GDN + drafter ring!
+        # Fast path for 2-Mac TP2 multi-slot: local GPU clone of KV[0..ns) + local GDN + drafter ring!
+        saved_positions = getattr(eng.model, "_tp2_sys_positions", None)
+        if saved_positions is None:
+            p0_saved = int(getattr(eng.model, "_tp2_sys_pos", 0))
+            saved_positions = [p0_saved] if p0_saved > 0 else []
         if (
             getattr(eng.model, "is_tp2_only", False)
             and getattr(eng.model, "has_multi_slot", False)
             and best_snap.get("tp2_sys_saved")
-            and getattr(eng.model, "_tp2_sys_pos", 0) == best_n
+            and best_n in saved_positions
         ):
             try:
                 self._sync_slot_to_bridge(best_donor)
@@ -437,7 +502,7 @@ class BatchScheduler:
                 eng.model.hi = best_n
                 eng.model.pending = 0
                 eng.fed = list(ids[:best_n])
-                eng.snaps["system"] = dict(best_snap)
+                eng.snaps[best_key] = dict(best_snap)
                 if "dr" in best_snap and hasattr(eng, "_ring_restore"):
                     eng._ring_restore(best_snap["dr"])
                 tp2 = getattr(eng, "tp2", None)
@@ -447,13 +512,13 @@ class BatchScheduler:
                     tp2._gpu_ring_gen = tp2._d_ring_gen
                 self.pool._save_active()
                 self.log(
-                    f"[batch] slot {slot.slot_id}: TP2 local cloned 'system' ({best_n} tok) "
+                    f"[batch] slot {slot.slot_id}: TP2 local cloned '{best_key}' ({best_n} tok) "
                     f"from slot {best_donor.slot_id} in {dt_ms:.1f} ms"
                 )
-                return best_n, f"shared 'system' TP2 (slot {best_donor.slot_id})"
+                return best_n, f"shared '{best_key}' TP2 (slot {best_donor.slot_id})"
             except Exception as exc:  # noqa: BLE001
                 self.pool.activate(slot)
-                self.log(f"[batch] slot {slot.slot_id}: TP2 'system' clone failed ({type(exc).__name__}: {exc}); fallback")
+                self.log(f"[batch] slot {slot.slot_id}: TP2 '{best_key}' clone failed ({type(exc).__name__}: {exc}); fallback")
         t0 = time.perf_counter()
         try:
             if "kv" in best_snap:
@@ -491,7 +556,11 @@ class BatchScheduler:
             default=None,
         )
         key = next((k for k, v in eng.snaps.items() if v is best), None)
-        if key != "sysk" and hasattr(eng, "_save_sysk"):
+        if (
+            key != "sysk"
+            and hasattr(eng, "_save_sysk")
+            and not (getattr(eng.model, "is_tp2_only", False) and getattr(eng.model, "has_multi_slot", False))
+        ):
             eng._save_sysk(ids)
 
         cold = False
@@ -532,10 +601,14 @@ class BatchScheduler:
         h = eng.user_hdr
         sys_cut = next((i for i in range(len(ids) - len(h) + 1) if ids[i : i + len(h)] == h), 0)
         cuts = []
-        if sys_cut > reused and ("system" not in eng.snaps or eng.snaps["system"]["ids"] != ids[:sys_cut]):
-            cuts.append((sys_cut, "system"))
-        if turn_cut > reused:
-            cuts.append((turn_cut, "turn"))
+        if not req.is_summary:
+            static_cut = self._find_static_sys_cut(ids, sys_cut) if sys_cut > reused else 0
+            if static_cut > reused and ("sys_static" not in eng.snaps or eng.snaps["sys_static"]["ids"] != ids[:static_cut]):
+                cuts.append((static_cut, "sys_static"))
+            if sys_cut > reused and ("system" not in eng.snaps or eng.snaps["system"]["ids"] != ids[:sys_cut]):
+                cuts.append((sys_cut, "system"))
+            if turn_cut > reused:
+                cuts.append((turn_cut, "turn"))
         req.prefill_cuts = sorted(cuts)
         req.prefill_done_cuts = set()
         if eng.drafter is not None:
@@ -639,16 +712,20 @@ class BatchScheduler:
                     if c == next_cut and k != "turn" and k not in req.prefill_done_cuts:
                         eng._snapshot(k, ids[:c])
                         if (
-                            k == "system"
+                            k in ("system", "sys_static")
                             and getattr(eng.model, "is_tp2_only", False)
                             and getattr(eng.model, "has_multi_slot", False)
                             and c >= 256
-                            and c >= int(getattr(eng.model, "_tp2_sys_pos", 0))
                         ):
                             eng.model.tp2_save_sys(slot.slot_id, c)
                             eng.model._tp2_sys_pos = c
-                            if "system" in eng.snaps:
-                                eng.snaps["system"]["tp2_sys_saved"] = True
+                            hist = list(getattr(eng.model, "_tp2_sys_positions", []))
+                            if c in hist:
+                                hist.remove(c)
+                            hist.append(c)
+                            eng.model._tp2_sys_positions = hist[-4:]
+                            if k in eng.snaps:
+                                eng.snaps[k]["tp2_sys_saved"] = True
                         req.prefill_done_cuts.add(k)
 
         req.prefill_cursor = i
@@ -658,7 +735,7 @@ class BatchScheduler:
     def _complete_prefill(self, slot: SlotState, req: BatchRequest) -> None:
         eng = self.engine
         self.pool.activate(slot)
-        if not (getattr(eng.model, "is_tp2_only", False) and len(req.ids) < 256):
+        if not req.is_summary and not (getattr(eng.model, "is_tp2_only", False) and len(req.ids) < 256):
             eng._snapshot("gen", req.ids)
         if hasattr(eng, "_dec_last"):
             eng._dec_last = len(req.ids)
@@ -1116,7 +1193,9 @@ class BatchScheduler:
                 req.loop, req.finish, req.done = per, "stop", True
 
         if req.done:
-            self._finish_slot(slot, keep_cache=True)
+            # One-shot compaction/summary prompts are never continued: release KV immediately so waiting
+            # compacting or coding sessions recover 64k-96k of KV pool right away instead of blocking.
+            self._finish_slot(slot, keep_cache=(not req.is_summary))
 
     def _build_result(self, req: BatchRequest) -> dict:
         dt = max(time.perf_counter() - req.t_decode_start, 1e-9) if req.t_decode_start else 0.0
@@ -1281,7 +1360,8 @@ def make_batched_handler(engine: Any, scheduler: BatchScheduler, server_mod: Any
             effort = req_json.get("reasoning_effort") or kw.get("reasoning_effort")
             if effort:
                 kw["reasoning_effort"] = {"minimal": "low", "low": "low", "medium": "medium"}.get(effort, "xhigh")
-            if not engine.a.summary_think and kw["enable_thinking"] and S.is_summary_request(req_json.get("messages")):
+            is_summary = bool(S.is_summary_request(req_json.get("messages")))
+            if not engine.a.summary_think and kw["enable_thinking"] and is_summary:
                 kw["enable_thinking"] = False
                 kw.pop("reasoning_effort", None)
 
@@ -1337,6 +1417,7 @@ def make_batched_handler(engine: Any, scheduler: BatchScheduler, server_mod: Any
                 tools=tools,
                 stream=stream,
                 include_usage=include_usage,
+                is_summary=is_summary,
             )
             t0 = time.perf_counter()
             scheduler.submit(breq)

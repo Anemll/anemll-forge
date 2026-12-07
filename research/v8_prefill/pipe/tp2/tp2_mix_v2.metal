@@ -4152,7 +4152,7 @@ kernel void attn_softmax8_pf64(device half *S [[buffer(0)]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[8];
     uint gh = r / (6u * T_VAL);
-    device half *row = S + r * TK;
+    device half *row = S + (ulong)r * TK;
     device const half *vs = VS + (ulong)gh * Lmax + a;
     int lim = int(p0 + (r & (T_VAL - 1u)) + 1) - int(a);
     uint nv = uint(clamp(lim, 0, int(n)));
@@ -4202,12 +4202,12 @@ kernel void attn_pv8_pf64(device half *P [[buffer(0)]],
                           uint3 tg [[threadgroup_position_in_grid]]) {
     uint dt = tg.x, rt = tg.y, gh = tg.z;
     uint r0 = gh * (6u * T_VAL) + rt * 64u;
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tP(P + r0 * TK, dextents<int32_t, 2>(int(n), 64),
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tP(P + (ulong)r0 * TK, dextents<int32_t, 2>(int(n), 64),
                                                                 array<int32_t, 2>{1, int(TK)});
     tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tV(V8 + ((ulong)gh * Lmax + a) * 256 + dt * 64,
                                                                   dextents<int32_t, 2>(64, int(n)),
                                                                   array<int32_t, 2>{1, 256});
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(O + r0 * 256 + dt * 64, dextents<int32_t, 2>(64, 64),
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tO(O + (ulong)r0 * 256ul + dt * 64, dextents<int32_t, 2>(64, 64),
                                                                  array<int32_t, 2>{1, 256});
     constexpr auto d = matmul2d_descriptor(64, 64, static_cast<int>(dynamic_extent), false, false, false, matmul2d_descriptor::mode::multiply);
     matmul2d<d, execution_simdgroups<4>> op;
@@ -4241,7 +4241,7 @@ kernel void attn_merge_pf64(device const float *O_tile [[buffer(0)]],
         la = lp * wp + lt * wt;
     }
     if (!is_last) {
-        O_acc[r * 256 + d] = oa;
+        O_acc[(ulong)r * 256ul + d] = oa;
         if (d == 0) { st_acc[2 * r] = ma; st_acc[2 * r + 1] = la; }
     } else {
 #if T_VAL >= 256
@@ -4253,6 +4253,65 @@ kernel void attn_merge_pf64(device const float *O_tile [[buffer(0)]],
         float gv = qg[(h * 512 + 256 + d) * T_VAL + t];
         on[(h * 256 + d) * T_VAL + t] = (la > 0.0f ? (oa / la) : 0.0f) / (1.0f + exp(-gv));
 #endif
+    }
+}
+
+// Fast 128-thread FP8 softmax for TK <= 512 (n <= 512, n % 4 == 0): 1 half4/thread, 0 loop, 2x occupancy!
+// Grid: (12 * T_VAL, 1, 1) x 128 threads.
+kernel void attn_softmax8_f8_tk512(device const half *S [[buffer(0)]],
+                                   device uchar *P8 [[buffer(1)]],
+                                   device float *st [[buffer(2)]],
+                                   constant uint &a [[buffer(3)]],
+                                   constant uint &n [[buffer(4)]],
+                                   constant uint &p0 [[buffer(5)]],
+                                   constant uint &TK [[buffer(6)]],
+                                   uint r [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sl [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[4];
+    device const half *row = S + (ulong)r * TK;
+    device uchar *prow = P8 + (ulong)r * n;
+#if T_VAL >= 256
+    int lim = int(p0 + (r & 127u) + 1) - int(a);
+#else
+    int lim = int(p0 + (r & (T_VAL - 1u)) + 1) - int(a);
+#endif
+    uint nv = uint(clamp(lim, 0, int(n)));
+    uint nv4 = nv >> 2, n4 = n >> 2;
+    half4 x = half4(-INFINITY);
+    if (tid < nv4) {
+        x = ((device const half4 *)row)[tid];
+    } else if (tid * 4u < nv) {
+        uint j0 = tid * 4u;
+        x = half4((j0 < nv) ? row[j0] : half(-INFINITY),
+                  (j0 + 1 < nv) ? row[j0 + 1] : half(-INFINITY),
+                  (j0 + 2 < nv) ? row[j0 + 2] : half(-INFINITY),
+                  (j0 + 3 < nv) ? row[j0 + 3] : half(-INFINITY));
+    }
+    float m = simd_max(float(max(max(x.x, x.y), max(x.z, x.w))));
+    if (sl == 0) part[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = max(max(part[0], part[1]), max(part[2], part[3]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    if (tid < n4) {
+        half4 e = (m > -INFINITY) ? exp(x - half4(half(m))) : half4(0.0h);
+        if (tid >= nv4) {
+            uint j0 = tid * 4u;
+            e = half4((j0 < nv) ? e.x : 0.0h, (j0 + 1 < nv) ? e.y : 0.0h,
+                      (j0 + 2 < nv) ? e.z : 0.0h, (j0 + 3 < nv) ? e.w : 0.0h);
+        }
+        half4 es = e * 256.0h;
+        ((device uchar4 *)prow)[tid] = uchar4(uchar(e4m3_h(es.x)), uchar(e4m3_h(es.y)), uchar(e4m3_h(es.z)), uchar(e4m3_h(es.w)));
+        s = float(e.x) + float(e.y) + float(e.z) + float(e.w);
+    }
+    s = simd_sum(s);
+    if (sl == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        st[2 * r] = m;
+        st[2 * r + 1] = (part[0] + part[1] + part[2] + part[3]) * 256.0f;
     }
 }
 
@@ -4270,8 +4329,8 @@ kernel void attn_softmax8_f8_pf64(device const half *S [[buffer(0)]],
                                   uint sl [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float part[8];
-    device const half *row = S + r * TK;
-    device uchar *prow = P8 + r * n;
+    device const half *row = S + (ulong)r * TK;
+    device uchar *prow = P8 + (ulong)r * n;
 #if T_VAL >= 256
     int lim = int(p0 + (r & 127u) + 1) - int(a);
 #else

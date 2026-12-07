@@ -70,7 +70,7 @@ class Tp2Bridge:
         self.has_multi_slot = bool(info.get("has_multi_slot", False))
         self.has_batch2 = bool(info.get("has_batch2", False))
         if self.has_multi_slot:
-            rungs = [c for c in (8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608) if c <= self.max_ctx]
+            rungs = [c for c in (8192, 16384, 24576, 32768, 49152, 65536, 81920, 98304, 131072, 196608) if c <= self.max_ctx]
             if not rungs or rungs[-1] != self.max_ctx:
                 rungs.append(self.max_ctx)
             self.ladder = sorted(set(rungs))

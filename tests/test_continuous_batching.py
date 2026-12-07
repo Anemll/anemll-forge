@@ -1064,6 +1064,90 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertIs(pick2, s2)
         self.assertEqual(rem2, 60)
 
+    def test_sys_static_prefix_cut_and_multi_snapshot_tp2_clone(self):
+        """Verify _find_static_sys_cut isolates static system prefix before dynamic date/cwd footers and
+        allows cross-slot TP2 local cloning even when multiple distinct system snapshot lengths exist."""
+        class _WordTok:
+            def __init__(self):
+                self.vocab = {
+                    1: "STATIC ",
+                    2: "\nCurrent date: 2026-12-06",
+                    3: "\nCurrent date: 2026-12-07",
+                    4: "\nCurrent working directory: /tmp/a",
+                    5: "\nCurrent working directory: /tmp/b",
+                    9: "<|im_start|>user\n",
+                }
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(self.vocab.get(t, f"t{t} ") for t in ids)
+
+        eng = FakeEngine()
+        eng.tok = _WordTok()
+        eng.user_hdr = [9]
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model._tp2_sys_positions = []
+        cloned = []
+        eng.model.tp2_save_sys = lambda sid, pos: None
+        eng.model.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0: max(8192, need_ctx)
+        def _fake_clone(src, dst, n_tokens, need_ctx=0, use_sys=True):
+            cloned.append((src, dst, n_tokens, use_sys))
+            return max(8192, need_ctx), 12.0
+        eng.model.tp2_clone_slot = _fake_clone
+
+        sched = BatchScheduler(eng, S, max_batch=4, kv_pool_tokens=32768, prefill_chunk=1024, log=lambda m: None)
+        static_prefix = [1] * 600
+        # Session A: 600 static + 10 dynamic date/cwd + user_hdr + user prompt
+        ids_a = static_prefix + [2] + [4] * 9 + [9] + [10] * 30
+        sys_cut_a = 610
+        cut = sched._find_static_sys_cut(ids_a, sys_cut_a)
+        self.assertEqual(cut, 600)
+
+        # Populate slot 0 as warm donor with BOTH sys_static (600) and system (610), plus a second saved pos (700)
+        s0, s1 = sched.pool.slots[0], sched.pool.slots[1]
+        s0.initialized = True
+        s0.fed = list(ids_a)
+        s0.snaps = {
+            "sys_static": {"ids": list(static_prefix), "tp2_sys_saved": True},
+            "system": {"ids": list(ids_a[:sys_cut_a]), "tp2_sys_saved": True},
+        }
+        eng.model._tp2_sys_positions = [600, 610, 700]
+        eng.model._tp2_sys_pos = 700  # Even though latest global pos is 700, 600 is in the 4-entry bank!
+
+        # Session B has different date/cwd footer -> misses 'system', MUST hit 'sys_static' at 600 via TP2 local clone!
+        ids_b = static_prefix + [3] + [5] * 12 + [9] + [11] * 30
+        res = sched._try_clone_system_snapshot(s1, ids_b)
+        self.assertIsNotNone(res)
+        reused, how = res
+        self.assertEqual(reused, 600)
+        self.assertIn("sys_static", how)
+        self.assertEqual(cloned, [(0, 1, 600, True)])
+
+    def test_summary_compaction_frees_kv_and_skips_tp2_sysk(self):
+        """Verify one-shot compaction/summary requests release KV on finish (keep_cache=False),
+        never pollute system snapshots, and skip slow Python _save_sysk on TP2 multi-slot."""
+        eng = FakeEngine()
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0: max(8192, need_ctx)
+        freed = []
+        eng.model.tp2_free_slot = lambda sid: freed.append(sid)
+        sysk_calls = []
+        eng._save_sysk = lambda ids: sysk_calls.append(len(ids))
+
+        sched = BatchScheduler(eng, S, max_batch=2, kv_pool_tokens=32768, prefill_chunk=256, log=lambda m: None)
+        req = _make_req("compact_0", [20, 21, 22, 23, 24], max_tokens=2)
+        req.is_summary = True
+        sched.submit(req)
+        for _ in range(30):
+            sched.step_once()
+            if req.done:
+                break
+        self.assertTrue(req.done)
+        self.assertEqual(sysk_calls, [], "TP2 multi-slot must skip slow Python _save_sysk!")
+        self.assertEqual(sched.pool.slots[0].state, "idle")
+        self.assertEqual(sched.pool.slots[0].allocated_ctx, 0, "Compaction slot KV must be freed on finish!")
+        self.assertIn(0, freed)
+
 
 if __name__ == "__main__":
     unittest.main()

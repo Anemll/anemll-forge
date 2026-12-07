@@ -1178,6 +1178,118 @@ static inline void add3AndCopy512Slice(_Float16 *x_s, const _Float16 *m_s, const
     }
 }
 
+// ---- Fast NEON Block-32 Q6 RDMA compression for runPrefill2048 (26 B/32 elems -> 1,064,960 B/half = 2x less RDMA!) ---
+static inline void quantQ6_512Slice(const _Float16 *src, uint8_t *dst, size_t n_blocks) {
+    const float32x4_t v32 = vdupq_n_f32(32.0f);
+    const int32x4_t vmin1 = vdupq_n_s32(1), vmax63 = vdupq_n_s32(63);
+    const uint8x16_t v0f = vdupq_n_u8(0x0Fu);
+    for (size_t b = 0; b < n_blocks; b++, src += 32, dst += 26) {
+        float16x8_t h0 = vld1q_f16((const float16_t *)src);
+        float16x8_t h1 = vld1q_f16((const float16_t *)(src + 8));
+        float16x8_t h2 = vld1q_f16((const float16_t *)(src + 16));
+        float16x8_t h3 = vld1q_f16((const float16_t *)(src + 24));
+        float16x8_t am = vmaxq_f16(vmaxq_f16(vabsq_f16(h0), vabsq_f16(h1)),
+                                   vmaxq_f16(vabsq_f16(h2), vabsq_f16(h3)));
+        float mx = (float)vmaxvq_f16(am);
+        float sc = (mx > 1e-6f) ? (mx * (1.0f / 31.0f)) : 1.0f;
+        float inv = (mx > 1e-6f) ? (31.0f / mx) : 0.0f;
+        *(_Float16 *)dst = (_Float16)sc;
+        float32x4_t vi = vdupq_n_f32(inv);
+        int32x4_t i0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_low_f16(h0)),  vi)), vmin1), vmax63);
+        int32x4_t i1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_high_f16(h0)), vi)), vmin1), vmax63);
+        int32x4_t i2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_low_f16(h1)),  vi)), vmin1), vmax63);
+        int32x4_t i3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_high_f16(h1)), vi)), vmin1), vmax63);
+        int32x4_t i4 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_low_f16(h2)),  vi)), vmin1), vmax63);
+        int32x4_t i5 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_high_f16(h2)), vi)), vmin1), vmax63);
+        int32x4_t i6 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_low_f16(h3)),  vi)), vmin1), vmax63);
+        int32x4_t i7 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vfmaq_f32(v32, vcvt_f32_f16(vget_high_f16(h3)), vi)), vmin1), vmax63);
+        uint16x8_t u0 = vcombine_u16(vqmovun_s32(i0), vqmovun_s32(i1));
+        uint16x8_t u1 = vcombine_u16(vqmovun_s32(i2), vqmovun_s32(i3));
+        uint16x8_t u2 = vcombine_u16(vqmovun_s32(i4), vqmovun_s32(i5));
+        uint16x8_t u3 = vcombine_u16(vqmovun_s32(i6), vqmovun_s32(i7));
+        uint8x16_t q0 = vcombine_u8(vmovn_u16(u0), vmovn_u16(u1));
+        uint8x16_t q1 = vcombine_u8(vmovn_u16(u2), vmovn_u16(u3));
+        uint8x16_t ev = vuzp1q_u8(q0, q1);
+        uint8x16_t od = vuzp2q_u8(q0, q1);
+        vst1q_u8(dst + 2, vorrq_u8(vandq_u8(ev, v0f), vshlq_n_u8(vandq_u8(od, v0f), 4)));
+        uint8x16_t h01 = vorrq_u8(vshrq_n_u8(ev, 4), vshlq_n_u8(vshrq_n_u8(od, 4), 2));
+        uint8x8_t hl = vuzp1_u8(vget_low_u8(h01), vget_high_u8(h01));
+        uint8x8_t hh = vuzp2_u8(vget_low_u8(h01), vget_high_u8(h01));
+        vst1_u8(dst + 18, vorr_u8(hl, vshl_n_u8(hh, 4)));
+    }
+}
+
+static inline void dequantQ6_32(const uint8_t *rp, float16x8_t *r0, float16x8_t *r1, float16x8_t *r2, float16x8_t *r3) {
+    float16x8_t vsc = vdupq_n_f16(*(const float16_t *)rp);
+    uint8x16_t lo = vld1q_u8(rp + 2);
+    uint8x8_t  hi = vld1_u8(rp + 18);
+    uint8x16_t el = vandq_u8(lo, vdupq_n_u8(0x0Fu));
+    uint8x16_t ol = vshrq_n_u8(lo, 4);
+    uint8x8_t hev = vand_u8(hi, vdup_n_u8(0x0Fu));
+    uint8x8_t hod = vshr_n_u8(hi, 4);
+    uint8x16_t h01 = vcombine_u8(vzip1_u8(hev, hod), vzip2_u8(hev, hod));
+    uint8x16_t qe = vorrq_u8(el, vshlq_n_u8(vandq_u8(h01, vdupq_n_u8(0x03u)), 4));
+    uint8x16_t qo = vorrq_u8(ol, vshlq_n_u8(vshrq_n_u8(h01, 2), 4));
+    uint8x16_t q0 = vzip1q_u8(qe, qo);
+    uint8x16_t q1 = vzip2q_u8(qe, qo);
+    int16x8_t v32 = vdupq_n_s16(32);
+    *r0 = vmulq_f16(vcvtq_f16_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(q0))),  v32)), vsc);
+    *r1 = vmulq_f16(vcvtq_f16_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(q0))), v32)), vsc);
+    *r2 = vmulq_f16(vcvtq_f16_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(q1))),  v32)), vsc);
+    *r3 = vmulq_f16(vcvtq_f16_s16(vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(q1))), v32)), vsc);
+}
+
+static inline void add3InPlace512SliceQ6(_Float16 *x_s, const _Float16 *m_s, const uint8_t *r_q6, size_t n_blocks) {
+    for (size_t b = 0; b < n_blocks; b++, x_s += 32, m_s += 32, r_q6 += 26) {
+        float16x8_t r0, r1, r2, r3;
+        dequantQ6_32(r_q6, &r0, &r1, &r2, &r3);
+        vst1q_f16((float16_t *)(x_s +  0), vaddq_f16(vld1q_f16((const float16_t *)(x_s +  0)), vaddq_f16(vld1q_f16((const float16_t *)(m_s +  0)), r0)));
+        vst1q_f16((float16_t *)(x_s +  8), vaddq_f16(vld1q_f16((const float16_t *)(x_s +  8)), vaddq_f16(vld1q_f16((const float16_t *)(m_s +  8)), r1)));
+        vst1q_f16((float16_t *)(x_s + 16), vaddq_f16(vld1q_f16((const float16_t *)(x_s + 16)), vaddq_f16(vld1q_f16((const float16_t *)(m_s + 16)), r2)));
+        vst1q_f16((float16_t *)(x_s + 24), vaddq_f16(vld1q_f16((const float16_t *)(x_s + 24)), vaddq_f16(vld1q_f16((const float16_t *)(m_s + 24)), r3)));
+    }
+}
+
+static inline void add3AndCopy512SliceQ6(_Float16 *x_s, const _Float16 *m_s, const uint8_t *r_q6,
+                                         _Float16 *ax_s, int64_t xst, int n_ch) {
+    if (xst == 512 && x_s == ax_s) {
+        add3InPlace512SliceQ6(x_s, m_s, r_q6, (size_t)n_ch * 16u);
+    } else if (xst == 512) {
+        size_t nb = (size_t)n_ch * 16u;
+        for (size_t b = 0; b < nb; b++, x_s += 32, m_s += 32, ax_s += 32, r_q6 += 26) {
+            float16x8_t r0, r1, r2, r3;
+            dequantQ6_32(r_q6, &r0, &r1, &r2, &r3);
+            float16x8_t v0 = vaddq_f16(vld1q_f16((const float16_t *)(x_s +  0)), vaddq_f16(vld1q_f16((const float16_t *)(m_s +  0)), r0));
+            float16x8_t v1 = vaddq_f16(vld1q_f16((const float16_t *)(x_s +  8)), vaddq_f16(vld1q_f16((const float16_t *)(m_s +  8)), r1));
+            float16x8_t v2 = vaddq_f16(vld1q_f16((const float16_t *)(x_s + 16)), vaddq_f16(vld1q_f16((const float16_t *)(m_s + 16)), r2));
+            float16x8_t v3 = vaddq_f16(vld1q_f16((const float16_t *)(x_s + 24)), vaddq_f16(vld1q_f16((const float16_t *)(m_s + 24)), r3));
+            vst1q_f16((float16_t *)(x_s +  0), v0); vst1q_f16((float16_t *)(ax_s +  0), v0);
+            vst1q_f16((float16_t *)(x_s +  8), v1); vst1q_f16((float16_t *)(ax_s +  8), v1);
+            vst1q_f16((float16_t *)(x_s + 16), v2); vst1q_f16((float16_t *)(ax_s + 16), v2);
+            vst1q_f16((float16_t *)(x_s + 24), v3); vst1q_f16((float16_t *)(ax_s + 24), v3);
+        }
+    } else {
+        for (int c = 0; c < n_ch; c++) {
+            float16_t *xp = (float16_t *)(x_s + (size_t)c * 512u);
+            const float16_t *mp = (const float16_t *)(m_s + (size_t)c * 512u);
+            float16_t *da = (float16_t *)(ax_s + (size_t)c * xst);
+            const uint8_t *rp = r_q6 + (size_t)c * 16u * 26u;
+            for (int b = 0; b < 16; b++, xp += 32, mp += 32, da += 32, rp += 26) {
+                float16x8_t r0, r1, r2, r3;
+                dequantQ6_32(rp, &r0, &r1, &r2, &r3);
+                float16x8_t v0 = vaddq_f16(vld1q_f16(xp +  0), vaddq_f16(vld1q_f16(mp +  0), r0));
+                float16x8_t v1 = vaddq_f16(vld1q_f16(xp +  8), vaddq_f16(vld1q_f16(mp +  8), r1));
+                float16x8_t v2 = vaddq_f16(vld1q_f16(xp + 16), vaddq_f16(vld1q_f16(mp + 16), r2));
+                float16x8_t v3 = vaddq_f16(vld1q_f16(xp + 24), vaddq_f16(vld1q_f16(mp + 24), r3));
+                vst1q_f16(xp +  0, v0); vst1q_f16(da +  0, v0);
+                vst1q_f16(xp +  8, v1); vst1q_f16(da +  8, v1);
+                vst1q_f16(xp + 16, v2); vst1q_f16(da + 16, v2);
+                vst1q_f16(xp + 24, v3); vst1q_f16(da + 24, v3);
+            }
+        }
+    }
+}
+
 static inline void transpose8x8_u16(const uint16_t *r0, const uint16_t *r1, const uint16_t *r2, const uint16_t *r3,
                                     const uint16_t *r4, const uint16_t *r5, const uint16_t *r6, const uint16_t *r7,
                                     uint16_t *dst_col, size_t dst_stride) {
@@ -1940,7 +2052,8 @@ static void resetState64(Rank64 *R, int scrub_kv) {
 }
 
 static int g_fp8_attn = 1; // TP2_FP8_ATTN=1 (default): 48-TG FP8xFP8 prefill PV (-12 ms at 28K)
-static uint32_t g_attn_tk = 0u; // TP2_ATTN_TK=512|1024|2048 (0 = auto: 1024 for T=256, 2048 for T<=128)
+static uint32_t g_attn_tk = 0u; // TP2_ATTN_TK=512|1024|2048 (0 = auto: 2048)
+static int g_pf_q6 = 1; // TP2_PF_Q6=1 (default): Block-32 Q6 RDMA compression in runPrefill2048 (2.0x less RDMA!)
 static int g_pf_tgpu = 128; // TP2_PF_TGPU=128 (default: 1.73x faster T=128 GPU mixer!), 64 = T=64 fallback
 static int g_pf_pairs = 3;  // TP2_PF_PAIRS=3..6 for bench-pf deep cross-layer pipeline (3=384, 6=768 tok!)
 static int g_pf_depth = 0;  // TP2_PF_DEPTH=0 (auto: NP-2 for NP>=4, NP-1 for NP=3)
@@ -1985,7 +2098,7 @@ typedef struct {
     id<MTLComputePipelineState> d_rms, d_gc0, d_gc1, d_gc1_ss, d_rms_app, d_qkv, d_ckv, d_ckv_idx, d_attn, d_amg, d_sw, d_fin, d_hp, d_i8;
     // T=64 prefill-only fused glue & FlashAttention pipelines
     id<MTLComputePipelineState> pf_rp3, pf_rfw4, pf_rfw8, pf_gnf4, pf_swf4, pf_fw4;
-    id<MTLComputePipelineState> pf_gc, pf_gg, pf_gr, pf_aqk, pf_asm, pf_apv, pf_asm_f8, pf_apv_f8, pf_apv_f8_m, pf_amg;
+    id<MTLComputePipelineState> pf_gc, pf_gg, pf_gr, pf_aqk, pf_asm, pf_apv, pf_asm_f8, pf_asm_f8_512, pf_apv_f8, pf_apv_f8_m, pf_amg;
     id<MTLBuffer> h32, h16, hrot, qkv_or_qg, z_or_kp, vp, ab_out, conv, qh, qkh, vh, beta, dec16, o_raw;
     id<MTLBuffer> on, orot, part[3], tr32[3], tr16[3], Q8, QS, OP, MP, LP, cs, dummy, dec_inv;
     id<MTLBuffer> ffn_g32, ffn_u32, ffn_a32, ffn_arot, ffn_y16, ka_buf;
@@ -2123,6 +2236,7 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
         P->pf_asm    = mkP(dev, lib, @"attn_softmax8_pf64");
         P->pf_apv    = mkP(dev, lib, @"attn_pv8_pf64");
         P->pf_asm_f8 = mkP(dev, lib, @"attn_softmax8_f8_pf64");
+        P->pf_asm_f8_512 = mkP(dev, lib, @"attn_softmax8_f8_tk512");
         P->pf_apv_f8 = mkP(dev, lib, @"attn_pv_f8_pf64");
         if (T >= 128) P->pf_apv_f8_m = mkP(dev, lib, @"attn_pv_f8_fused_pf64");
         P->pf_amg    = mkP(dev, lib, @"attn_merge_pf64");
@@ -2168,7 +2282,7 @@ static void initPipeT(id<MTLDevice> dev, NSString *metalSrc, int T, PipeT *P) {
         P->pf_stt   = allocBuf(dev, nrows * 2u * 4u);
         P->pf_sta   = allocBuf(dev, nrows * 2u * 4u);
         P->pf_stb   = allocBuf(dev, nrows * 2u * 4u);
-        P->pf_Ot    = allocBuf(dev, nrows * 256u * 4u);
+        P->pf_Ot    = allocBuf(dev, g_fp8_attn ? 64u : (nrows * 256u * 4u));
         P->pf_Oa    = allocBuf(dev, nrows * 256u * 4u);
     }
     P->cs = allocBuf(dev, (size_t)T * 64 * 2 * 4);
@@ -2834,6 +2948,7 @@ typedef struct {
 typedef struct {
     int valid;
     uint32_t pos;
+    uint64_t lru_seq;
     uint8_t *gdn_CS[TP2_NLAYERS];
     uint8_t *gdn_S[TP2_NLAYERS];
     int has_draft;
@@ -2842,15 +2957,18 @@ typedef struct {
     int64_t d_slot_pos[2048];
 } Tp2SysSnap;
 
+#define TP2_MAX_SYS_SNAPS 4
 static int g_num_slots = 1;
 static uint32_t g_max_slot_lmax = 98304u;
 static int g_active_slot = 0;
 static Tp2Slot g_slots[TP2_MAX_SLOTS];
-static Tp2SysSnap g_sys_snap;
+static Tp2SysSnap g_sys_snaps[TP2_MAX_SYS_SNAPS];
+static uint64_t g_sys_snap_seq = 0;
 
 static void initSlots(id<MTLDevice> dev, Rank64 *R) {
     memset((void *)g_slots, 0, sizeof g_slots);
-    memset((void *)&g_sys_snap, 0, sizeof g_sys_snap);
+    memset((void *)g_sys_snaps, 0, sizeof g_sys_snaps);
+    g_sys_snap_seq = 0;
     g_active_slot = 0;
     // Slot 0 wraps the buffers allocated by loadRank64 + loadGpuDrafter
     Tp2Slot *S0 = &g_slots[0];
@@ -4061,11 +4179,19 @@ static void encodeHalfMixerPF64(id<MTLComputeCommandEncoder> e, PipeT *P, LayerG
                 [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 if (g_fp8_attn) {
-                    [e setComputePipelineState:P->pf_asm_f8];
-                    [e setBuffer:P->pf_Sc offset:0 atIndex:0]; [e setBuffer:P->pf_P8 offset:0 atIndex:1]; [e setBuffer:P->pf_stt offset:0 atIndex:2];
-                    [e setBytes:&a length:4 atIndex:3]; [e setBytes:&n length:4 atIndex:4];
-                    [e setBytes:&p0_h length:4 atIndex:5]; [e setBytes:&TK length:4 atIndex:6];
-                    [e dispatchThreadgroups:MTLSizeMake(row_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (P->pf_asm_f8_512 && n <= 512u && (n & 3u) == 0u) {
+                        [e setComputePipelineState:P->pf_asm_f8_512];
+                        [e setBuffer:P->pf_Sc offset:0 atIndex:0]; [e setBuffer:P->pf_P8 offset:0 atIndex:1]; [e setBuffer:P->pf_stt offset:0 atIndex:2];
+                        [e setBytes:&a length:4 atIndex:3]; [e setBytes:&n length:4 atIndex:4];
+                        [e setBytes:&p0_h length:4 atIndex:5]; [e setBytes:&TK length:4 atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(row_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [e setComputePipelineState:P->pf_asm_f8];
+                        [e setBuffer:P->pf_Sc offset:0 atIndex:0]; [e setBuffer:P->pf_P8 offset:0 atIndex:1]; [e setBuffer:P->pf_stt offset:0 atIndex:2];
+                        [e setBytes:&a length:4 atIndex:3]; [e setBytes:&n length:4 atIndex:4];
+                        [e setBytes:&p0_h length:4 atIndex:5]; [e setBytes:&TK length:4 atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(row_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                     if (P->pf_apv_f8_m && T_sub >= 128u) {
@@ -4291,7 +4417,7 @@ static void flushPendingCommit(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank6
 }
 
 static uint32_t chooseSlotLmax(uint32_t need) {
-    static const uint32_t ladder[] = { 8192u, 16384u, 24576u, 32768u, 49152u, 65536u, 98304u, 131072u, 196608u };
+    static const uint32_t ladder[] = { 8192u, 16384u, 24576u, 32768u, 49152u, 65536u, 81920u, 98304u, 131072u, 196608u };
     if (need == 0u) need = 8192u;
     for (size_t k = 0; k < sizeof(ladder) / sizeof(ladder[0]); k++) {
         if (ladder[k] >= need) {
@@ -4470,32 +4596,50 @@ static int saveSysSnap(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, in
     if (s < 0 || s >= g_num_slots) return -1;
     flushPendingCommit(q, P, P8, R);
     Tp2Slot *S = &g_slots[s];
+    // Pick existing entry with matching pos, else first unused entry, else LRU oldest entry
+    int idx = -1;
+    for (int k = 0; k < TP2_MAX_SYS_SNAPS; k++) {
+        if (g_sys_snaps[k].valid && g_sys_snaps[k].pos == pos) { idx = k; break; }
+    }
+    if (idx < 0) {
+        for (int k = 0; k < TP2_MAX_SYS_SNAPS; k++) {
+            if (!g_sys_snaps[k].valid) { idx = k; break; }
+        }
+    }
+    if (idx < 0) {
+        idx = 0;
+        for (int k = 1; k < TP2_MAX_SYS_SNAPS; k++) {
+            if (g_sys_snaps[k].lru_seq < g_sys_snaps[idx].lru_seq) idx = k;
+        }
+    }
+    Tp2SysSnap *sn = &g_sys_snaps[idx];
     for (int i = 0; i < R->n_layers; i++) {
         if (R->L[i].is_attn) continue;
-        if (!g_sys_snap.gdn_CS[i]) {
-            g_sys_snap.gdn_CS[i] = (uint8_t *)malloc(TP2_GDN_CS_BYTES);
-            g_sys_snap.gdn_S[i]  = (uint8_t *)malloc(TP2_GDN_S_BYTES);
+        if (!sn->gdn_CS[i]) {
+            sn->gdn_CS[i] = (uint8_t *)malloc(TP2_GDN_CS_BYTES);
+            sn->gdn_S[i]  = (uint8_t *)malloc(TP2_GDN_S_BYTES);
         }
-        memcpy(g_sys_snap.gdn_CS[i], S->gdn_CS[i].contents, TP2_GDN_CS_BYTES);
-        memcpy(g_sys_snap.gdn_S[i],  S->gdn_S[i].contents,  TP2_GDN_S_BYTES);
+        memcpy(sn->gdn_CS[i], S->gdn_CS[i].contents, TP2_GDN_CS_BYTES);
+        memcpy(sn->gdn_S[i],  S->gdn_S[i].contents,  TP2_GDN_S_BYTES);
     }
     if (g_gd.ready) {
         const size_t ring_b = (size_t)4 * 2056u * 128u * 2u;
         for (int l = 0; l < 5; l++) {
-            if (!g_sys_snap.d_ring_K[l]) {
-                g_sys_snap.d_ring_K[l] = (uint8_t *)malloc(ring_b);
-                g_sys_snap.d_ring_V[l] = (uint8_t *)malloc(ring_b);
+            if (!sn->d_ring_K[l]) {
+                sn->d_ring_K[l] = (uint8_t *)malloc(ring_b);
+                sn->d_ring_V[l] = (uint8_t *)malloc(ring_b);
             }
-            memcpy(g_sys_snap.d_ring_K[l], S->d_ring_K[l].contents, ring_b);
-            memcpy(g_sys_snap.d_ring_V[l], S->d_ring_V[l].contents, ring_b);
+            memcpy(sn->d_ring_K[l], S->d_ring_K[l].contents, ring_b);
+            memcpy(sn->d_ring_V[l], S->d_ring_V[l].contents, ring_b);
         }
-        if (s == g_active_slot) memcpy(g_sys_snap.d_slot_pos, g_gd.slot_pos, sizeof(g_sys_snap.d_slot_pos));
-        else                    memcpy(g_sys_snap.d_slot_pos, S->d_slot_pos, sizeof(g_sys_snap.d_slot_pos));
-        g_sys_snap.has_draft = 1;
+        if (s == g_active_slot) memcpy(sn->d_slot_pos, g_gd.slot_pos, sizeof(sn->d_slot_pos));
+        else                    memcpy(sn->d_slot_pos, S->d_slot_pos, sizeof(sn->d_slot_pos));
+        sn->has_draft = 1;
     }
-    g_sys_snap.pos = pos;
-    g_sys_snap.valid = 1;
-    printf("SLOT R%d saved local 'system' snapshot from s=%d at pos=%u\n", R->rank, s, pos);
+    sn->pos = pos;
+    sn->lru_seq = ++g_sys_snap_seq;
+    sn->valid = 1;
+    printf("SLOT R%d saved local 'system' snapshot[%d] from s=%d at pos=%u\n", R->rank, idx, s, pos);
     fflush(stdout);
     return 0;
 }
@@ -4507,7 +4651,17 @@ static int cloneSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *
     Tp2Slot *Src = &g_slots[src];
     Tp2Slot *Dst = &g_slots[dst];
     if (Src->Lmax < n_tokens) return -2;
-    if (use_sys && (!g_sys_snap.valid || g_sys_snap.pos != n_tokens)) return -3;
+    Tp2SysSnap *sn = NULL;
+    if (use_sys) {
+        for (int k = 0; k < TP2_MAX_SYS_SNAPS; k++) {
+            if (g_sys_snaps[k].valid && g_sys_snaps[k].pos == n_tokens) {
+                sn = &g_sys_snaps[k];
+                sn->lru_seq = ++g_sys_snap_seq;
+                break;
+            }
+        }
+        if (!sn) return -3;
+    }
     uint32_t req_ctx = (need_ctx > n_tokens) ? need_ctx : n_tokens;
     if (ensureSlotKv(dev, R, dst, req_ctx, 0u) != 0) return -4;
 
@@ -4523,12 +4677,12 @@ static int cloneSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *
         copyKvRangeLayer(Src->K8[i], Src->KS[i], Src->V8[i], Src->VS[i], Src->Vf[i], sL,
                          Dst->K8[i], Dst->KS[i], Dst->V8[i], Dst->VS[i], Dst->Vf[i], dL, n_tokens);
     });
-    // Copy GDN (from g_sys_snap if use_sys else from Src)
+    // Copy GDN (from matched sys snap if use_sys else from Src)
     for (int i = 0; i < R->n_layers; i++) {
         if (R->L[i].is_attn) continue;
         if (use_sys) {
-            memcpy(Dst->gdn_CS[i].contents, g_sys_snap.gdn_CS[i], TP2_GDN_CS_BYTES);
-            memcpy(Dst->gdn_S[i].contents,  g_sys_snap.gdn_S[i],  TP2_GDN_S_BYTES);
+            memcpy(Dst->gdn_CS[i].contents, sn->gdn_CS[i], TP2_GDN_CS_BYTES);
+            memcpy(Dst->gdn_S[i].contents,  sn->gdn_S[i],  TP2_GDN_S_BYTES);
         } else {
             memcpy(Dst->gdn_CS[i].contents, Src->gdn_CS[i].contents, TP2_GDN_CS_BYTES);
             memcpy(Dst->gdn_S[i].contents,  Src->gdn_S[i].contents,  TP2_GDN_S_BYTES);
@@ -4537,12 +4691,12 @@ static int cloneSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *
     // Copy GPU drafter ring
     if (g_gd.ready) {
         const size_t ring_b = (size_t)4 * 2056u * 128u * 2u;
-        if (use_sys && g_sys_snap.has_draft) {
+        if (use_sys && sn->has_draft) {
             for (int l = 0; l < 5; l++) {
-                memcpy(Dst->d_ring_K[l].contents, g_sys_snap.d_ring_K[l], ring_b);
-                memcpy(Dst->d_ring_V[l].contents, g_sys_snap.d_ring_V[l], ring_b);
+                memcpy(Dst->d_ring_K[l].contents, sn->d_ring_K[l], ring_b);
+                memcpy(Dst->d_ring_V[l].contents, sn->d_ring_V[l], ring_b);
             }
-            memcpy(Dst->d_slot_pos, g_sys_snap.d_slot_pos, sizeof(Dst->d_slot_pos));
+            memcpy(Dst->d_slot_pos, sn->d_slot_pos, sizeof(Dst->d_slot_pos));
         } else {
             if (src == g_active_slot) memcpy(Src->d_slot_pos, g_gd.slot_pos, sizeof(Src->d_slot_pos));
             for (int l = 0; l < 5; l++) {
@@ -5223,12 +5377,15 @@ static inline uint32_t shmExchange64(Tp2Shm *shm, uint64_t *seq) {
     uint64_t s = shmStartExchange64(shm, seq);
     return shmWaitExchange64(shm, s);
 }
-static inline uint64_t shmStartExchange256Buf(Tp2Shm *shm, uint64_t *seq, uint32_t buf_idx) {
+static inline uint64_t shmStartExchange256BufBytes(Tp2Shm *shm, uint64_t *seq, uint32_t buf_idx, uint32_t nbytes) {
     uint64_t s = ++(*seq);
     atomic_store_explicit(&shm->cmd_op, HELPER_OP_RDMA_EXCH256, memory_order_relaxed);
-    atomic_store_explicit(&shm->cmd_bytes, (uint32_t)SHM_PF256_BYTES | (buf_idx & 1u), memory_order_relaxed);
+    atomic_store_explicit(&shm->cmd_bytes, (nbytes & ~1u) | (buf_idx & 1u), memory_order_relaxed);
     atomic_store_explicit(&shm->cmd_seq, s, memory_order_release);
     return s;
+}
+static inline uint64_t shmStartExchange256Buf(Tp2Shm *shm, uint64_t *seq, uint32_t buf_idx) {
+    return shmStartExchange256BufBytes(shm, seq, buf_idx, (uint32_t)SHM_PF256_BYTES);
 }
 static inline uint64_t shmStartExchange256(Tp2Shm *shm, uint64_t *seq) {
     return shmStartExchange256Buf(shm, seq, 0u);
@@ -9527,6 +9684,10 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
     const size_t HALF_ELEMS = HALF_CH * 512u;                        // 2560 * 512 f16 = 2.56 MB = SHM_PF256_BYTES!
     const size_t SL_CH = HALF_CH / 4u;                               // 640 ch per GCD slice
     const size_t SL_ELEMS = SL_CH * 512u;                            // 640 * 512 f16 = 640 KB
+    const size_t SL_Q6_BLKS = SL_ELEMS / 32u;                        // 10,240 blocks of 32 elems per GCD slice
+    const size_t SL_Q6_BYTES = SL_Q6_BLKS * 26u;                     // 266,240 B per GCD slice (64-byte aligned!)
+    const uint32_t PF_Q6_HALF_RDMA = (uint32_t)(2u * SHM_PF_BYTES);  // 1,310,720 B = 2 chunks (exact 2x less RDMA!)
+    const int use_pf_q6 = g_pf_q6;
     const size_t SL_ANE_X = SL_CH * (size_t)R->ane_xst64_8;
     const size_t SL_ANE_Y = SL_CH * (size_t)R->ane_yst64_8;
     _Float16 *xp_ane[8];
@@ -9556,36 +9717,74 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
         _Float16 *_ax = xp_ane[(pp)]; \
         int64_t _xst = R->ane_xst64_8; \
         double _tc0 = g_prof ? now_us() : 0.0; \
-        memcpy(shm->pf_send_buf, _mp, SHM_PF256_BYTES); \
-        double _tr0 = g_prof ? now_us() : 0.0; \
-        if (g_prof) pf_cpu += (_tr0 - _tc0); \
-        uint64_t _sq0 = shmStartExchange256Buf(shm, seq, 0u); \
-        shmWaitExchange256(shm, _sq0); \
-        shmRelease(shm, _sq0); \
-        double _tc1 = g_prof ? now_us() : 0.0; \
-        if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
-        memcpy(shm->pf_send_buf, _mp + HALF_ELEMS, SHM_PF256_BYTES); \
-        uint64_t _sq1 = shmStartExchange256Buf(shm, seq, 1u); \
-        const _Float16 *_rp0 = (const _Float16 *)shm->pf256_recv_buf; \
-        dispatch_apply(4, par_q, ^(size_t _sl) { \
-            size_t _eo = _sl * SL_ELEMS; \
-            size_t _ao = _sl * SL_ANE_X; \
-            add3AndCopy512Slice(_xp + _eo, _mp + _eo, _rp0 + _eo, _ax + _ao, _xst, (int)SL_CH); \
-        }); \
-        double _tr1 = g_prof ? now_us() : 0.0; \
-        if (g_prof) pf_cpu += (_tr1 - _tc1); \
-        shmWaitExchange256(shm, _sq1); \
-        double _tc2 = g_prof ? now_us() : 0.0; \
-        if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
-        const _Float16 *_rp1 = (const _Float16 *)shm->pf256_recv_buf2; \
-        size_t _aho1 = HALF_CH * (size_t)_xst; \
-        dispatch_apply(4, par_q, ^(size_t _sl) { \
-            size_t _eo = _sl * SL_ELEMS; \
-            size_t _ao = _sl * SL_ANE_X; \
-            add3AndCopy512Slice(_xp + HALF_ELEMS + _eo, _mp + HALF_ELEMS + _eo, _rp1 + _eo, _ax + _aho1 + _ao, _xst, (int)SL_CH); \
-        }); \
-        shmRelease(shm, _sq1); \
-        if (g_prof) pf_cpu += (now_us() - _tc2); \
+        if (use_pf_q6) { \
+            uint8_t *_qsb = shm->pf_send_buf; \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                quantQ6_512Slice(_mp + _sl * SL_ELEMS, _qsb + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+            }); \
+            double _tr0 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_cpu += (_tr0 - _tc0); \
+            uint64_t _sq0 = shmStartExchange256BufBytes(shm, seq, 0u, PF_Q6_HALF_RDMA); \
+            shmWaitExchange256(shm, _sq0); \
+            shmRelease(shm, _sq0); \
+            double _tc1 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                quantQ6_512Slice(_mp + HALF_ELEMS + _sl * SL_ELEMS, _qsb + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+            }); \
+            uint64_t _sq1 = shmStartExchange256BufBytes(shm, seq, 1u, PF_Q6_HALF_RDMA); \
+            const uint8_t *_rp0 = shm->pf256_recv_buf; \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                size_t _eo = _sl * SL_ELEMS; \
+                size_t _ao = _sl * SL_ANE_X; \
+                add3AndCopy512SliceQ6(_xp + _eo, _mp + _eo, _rp0 + _sl * SL_Q6_BYTES, _ax + _ao, _xst, (int)SL_CH); \
+            }); \
+            double _tr1 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_cpu += (_tr1 - _tc1); \
+            shmWaitExchange256(shm, _sq1); \
+            double _tc2 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
+            const uint8_t *_rp1 = shm->pf256_recv_buf2; \
+            size_t _aho1 = HALF_CH * (size_t)_xst; \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                size_t _eo = _sl * SL_ELEMS; \
+                size_t _ao = _sl * SL_ANE_X; \
+                add3AndCopy512SliceQ6(_xp + HALF_ELEMS + _eo, _mp + HALF_ELEMS + _eo, _rp1 + _sl * SL_Q6_BYTES, _ax + _aho1 + _ao, _xst, (int)SL_CH); \
+            }); \
+            shmRelease(shm, _sq1); \
+            if (g_prof) pf_cpu += (now_us() - _tc2); \
+        } else { \
+            memcpy(shm->pf_send_buf, _mp, SHM_PF256_BYTES); \
+            double _tr0 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_cpu += (_tr0 - _tc0); \
+            uint64_t _sq0 = shmStartExchange256Buf(shm, seq, 0u); \
+            shmWaitExchange256(shm, _sq0); \
+            shmRelease(shm, _sq0); \
+            double _tc1 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
+            memcpy(shm->pf_send_buf, _mp + HALF_ELEMS, SHM_PF256_BYTES); \
+            uint64_t _sq1 = shmStartExchange256Buf(shm, seq, 1u); \
+            const _Float16 *_rp0 = (const _Float16 *)shm->pf256_recv_buf; \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                size_t _eo = _sl * SL_ELEMS; \
+                size_t _ao = _sl * SL_ANE_X; \
+                add3AndCopy512Slice(_xp + _eo, _mp + _eo, _rp0 + _eo, _ax + _ao, _xst, (int)SL_CH); \
+            }); \
+            double _tr1 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_cpu += (_tr1 - _tc1); \
+            shmWaitExchange256(shm, _sq1); \
+            double _tc2 = g_prof ? now_us() : 0.0; \
+            if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
+            const _Float16 *_rp1 = (const _Float16 *)shm->pf256_recv_buf2; \
+            size_t _aho1 = HALF_CH * (size_t)_xst; \
+            dispatch_apply(4, par_q, ^(size_t _sl) { \
+                size_t _eo = _sl * SL_ELEMS; \
+                size_t _ao = _sl * SL_ANE_X; \
+                add3AndCopy512Slice(_xp + HALF_ELEMS + _eo, _mp + HALF_ELEMS + _eo, _rp1 + _eo, _ax + _aho1 + _ao, _xst, (int)SL_CH); \
+            }); \
+            shmRelease(shm, _sq1); \
+            if (g_prof) pf_cpu += (now_us() - _tc2); \
+        } \
     } while (0)
 
     #define EOCT512(li, pp) do { \
@@ -9612,33 +9811,68 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
         _Float16 *_sb = (_Float16 *)shm->pf_send_buf; \
         if (!_fg && _yst == 512) { \
             double _tc0 = g_prof ? now_us() : 0.0; \
-            memcpy(_sb, _ay, SHM_PF256_BYTES); \
-            double _tr0 = g_prof ? now_us() : 0.0; \
-            if (g_prof) pf_cpu += (_tr0 - _tc0); \
-            uint64_t _sq0 = shmStartExchange256Buf(shm, seq, 0u); \
-            shmWaitExchange256(shm, _sq0); \
-            shmRelease(shm, _sq0); \
-            double _tc1 = g_prof ? now_us() : 0.0; \
-            if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
-            memcpy(_sb, _ay + HALF_ELEMS, SHM_PF256_BYTES); \
-            uint64_t _sq1 = shmStartExchange256Buf(shm, seq, 1u); \
-            const _Float16 *_rp0 = (const _Float16 *)shm->pf256_recv_buf; \
-            dispatch_apply(4, par_q, ^(size_t _sl) { \
-                size_t _eo = _sl * SL_ELEMS; \
-                add3InPlace(_xp + _eo, _ay + _eo, _rp0 + _eo, TP2_PF_T); \
-            }); \
-            double _tr1 = g_prof ? now_us() : 0.0; \
-            if (g_prof) pf_cpu += (_tr1 - _tc1); \
-            shmWaitExchange256(shm, _sq1); \
-            double _tc2 = g_prof ? now_us() : 0.0; \
-            if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
-            const _Float16 *_rp1 = (const _Float16 *)shm->pf256_recv_buf2; \
-            dispatch_apply(4, par_q, ^(size_t _sl) { \
-                size_t _eo = _sl * SL_ELEMS; \
-                add3InPlace(_xp + HALF_ELEMS + _eo, _ay + HALF_ELEMS + _eo, _rp1 + _eo, TP2_PF_T); \
-            }); \
-            shmRelease(shm, _sq1); \
-            if (g_prof) pf_cpu += (now_us() - _tc2); \
+            if (use_pf_q6) { \
+                uint8_t *_qsb = shm->pf_send_buf; \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    quantQ6_512Slice(_ay + _sl * SL_ELEMS, _qsb + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+                }); \
+                double _tr0 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_cpu += (_tr0 - _tc0); \
+                uint64_t _sq0 = shmStartExchange256BufBytes(shm, seq, 0u, PF_Q6_HALF_RDMA); \
+                shmWaitExchange256(shm, _sq0); \
+                shmRelease(shm, _sq0); \
+                double _tc1 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    quantQ6_512Slice(_ay + HALF_ELEMS + _sl * SL_ELEMS, _qsb + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+                }); \
+                uint64_t _sq1 = shmStartExchange256BufBytes(shm, seq, 1u, PF_Q6_HALF_RDMA); \
+                const uint8_t *_rp0 = shm->pf256_recv_buf; \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    size_t _eo = _sl * SL_ELEMS; \
+                    add3InPlace512SliceQ6(_xp + _eo, _ay + _eo, _rp0 + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+                }); \
+                double _tr1 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_cpu += (_tr1 - _tc1); \
+                shmWaitExchange256(shm, _sq1); \
+                double _tc2 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
+                const uint8_t *_rp1 = shm->pf256_recv_buf2; \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    size_t _eo = _sl * SL_ELEMS; \
+                    add3InPlace512SliceQ6(_xp + HALF_ELEMS + _eo, _ay + HALF_ELEMS + _eo, _rp1 + _sl * SL_Q6_BYTES, SL_Q6_BLKS); \
+                }); \
+                shmRelease(shm, _sq1); \
+                if (g_prof) pf_cpu += (now_us() - _tc2); \
+            } else { \
+                memcpy(_sb, _ay, SHM_PF256_BYTES); \
+                double _tr0 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_cpu += (_tr0 - _tc0); \
+                uint64_t _sq0 = shmStartExchange256Buf(shm, seq, 0u); \
+                shmWaitExchange256(shm, _sq0); \
+                shmRelease(shm, _sq0); \
+                double _tc1 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_rdma_wait += (_tc1 - _tr0); \
+                memcpy(_sb, _ay + HALF_ELEMS, SHM_PF256_BYTES); \
+                uint64_t _sq1 = shmStartExchange256Buf(shm, seq, 1u); \
+                const _Float16 *_rp0 = (const _Float16 *)shm->pf256_recv_buf; \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    size_t _eo = _sl * SL_ELEMS; \
+                    add3InPlace(_xp + _eo, _ay + _eo, _rp0 + _eo, TP2_PF_T); \
+                }); \
+                double _tr1 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_cpu += (_tr1 - _tc1); \
+                shmWaitExchange256(shm, _sq1); \
+                double _tc2 = g_prof ? now_us() : 0.0; \
+                if (g_prof) pf_rdma_wait += (_tc2 - _tr1); \
+                const _Float16 *_rp1 = (const _Float16 *)shm->pf256_recv_buf2; \
+                dispatch_apply(4, par_q, ^(size_t _sl) { \
+                    size_t _eo = _sl * SL_ELEMS; \
+                    add3InPlace(_xp + HALF_ELEMS + _eo, _ay + HALF_ELEMS + _eo, _rp1 + _eo, TP2_PF_T); \
+                }); \
+                shmRelease(shm, _sq1); \
+                if (g_prof) pf_cpu += (now_us() - _tc2); \
+            } \
         } else { \
             for (int _hf = 0; _hf < 2; _hf++) { \
                 size_t _ho = (size_t)_hf * HALF_ELEMS; \
@@ -10604,6 +10838,8 @@ int main(int argc, char **argv) {
     if (prof_env) g_prof = atoi(prof_env);
     const char *f8_env = getenv("TP2_FP8_ATTN");
     if (f8_env) g_fp8_attn = (atoi(f8_env) != 0);
+    const char *pfq6_env = getenv("TP2_PF_Q6");
+    if (pfq6_env) g_pf_q6 = (atoi(pfq6_env) != 0);
     const char *tk_env = getenv("TP2_ATTN_TK");
     if (tk_env) {
         uint32_t v = (uint32_t)atoi(tk_env);
