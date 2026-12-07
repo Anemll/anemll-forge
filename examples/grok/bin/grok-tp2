@@ -1,0 +1,24 @@
+#!/bin/sh
+# Launch Grok CLI (`@xai-official/grok`) against the Two-Mac TP2 C=1..4 server (qwen38-27b-ane-tp2).
+# Disables background memory capture, web search, and media/scheduler tools that bloat the prompt on local 27B.
+# Override model ID via GROK_TP2_MODEL (default: qwen38-27b-ane-tp2).
+set -eu
+
+GROK_BIN="${GROK_BIN:-$(command -v grok 2>/dev/null || true)}"
+if [ -z "$GROK_BIN" ] && [ -x "$HOME/.local/share/pi-node/current/bin/grok" ]; then
+  GROK_BIN="$HOME/.local/share/pi-node/current/bin/grok"
+fi
+if [ -z "$GROK_BIN" ]; then
+  echo "grok-tp2: 'grok' binary not found in PATH or ~/.local/share/pi-node/current/bin/grok" >&2
+  exit 127
+fi
+
+MODEL="${GROK_TP2_MODEL:-qwen38-27b-ane-tp2}"
+DISALLOWED="image_gen,image_edit,image_to_video,reference_to_video,scheduler_create,scheduler_delete,scheduler_list,monitor"
+
+exec "$GROK_BIN" \
+  -m "$MODEL" \
+  --no-memory \
+  --disable-web-search \
+  --disallowed-tools "$DISALLOWED" \
+  "$@"

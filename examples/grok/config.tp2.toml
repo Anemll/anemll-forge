@@ -1,0 +1,14 @@
+# Append to ~/.grok/config.toml to connect Grok CLI to the ANEMLL Forge Two-Mac TP2 (C=1..4) server.
+# For LAN access from another Mac (e.g. m5.local), change base_url to "http://m6.local:8765/v1".
+
+[model.qwen38-27b-ane-tp2]
+model = "qwen38-27b-ane-tp2"
+base_url = "http://127.0.0.1:8765/v1"
+name = "Qwen3.8 27B TP2 Multi-Agent C=4 (m6+m6b, 96K, DFlash)"
+api_key = "local-no-auth"
+api_backend = "chat_completions"
+temperature = 0.6
+top_p = 0.9
+context_window = 90_000
+max_completion_tokens = 16_384
+inference_idle_timeout_secs = 1_800
