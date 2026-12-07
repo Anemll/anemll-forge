@@ -1064,6 +1064,17 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertIs(pick2, s2)
         self.assertEqual(rem2, 60)
 
+        # Short <=1024-token turn (e.g. 210 tok) jumps ahead of a huge 63k cold prefill
+        r_huge = _make_req("huge_s0", [8] * 4000, max_tokens=4)
+        r_huge.t_enqueued = 10.0
+        r_short = _make_req("short_s1", [9] * 210, max_tokens=4)
+        r_short.t_enqueued = 500.0
+        s0.state = "prefilling"; s0.request = r_huge
+        s1.state = "prefilling"; s1.request = r_short
+        pick3, rem3 = sched._pick_prefill_slot([s0, s1])
+        self.assertIs(pick3, s1)
+        self.assertEqual(rem3, 210)
+
     def test_sys_static_prefix_cut_and_multi_snapshot_tp2_clone(self):
         """Verify _find_static_sys_cut isolates static system prefix before dynamic date/cwd footers and
         allows cross-slot TP2 local cloning even when multiple distinct system snapshot lengths exist."""

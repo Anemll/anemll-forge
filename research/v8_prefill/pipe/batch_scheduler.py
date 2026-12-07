@@ -219,13 +219,21 @@ class BatchScheduler:
     def _pick_prefill_slot(self, prefilling: list[SlotState]) -> tuple[SlotState, int]:
         """Pick next prefilling slot without slot-ID starvation:
         1. Tiny continuations / cache-hits (rem_tok <= 128) go immediately (smallest rem, then FIFO).
-        2. Otherwise strict FIFO by request arrival (`t_enqueued`) so newer Slot 0/1 turns never starve Slot 2/3.
+        2. Short prompts / tool-result continuations (rem_tok <= 1024, <1s) jump ahead of multi-k cold
+           prefills (strict FIFO within tier) so short turns enter batched decode in <1s instead of
+           stalling 60s behind a 63k cold prefill.
+        3. Long prefills (> 1024 tok): strict FIFO by request arrival (`t_enqueued`) so newer Slot 0/1
+           turns never starve Slot 2/3.
         """
         scored = [(self._estimate_prefill_remaining(s), s.request.t_enqueued, s.slot_id, s) for s in prefilling]
         tiny = [x for x in scored if x[0] <= 128]
         if tiny:
             tiny.sort(key=lambda x: (x[0], x[1], x[2]))
             return tiny[0][3], tiny[0][0]
+        short = [x for x in scored if x[0] <= 1024]
+        if short:
+            short.sort(key=lambda x: (x[1], x[2]))
+            return short[0][3], short[0][0]
         scored.sort(key=lambda x: (x[1], x[2]))
         return scored[0][3], scored[0][0]
 
@@ -270,7 +278,8 @@ class BatchScheduler:
                     eff_duty = 1.0
                 now_pf = time.perf_counter()
                 time_ok = eff_duty >= 1.0 or now_pf >= self._prefill_not_before
-                if (self._dec_since_prefill >= self.decode_steps_per_prefill and time_ok) or rem_tok <= 128:
+                fast_join_lim = 512 if self.prefill_chunk >= 1024 else 128
+                if (self._dec_since_prefill >= self.decode_steps_per_prefill and time_ok) or rem_tok <= fast_join_lim:
                     self._dec_since_prefill = 0
                     t_pf0 = time.perf_counter()
                     step_chunk = self.prefill_chunk
@@ -281,7 +290,7 @@ class BatchScheduler:
                     except Exception as exc:  # noqa: BLE001
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     dt_pf = time.perf_counter() - t_pf0
-                    if eff_duty < 1.0 and rem_tok > 128:
+                    if eff_duty < 1.0 and rem_tok > fast_join_lim:
                         dec_budget = min(dt_pf * (1.0 - eff_duty) / eff_duty, 8.0)
                         self._prefill_not_before = time.perf_counter() + dec_budget
             else:
