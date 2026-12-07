@@ -275,17 +275,23 @@ class BatchScheduler:
                         self._prefill_not_before = time.perf_counter() + dec_budget
             else:
                 prefilled_slots = 0
+                uncontended_chunk = max(self.prefill_chunk, 4096)
                 while prefilling and prefilled_slots < self.pool.max_batch:
-                    slot, _ = self._pick_prefill_slot(prefilling)
-                    # First slot in an empty-decode wave runs unchunked at full V8 speed; additional
-                    # burst-arrival slots coalesce only if their prompt fits within one prefill_chunk.
-                    if prefilled_slots > 0 and len(slot.request.ids) > self.prefill_chunk:
+                    slot, rem_u = self._pick_prefill_slot(prefilling)
+                    # First slot in an empty-decode wave runs at peak 4096-tok (2xT2048) chunks so /health
+                    # stays live, cancellations reap promptly, and tiny continuations can join within ~3s;
+                    # additional burst-arrival slots coalesce only if their prompt fits within one prefill_chunk.
+                    if prefilled_slots > 0 and rem_u > self.prefill_chunk:
                         break
                     try:
-                        self._step_prefill(slot, slot.request, None)
+                        self._step_prefill(slot, slot.request, uncontended_chunk if rem_u > uncontended_chunk else None)
                     except Exception as exc:  # noqa: BLE001
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     prefilled_slots += 1
+                    # If the primary slot still needs more prefill chunks, yield to outer loop so
+                    # /health, cancels, pending admissions, and tiny continuations run between 4k chunks.
+                    if slot.state == "prefilling":
+                        break
                     # Pick up sibling requests that arrived over HTTP during this slot's prefill
                     self._admit_pending()
                     prefilling = [s for s in self.pool.active_slots() if s.state == "prefilling"]
