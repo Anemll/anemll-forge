@@ -194,6 +194,40 @@ class BatchScheduler:
                     if not self._pending and not self.pool.active_slots() and not self._stop_event.is_set():
                         self._q_cv.wait(timeout=0.05)
 
+    def _estimate_prefill_remaining(self, slot: SlotState) -> int:
+        req = slot.request
+        if req is None:
+            return 0
+        if req.prefill_initialized:
+            return max(0, len(req.ids) - req.prefill_cursor)
+        ids_p = req.ids
+        reusable = 0
+        for cand in self.pool.slots:
+            if not cand.initialized:
+                continue
+            if cand is slot and len(cand.fed) > reusable and len(ids_p) > len(cand.fed) and ids_p[: len(cand.fed)] == cand.fed:
+                reusable = len(cand.fed)
+            for sk in ("system", "sysk"):
+                ds = cand.snaps.get(sk)
+                if ds and "ids" in ds:
+                    ns = len(ds["ids"])
+                    if ns > reusable and len(ids_p) > ns and ids_p[:ns] == ds["ids"]:
+                        reusable = ns
+        return max(0, len(ids_p) - reusable)
+
+    def _pick_prefill_slot(self, prefilling: list[SlotState]) -> tuple[SlotState, int]:
+        """Pick next prefilling slot without slot-ID starvation:
+        1. Tiny continuations / cache-hits (rem_tok <= 128) go immediately (smallest rem, then FIFO).
+        2. Otherwise strict FIFO by request arrival (`t_enqueued`) so newer Slot 0/1 turns never starve Slot 2/3.
+        """
+        scored = [(self._estimate_prefill_remaining(s), s.request.t_enqueued, s.slot_id, s) for s in prefilling]
+        tiny = [x for x in scored if x[0] <= 128]
+        if tiny:
+            tiny.sort(key=lambda x: (x[0], x[1], x[2]))
+            return tiny[0][3], tiny[0][0]
+        scored.sort(key=lambda x: (x[1], x[2]))
+        return scored[0][3], scored[0][0]
+
     def step_once(self) -> bool:
         """Execute one scheduling quantum: cancel check -> admit -> prefill chunk -> decode step.
         Returns True if any work was performed (exposed for deterministic unit testing)."""
@@ -221,31 +255,13 @@ class BatchScheduler:
         #      batched decode cycle together with zero single-client stagger or flush overhead.
         if prefilling:
             if had_decoding_before:
-                slot = prefilling[0]
-                if slot.request.prefill_initialized:
-                    rem_tok = len(slot.request.ids) - slot.request.prefill_cursor
-                else:
-                    ids_p = slot.request.ids
-                    # Subtract reusable warm prefix (own slot or shared 'system' snapshot) so short
-                    # multi-turn / shared-system joins aren't artificially paced behind a 10K prefix!
-                    reusable = 0
-                    for cand in self.pool.slots:
-                        if not cand.initialized:
-                            continue
-                        if cand is slot and len(cand.fed) > reusable and len(ids_p) > len(cand.fed) and ids_p[: len(cand.fed)] == cand.fed:
-                            reusable = len(cand.fed)
-                        for sk in ("system", "sysk"):
-                            ds = cand.snaps.get(sk)
-                            if ds and "ids" in ds:
-                                ns = len(ds["ids"])
-                                if ns > reusable and len(ids_p) > ns and ids_p[:ns] == ds["ids"]:
-                                    reusable = ns
-                    rem_tok = len(ids_p) - reusable
+                slot, rem_tok = self._pick_prefill_slot(prefilling)
                 # Run a prefill chunk immediately for tiny continuations (<=128 tok); otherwise pace by
-                # both `decode_steps_per_prefill` AND wall-time `prefill_duty` (default 40% prefill / 60% decode)
-                # so active decoders keep smooth throughput even behind 20K-64K prompts.
+                # both `decode_steps_per_prefill` AND wall-time `prefill_duty` (scaling up to 70% when
+                # 2-3 slots are waiting to prefill so they join batched C=3/C=4 decode promptly).
+                eff_duty = min(0.70, self.prefill_duty + 0.15 * max(0, len(prefilling) - 1)) if self.prefill_duty < 1.0 else 1.0
                 now_pf = time.perf_counter()
-                time_ok = self.prefill_duty >= 1.0 or now_pf >= self._prefill_not_before
+                time_ok = eff_duty >= 1.0 or now_pf >= self._prefill_not_before
                 if (self._dec_since_prefill >= self.decode_steps_per_prefill and time_ok) or rem_tok <= 128:
                     self._dec_since_prefill = 0
                     t_pf0 = time.perf_counter()
@@ -254,13 +270,13 @@ class BatchScheduler:
                     except Exception as exc:  # noqa: BLE001
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     dt_pf = time.perf_counter() - t_pf0
-                    if self.prefill_duty < 1.0 and rem_tok > 128:
-                        dec_budget = min(dt_pf * (1.0 - self.prefill_duty) / self.prefill_duty, 8.0)
+                    if eff_duty < 1.0 and rem_tok > 128:
+                        dec_budget = min(dt_pf * (1.0 - eff_duty) / eff_duty, 8.0)
                         self._prefill_not_before = time.perf_counter() + dec_budget
             else:
                 prefilled_slots = 0
                 while prefilling and prefilled_slots < self.pool.max_batch:
-                    slot = prefilling[0]
+                    slot, _ = self._pick_prefill_slot(prefilling)
                     # First slot in an empty-decode wave runs unchunked at full V8 speed; additional
                     # burst-arrival slots coalesce only if their prompt fits within one prefill_chunk.
                     if prefilled_slots > 0 and len(slot.request.ids) > self.prefill_chunk:

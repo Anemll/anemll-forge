@@ -4291,7 +4291,7 @@ static void flushPendingCommit(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank6
 }
 
 static uint32_t chooseSlotLmax(uint32_t need) {
-    static const uint32_t ladder[] = { 8192u, 16384u, 32768u, 65536u, 98304u, 131072u, 196608u };
+    static const uint32_t ladder[] = { 8192u, 16384u, 24576u, 32768u, 49152u, 65536u, 98304u, 131072u, 196608u };
     if (need == 0u) need = 8192u;
     for (size_t k = 0; k < sizeof(ladder) / sizeof(ladder[0]); k++) {
         if (ladder[k] >= need) {

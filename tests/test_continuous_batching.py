@@ -1040,6 +1040,30 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertIn(4, cli.verify_b4_bs)
         self.assertIn(4, cli.draft_batch_bs)
 
+    def test_prefill_slot_picking_prevents_slot3_starvation(self):
+        """Verify _pick_prefill_slot uses FIFO arrival order (no slot-ID starvation) and prioritizes tiny <=128 continuations."""
+        eng = FakeEngine()
+        sched = BatchScheduler(eng, S, max_batch=4, kv_pool_tokens=16384, prefill_chunk=256, log=lambda m: None)
+        s0, s1, s2, s3 = sched.pool.slots
+        # Newer long prompt on slot 0, older long prompt on slot 3 -> slot 3 MUST win (FIFO, not slot_id!)
+        r_new = _make_req("new_s0", [5] * 400, max_tokens=4)
+        r_old = _make_req("old_s3", [6] * 400, max_tokens=4)
+        r_old.t_enqueued = 100.0
+        r_new.t_enqueued = 200.0
+        s0.state = "prefilling"; s0.request = r_new
+        s3.state = "prefilling"; s3.request = r_old
+        pick, rem = sched._pick_prefill_slot([s0, s3])
+        self.assertIs(pick, s3)
+        self.assertEqual(rem, 400)
+
+        # Tiny <=128-token continuation on slot 2 jumps ahead of long prefills regardless of slot_id
+        r_tiny = _make_req("tiny_s2", [7] * 60, max_tokens=4)
+        r_tiny.t_enqueued = 300.0
+        s2.state = "prefilling"; s2.request = r_tiny
+        pick2, rem2 = sched._pick_prefill_slot([s0, s2, s3])
+        self.assertIs(pick2, s2)
+        self.assertEqual(rem2, 60)
+
 
 if __name__ == "__main__":
     unittest.main()
