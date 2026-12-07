@@ -18,8 +18,10 @@ equals the state's), V8_FILL_CHECK (1: check the GPU's fp16 V copy against the A
 import argparse, bisect, codecs, inspect, itertools, os, re, sys, time
 from pathlib import Path
 
-V02 = Path(os.environ.get("V8_V02", "/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02"))   # the release tree
 PIPE = Path(__file__).resolve().parent
+_REPO_ROOT = PIPE.parents[2]
+_DEFAULT_V02 = _REPO_ROOT if (_REPO_ROOT / "scripts" / "qwen38_server.py").exists() else Path("/Users/anemll/SourceRelease/GITHUB/ML_playground/anemll-forge-v02")
+V02 = Path(os.environ.get("V8_V02", str(_DEFAULT_V02)))   # the release tree
 sys.path.insert(0, str(V02 / "scripts"))
 sys.path.insert(0, str(PIPE))
 import numpy as np  # noqa: E402

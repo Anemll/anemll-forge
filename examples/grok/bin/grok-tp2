@@ -1,7 +1,11 @@
 #!/bin/sh
 # Launch Grok CLI (`@xai-official/grok`) against the Two-Mac TP2 C=1..4 server (qwen38-27b-ane-tp2).
 # Disables background memory capture, web search, and media/scheduler tools that bloat the prompt on local 27B.
-# Override model ID via GROK_TP2_MODEL (default: qwen38-27b-ane-tp2).
+# Enables proactive multi-agent fan-out (up to 3 parallel subagents) via --rules by default.
+# Environment overrides:
+#   GROK_TP2_MODEL          Model ID (default: qwen38-27b-ane-tp2)
+#   GROK_TP2_AUTO_SUBAGENTS Set to 0 to disable default multi-agent --rules (default: 1)
+#   GROK_TP2_RULES          Custom --rules text overriding the built-in multi-agent guidance
 set -eu
 
 GROK_BIN="${GROK_BIN:-$(command -v grok 2>/dev/null || true)}"
@@ -15,6 +19,19 @@ fi
 
 MODEL="${GROK_TP2_MODEL:-qwen38-27b-ane-tp2}"
 DISALLOWED="image_gen,image_edit,image_to_video,reference_to_video,scheduler_create,scheduler_delete,scheduler_list,monitor"
+AUTO_SUB="${GROK_TP2_AUTO_SUBAGENTS:-1}"
+DEFAULT_RULES="USER OVERRIDE — PROACTIVE MULTI-AGENT MODE ENABLED: The user has explicitly requested parallel subagents by default on this 4-slot TP2 local server (you + up to 3 parallel subagents, ~4ms KV prefix cloning). Do NOT wait for the user to mention subagents in their prompt. Whenever a request involves 2+ independent areas, modules, files to analyze/edit, codebase investigation, or parallel test/review work, IMMEDIATELY emit 2-3 parallel spawn_subagent calls in the SAME turn (cap at 3 concurrent children so all 4 TP2 slots run concurrently with zero queueing). Prefer background: false so all parallel calls run concurrently and return together without polling; if using background: true, pass numeric timeout_ms (e.g. 60000) to get_command_or_subagent_output. Only skip subagents for trivial single-file lookups or quick 1-step questions."
+RULES="${GROK_TP2_RULES:-$DEFAULT_RULES}"
+
+if [ "$AUTO_SUB" != "0" ] && [ -n "$RULES" ]; then
+  exec "$GROK_BIN" \
+    -m "$MODEL" \
+    --no-memory \
+    --disable-web-search \
+    --disallowed-tools "$DISALLOWED" \
+    --rules "$RULES" \
+    "$@"
+fi
 
 exec "$GROK_BIN" \
   -m "$MODEL" \
