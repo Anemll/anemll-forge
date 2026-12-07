@@ -1927,7 +1927,7 @@ kernel void lut4_mmT_lr_sg1_c(device const uint4 *idx32 [[buffer(0)]],
         opl.run(tLra, tTr, cT);
     }
 #if T_VAL == 32
-    if (write_f16 == 2u) {
+    if (write_f16 >= 2u) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
             auto ix = cT.get_multidimensional_index(i);
@@ -1936,14 +1936,45 @@ kernel void lut4_mmT_lr_sg1_c(device const uint4 *idx32 [[buffer(0)]],
         simdgroup_barrier(mem_flags::mem_threadgroup);
         half mx_h = half(0.0f);
         for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
-        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
-        float sc_f = float(sc_h);
-        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-        y16[tg * 32u + lane] = sc_h;
-        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
-        for (uint r = 0u; r < 32u; r++) {
-            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
-            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        if (write_f16 == 2u) {
+            half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+            for (uint r = 0u; r < 32u; r++) {
+                int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+                q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+            }
+        } else if (write_f16 == 3u) {
+            half sc_h = half(float(mx_h) * (1.0f / 31.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            device uchar *hi2 = lo4 + 81920u;
+            for (uint q = 0u; q < 8u; q++) {
+                uint r0 = q * 4u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u2 = uint(clamp(int(rint(float(ws[(r0 + 2u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u3 = uint(clamp(int(rint(float(ws[(r0 + 3u) * 32u + lane]) * inv)), -31, 31) + 32);
+                lo4[(ulong)(tg * 16u + q * 2u + 0u) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+                lo4[(ulong)(tg * 16u + q * 2u + 1u) * 32ul + lane] = uchar((u2 & 15u) | ((u3 & 15u) << 4));
+                hi2[(ulong)(tg * 8u  + q)           * 32ul + lane] = uchar((u0 >> 4) | ((u1 >> 4) << 2) | ((u2 >> 4) << 4) | ((u3 >> 4) << 6));
+            }
+        } else {
+            half sc_h = half(float(mx_h) * (1.0f / 7.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            for (uint p = 0u; p < 16u; p++) {
+                uint r0 = p * 2u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -7, 7) + 8);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -7, 7) + 8);
+                lo4[(ulong)(tg * 16u + p) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+            }
         }
         return;
     }
@@ -2109,7 +2140,7 @@ kernel void vq2x64_mmT_lr_sg1_tl1(device const Pack16x6 *idx32 [[buffer(0)]],
         opl.run(tLra, tTr, cT);
     }
 #if T_VAL == 32
-    if (write_f16 == 2u) {
+    if (write_f16 >= 2u) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
             auto ix = cT.get_multidimensional_index(i);
@@ -2118,14 +2149,45 @@ kernel void vq2x64_mmT_lr_sg1_tl1(device const Pack16x6 *idx32 [[buffer(0)]],
         simdgroup_barrier(mem_flags::mem_threadgroup);
         half mx_h = half(0.0f);
         for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
-        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
-        float sc_f = float(sc_h);
-        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-        y16[tg * 32u + lane] = sc_h;
-        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
-        for (uint r = 0u; r < 32u; r++) {
-            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
-            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        if (write_f16 == 2u) {
+            half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+            for (uint r = 0u; r < 32u; r++) {
+                int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+                q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+            }
+        } else if (write_f16 == 3u) {
+            half sc_h = half(float(mx_h) * (1.0f / 31.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            device uchar *hi2 = lo4 + 81920u;
+            for (uint q = 0u; q < 8u; q++) {
+                uint r0 = q * 4u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u2 = uint(clamp(int(rint(float(ws[(r0 + 2u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u3 = uint(clamp(int(rint(float(ws[(r0 + 3u) * 32u + lane]) * inv)), -31, 31) + 32);
+                lo4[(ulong)(tg * 16u + q * 2u + 0u) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+                lo4[(ulong)(tg * 16u + q * 2u + 1u) * 32ul + lane] = uchar((u2 & 15u) | ((u3 & 15u) << 4));
+                hi2[(ulong)(tg * 8u  + q)           * 32ul + lane] = uchar((u0 >> 4) | ((u1 >> 4) << 2) | ((u2 >> 4) << 4) | ((u3 >> 4) << 6));
+            }
+        } else {
+            half sc_h = half(float(mx_h) * (1.0f / 7.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            for (uint p = 0u; p < 16u; p++) {
+                uint r0 = p * 2u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -7, 7) + 8);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -7, 7) + 8);
+                lo4[(ulong)(tg * 16u + p) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+            }
         }
         return;
     }
@@ -2288,7 +2350,7 @@ kernel void vq2x16_mmT_lr_sg1_tl1(device const uint2 *idx_tiled [[buffer(0)]],
         opl.run(tLra, tTr, cT);
     }
 #if T_VAL == 32
-    if (write_f16 == 2u) {
+    if (write_f16 >= 2u) {
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (!cT.is_valid_element(i)) continue;
             auto ix = cT.get_multidimensional_index(i);
@@ -2297,14 +2359,45 @@ kernel void vq2x16_mmT_lr_sg1_tl1(device const uint2 *idx_tiled [[buffer(0)]],
         simdgroup_barrier(mem_flags::mem_threadgroup);
         half mx_h = half(0.0f);
         for (uint r = 0u; r < 32u; r++) mx_h = max(mx_h, abs(ws[r * 32u + lane]));
-        half sc_h = half(float(mx_h) * (1.0f / 127.0f));
-        float sc_f = float(sc_h);
-        float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
-        y16[tg * 32u + lane] = sc_h;
-        device int8_t *q8 = (device int8_t *)(y16 + 5120u);
-        for (uint r = 0u; r < 32u; r++) {
-            int qi = int(rint(float(ws[r * 32u + lane]) * inv));
-            q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+        if (write_f16 == 2u) {
+            half sc_h = half(float(mx_h) * (1.0f / 127.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device int8_t *q8 = (device int8_t *)(y16 + 5120u);
+            for (uint r = 0u; r < 32u; r++) {
+                int qi = int(rint(float(ws[r * 32u + lane]) * inv));
+                q8[(ulong)(tg * 32u + r) * 32ul + lane] = int8_t(clamp(qi, -127, 127));
+            }
+        } else if (write_f16 == 3u) {
+            half sc_h = half(float(mx_h) * (1.0f / 31.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            device uchar *hi2 = lo4 + 81920u;
+            for (uint q = 0u; q < 8u; q++) {
+                uint r0 = q * 4u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u2 = uint(clamp(int(rint(float(ws[(r0 + 2u) * 32u + lane]) * inv)), -31, 31) + 32);
+                uint u3 = uint(clamp(int(rint(float(ws[(r0 + 3u) * 32u + lane]) * inv)), -31, 31) + 32);
+                lo4[(ulong)(tg * 16u + q * 2u + 0u) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+                lo4[(ulong)(tg * 16u + q * 2u + 1u) * 32ul + lane] = uchar((u2 & 15u) | ((u3 & 15u) << 4));
+                hi2[(ulong)(tg * 8u  + q)           * 32ul + lane] = uchar((u0 >> 4) | ((u1 >> 4) << 2) | ((u2 >> 4) << 4) | ((u3 >> 4) << 6));
+            }
+        } else {
+            half sc_h = half(float(mx_h) * (1.0f / 7.0f));
+            float sc_f = float(sc_h);
+            float inv = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+            y16[tg * 32u + lane] = sc_h;
+            device uchar *lo4 = (device uchar *)(y16 + 5120u);
+            for (uint p = 0u; p < 16u; p++) {
+                uint r0 = p * 2u;
+                uint u0 = uint(clamp(int(rint(float(ws[(r0 + 0u) * 32u + lane]) * inv)), -7, 7) + 8);
+                uint u1 = uint(clamp(int(rint(float(ws[(r0 + 1u) * 32u + lane]) * inv)), -7, 7) + 8);
+                lo4[(ulong)(tg * 16u + p) * 32ul + lane] = uchar((u0 & 15u) | ((u1 & 15u) << 4));
+            }
         }
         return;
     }

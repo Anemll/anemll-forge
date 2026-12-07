@@ -187,8 +187,11 @@ int main(int argc, char **argv) {
     struct ibv_mr *smr = NULL, *rmr = NULL, *smr64 = NULL, *rmr64 = NULL, *rmr32 = NULL;
     struct ibv_qp *qp = NULL, *qp64 = NULL, *qp32 = NULL;
     uint32_t pf_chunk = SHM_PF_BYTES;
-    int t32_q8 = (!getenv("TP2_RDMA_Q8") || atoi(getenv("TP2_RDMA_Q8")) != 0);
-    uint32_t t32_bytes = t32_q8 ? (uint32_t)SHM_T32_Q8_BYTES : (uint32_t)SHM_T32_BYTES;
+    int t32_qmode = getenv("TP2_RDMA_Q8") ? atoi(getenv("TP2_RDMA_Q8")) : 2;
+    uint32_t t32_bytes = (t32_qmode == 3) ? (uint32_t)SHM_T32_Q4_BYTES
+                       : (t32_qmode == 2) ? (uint32_t)SHM_T32_Q6_BYTES
+                       : (t32_qmode == 1) ? (uint32_t)SHM_T32_Q8_BYTES
+                                          : (uint32_t)SHM_T32_BYTES;
 
     if (!tcp_only) {
         int ndev = 0;

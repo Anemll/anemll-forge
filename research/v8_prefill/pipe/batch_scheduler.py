@@ -636,7 +636,8 @@ class BatchScheduler:
     def _complete_prefill(self, slot: SlotState, req: BatchRequest) -> None:
         eng = self.engine
         self.pool.activate(slot)
-        eng._snapshot("gen", req.ids)
+        if not (getattr(eng.model, "is_tp2_only", False) and len(req.ids) < 256):
+            eng._snapshot("gen", req.ids)
         if hasattr(eng, "_dec_last"):
             eng._dec_last = len(req.ids)
         if hasattr(eng, "_prune"):

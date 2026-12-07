@@ -19,6 +19,8 @@
 #define SHM_SLOT_BYTES   262144                // 256 KB (16 KB aligned; holds up to T=16 160 KB)
 #define SHM_T32_BYTES    327680                // 320 KB (20 x 16 KB pages; exact T=32 hidden exchange for B=4!)
 #define SHM_T32_Q8_BYTES 174080                // 170 KB (160x32 fp16 scales + 5120x32 int8; 47% smaller RDMA!)
+#define SHM_T32_Q6_BYTES 133120                // 130 KB (160x32 fp16 scales + 4+2 split int6; 59% smaller RDMA!)
+#define SHM_T32_Q4_BYTES  92160                //  90 KB (160x32 fp16 scales + 4-bit int4; 72% smaller RDMA!)
 #define SHM_PF_BYTES     655360                // 640 KB (40 x 16 KB pages; exact T=64 hidden exchange)
 #define SHM_PF256_BYTES  (4 * SHM_PF_BYTES)    // 2.56 MB (exact T=256 quad hidden exchange, 4x640KB pipelined!)
 #define SHM_BULK_BYTES   (4 * 1024 * 1024)     // 4 MiB reliable TCP bulk staging buffer
