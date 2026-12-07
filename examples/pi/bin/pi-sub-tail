@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Follow pi-sub subagents live (their event logs in ~/.pi/agent/subagent-logs).
+
+  pi-sub-tail          list the latest run's agents, then follow all of them (one line per update, prefixed)
+  pi-sub-tail 2        follow agent 2 of the latest run, streaming its thinking (dim), text and tool calls
+  pi-sub-tail -l       list only
+  pi-sub-tail -a       list older logs too (last 30)
+Stops when the agent(s) exit; Ctrl+C any time (does not affect the agents)."""
+import json, os, re, sys, time
+from pathlib import Path
+
+D = Path.home() / ".pi/agent/subagent-logs"
+DIM, RST, BOLD, CYAN, YEL, RED, GRN = "\033[2m", "\033[0m", "\033[1m", "\033[36m", "\033[33m", "\033[31m", "\033[32m"
+NAME = re.compile(r"^(?P<stamp>[\dT-]+)_(?P<pid>\d+)-(?P<n>\d+)_(?P<agent>.+)\.jsonl$")
+
+
+def logs(all_=False):
+    rows = []
+    for p in D.glob("*.jsonl"):
+        m = NAME.match(p.name)
+        if m:
+            rows.append((p.stat().st_mtime, m["stamp"], int(m["pid"]), int(m["n"]), m["agent"], p))
+    if not rows:
+        return []
+    if all_:
+        return sorted(rows, key=lambda r: (r[1], r[3]))[-30:]
+    newest = max(rows)  # most recently written log -> its dispatching pi process and run
+    same = sorted((r for r in rows if r[2] == newest[2] and newest[0] - r[0] < 3600), key=lambda r: r[3])
+    return same[-8:]
+
+
+def status(p):
+    try:
+        last = p.read_bytes()[-300:].decode(errors="replace").strip().splitlines()[-1]
+        if '"subagent_exit"' in last:
+            return GRN + "done" + RST
+    except Exception:
+        pass
+    return YEL + "running" + RST
+
+
+def header(p):
+    try:
+        with p.open() as f:
+            return json.loads(f.readline())
+    except Exception:
+        return {}
+
+
+def show_list(rows):
+    for i, (_, stamp, pid, n, agent, p) in enumerate(rows, 1):
+        h = header(p)
+        task = (h.get("task") or "").replace("\n", " ")[:90]
+        print(f"{BOLD}{i}{RST} {CYAN}{agent}{RST} {status(p)}  {DIM}{stamp} {task}{RST}")
+
+
+def summarize(args):
+    if not isinstance(args, dict):
+        return ""
+    v = args.get("command") or args.get("path") or args.get("pattern") or next(iter(args.values()), "")
+    return re.sub(r"\s+", " ", str(v))[:120]
+
+
+class Render:
+    """Turns events into text. stream=True writes deltas as they come; else emits whole lines."""
+
+    def __init__(self, prefix="", stream=True):
+        self.prefix, self.stream, self.buf, self.mode = prefix, stream, "", None
+        self.done, self.at_bol = False, True
+
+    def out(self, s, style=""):
+        if self.stream:
+            if s:
+                sys.stdout.write(style + s + (RST if style else ""))
+                sys.stdout.flush()
+                self.at_bol = s.endswith("\n")
+            return
+        self.buf += s
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            if line.strip():
+                print(f"{self.prefix}{style}{line}{RST if style else ''}", flush=True)
+
+    def nl(self):
+        if self.stream:
+            if not self.at_bol:
+                self.out("\n")
+        elif self.buf.strip():
+            self.out("\n")
+        else:
+            self.buf = ""
+
+    def event(self, e):
+        t = e.get("type")
+        if t == "subagent_header":
+            self.out(f"task: {e.get('task', '')}\n", DIM)
+        elif t == "message_update":
+            a = e.get("assistantMessageEvent") or {}
+            if a.get("type") == "thinking_delta":
+                if self.mode != "think":
+                    self.nl(); self.out("[thinking] ", DIM); self.mode = "think"
+                self.out(a.get("delta", ""), DIM)
+            elif a.get("type") == "text_delta":
+                if self.mode != "text":
+                    self.nl(); self.mode = "text"
+                self.out(a.get("delta", ""))
+        elif t == "tool_execution_start":
+            self.nl(); self.mode = None
+            self.out(f"→ {e.get('toolName')}: {summarize(e.get('args'))}\n", CYAN)
+        elif t == "tool_execution_end":
+            res = e.get("result") or {}
+            text = "".join(c.get("text", "") for c in res.get("content", []) if isinstance(c, dict))
+            lines = text.strip().splitlines()
+            more = f" … (+{len(lines) - 6} lines)" if len(lines) > 6 else ""
+            style = RED if e.get("isError") else DIM
+            self.out("\n".join("  " + l[:200] for l in lines[:6]) + more + "\n", style)
+        elif t == "message_end":
+            self.nl(); self.mode = None
+        elif t == "subagent_exit":
+            self.nl(); self.out(f"[exited, code {e.get('code')}]\n", GRN if e.get("code") == 0 else RED)
+            self.done = True
+
+
+def follow(paths_prefixes, stream):
+    files = [(p.open("r", errors="replace"), Render(pre, stream)) for p, pre in paths_prefixes]
+    partial = ["" for _ in files]
+    try:
+        while True:
+            got = False
+            for i, (f, r) in enumerate(files):
+                chunk = f.read()
+                if not chunk:
+                    continue
+                got = True
+                partial[i] += chunk
+                *lines, partial[i] = partial[i].split("\n")
+                for line in lines:
+                    try:
+                        r.event(json.loads(line))
+                    except json.JSONDecodeError:
+                        pass
+            if all(r.done for _, r in files):
+                return
+            if not got:
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        print(RST)
+
+
+def main():
+    a = sys.argv[1:]
+    if not D.exists():
+        sys.exit("no subagent logs yet (start Pi with pi-sub and run subagents)")
+    rows = logs(all_="-a" in a)
+    if not rows:
+        sys.exit("no subagent logs yet")
+    nums = [x for x in a if x.isdigit()]
+    if "-l" in a or "-a" in a:
+        show_list(rows)
+        return
+    if nums:
+        k = int(nums[0])
+        if not 1 <= k <= len(rows):
+            show_list(rows)
+            sys.exit(f"no agent {k}")
+        r = rows[k - 1]
+        print(f"{BOLD}agent {k}: {r[4]}{RST}  {DIM}{r[5]}{RST}")
+        follow([(r[5], "")], stream=True)
+        return
+    show_list(rows)
+    print()
+    follow([(r[5], f"{CYAN}[{i} {r[4]}]{RST} ") for i, r in enumerate(rows, 1)], stream=False)
+
+
+if __name__ == "__main__":
+    main()

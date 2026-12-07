@@ -1,0 +1,4 @@
+#!/bin/sh
+# Pi with the subagent tool (parallel workers, 3 at a time). Only sessions started with this command load it;
+# plain `pi` sessions are unchanged. Agents: ~/.pi/agent/agents/*.md (no model line: they use this session's model).
+exec "$HOME/.pi/agent/bin/pi" -e "$HOME/.pi/agent/opt-in/subagent/index.ts" "$@"

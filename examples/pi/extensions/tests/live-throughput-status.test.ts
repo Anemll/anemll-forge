@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import mod, { formatDuration, parsePrefillMetrics } from "../live-throughput-status.ts";
+import mod, { formatClusterPower, formatDuration, parsePrefillMetrics } from "../live-throughput-status.ts";
 
 type Status = string | undefined;
 
@@ -25,13 +25,20 @@ function harness(mode: "tui" | "rpc" | "print" = "tui", dirOverride?: string) {
 	process.env.PI_LIVE_THROUGHPUT_DIR = dir;
 
 	const handlers: Record<string, Function[]> = {};
+	const commands: Record<string, any> = {};
 	const statuses: Status[] = [];
-	const pi = { on: (n: string, f: Function) => (handlers[n] ??= []).push(f), registerCommand: () => {} } as any;
+	const watchStatuses: Status[] = [];
+	const notifications: string[] = [];
+	const pi = {
+		on: (n: string, f: Function) => (handlers[n] ??= []).push(f),
+		registerCommand: (name: string, def: any) => (commands[name] = def),
+	} as any;
 	const ctx = {
 		mode,
 		model: { provider: "test", id: "m1" },
 		ui: {
-			setStatus: (_k: string, t?: Status) => statuses.push(t),
+			setStatus: (k: string, t?: Status) => (k === "live-throughput-watch" ? watchStatuses.push(t) : statuses.push(t)),
+			notify: (msg: string) => notifications.push(msg),
 			theme: { fg: (_c: string, s: string) => s },
 		},
 	} as any;
@@ -44,7 +51,10 @@ function harness(mode: "tui" | "rpc" | "print" = "tui", dirOverride?: string) {
 	const fire = async (n: string, e: any) => {
 		for (const f of handlers[n] ?? []) await f(e, ctx);
 	};
-	return { fire, statuses, dir, statePath: join(dir, "live-throughput-state.json") };
+	const runCmd = async (name: string, args = "") => {
+		await commands[name].handler(args, ctx);
+	};
+	return { fire, runCmd, statuses, watchStatuses, notifications, dir, statePath: join(dir, "live-throughput-state.json") };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -573,6 +583,343 @@ async function testY() {
 	}
 }
 
+async function testZ() {
+	// Continuous batching aggregate display when C > 1 (both explicit agg_tokens_per_second and batch.slots fallback).
+	const dir = mkdtempSync(join(tmpdir(), "ltps-"));
+	writeFileSync(
+		join(dir, "live-throughput-config.json"),
+		JSON.stringify({ healthUrls: { test: "http://h/health" }, healthPollMs: 100 }),
+	);
+	const origFetch = globalThis.fetch;
+	let payload: any = {};
+	(globalThis as any).fetch = async () => ({ ok: true, json: async () => payload });
+	try {
+		// 1) C == 1: unchanged single-client display (no "agg", no "(C=")
+		{
+			const { fire, statuses } = harness("tui", dir);
+			await startTurn(fire);
+			await fire("message_update", textDelta(4));
+			for (let i = 1; i <= 5; i++) {
+				payload = { decode_live: { active: true, batch_size: 1, tokens: 3 * i, seconds: 0.1 * i } };
+				await sleep(110);
+				await fire("message_update", textDelta(12));
+			}
+			const live = lastTokStatus(statuses);
+			ok("Z C=1 keeps single-client display unchanged", () => {
+				assert.match(live, /tok\/s/, live);
+				assert.ok(!live.includes("agg "), live);
+				assert.ok(!live.includes("(C="), live);
+			});
+			await fire("message_end", end({ input: 500, output: 15, cacheRead: 0, cacheWrite: 0 }));
+		}
+
+		// 2) C == 3 with explicit agg_tokens_per_second: shown live and on final message_end
+		{
+			const { fire, statuses } = harness("tui", dir);
+			await startTurn(fire);
+			await fire("message_update", textDelta(4));
+			for (let i = 1; i <= 6; i++) {
+				payload = {
+					decode_live: {
+						active: true,
+						batch_size: 3,
+						tokens: 6 * i,
+						seconds: 0.1 * i,
+						agg_tokens_per_second: 62.5,
+					},
+				};
+				await sleep(110);
+				await fire("message_update", textDelta(12));
+			}
+			const live = lastTokStatus(statuses);
+			ok("Z C=3 live shows client rate + agg 62.5 tok/s (C=3)", () => {
+				assert.match(live, /tok\/s.*\| agg 62\.5 tok\/s \(C=3\)/, live);
+			});
+			payload = { decode_live: null };
+			await fire("message_end", end({ input: 500, output: 30, cacheRead: 0, cacheWrite: 0 }));
+			const fin = statuses[statuses.length - 1]!;
+			ok("Z C=3 final appends agg 62.5 tok/s (C=3)", () => {
+				assert.match(fin, /tok\/s \| agg 62\.5 tok\/s \(C=3\)/, fin);
+			});
+		}
+
+		// 3) C == 2 without agg_tokens_per_second (existing server fallback via batch.slots pos deltas)
+		{
+			const { fire, statuses } = harness("tui", dir);
+			await startTurn(fire);
+			await fire("message_update", textDelta(4));
+			for (let i = 1; i <= 14; i++) {
+				// 2 slots each advancing 3 tokens per 100ms -> ~60 tok/s aggregate
+				payload = {
+					decode_live: { active: true, batch_size: 2, tokens: 6 * i, seconds: 0.1 * i, tokens_per_second: 15.0 },
+					batch: {
+						decoding_slots: 2,
+						slots: [
+							{ id: 0, state: "decoding", pos: 6000 + 3 * i },
+							{ id: 1, state: "decoding", pos: 4000 + 3 * i },
+						],
+					},
+				};
+				await sleep(105);
+				await fire("message_update", textDelta(12));
+			}
+			const live = lastTokStatus(statuses);
+			ok("Z C=2 batch.slots pos-delta fallback estimates ~50-70 tok/s agg", () => {
+				const m = /\| agg ([\d.]+) tok\/s \(C=2\)/.exec(live);
+				assert.ok(m, `expected agg (C=2) in: ${live}`);
+				const v = Number(m![1]);
+				assert.ok(v > 40 && v < 80, `unexpected fallback agg rate ${v} in: ${live}`);
+			});
+			payload = { decode_live: null };
+			await fire("message_end", end({ input: 500, output: 42, cacheRead: 0, cacheWrite: 0 }));
+		}
+
+		// 4) Prefill-phase polls + stale live.tokens_per_second must NOT drag down aggregate TPS
+		{
+			const { fire, statuses } = harness("tui", dir);
+			await startTurn(fire);
+			// Simulate 400ms of prefill while 3 other slots are interleaved-decoding slowly (stale 15.6 tok/s cumulative)
+			for (let i = 1; i <= 4; i++) {
+				payload = {
+					decode_live: { active: true, batch_size: 3, tokens: 15000, seconds: 960, tokens_per_second: 15.6 },
+					batch: {
+						decoding_slots: 3,
+						slots: [
+							{ id: 0, state: "decoding", pos: 19000 + i },
+							{ id: 1, state: "decoding", pos: 23000 + i },
+							{ id: 2, state: "decoding", pos: 16000 + i },
+							{ id: 3, state: "prefilling", pos: 500 * i },
+						],
+					},
+				};
+				await sleep(105);
+			}
+			// Now slot 3 finishes prefill and starts decoding with 3 other slots at ~60 tok/s agg (1.5 tok/slot per 100ms)
+			payload = {
+				decode_live: { active: true, batch_size: 4, tokens: 15000, seconds: 960, tokens_per_second: 15.6 },
+				batch: {
+					decoding_slots: 4,
+					slots: [
+						{ id: 0, state: "decoding", pos: 19010 },
+						{ id: 1, state: "decoding", pos: 23010 },
+						{ id: 2, state: "decoding", pos: 16010 },
+						{ id: 3, state: "decoding", pos: 5933 },
+					],
+				},
+			};
+			await fire("message_update", textDelta(4)); // anchors decode immediately
+			for (let i = 1; i <= 8; i++) {
+				payload = {
+					decode_live: { active: true, batch_size: 4, tokens: 15000 + 6 * i, seconds: 960 + 0.1 * i, tokens_per_second: 15.6 },
+					batch: {
+						decoding_slots: 4,
+						slots: [
+							{ id: 0, state: "decoding", pos: 19010 + 2 * i },
+							{ id: 1, state: "decoding", pos: 23010 + 2 * i },
+							{ id: 2, state: "decoding", pos: 16010 + 1 * i },
+							{ id: 3, state: "decoding", pos: 5933 + 1 * i },
+						],
+					},
+				};
+				await sleep(105);
+				await fire("message_update", textDelta(8));
+			}
+			await fire("message_end", end({ input: 5933, output: 28, cacheRead: 0, cacheWrite: 0 }));
+			const fin = statuses[statuses.length - 1]!;
+			ok("Z prefill polls & stale cumulative tokens_per_second do not drag down C=4 agg (~57 tok/s)", () => {
+				const m = /\| agg ([\d.]+) tok\/s \(C=4\)/.exec(fin);
+				assert.ok(m, `expected agg (C=4) in: ${fin}`);
+				const v = Number(m![1]);
+				assert.ok(v > 40 && v < 80, `unexpected agg rate ${v} (stale fallback?) in: ${fin}`);
+			});
+		}
+	} finally {
+		globalThis.fetch = origFetch;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function testAA() {
+	// Standalone /tps watch in an idle Pi session monitors aggregate TPS, slots, KV, and idle state.
+	const dir = mkdtempSync(join(tmpdir(), "ltps-"));
+	writeFileSync(
+		join(dir, "live-throughput-config.json"),
+		JSON.stringify({ healthUrls: { test: "http://h/health" }, healthPollMs: 100 }),
+	);
+	const origFetch = globalThis.fetch;
+	let payload: any = {
+		decode_live: { active: true, batch_size: 3, agg_tokens_per_second: 57.6 },
+		batch: {
+			max_batch: 4,
+			decoding_slots: 3,
+			prefilling_slots: 0,
+			kv_pool_used: 106496,
+			kv_pool_cap: 196608,
+			queued: 0,
+			slots: [
+				{ id: 0, state: "decoding", pos: 19566, ctx: 32768 },
+				{ id: 1, state: "decoding", pos: 23956, ctx: 32768 },
+				{ id: 2, state: "decoding", pos: 16725, ctx: 32768 },
+				{ id: 3, state: "idle", pos: 5999, ctx: 8192 },
+			],
+		},
+	};
+	(globalThis as any).fetch = async () => ({ ok: true, json: async () => payload });
+	try {
+		const { runCmd, watchStatuses } = harness("tui", dir);
+		await runCmd("tps", "watch");
+		await sleep(150);
+		ok("AA /tps watch updates idle Pi session with live agg TPS, C=3/4, KV, and slots", () => {
+			const last = watchStatuses[watchStatuses.length - 1] ?? "";
+			assert.match(last, /agg 57\.6 tok\/s \(C=3\/4\)/, last);
+			assert.match(last, /KV 106\.5k\/196\.6k/, last);
+			assert.match(last, /\[0:19\.6k 1:24\.0k 2:16\.7k\]/, last);
+		});
+		payload = {
+			decode_live: null,
+			batch: { max_batch: 4, decoding_slots: 0, prefilling_slots: 0, kv_pool_used: 106496, kv_pool_cap: 196608, queued: 0, slots: [] },
+		};
+		await sleep(150);
+		ok("AA /tps watch transitions cleanly to idle (0/4) when no slots are active", () => {
+			const last = watchStatuses[watchStatuses.length - 1] ?? "";
+			assert.match(last, /idle \(0\/4\) \| KV 106\.5k\/196\.6k/, last);
+		});
+		await runCmd("tps", "watch off");
+		ok("AA /tps watch off clears watch status", () => {
+			assert.equal(watchStatuses[watchStatuses.length - 1], undefined);
+		});
+	} finally {
+		globalThis.fetch = origFetch;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function testAB() {
+	// Live prefill progress during TTFT wait AND inside /tps watch.
+	const dir = mkdtempSync(join(tmpdir(), "ltps-"));
+	writeFileSync(
+		join(dir, "live-throughput-config.json"),
+		JSON.stringify({ healthUrls: { test: "http://h/health" }, healthPollMs: 100 }),
+	);
+	const origFetch = globalThis.fetch;
+	let payload: any = {
+		decode_live: null,
+		batch: {
+			max_batch: 4,
+			decoding_slots: 0,
+			prefilling_slots: 1,
+			kv_pool_used: 40960,
+			kv_pool_cap: 196608,
+			queued: 0,
+			slots: [{ id: 1, state: "prefilling", pos: 18200, ctx: 32768, prompt_len: 26500, prefill_pos: 18200 }],
+		},
+	};
+	(globalThis as any).fetch = async () => ({ ok: true, json: async () => payload });
+	try {
+		const { fire, runCmd, statuses, watchStatuses } = harness("tui", dir);
+		await startTurn(fire);
+		await sleep(150);
+		ok("AB waiting turn shows live prefill progress (18.2k/26.5k (69%))", () => {
+			const last = statuses[statuses.length - 1] ?? "";
+			assert.match(last, /prefilling 18\.2k\/26\.5k \(69%\)/, last);
+			assert.match(last, /TTFT: \d+s/, last);
+		});
+		await runCmd("tps", "watch");
+		await sleep(150);
+		ok("AB /tps watch shows prefill progress per slot", () => {
+			const last = watchStatuses[watchStatuses.length - 1] ?? "";
+			assert.match(last, /prefilling \(1\/4\)/, last);
+			assert.match(last, /\[1:18\.2k\/26\.5k\(69%\)P\]/, last);
+		});
+		await runCmd("tps", "watch off");
+		await fire("session_shutdown", {});
+	} finally {
+		globalThis.fetch = origFetch;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function testAC() {
+	// Cluster power (Watts) display for TP2 (sum + per-node split) and single-node, plus prefix-hit prefill pos.
+	ok("AC formatClusterPower formats TP2 total + node split, partial TP2, single Mac, and empty", () => {
+		assert.equal(
+			formatClusterPower({
+				total_w: 98.2,
+				tp_size: 2,
+				complete: true,
+				nodes: [
+					{ rank: 0, host: "m6", watts: 47.9 },
+					{ rank: 1, host: "m6b", watts: 50.3 },
+				],
+			}),
+			"98W (48+50)",
+		);
+		assert.equal(
+			formatClusterPower({ total_w: 48.1, tp_size: 2, complete: false, nodes: [{ rank: 0, watts: 48.1 }] }),
+			"48W+",
+		);
+		assert.equal(formatClusterPower({ total_w: 47.6, tp_size: 1, complete: true, nodes: [{ rank: 0, watts: 47.6 }] }), "48W");
+		assert.equal(formatClusterPower(null), "");
+	});
+
+	const dir = mkdtempSync(join(tmpdir(), "ltps-"));
+	writeFileSync(
+		join(dir, "live-throughput-config.json"),
+		JSON.stringify({ healthUrls: { test: "http://h/health" }, healthPollMs: 100 }),
+	);
+	const origFetch = globalThis.fetch;
+	let payload: any = {
+		decode_live: { active: true, batch_size: 2, agg_tokens_per_second: 33.5 },
+		power: {
+			total_w: 98.2,
+			tp_size: 2,
+			complete: true,
+			nodes: [
+				{ rank: 0, host: "m6", watts: 47.9 },
+				{ rank: 1, host: "m6b", watts: 50.3 },
+			],
+		},
+		batch: {
+			max_batch: 4,
+			decoding_slots: 2,
+			prefilling_slots: 1,
+			kv_pool_used: 131072,
+			kv_pool_cap: 196608,
+			queued: 0,
+			slots: [
+				{ id: 0, state: "decoding", pos: 26600, ctx: 32768 },
+				{ id: 2, state: "decoding", pos: 28600, ctx: 32768 },
+				{ id: 3, state: "prefilling", pos: 31163, ctx: 32768, prompt_len: 31379, prefill_pos: 0 },
+			],
+		},
+	};
+	(globalThis as any).fetch = async () => ({ ok: true, json: async () => payload });
+	try {
+		const { runCmd, watchStatuses } = harness("tui", dir);
+		await runCmd("tps", "watch");
+		await sleep(150);
+		ok("AC /tps watch renders TP2 total watts (98W (48+50)) and prefix-hit prefill progress", () => {
+			const last = watchStatuses[watchStatuses.length - 1] ?? "";
+			assert.match(last, /KV 131\.1k\/196\.6k \| 98W \(48\+50\)/, last);
+			assert.match(last, /3:31\.2k\/31\.4k\(99%\)P/, last);
+		});
+		payload = {
+			decode_live: null,
+			power: { total_w: 19.2, tp_size: 2, complete: true, nodes: [{ rank: 0, watts: 9.4 }, { rank: 1, watts: 9.8 }] },
+			batch: { max_batch: 4, decoding_slots: 0, prefilling_slots: 0, kv_pool_used: 8192, kv_pool_cap: 196608, queued: 0, slots: [] },
+		};
+		await sleep(150);
+		ok("AC /tps watch renders TP2 idle watts", () => {
+			const last = watchStatuses[watchStatuses.length - 1] ?? "";
+			assert.match(last, /idle \(0\/4\) \| KV 8\.2k\/196\.6k \| 19W \(9\+10\)/, last);
+		});
+		await runCmd("tps", "watch off");
+	} finally {
+		globalThis.fetch = origFetch;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 async function main() {
 	console.log("live-throughput-status tests\n");
 	await testA();
@@ -600,6 +947,10 @@ async function main() {
 	await testW();
 	await testX();
 	await testY();
+	await testZ();
+	await testAA();
+	await testAB();
+	await testAC();
 	console.log(`\n${passed} passed${process.exitCode ? ", some failed" : ""}`);
 }
 

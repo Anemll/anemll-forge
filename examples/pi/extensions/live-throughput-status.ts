@@ -48,6 +48,7 @@ import { dirname, join } from "node:path";
  */
 
 const STATUS_KEY = "live-throughput";
+const WATCH_STATUS_KEY = "live-throughput-watch";
 
 interface RatioState {
 	ratio: number;
@@ -416,10 +417,47 @@ async function fetchPrefillMetrics(
 	}
 }
 
+export interface ForgePower {
+	total_w?: number;
+	soc_w?: number;
+	tp_size?: number;
+	complete?: boolean;
+	source?: string;
+	age_s?: number;
+	nodes?: Array<{ rank?: number; host?: string; watts?: number; soc_w?: number }>;
+}
+
 export interface ForgeHealth {
-	decode_live?: { active?: boolean; tokens?: number; seconds?: number } | null;
+	decode_live?: {
+		active?: boolean;
+		batch_size?: number;
+		tokens?: number;
+		seconds?: number;
+		tokens_per_second?: number;
+		agg_tokens_per_second?: number;
+	} | null;
 	decode?: { tokens?: number; seconds?: number; tokens_per_call?: number | null } | null;
 	prefill?: { tokens?: number; seconds?: number; cached_tokens?: number } | null;
+	power?: ForgePower | null;
+	batch?: {
+		max_batch?: number;
+		active_slots?: number;
+		decoding_slots?: number;
+		prefilling_slots?: number;
+		kv_pool_used?: number;
+		kv_pool_cap?: number;
+		queued?: number;
+		last_batch_size?: number;
+		slots?: Array<{
+			id: number;
+			state: string;
+			pos: number;
+			ctx: number;
+			fed?: number;
+			prompt_len?: number;
+			prefill_pos?: number;
+		}>;
+	} | null;
 }
 
 async function fetchHealth(url: string, timeoutMs: number): Promise<ForgeHealth | undefined> {
@@ -436,6 +474,23 @@ async function fetchHealth(url: string, timeoutMs: number): Promise<ForgeHealth 
 	} finally {
 		clearTimeout(timer);
 	}
+}
+
+/** Format cluster power (Watts), including per-node split when TP > 1. */
+export function formatClusterPower(power: ForgePower | null | undefined): string {
+	if (!power || !isFiniteNumber(power.total_w) || power.total_w <= 0) return "";
+	const total = Math.round(power.total_w);
+	const tp = isFiniteNumber(power.tp_size) ? Math.round(power.tp_size) : 1;
+	if (tp > 1) {
+		const nodeWatts = Array.isArray(power.nodes)
+			? power.nodes
+					.filter((n) => n && isFiniteNumber(n.watts) && n.watts >= 0)
+					.map((n) => Math.round(n.watts!))
+			: [];
+		if (nodeWatts.length >= 2) return `${total}W (${nodeWatts.join("+")})`;
+		if (power.complete === false) return `${total}W+`;
+	}
+	return `${total}W`;
 }
 
 /** Server-exact final stats when the server's decode count matches usage.output. */
@@ -567,6 +622,14 @@ export default function (pi: ExtensionAPI) {
 		);
 	}
 
+	function setWatchStatus(ctx: ExtensionContext, text?: string): void {
+		if (!config.statusModes.includes(ctx.mode)) return;
+		ctx.ui.setStatus(
+			WATCH_STATUS_KEY,
+			text === undefined ? undefined : ctx.ui.theme.fg("accent", `📡 ${text}`),
+		);
+	}
+
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	function clearIdleTimer(): void {
 		if (idleTimer !== undefined) {
@@ -610,6 +673,17 @@ export default function (pi: ExtensionAPI) {
 	let serverTokens = 0;
 	let serverSeconds = 0;
 	let serverSamples: RateSample[] = [];
+	let serverBatchSize = 0;
+	let serverAggTps: number | undefined;
+	let aggSlotPos: Record<number, number> = {};
+	let aggCumTokens = 0;
+	let aggSamples: RateSample[] = [];
+	let pfSlotPos: Record<number, number> = {};
+	let pfCumTokens = 0;
+	let pfSamples: RateSample[] = [];
+	let peakBatchSize = 0;
+	let lastAggTps: number | undefined;
+	let serverPower = "";
 	let livePrefill: string | undefined; // "4.0k @ 300 t/s" for this request, from /health prefill
 	let estAtPoll = 0; // client estimate at the last poll: the count between polls = server count + streamed since
 	let liveCtx: ExtensionContext | undefined;
@@ -623,6 +697,39 @@ export default function (pi: ExtensionAPI) {
 
 	function renderServerLive(ctx: ExtensionContext): void {
 		if (serverTokens <= 0 || serverSeconds <= 0) return;
+		const ttft0 = ttftPart();
+		const ttft = ttft0 && livePrefill ? `${ttft0} (${livePrefill})` : ttft0;
+
+		// Multi-client continuous batching (C > 1): show this client's stream rate + server aggregate rate
+		if (serverBatchSize > 1) {
+			const aggStr =
+				serverAggTps !== undefined && serverAggTps > 0
+					? `agg ${serverAggTps.toFixed(1)} tok/s (C=${serverBatchSize})`
+					: `C=${serverBatchSize}`;
+			const now = performance.now();
+			const exactLive = lastExactOutput > 0;
+			const grossTokens = exactLive ? lastExactOutput : estimateTokens(modelKey);
+			const liveTokens = Math.max(0, grossTokens - firstChunkTokens);
+			const decodeSeconds = firstOutputAt !== undefined ? seconds(now - firstOutputAt) : 0;
+			const approx = exactLive ? "" : "~";
+			let clientPart: string | undefined;
+			if (liveTokens > 0 && decodeSeconds > 0) {
+				const avgText = rate(liveTokens, decodeSeconds);
+				const win = windowRate(rateSamples, now, grossTokens);
+				const winText = win ? win.rate.toFixed(1) : avgText;
+				const winLabel = `(${display.windowSeconds}s)`;
+				if (display.mode === "avg") clientPart = `${avgText} tok/s avg`;
+				else if (display.mode === "both") clientPart = `${winText} tok/s ${winLabel} | ${avgText} avg`;
+				else clientPart = `${winText} tok/s ${winLabel}`;
+			}
+			const rateText = clientPart ? `${clientPart} | ${aggStr}` : aggStr;
+			const pwrPart = watchTimer === undefined && serverPower ? ` | ${serverPower}` : "";
+			const tokenText = liveTokens > 0 ? `${approx}${formatTokens(Math.round(liveTokens))} tok` : "";
+			const body = ttft ? `${rateText}${pwrPart} ${ttft}` : `${rateText}${pwrPart}`;
+			setStatus(ctx, tokenText ? `${body}   ${tokenText}` : body);
+			return;
+		}
+
 		const avgText = (serverTokens / serverSeconds).toFixed(1);
 		const win = windowRate(serverSamples, serverSeconds * 1000, serverTokens);
 		const winText = win ? win.rate.toFixed(1) : avgText;
@@ -631,12 +738,122 @@ export default function (pi: ExtensionAPI) {
 		if (display.mode === "avg") rateText = `${avgText} tok/s avg`;
 		else if (display.mode === "both") rateText = `${winText} tok/s ${winLabel} | ${avgText} avg`;
 		else rateText = `${winText} tok/s ${winLabel}`;
-		const ttft0 = ttftPart();
-		const ttft = ttft0 && livePrefill ? `${ttft0} (${livePrefill})` : ttft0;
+		const pwrPart = watchTimer === undefined && serverPower ? ` | ${serverPower}` : "";
 		// exact at each poll; between polls, plus the (estimated) tokens streamed since, so the count moves smoothly
 		const between = Math.max(0, estimateTokens(modelKey) - estAtPoll);
 		const tokenText = `${formatTokens(Math.round(serverTokens + between))} tok`;
-		setStatus(ctx, ttft ? `${rateText} ${ttft}   ${tokenText}` : `${rateText}   ${tokenText}`);
+		setStatus(ctx, ttft ? `${rateText}${pwrPart} ${ttft}   ${tokenText}` : `${rateText}${pwrPart}   ${tokenText}`);
+	}
+
+	function recordAggHealth(h: ForgeHealth | undefined, nowMs: number): void {
+		const live = h?.decode_live;
+		const slots = h?.batch?.slots;
+		const bSize = isFiniteNumber(live?.batch_size)
+			? Math.round(live!.batch_size!)
+			: isFiniteNumber(h?.batch?.decoding_slots)
+				? Math.round(h!.batch!.decoding_slots!)
+				: Array.isArray(slots)
+					? slots.filter((s) => s && s.state === "decoding").length
+					: 0;
+		if (bSize <= 1 && aggSamples.length === 0) {
+			serverBatchSize = bSize;
+			aggSlotPos = {};
+			aggCumTokens = 0;
+			aggSamples = [];
+			serverAggTps = undefined;
+			return;
+		}
+		if (bSize > 1) serverBatchSize = bSize;
+		if (Array.isArray(slots)) {
+			let dtok = 0;
+			const nextPos: Record<number, number> = {};
+			for (const s of slots) {
+				if (!s || !isFiniteNumber(s.pos)) continue;
+				if (s.state === "decoding") {
+					nextPos[s.id] = s.pos;
+					if (s.id in aggSlotPos && s.pos > aggSlotPos[s.id]) {
+						dtok += s.pos - aggSlotPos[s.id];
+					}
+				} else if (s.id in aggSlotPos && s.pos > aggSlotPos[s.id] && s.pos - aggSlotPos[s.id] < 500) {
+					// Slot just finished decoding since the previous poll; include its final decoded tokens.
+					dtok += s.pos - aggSlotPos[s.id];
+				}
+			}
+			aggSlotPos = nextPos;
+			aggCumTokens += dtok;
+			if (aggSamples.length === 0) aggSamples = [{ t: nowMs, tokens: 0 }];
+			else pushRateSample(aggSamples, { t: nowMs, tokens: aggCumTokens }, display.windowSeconds * 1000);
+		}
+		if (bSize > 1 && isFiniteNumber(live?.agg_tokens_per_second) && live!.agg_tokens_per_second! > 0) {
+			serverAggTps = live!.agg_tokens_per_second;
+		} else if (aggSamples.length >= 2) {
+			const anchor = aggSamples[0];
+			const spanMs = nowMs - anchor.t;
+			if (spanMs >= 500) {
+				const r = Math.max(0, aggCumTokens - anchor.tokens) / (spanMs / 1000);
+				if (r > 0) serverAggTps = r;
+			}
+		}
+		if (bSize > peakBatchSize) peakBatchSize = bSize;
+		if (serverAggTps !== undefined && serverAggTps > 0) lastAggTps = serverAggTps;
+		if (bSize <= 1) {
+			serverBatchSize = bSize;
+			aggSlotPos = {};
+			aggCumTokens = 0;
+			aggSamples = [];
+			serverAggTps = undefined;
+		}
+	}
+
+	function renderPrefillWait(h: ForgeHealth | undefined): void {
+		if (!liveCtx || firstOutputAt !== undefined) return;
+		const slots = h?.batch?.slots;
+		const nowMs = performance.now();
+		const waitStr =
+			requestStartedAt !== undefined ? `   TTFT: ${seconds(nowMs - requestStartedAt).toFixed(0)}s` : "";
+		if (!Array.isArray(slots)) return;
+		const pfSlots = slots.filter((s) => s && s.state === "prefilling");
+		if (pfSlots.length === 0) {
+			pfSlotPos = {};
+			pfCumTokens = 0;
+			pfSamples = [];
+			const dec = h?.batch?.decoding_slots ?? 0;
+			if (dec > 0 && waitStr) {
+				setStatus(liveCtx, `waiting (C=${dec} decoding)${waitStr}`);
+			}
+			return;
+		}
+		let dtok = 0;
+		const nextPos: Record<number, number> = {};
+		for (const s of pfSlots) {
+			const p = Math.max(isFiniteNumber(s.prefill_pos) ? s.prefill_pos : 0, isFiniteNumber(s.pos) ? s.pos : 0);
+			nextPos[s.id] = p;
+			if (s.id in pfSlotPos && p > pfSlotPos[s.id]) dtok += p - pfSlotPos[s.id];
+		}
+		pfSlotPos = nextPos;
+		pfCumTokens += dtok;
+		if (pfSamples.length === 0) pfSamples = [{ t: nowMs, tokens: 0 }];
+		else pushRateSample(pfSamples, { t: nowMs, tokens: pfCumTokens }, Math.max(display.windowSeconds, 10) * 1000);
+		let pfTps: number | undefined;
+		if (pfSamples.length >= 2) {
+			const spanMs = nowMs - pfSamples[0].t;
+			if (spanMs >= 1000 && pfCumTokens > pfSamples[0].tokens) {
+				pfTps = (pfCumTokens - pfSamples[0].tokens) / (spanMs / 1000);
+			}
+		}
+		const slotProg = (s: (typeof pfSlots)[number]) =>
+			Math.max(isFiniteNumber(s.prefill_pos) ? s.prefill_pos : 0, isFiniteNumber(s.pos) ? s.pos : 0);
+		const active = pfSlots.find((s) => slotProg(s) > 0) ?? pfSlots[0];
+		const curPos = slotProg(active);
+		const tot = isFiniteNumber(active.prompt_len) && active.prompt_len > 0 ? active.prompt_len : undefined;
+		let prog = formatTokens(curPos);
+		if (tot !== undefined) {
+			const pct = Math.min(100, Math.round((curPos / tot) * 100));
+			prog = `${formatTokens(curPos)}/${formatTokens(tot)} (${pct}%)`;
+		}
+		const ratePart = pfTps !== undefined && pfTps > 0 ? ` @ ${formatTokens(Math.round(pfTps))} t/s` : "";
+		const extraPart = pfSlots.length > 1 ? ` (+${pfSlots.length - 1} pf)` : "";
+		setStatus(liveCtx, `prefilling ${prog}${ratePart}${extraPart}${waitStr}`);
 	}
 
 	async function pollHealth(): Promise<void> {
@@ -644,11 +861,20 @@ export default function (pi: ExtensionAPI) {
 		healthBusy = true;
 		try {
 			const h = await fetchHealth(healthUrl, config.metricsTimeoutMs);
+			if (!healthTimer) return;
+			serverPower = formatClusterPower(h?.power);
+			if (firstOutputAt === undefined) {
+				renderPrefillWait(h);
+				return;
+			}
 			const live = h?.decode_live;
-			if (!healthTimer || !live || live.active !== true) return;
+			if (!live || live.active !== true) return;
 			const tokens = live.tokens;
 			const secs = live.seconds;
 			if (!isFiniteNumber(tokens) || !isFiniteNumber(secs) || tokens <= 0 || secs <= 0) return;
+
+			recordAggHealth(h, performance.now());
+
 			if (tokens < serverTokens || secs < serverSeconds) serverSamples = []; // a new decode began
 			serverTokens = tokens;
 			serverSeconds = secs;
@@ -668,12 +894,36 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// 7 Dec: the server of the currently selected model, for both the live C= readout and /tps watch.
+	// healthUrls[provider] is an explicit override (e.g. an IP where the .local name resolves slowly);
+	// otherwise the model's own baseUrl (.../v1 -> .../health). No fallback to another provider's server.
+	function healthUrlFor(model: unknown, provider?: string): string | undefined {
+		const m = model as { provider?: string; baseUrl?: string } | undefined;
+		const prov = provider || m?.provider || currentProvider;
+		if (prov && config.healthUrls[prov]) return config.healthUrls[prov];
+		if (m && (!prov || m.provider === prov) && typeof m.baseUrl === "string" && /^https?:\/\//i.test(m.baseUrl)) {
+			return `${m.baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "")}/health`;
+		}
+		return undefined;
+	}
+
 	function startHealth(ctx: ExtensionContext, provider: string): void {
 		stopHealth();
-		healthUrl = config.healthUrls[provider];
+		healthUrl = healthUrlFor(ctx.model, provider);
 		serverTokens = 0;
 		serverSeconds = 0;
 		serverSamples = [];
+		serverBatchSize = 0;
+		serverAggTps = undefined;
+		aggSlotPos = {};
+		aggCumTokens = 0;
+		aggSamples = [];
+		pfSlotPos = {};
+		pfCumTokens = 0;
+		pfSamples = [];
+		peakBatchSize = 0;
+		lastAggTps = undefined;
+		serverPower = "";
 		estAtPoll = 0;
 		livePrefill = undefined;
 		liveCtx = ctx;
@@ -714,12 +964,208 @@ export default function (pi: ExtensionAPI) {
 		return ttft ? `${ttft}   warming up…` : "TTFT: waiting";
 	}
 
+	// standalone server monitor state (/tps watch)
+	let watchTimer: ReturnType<typeof setInterval> | undefined;
+	let watchBusy = false;
+	let watchUrl: string | undefined;
+	let watchCtx: ExtensionContext | undefined;
+	let watchSlotPos: Record<number, number> = {};
+	let watchCumTokens = 0;
+	let watchSamples: RateSample[] = [];
+	let watchPfPos: Record<number, number> = {};
+	let watchPfCum = 0;
+	let watchPfSamples: RateSample[] = [];
+
+	function resetWatchCounters(): void {
+		watchSlotPos = {};
+		watchCumTokens = 0;
+		watchSamples = [];
+	}
+
+	function resetWatchPf(): void {
+		watchPfPos = {};
+		watchPfCum = 0;
+		watchPfSamples = [];
+	}
+
+	function stopWatch(ctx?: ExtensionContext): void {
+		if (watchTimer !== undefined) {
+			clearInterval(watchTimer);
+			watchTimer = undefined;
+		}
+		resetWatchCounters();
+		resetWatchPf();
+		const target = ctx ?? watchCtx;
+		watchCtx = undefined;
+		watchUrl = undefined;
+		if (target) setWatchStatus(target, undefined);
+	}
+
+	function resolveWatchUrl(ctx: ExtensionContext): string | undefined {
+		return healthUrlFor(ctx.model);
+	}
+
+	async function pollWatch(): Promise<void> {
+		if (watchBusy || !watchUrl || !watchCtx) return;
+		watchBusy = true;
+		try {
+			const h = await fetchHealth(watchUrl, config.metricsTimeoutMs);
+			if (!watchTimer || !watchCtx) return;
+			if (!h) {
+				resetWatchCounters();
+				resetWatchPf();
+				setWatchStatus(watchCtx, `server offline @${watchUrl}`);
+				return;
+			}
+			const b = h.batch;
+			const live = h.decode_live;
+			const slots = b?.slots;
+			const maxB = isFiniteNumber(b?.max_batch)
+				? Math.round(b!.max_batch!)
+				: Array.isArray(slots) && slots.length > 0
+					? slots.length
+					: 1;
+			const decoding = isFiniteNumber(b?.decoding_slots)
+				? Math.round(b!.decoding_slots!)
+				: live?.active === true
+					? isFiniteNumber(live.batch_size)
+						? Math.round(live.batch_size)
+						: 1
+					: 0;
+			const prefilling = isFiniteNumber(b?.prefilling_slots) ? Math.round(b!.prefilling_slots!) : 0;
+			const queued = isFiniteNumber(b?.queued) ? Math.round(b!.queued!) : 0;
+			const kvPart =
+				isFiniteNumber(b?.kv_pool_used) && isFiniteNumber(b?.kv_pool_cap)
+					? ` | KV ${formatTokens(b!.kv_pool_used!)}/${formatTokens(b!.kv_pool_cap!)}`
+					: "";
+			const pwrStr = formatClusterPower(h.power);
+			const pwrPart = pwrStr ? ` | ${pwrStr}` : "";
+			const qPart = queued > 0 ? `, +${queued}q` : "";
+
+			const nowMs = performance.now();
+			let watchPfTps: number | undefined;
+			const pfSlots = Array.isArray(slots) ? slots.filter((s) => s && s.state === "prefilling") : [];
+			if (pfSlots.length > 0) {
+				let dpf = 0;
+				const nextPf: Record<number, number> = {};
+				for (const s of pfSlots) {
+					const p = Math.max(isFiniteNumber(s.prefill_pos) ? s.prefill_pos : 0, isFiniteNumber(s.pos) ? s.pos : 0);
+					nextPf[s.id] = p;
+					if (s.id in watchPfPos && p > watchPfPos[s.id]) dpf += p - watchPfPos[s.id];
+				}
+				watchPfPos = nextPf;
+				watchPfCum += dpf;
+				if (watchPfSamples.length === 0) watchPfSamples = [{ t: nowMs, tokens: 0 }];
+				else pushRateSample(watchPfSamples, { t: nowMs, tokens: watchPfCum }, Math.max(display.windowSeconds, 10) * 1000);
+				if (watchPfSamples.length >= 2) {
+					const sp = nowMs - watchPfSamples[0].t;
+					if (sp >= 1000 && watchPfCum > watchPfSamples[0].tokens) {
+						watchPfTps = (watchPfCum - watchPfSamples[0].tokens) / (sp / 1000);
+					}
+				}
+			} else {
+				resetWatchPf();
+			}
+
+			const fmtSlot = (s: NonNullable<NonNullable<ForgeHealth["batch"]>["slots"]>[number]): string => {
+				if (s.state === "prefilling") {
+					const p = Math.max(isFiniteNumber(s.prefill_pos) ? s.prefill_pos : 0, isFiniteNumber(s.pos) ? s.pos : 0);
+					if (isFiniteNumber(s.prompt_len) && s.prompt_len > 0) {
+						const pct = Math.min(100, Math.round((p / s.prompt_len) * 100));
+						return `${s.id}:${formatTokens(p)}/${formatTokens(s.prompt_len)}(${pct}%)P`;
+					}
+					return `${s.id}:${formatTokens(p)}P`;
+				}
+				return `${s.id}:${formatTokens(s.pos)}`;
+			};
+
+			if (decoding > 0) {
+				if (Array.isArray(slots)) {
+					let dtok = 0;
+					const nextPos: Record<number, number> = {};
+					for (const s of slots) {
+						if (!s || !isFiniteNumber(s.pos)) continue;
+						if (s.state === "decoding") {
+							nextPos[s.id] = s.pos;
+							if (s.id in watchSlotPos && s.pos > watchSlotPos[s.id]) {
+								dtok += s.pos - watchSlotPos[s.id];
+							}
+						} else if (s.id in watchSlotPos && s.pos > watchSlotPos[s.id] && s.pos - watchSlotPos[s.id] < 500) {
+							dtok += s.pos - watchSlotPos[s.id];
+						}
+					}
+					watchSlotPos = nextPos;
+					watchCumTokens += dtok;
+					if (watchSamples.length === 0) watchSamples = [{ t: nowMs, tokens: 0 }];
+					else pushRateSample(watchSamples, { t: nowMs, tokens: watchCumTokens }, display.windowSeconds * 1000);
+				}
+
+				let tps: number | undefined;
+				if (isFiniteNumber(live?.agg_tokens_per_second) && live!.agg_tokens_per_second! > 0) {
+					tps = live!.agg_tokens_per_second;
+				} else if (watchSamples.length >= 2) {
+					const anchor = watchSamples[0];
+					const spanMs = nowMs - anchor.t;
+					if (spanMs >= 500) {
+						const r = Math.max(0, watchCumTokens - anchor.tokens) / (spanMs / 1000);
+						if (r > 0) tps = r;
+					}
+				} else if (decoding === 1 && isFiniteNumber(live?.tokens_per_second) && live!.tokens_per_second! > 0) {
+					tps = live!.tokens_per_second;
+				}
+
+				const slotList = Array.isArray(slots)
+					? slots
+							.filter((s) => s && (s.state === "decoding" || s.state === "prefilling"))
+							.map(fmtSlot)
+							.join(" ")
+					: "";
+				const slotPart = slotList ? ` [${slotList}]` : "";
+				const pfRate = watchPfTps !== undefined && watchPfTps > 0 ? `@${formatTokens(Math.round(watchPfTps))}` : "";
+				const pfPart = prefilling > 0 ? `, +${prefilling}pf${pfRate}` : "";
+				const rateStr = tps !== undefined ? `agg ${tps.toFixed(1)} tok/s` : "agg …";
+				let host = "";
+				try {
+					host = ` @${new URL(watchUrl!).host}`;
+				} catch {
+					/* keep empty */
+				}
+				setWatchStatus(watchCtx, `${rateStr} (C=${decoding}/${maxB}${pfPart}${qPart})${kvPart}${pwrPart}${slotPart}${host}`);
+			} else if (prefilling > 0) {
+				resetWatchCounters();
+				const slotList = pfSlots.map(fmtSlot).join(" ");
+				const slotPart = slotList ? ` [${slotList}]` : "";
+				const pfRate = watchPfTps !== undefined && watchPfTps > 0 ? ` @ ${formatTokens(Math.round(watchPfTps))} t/s` : "";
+				setWatchStatus(watchCtx, `prefilling${pfRate} (${prefilling}/${maxB}${qPart})${kvPart}${pwrPart}${slotPart}`);
+			} else {
+				resetWatchCounters();
+				setWatchStatus(watchCtx, `idle (0/${maxB}${qPart})${kvPart}${pwrPart}`);
+			}
+		} finally {
+			watchBusy = false;
+		}
+	}
+
+	// 7 Dec: watch follows the selected model unless started with an explicit URL.
+	let watchFollowsModel = true;
+	let watchPollMs = 1000;
+
+	function startWatch(ctx: ExtensionContext, url: string, intervalMs: number): void {
+		stopWatch(ctx);
+		watchUrl = url;
+		watchCtx = ctx;
+		watchPollMs = intervalMs;
+		setWatchStatus(ctx, "connecting…");
+		watchTimer = setInterval(() => void pollWatch(), intervalMs);
+		void pollWatch();
+	}
+
 	// ---- /tps command -----------------------------------------------------
 	pi.registerCommand("tps", {
 		description:
-			"Live TPS display: /tps (toggle window/avg), /tps window [secs], /tps avg, /tps both [secs], /tps status",
+			"Live TPS display: /tps (toggle window/avg), /tps window [secs], /tps avg, /tps both [secs], /tps watch [on|off|secs], /tps status",
 		getArgumentCompletions: (prefix: string) => {
-			const items = ["window", "avg", "both", "status", "window 5", "window 10"];
+			const items = ["watch", "watch off", "monitor", "window", "avg", "both", "status", "window 5", "window 10"];
 			return items
 				.filter((v) => v.startsWith(prefix.trim().toLowerCase()))
 				.map((v) => ({ value: v, label: v }));
@@ -727,10 +1173,41 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const parts = args.trim().split(/\s+/).filter((p) => p.length > 0);
 			const first = parts[0]?.toLowerCase();
+			if (first === "watch" || first === "monitor") {
+				const sub = parts[1]?.toLowerCase();
+				if (sub === "off" || sub === "stop" || (!sub && watchTimer !== undefined)) {
+					stopWatch(ctx);
+					ctx.ui.notify("Server aggregate monitor stopped", "info");
+					return;
+				}
+				let url = resolveWatchUrl(ctx);
+				let pollMs = config.healthPollMs;
+				let explicitUrl = false;
+				if (sub && /^https?:\/\//i.test(parts[1])) {
+					url = parts[1];
+					explicitUrl = true;
+				} else if (sub && sub !== "on" && sub !== "start") {
+					const s = parseWindowSeconds(sub);
+					if (s === undefined) {
+						ctx.ui.notify("Usage: /tps watch [on|off|secs|url]", "warning");
+						return;
+					}
+					pollMs = Math.max(250, Math.round(s * 1000));
+				}
+				if (!url) {
+					ctx.ui.notify("The selected model has no server URL to watch (pass one: /tps watch http://127.0.0.1:8765/health)", "warning");
+					return;
+				}
+				startWatch(ctx, url, pollMs);
+				watchFollowsModel = !explicitUrl;
+				ctx.ui.notify(`Server aggregate monitor started (${url}, every ${(pollMs / 1000).toFixed(1)}s) — run /tps watch off to stop`, "info");
+				return;
+			}
 			if (first === "status" || first === "show") {
 				const envNote =
 					process.env.PI_TPS_MODE || process.env.PI_TPS_WINDOW_S ? " (env override set)" : "";
-				ctx.ui.notify(`TPS live display: ${displayLabel()}${envNote}`, "info");
+				const watchNote = watchTimer !== undefined ? ` | watch: ON (${watchUrl})` : "";
+				ctx.ui.notify(`TPS live display: ${displayLabel()}${envNote}${watchNote}`, "info");
 				return;
 			}
 			let mode: TpsMode | undefined;
@@ -746,7 +1223,7 @@ export default function (pi: ExtensionAPI) {
 				else if (secs !== undefined) mode = display.mode === "avg" ? "window" : display.mode;
 				if (!mode || (parts[1] !== undefined && secs === undefined)) {
 					ctx.ui.notify(
-						"Usage: /tps | /tps window [1-60] | /tps avg | /tps both [1-60] | /tps status",
+						"Usage: /tps | /tps window [1-60] | /tps avg | /tps both [1-60] | /tps watch [on|off|secs] | /tps status",
 						"warning",
 					);
 					return;
@@ -765,14 +1242,27 @@ export default function (pi: ExtensionAPI) {
 		setStatus(ctx, "TTFT: waiting");
 	});
 
-	pi.on("model_select", async (_event, ctx) => {
+	pi.on("model_select", async (event, ctx) => {
 		resetTurn();
 		setStatus(ctx, undefined);
+		// A running /tps watch moves to the newly selected model's server (unless it was given an explicit URL).
+		if (watchTimer !== undefined && watchFollowsModel) {
+			const model = (event as { model?: unknown }).model ?? ctx.model;
+			const url = healthUrlFor(model, (model as { provider?: string } | undefined)?.provider);
+			if (url && url !== watchUrl) {
+				startWatch(ctx, url, watchPollMs);
+				ctx.ui.notify(`Server monitor now watching ${url}`, "info");
+			} else if (!url) {
+				stopWatch(ctx);
+				ctx.ui.notify("Server monitor stopped: the selected model has no server URL", "info");
+			}
+		}
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearIdleTimer();
 		stopHealth();
+		stopWatch(ctx);
 		persistState();
 		// Drop the status so it does not linger after the session ends.
 		setStatus(ctx, undefined);
@@ -865,6 +1355,7 @@ export default function (pi: ExtensionAPI) {
 			rateSamples = [{ t: now, tokens: firstChunkTokens }];
 			lastDisplayAt = now;
 			setStatus(ctx, warmingStatus());
+			if (healthTimer) void pollHealth();
 		}
 
 		lastOutputAt = now;
@@ -1044,7 +1535,9 @@ export default function (pi: ExtensionAPI) {
 		// Server-exact final stats (healthUrls): replace the client-side rate when the
 		// server's decode count is this message's usage.output.
 		if (finalHealthUrl && outputTokens !== undefined) {
-			const sf = serverFinal(await fetchHealth(finalHealthUrl, config.metricsTimeoutMs), outputTokens);
+			const finalHealth = await fetchHealth(finalHealthUrl, config.metricsTimeoutMs);
+			if (firstOutputAt !== undefined && finalHealth) recordAggHealth(finalHealth, performance.now());
+			const sf = serverFinal(finalHealth, outputTokens);
 			if (sf) {
 				rateText = `${sf.rate.toFixed(1)} tok/s`;
 				tokenText = `${formatTokens(outputTokens)} tok`;
@@ -1054,6 +1547,10 @@ export default function (pi: ExtensionAPI) {
 					tokenText += `   prefill ${formatTokens(sf.prefillTokens!)} @ ${formatTokens(Math.round(sf.prefillRate))} t/s`;
 				}
 			}
+		}
+
+		if (rateText && peakBatchSize > 1 && lastAggTps !== undefined && lastAggTps > 0) {
+			rateText = `${rateText} | agg ${lastAggTps.toFixed(1)} tok/s (C=${peakBatchSize})`;
 		}
 
 		let statusText: string;
