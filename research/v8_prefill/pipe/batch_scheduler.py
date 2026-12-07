@@ -861,6 +861,7 @@ class BatchScheduler:
             new = [nxt]
 
         self.pool._save_active()
+        slot.tp2_last_was_single = True
         self.total_single_cycles += 1
         self.last_batch_size = 1
         self._emit_tokens(slot, req, new)

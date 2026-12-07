@@ -278,6 +278,16 @@ class Tp2BatchBackend:
         B = len(group)
         if use_gd and self.has_draft_batch and eng.drafter is not None and 2 <= B <= 4:
             for sl in group:
+                # CRITICAL: A C=1 slot may hold a T=16 (EXTEND16) deferred commit (stride=16, up to 16 rows).
+                # draft_batch / VERIFY_BATCH2 / VERIFY_BATCH4 only commit T=8 buffers (stride=8, <=8 rows),
+                # so flush any single-slot (or >8-row) deferred commit via TP2_OP_DRAFT_STEP before entering batch!
+                cm_chk = tp2._deferred_commit if (pool.active_slot is sl and tp2._deferred_commit is not None) else sl.tp2_deferred_commit
+                need_single_flush = bool(getattr(sl, "tp2_last_was_single", False)) or (
+                    cm_chk is not None and (len(cm_chk[1]) > 8 or any(int(r) >= 8 for r in cm_chk[1]))
+                )
+                if need_single_flush and cm_chk is not None:
+                    self.sync_slot_to_bridge(sl)
+                sl.tp2_last_was_single = False
                 self._ensure_slot_gpu_ring_synced(sl, pool)
             slot_ids: list[int] = []
             p0s: list[int] = []

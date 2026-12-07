@@ -88,6 +88,7 @@ class SlotState:
     tp2_gpu_draft_pos: int = -1
     tp2_d_ring_gen: int = 0
     tp2_gpu_ring_gen: int = -1
+    tp2_last_was_single: bool = False
 
     # Active request pointer (set while state != "idle")
     request: Any = None

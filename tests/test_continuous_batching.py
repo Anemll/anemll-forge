@@ -740,7 +740,7 @@ class ContinuousBatchingTests(unittest.TestCase):
         tp2_dir = str(Path(__file__).resolve().parents[1] / "research" / "v8_prefill" / "pipe" / "tp2")
         if tp2_dir not in sys.path:
             sys.path.insert(0, tp2_dir)
-        from tp2_batch_backend import Tp2BatchBackend
+        from tp2.tp2_batch_backend import Tp2BatchBackend
 
         ops_log: list[tuple] = []
 
@@ -889,7 +889,7 @@ class ContinuousBatchingTests(unittest.TestCase):
         tp2_dir = str(Path(__file__).resolve().parents[1] / "research" / "v8_prefill" / "pipe" / "tp2")
         if tp2_dir not in sys.path:
             sys.path.insert(0, tp2_dir)
-        from tp2_batch_backend import Tp2BatchBackend
+        from tp2.tp2_batch_backend import Tp2BatchBackend
 
         class _FakeTp2Cli4:
             T = 16
@@ -1182,6 +1182,80 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertEqual(s0.pos, 37500, "status() must never overwrite active_slot.pos from mb.pos!")
         self.assertEqual(s0.tp2_deferred_commit, (37496, [0, 1, 2, 3]), "status() must never wipe tp2_deferred_commit!")
         self.assertEqual(st["slots"][0]["pos"], 37500)
+
+    def test_single_t16_to_batch_flushes_commit_before_draft_batch(self):
+        """Regression test: a C=1 slot with a T=16 (EXTEND16) deferred commit MUST flush via
+        sync_slot_to_bridge before draft_batch(), never passing a T=16 commit into T=8 draft_batch."""
+        from tp2.tp2_batch_backend import Tp2BatchBackend
+        eng = FakeEngine()
+        class _Cli:
+            T = 16
+            has_multi_slot = True
+            has_batch2 = True
+            has_batch4 = True
+            has_draft_batch = True
+            has_emb_ids = True
+            has_topk_rdma = True
+            def __init__(self):
+                self.draft_batch_calls = []
+            def draft_batch(self, slot_ids, p0s, anc_ids, cm_p0s, cm_paths, top_k=16):
+                self.draft_batch_calls.append((list(slot_ids), list(cm_p0s), [None if x is None else list(x) for x in cm_paths]))
+                B = len(slot_ids)
+                return (
+                    np.zeros((B, 7, top_k), dtype=np.int32),
+                    np.zeros((B, 7, top_k), dtype=np.float32),
+                    np.zeros((B, 8), dtype=np.float32),
+                    np.zeros((B, 7, 256), dtype=np.float16),
+                    {"cm_ms": 0.0},
+                )
+        cli = _Cli()
+        eng.model.cli = cli
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0: max(8192, need_ctx)
+        flushed = []
+        class _Fast:
+            def build_tree_from_gpu_draft(self, anc, *a, **k):
+                return np.arange(-1, 7), np.full(8, anc), np.arange(8), False
+        class _Tp2:
+            _deferred_commit = None
+            _gpu_draft_pos = 100
+            _d_ring_gen = 0
+            _gpu_ring_gen = 0
+            req = {"commit_ms": 0.0}
+            fast = _Fast()
+            topc = 4
+            tau = 0.0
+            use_tree = False
+            def _can_gpu_draft(self): return True
+            def _flush_deferred_commit(self, ingest_taps=True):
+                flushed.append((self._deferred_commit, ingest_taps))
+                self._deferred_commit = None
+        eng.tp2 = _Tp2()
+        import types
+        eng.drafter = types.SimpleNamespace(pending=[])
+        backend = Tp2BatchBackend(eng, log=lambda m: None)
+        sched = BatchScheduler(eng, S, max_batch=4, kv_pool_tokens=32768, prefill_chunk=256, batch_backend=backend, log=lambda m: None)
+        s0, s1 = sched.pool.slots[0], sched.pool.slots[1]
+        s0.initialized = s1.initialized = True
+        eng.model.pos = 100
+        s0.pos = s1.pos = 100
+        s0.tp2_gpu_draft_pos = s1.tp2_gpu_draft_pos = 100
+        s0.tp2_gpu_ring_gen = s1.tp2_gpu_ring_gen = 0
+        s0.request = _make_req("r0", [1] * 10, max_tokens=4); s0.request.anchor = 5
+        s1.request = _make_req("r1", [2] * 10, max_tokens=4); s1.request.anchor = 6
+        # Slot 0 just came from C=1 EXTEND16 with a 3-row T=16 deferred commit (even <=8 rows has stride=16!)
+        s0.tp2_last_was_single = True
+        s0.tp2_deferred_commit = (97, [0, 1, 2])
+        # Slot 1 has a normal batch T=8 deferred commit
+        s1.tp2_last_was_single = False
+        s1.tp2_deferred_commit = (98, [0, 1])
+
+        backend._draft_group_t8([s0, s1], sched.pool)
+        self.assertEqual(len(flushed), 1, "C=1 slot must flush via sync_slot_to_bridge before draft_batch!")
+        self.assertEqual(flushed[0][0], (97, [0, 1, 2]))
+        self.assertFalse(s0.tp2_last_was_single)
+        self.assertEqual(cli.draft_batch_calls[0][2], [None, [0, 1]], "draft_batch must NOT receive slot 0's T=16 commit!")
 
 
 if __name__ == "__main__":

@@ -5602,6 +5602,7 @@ static void runVerify64(id<MTLCommandQueue> q, PipeT *P, PipeT *P_all, PipeT *P8
     }
     int T = T_run;
     R->last_T = T;
+    if (g_active_slot >= 0 && g_active_slot < g_num_slots) g_slots[g_active_slot].last_T = T;
     g_gd.last_T = T;
     int use_t8_ane = (T == 8 && R->has_dyn_t8);
     int use_exch16 = (T == 16 && R->has_dyn_t8);
@@ -8334,6 +8335,25 @@ static void runDraftBatch(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P32
             for (int b = 0; b < B; b++) if (n_rows[b] > 0) any_cm = 1;
         }
         flushPendingCommit(q, P, P8, R);
+        // Safety net: if any slot still has last_T != 8 (e.g. T=16 from C=1 EXTEND16), commit it now with P (T=16)
+        // instead of corrupting its 48 GDN layers by running P8 (T=8 stride) on T=16 buffers!
+        if (any_cm) {
+            for (int b = 0; b < B; b++) {
+                if (n_rows[b] <= 0 || S[b]->last_T == 8) continue;
+                fprintf(stderr, "WORKER R%d WARNING: runDraftBatch slot %d had last_T=%d != 8 (flushing with T=16!)\n",
+                        R->rank, sids[b], S[b]->last_T);
+                int prev_act = g_active_slot;
+                if (prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, sids[b], 0u, 0u);
+                TreeGDNPrm tp16; AttnPrm ap16;
+                int32_t dp16[16] = {-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
+                buildTreePrm(&tp16, &ap16, dp16, hdr->commit_path[b], n_rows[b], 16);
+                @autoreleasepool { commitRank64(q, P, R, hdr->commit_p0[b], &tp16); }
+                if (prev_act >= 0 && prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, prev_act, 0u, 0u);
+                n_rows[b] = 0;
+            }
+            any_cm = 0;
+            for (int b = 0; b < B; b++) if (n_rows[b] > 0) any_cm = 1;
+        }
         int defer_cm4 = (any_cm && g_inline_cm4);
         if (defer_cm4) {
             memset(&g_pend_cm4, 0, sizeof g_pend_cm4);
