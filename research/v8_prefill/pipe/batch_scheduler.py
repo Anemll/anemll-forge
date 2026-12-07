@@ -738,6 +738,7 @@ class BatchScheduler:
                         req.prefill_done_cuts.add(k)
 
         req.prefill_cursor = i
+        self.pool._save_active()
         if i >= end:
             self._complete_prefill(slot, req)
 

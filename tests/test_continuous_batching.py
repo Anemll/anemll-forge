@@ -1159,6 +1159,30 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertEqual(sched.pool.slots[0].allocated_ctx, 0, "Compaction slot KV must be freed on finish!")
         self.assertIn(0, freed)
 
+    def test_pool_status_is_read_only_and_never_clobbers_active_slot(self):
+        """Regression test: HTTP /health calls pool.status() concurrently with the scheduler thread.
+        status() MUST NEVER call _save_active() or clobber active_slot.pos / tp2_deferred_commit."""
+        eng = FakeEngine()
+        class _FakeTp2:
+            _deferred_commit = None
+            _gpu_draft_pos = 0
+            _d_ring_gen = 0
+            _gpu_ring_gen = 0
+        eng.tp2 = _FakeTp2()
+        sched = BatchScheduler(eng, S, max_batch=2, kv_pool_tokens=32768, prefill_chunk=256, log=lambda m: None)
+        s0 = sched.pool.slots[0]
+        sched.pool.active_slot = s0
+        s0.pos = 37500
+        s0.tp2_deferred_commit = (37496, [0, 1, 2, 3])
+        # Simulate mid-transition mismatch on shared engine/model (e.g. during activate(s1) or verify_batch2)
+        eng.model.pos = 12288
+        eng.tp2._deferred_commit = None
+
+        st = sched.pool.status()
+        self.assertEqual(s0.pos, 37500, "status() must never overwrite active_slot.pos from mb.pos!")
+        self.assertEqual(s0.tp2_deferred_commit, (37496, [0, 1, 2, 3]), "status() must never wipe tp2_deferred_commit!")
+        self.assertEqual(st["slots"][0]["pos"], 37500)
+
 
 if __name__ == "__main__":
     unittest.main()

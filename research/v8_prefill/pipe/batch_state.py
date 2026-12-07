@@ -665,29 +665,28 @@ class SlotPool:
         return [s for s in self.slots if s.state != "idle"]
 
     def status(self) -> dict:
-        if self.active_slot is not None:
-            self._save_active()
+        """Pure read-only snapshot for HTTP /health (MUST NOT mutate slot or engine state!)."""
+        slots_out = []
+        for s in self.slots:
+            req = s.request
+            entry = {
+                "id": s.slot_id,
+                "state": s.state,
+                "pos": s.pos,
+                "ctx": s.allocated_ctx,
+                "fed": len(s.fed),
+            }
+            if s.state == "prefilling" and req is not None:
+                entry["prompt_len"] = len(req.ids)
+                entry["prefill_pos"] = req.prefill_cursor
+            slots_out.append(entry)
         return {
             "max_batch": self.max_batch,
-            "active_slots": sum(1 for s in self.slots if s.state != "idle"),
-            "decoding_slots": sum(1 for s in self.slots if s.state == "decoding"),
-            "prefilling_slots": sum(1 for s in self.slots if s.state == "prefilling"),
+            "active_slots": sum(1 for s in slots_out if s["state"] != "idle"),
+            "decoding_slots": sum(1 for s in slots_out if s["state"] == "decoding"),
+            "prefilling_slots": sum(1 for s in slots_out if s["state"] == "prefilling"),
             "kv_pool_used": self.allocated_tokens(),
             "kv_pool_cap": self.kv_pool_tokens,
             "slot_max_ctx": self.slot_max_ctx,
-            "slots": [
-                {
-                    "id": s.slot_id,
-                    "state": s.state,
-                    "pos": s.pos,
-                    "ctx": s.allocated_ctx,
-                    "fed": len(s.fed),
-                    **(
-                        {"prompt_len": len(s.request.ids), "prefill_pos": s.request.prefill_cursor}
-                        if s.state == "prefilling" and s.request is not None
-                        else {}
-                    ),
-                }
-                for s in self.slots
-            ],
+            "slots": slots_out,
         }
