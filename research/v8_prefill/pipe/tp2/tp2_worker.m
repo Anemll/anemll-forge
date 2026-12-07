@@ -4460,6 +4460,7 @@ static int selectSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT 
         }
     }
     if (need_ctx > 0u) {
+        flushPendingCommit(q, P, P8, R);
         if (ensureSlotKv(dev, R, s, need_ctx, keep_rows) != 0) return -2;
     }
     return 0;
@@ -7609,7 +7610,7 @@ static void runDraftStep(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, 
 
         int has_bg_cm = (do_commit && n_rows > 0);
         if (has_bg_cm) {
-            waitM4PendingCommitCPU();
+            flushPendingCommit(q, P, P8, R);
             [g_m4.alloc[2] reset];
             [g_m4.cb[2] beginCommandBufferWithAllocator:g_m4.alloc[2]];
             {
@@ -8175,7 +8176,7 @@ static void runDraftBatch(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P32
         if (do_commit) {
             for (int b = 0; b < B; b++) if (n_rows[b] > 0) any_cm = 1;
         }
-        if (g_pend_cm4.valid) flushPendingCommit4(P8, R);
+        flushPendingCommit(q, P, P8, R);
         int defer_cm4 = (any_cm && g_inline_cm4);
         if (defer_cm4) {
             memset(&g_pend_cm4, 0, sizeof g_pend_cm4);
@@ -9850,9 +9851,8 @@ static void runRank1Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
                           | (has_b2 ? 0x80u : 0u);
             shmSendBulk(shm, seq, &pack, sizeof pack);
         } else if (req.op == TP2_OP_RESET) {
-            waitM4PendingCommitCPU();
-            g_pend_cm.valid = 0;
-            g_pend_cm4.valid = 0;
+            // Flush any deferred multi-slot commits (g_pend_cm4) for OTHER active slots before resetting g_active_slot!
+            flushPendingCommit(q, P, P8, R);
             resetState64(R, (int)(req.flags & 1u));
             resetGpuDrafter(&g_gd);
             shmSendBulk(shm, seq, &ack, sizeof ack);
@@ -10137,10 +10137,9 @@ static void runRank0Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
                 if (r1_topk) caps |= TP2_CAP_TOPK_RDMA;
                 resp.reserved = caps;
             } else if (req.op == TP2_OP_RESET) {
-                waitM4PendingCommitCPU();
-                g_pend_cm.valid = 0;
-            g_pend_cm4.valid = 0;
+                // Flush any deferred multi-slot commits (g_pend_cm4) for OTHER active slots before resetting g_active_slot!
                 shmSendBulk(shm, seq, &req, sizeof req);
+                flushPendingCommit(q, P, P8, R);
                 resetState64(R, (int)(req.flags & 1u));
                 resetGpuDrafter(&g_gd);
                 shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
