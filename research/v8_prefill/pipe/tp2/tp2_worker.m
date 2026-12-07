@@ -2957,7 +2957,7 @@ typedef struct {
     int64_t d_slot_pos[2048];
 } Tp2SysSnap;
 
-#define TP2_MAX_SYS_SNAPS 4
+#define TP2_MAX_SYS_SNAPS 8
 static int g_num_slots = 1;
 static uint32_t g_max_slot_lmax = 98304u;
 static int g_active_slot = 0;
@@ -9675,8 +9675,14 @@ static void runPrefill1024(id<MTLCommandQueue> q, PipeT *P256, Rank64 *R, Tp2Shm
     }
 }
 
+// Dedicated Rank 0 staging buffer for taps across layer-sliced runPrefill2048 calls (avoids clobbering ctrl->xfer during interleaved decode)
+static uint16_t *g_pf_slice_taps = NULL;
+static size_t g_pf_slice_taps_cap = 0;
+
 // ---- NP8 x T_GPU=512 + Zero-Pack 1-IO Ffn8 Cross-Layer Pipelined TP2 Prefill (NP8=2..8 -> 513..4096 tok!) ---------
 // 4096 = 1x4096 (NP8=8, D=4!), 3335 = 1x3335 (NP8=7, D=3!), 1.51x faster cold LUT4, zero-copy x512 & zero-copy emb!
+// Optional layer slicing via req->layer = (layer_start & 0xFF) | ((layer_end & 0xFF) << 8) (0 = full 0..n_layers):
+// allows active decode slots to interleave between ~275 ms layer slices with 0 prefill throughput loss!
 static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm *shm, uint64_t *seq,
                            Pf256Bufs *B, Tp2CtrlShm *ctrl, const Tp2Req *req, Tp2Resp *resp) {
     kaTouch();
@@ -9684,6 +9690,13 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
     int NP8 = (int)((nv_tot + 511u) / 512u);
     if (NP8 < 2) NP8 = 2;
     if (NP8 > 8) NP8 = 8;
+    int layer_start = (int)(req->layer & 0xFFu);
+    int layer_end   = (int)((req->layer >> 8) & 0xFFu);
+    if (layer_end == 0 || layer_end > R->n_layers) layer_end = R->n_layers;
+    if (layer_start < 0) layer_start = 0;
+    if (layer_start >= layer_end) layer_start = 0;
+    int is_sliced = (layer_start > 0 || layer_end < R->n_layers);
+    int n_slice = layer_end - layer_start;
     uint32_t pP[8], nvP[8];
     int32_t depths512[512];
     for (int t = 0; t < 512; t++) depths512[t] = t;
@@ -9695,12 +9708,26 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
 
     double t0 = now_us();
     double pf_gmix = 0, pf_gffn = 0, pf_ane_busy = 0, pf_ane_wait = 0, pf_rdma_wait = 0, pf_cpu = 0;
-    int want_logits = ((req->flags & 1u) != 0);
+    int want_logits = ((req->flags & 1u) != 0) && (layer_end == R->n_layers);
     int want_taps   = ((req->flags & 2u) != 0) && (R->rank == 0) && (ctrl != NULL) && (nv_tot <= 4096u);
     const int TAP_LAYERS[TP2_NTAPS] = {5, 19, 33, 47, 61};
-    int next_tap[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint16_t *taps_base = want_taps ? (uint16_t *)ctrl->xfer : NULL;
+    uint16_t *taps_base = NULL;
+    if (want_taps) {
+        if (is_sliced) {
+            size_t need_b = (size_t)nv_tot * TP2_NTAPS * TP2_HID * sizeof(uint16_t);
+            if (need_b > g_pf_slice_taps_cap) {
+                free(g_pf_slice_taps);
+                g_pf_slice_taps = (uint16_t *)malloc(need_b);
+                g_pf_slice_taps_cap = g_pf_slice_taps ? need_b : 0;
+            }
+            taps_base = g_pf_slice_taps;
+        } else {
+            taps_base = (uint16_t *)ctrl->xfer;
+        }
+    }
     int D = (g_pf_depth >= 1 && g_pf_depth < NP8) ? g_pf_depth : ((NP8 >= 8) ? 4 : ((NP8 >= 6) ? 3 : ((NP8 >= 4) ? 2 : 1)));
+    int total_steps = n_slice * NP8;
+    if (D > total_steps) D = total_steps;
 
     const size_t HALF_CH = TP2_HID / 2;                              // 2560 ch
     const size_t HALF_ELEMS = HALF_CH * 512u;                        // 2560 * 512 f16 = 2.56 MB = SHM_PF256_BYTES!
@@ -9919,31 +9946,36 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
                 if (g_prof) pf_cpu += (now_us() - _tc1); \
             } \
         } \
-        if (want_taps && next_tap[(pp)] < TP2_NTAPS && (prev_li) == TAP_LAYERS[next_tap[(pp)]]) { \
-            captureTapNV((const uint16_t *)_xp, taps_base + (size_t)((pp) * 512u) * TP2_NTAPS * TP2_HID, \
-                         next_tap[(pp)], (int)nvP[(pp)], 512); \
-            next_tap[(pp)]++; \
+        if (want_taps && taps_base) { \
+            int _ti = -1; \
+            for (int _k = 0; _k < TP2_NTAPS; _k++) { \
+                if ((prev_li) == TAP_LAYERS[_k]) { _ti = _k; break; } \
+            } \
+            if (_ti >= 0) { \
+                captureTapNV((const uint16_t *)_xp, taps_base + (size_t)((pp) * 512u) * TP2_NTAPS * TP2_HID, \
+                             _ti, (int)nvP[(pp)], 512); \
+            } \
         } \
         if ((next_li) < R->n_layers) { QMIX512((next_li), (pp)); } \
     } while (0)
 
-    int total_steps = R->n_layers * NP8;
-    for (int p = 0; p < NP8; p++) { QMIX512(0, p); }
+    for (int p = 0; p < NP8; p++) { QMIX512(layer_start, p); }
     for (int step = 0; step < total_steps; step++) {
         @autoreleasepool {
-            int i = step / NP8, pp = step % NP8;
+            int i = layer_start + step / NP8, pp = step % NP8;
             DMIX512(i, pp);
             EOCT512(i, pp);
             if (step >= D) {
                 int ps = step - D;
-                int pi = ps / NP8, ppp = ps % NP8;
-                COCT512(pi, ppp, pi + 1);
+                int pi = layer_start + ps / NP8, ppp = ps % NP8;
+                int next_li = (pi + 1 < layer_end) ? (pi + 1) : R->n_layers;
+                COCT512(pi, ppp, next_li);
             }
         }
     }
     for (int ps = total_steps - D; ps < total_steps; ps++) {
         @autoreleasepool {
-            int pi = ps / NP8, ppp = ps % NP8;
+            int pi = layer_start + ps / NP8, ppp = ps % NP8;
             COCT512(pi, ppp, R->n_layers);
         }
     }
@@ -9952,6 +9984,10 @@ static void runPrefill2048(id<MTLCommandQueue> q, PipeT *P512, Rank64 *R, Tp2Shm
     #undef DMIX512
     #undef EOCT512
     #undef COCT512
+
+    if (want_taps && is_sliced && layer_end == R->n_layers && taps_base && ctrl) {
+        memcpy(ctrl->xfer, taps_base, (size_t)nv_tot * TP2_NTAPS * TP2_HID * sizeof(uint16_t));
+    }
 
     atomic_store_explicit(&g_gpu_busy, 0, memory_order_release);
     double t_lay = now_us();
@@ -10217,16 +10253,19 @@ static void runRank1Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
             int np8 = (int)((req.count + 511u) / 512u);
             if (np8 < 2) np8 = 2;
             if (np8 > 8) np8 = 8;
-            if (req.flags & TP2_PFLAG_IDS) {
-                shmRecvBulk(shm, seq, shm->bulk_buf, req.count * 4u, 0);
-                gatherEmbIdsToX512(R->emb_fp16, (const int32_t *)shm->bulk_buf, req.count, pf256->x512, np8);
-            } else {
-                uint32_t half_b = (uint32_t)SHM_PF256_BYTES;
-                for (int p = 0; p < np8; p++) {
-                    shmRecvBulk(shm, seq, shm->bulk_buf, half_b, 0);
-                    memcpy(pf256->x512[p].contents, shm->bulk_buf, half_b);
-                    shmRecvBulk(shm, seq, shm->bulk_buf, half_b, 0);
-                    memcpy((uint8_t *)pf256->x512[p].contents + half_b, shm->bulk_buf, half_b);
+            int layer_start = (int)(req.layer & 0xFFu);
+            if (layer_start == 0) {
+                if (req.flags & TP2_PFLAG_IDS) {
+                    shmRecvBulk(shm, seq, shm->bulk_buf, req.count * 4u, 0);
+                    gatherEmbIdsToX512(R->emb_fp16, (const int32_t *)shm->bulk_buf, req.count, pf256->x512, np8);
+                } else {
+                    uint32_t half_b = (uint32_t)SHM_PF256_BYTES;
+                    for (int p = 0; p < np8; p++) {
+                        shmRecvBulk(shm, seq, shm->bulk_buf, half_b, 0);
+                        memcpy(pf256->x512[p].contents, shm->bulk_buf, half_b);
+                        shmRecvBulk(shm, seq, shm->bulk_buf, half_b, 0);
+                        memcpy((uint8_t *)pf256->x512[p].contents + half_b, shm->bulk_buf, half_b);
+                    }
                 }
             }
             runPrefill2048(q, P512, R, shm, seq, pf256, NULL, &req, NULL);
@@ -10569,23 +10608,29 @@ static void runRank0Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
             } else if (req.op == TP2_OP_PREFILL2048) {
                 int np8 = (int)((req.count + 511u) / 512u);
                 int by_ids = (req.flags & TP2_PFLAG_IDS) != 0;
+                int layer_start = (int)(req.layer & 0xFFu);
+                int layer_end = (int)((req.layer >> 8) & 0xFFu);
+                if (layer_end == 0) layer_end = R->n_layers;
                 if (!R->has_pf64_8 || !P512 || !pf256 || req.count <= 512u || req.count > 8u * 512u ||
-                    req.p0 + (uint32_t)(np8 * 512) > R->Lmax || (by_ids && !R->emb_fp16)) {
+                    req.p0 + (uint32_t)(np8 * 512) > R->Lmax || (layer_start == 0 && by_ids && !R->emb_fp16) ||
+                    layer_start < 0 || layer_start >= layer_end || layer_end > R->n_layers) {
                     resp.status = -12;
                 } else {
                     flushPendingCommit(q, P, P8, R);
                     shmSendBulk(shm, seq, &req, sizeof req);
-                    if (by_ids) {
-                        shmSendBulk(shm, seq, ctrl->xfer, req.count * 4u);
-                        gatherEmbIdsToX512(R->emb_fp16, (const int32_t *)ctrl->xfer, req.count, pf256->x512, np8);
-                    } else {
-                        uint32_t half_b = (uint32_t)SHM_PF256_BYTES;
-                        uint32_t oct_b = 2u * half_b;
-                        for (int p = 0; p < np8; p++) {
-                            const uint8_t *src = ctrl->xfer + (size_t)p * oct_b;
-                            shmSendBulk(shm, seq, src, half_b);
-                            shmSendBulk(shm, seq, src + half_b, half_b);
-                            memcpy(pf256->x512[p].contents, src, oct_b);
+                    if (layer_start == 0) {
+                        if (by_ids) {
+                            shmSendBulk(shm, seq, ctrl->xfer, req.count * 4u);
+                            gatherEmbIdsToX512(R->emb_fp16, (const int32_t *)ctrl->xfer, req.count, pf256->x512, np8);
+                        } else {
+                            uint32_t half_b = (uint32_t)SHM_PF256_BYTES;
+                            uint32_t oct_b = 2u * half_b;
+                            for (int p = 0; p < np8; p++) {
+                                const uint8_t *src = ctrl->xfer + (size_t)p * oct_b;
+                                shmSendBulk(shm, seq, src, half_b);
+                                shmSendBulk(shm, seq, src + half_b, half_b);
+                                memcpy(pf256->x512[p].contents, src, oct_b);
+                            }
                         }
                     }
                     runPrefill2048(q, P512, R, shm, seq, pf256, ctrl, &req, &resp);

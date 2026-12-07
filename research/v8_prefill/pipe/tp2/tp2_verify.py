@@ -974,40 +974,46 @@ class Tp2Client:
 
     def prefill2048(self, p0: int, emb_ht_octs: list[np.ndarray] | None, nv_tot: int,
                     want_logits: bool = False, want_taps: bool = False,
-                    token_ids: np.ndarray | None = None) -> dict:
-        """Run NP8xT_GPU=512 + Ffn8_1io (NP8=2..8, 513..4096 tok) cross-layer pipelined TP2 prefill (full taps up to 4096 tok!)."""
+                    token_ids: np.ndarray | None = None,
+                    layer_start: int = 0, layer_end: int = 0) -> dict:
+        """Run NP8xT_GPU=512 + Ffn8_1io (NP8=2..8, 513..4096 tok) cross-layer pipelined TP2 prefill (full taps up to 4096 tok!).
+        Optional layer_start/layer_end run a contiguous layer slice (0, 0 = full 64 layers) so decode cycles
+        can interleave between ~275 ms prefill micro-slices with zero throughput loss."""
         max_np8 = 8 if self.has_pf4096 else 4
         np8 = (nv_tot + 511) // 512
         assert 512 < nv_tot <= max_np8 * 512 and 2 <= np8 <= max_np8, (nv_tot, np8, max_np8)
         if self._pending_commit:
             self.wait_commit()
         flags = (1 if want_logits else 0) | (2 if want_taps else 0)
-        if token_ids is not None and self.has_emb_ids:
-            ids32 = np.ascontiguousarray(token_ids, dtype=np.int32)
-            assert ids32.size == nv_tot, (ids32.size, nv_tot)
-            self.xfer[: nv_tot * 4].view(np.int32)[:] = ids32
-            flags |= TP2_PFLAG_IDS
-        else:
-            assert emb_ht_octs is not None and len(emb_ht_octs) == np8
-            oct_b = TP2_HID * 512 * 2
-            for p in range(np8):
-                arr = emb_ht_octs[p]
-                buf = self.xfer[p * oct_b : (p + 1) * oct_b].view(np.float16).reshape(TP2_HID, 512)
-                nc = int(arr.shape[1])
-                if nc == 512:
-                    buf[:] = arr
-                else:
-                    buf[:, :nc] = arr
-                    buf[:, nc:] = 0
-        u = self._rpc(TP2_OP_PREFILL2048, p0=p0, count=nv_tot, flags=flags)
+        if layer_start == 0:
+            if token_ids is not None and self.has_emb_ids:
+                ids32 = np.ascontiguousarray(token_ids, dtype=np.int32)
+                assert ids32.size == nv_tot, (ids32.size, nv_tot)
+                self.xfer[: nv_tot * 4].view(np.int32)[:] = ids32
+                flags |= TP2_PFLAG_IDS
+            else:
+                assert emb_ht_octs is not None and len(emb_ht_octs) == np8
+                oct_b = TP2_HID * 512 * 2
+                for p in range(np8):
+                    arr = emb_ht_octs[p]
+                    buf = self.xfer[p * oct_b : (p + 1) * oct_b].view(np.float16).reshape(TP2_HID, 512)
+                    nc = int(arr.shape[1])
+                    if nc == 512:
+                        buf[:] = arr
+                    else:
+                        buf[:, :nc] = arr
+                        buf[:, nc:] = 0
+        layer_arg = (int(layer_start) & 0xFF) | ((int(layer_end) & 0xFF) << 8)
+        is_final_slice = (layer_end == 0 or layer_end >= 64)
+        u = self._rpc(TP2_OP_PREFILL2048, layer=layer_arg, p0=p0, count=nv_tot, flags=flags)
         taps = None
-        if want_taps:
+        if want_taps and is_final_slice:
             n_el = nv_tot * TP2_NTAPS * TP2_HID
             taps = self.xfer[: n_el * 2].view(np.float16).reshape(nv_tot, TP2_NTAPS * TP2_HID)
         return {
             "argmax": int(u[4]),
             "maxval": float(u[20]),
-            "logits": self.logits[0] if want_logits else None,
+            "logits": self.logits[0] if (want_logits and is_final_slice) else None,
             "taps": taps,
             "ms_layers": float(u[36]),
             "ms_head": float(u[37]),

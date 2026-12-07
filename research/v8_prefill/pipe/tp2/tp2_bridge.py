@@ -491,6 +491,57 @@ class Tp2Bridge:
             )
         return out_logits
 
+    def feed_pf2048_slice(
+        self,
+        ids_chunk,
+        layer_start: int,
+        layer_end: int,
+        on_features=None,
+        logits: bool = False,
+    ) -> tuple[Any, float]:
+        """Run one contiguous layer slice [layer_start, layer_end) of TP2_OP_PREFILL2048 (513..4096 tok).
+        Advances `self.pos`/`self.hi` and delivers taps/logits only on the final slice (`layer_end == 0 or >= 64`)."""
+        ids_list = [int(t) for t in ids_chunk]
+        nv_tot = len(ids_list)
+        np8 = (nv_tot + 511) // 512
+        p0 = self.pos
+        assert 512 < nv_tot <= 4096 and p0 + np8 * 512 <= self.Lmax, (nv_tot, p0, self.Lmax)
+        wants = on_features is not None and getattr(on_features, "wants", lambda a, m: True)(p0, nv_tot)
+        use_emb_ids = bool(getattr(self.cli, "has_emb_ids", False)) and os.environ.get("TP2_EMB_IDS", "1") == "1"
+        hts = None
+        tids = None
+        if layer_start == 0:
+            if use_emb_ids:
+                tids = np.asarray(ids_list, dtype=np.int32)
+            else:
+                hts = [
+                    self._gather_ht(
+                        np.asarray(ids_list[p * 512 : min((p + 1) * 512, nv_tot)], dtype=np.int64),
+                        512,
+                    )
+                    for p in range(np8)
+                ]
+        res = self.cli.prefill2048(
+            p0,
+            hts,
+            nv_tot=nv_tot,
+            want_logits=bool(logits),
+            want_taps=bool(wants),
+            token_ids=tids,
+            layer_start=int(layer_start),
+            layer_end=int(layer_end),
+        )
+        out_logits = None
+        is_final = (layer_end == 0 or layer_end >= 64)
+        if is_final:
+            self.pos = p0 + nv_tot
+            self.hi = max(self.hi, self.pos)
+            if wants and res.get("taps") is not None:
+                on_features(res["taps"].copy(), np.arange(p0, p0 + nv_tot, dtype=np.int64))
+            if logits and res.get("logits") is not None:
+                out_logits = np.asarray(res["logits"], dtype=np.float32).copy()
+        return out_logits, float(res.get("ms_total", 0.0))
+
     # ---- Plain / chain decode interface (tree verify overrides draft_cycle via tp2_verify.install) ----
     def call(self, ids_block) -> np.ndarray:
         ids_list = [int(t) for t in ids_block]

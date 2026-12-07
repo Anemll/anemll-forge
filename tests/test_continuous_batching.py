@@ -1394,6 +1394,73 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertGreater(cut, 256)
         self.assertEqual(eng.tok.decode(ids[:cut]), prefix_txt[:-1], "Must cut right before \\n<cwd>!")
 
+    def test_layer_sliced_pf2048_interleaves_decode_and_handles_cancel(self):
+        """Verify TP2_OP_PREFILL2048 layer slicing interleaves decode steps between 16L micro-slices,
+        completes the chunk on layer 64 with exact fed/pos/logits, and drops partial-layer cache on cancel."""
+        eng = FakeEngine()
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model.ladder = [8192, 16384]
+        eng.model.ctx = 8192
+        eng.model.Lmax = 8192
+        eng.model.cap = lambda c: int(c) - 64
+        eng.ctx = 8192
+        import types
+        eng.model.cli = types.SimpleNamespace(has_pf2048=True)
+        eng.model.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0, allow_shrink=False: max(8192, need_ctx)
+        freed = []
+        eng.model.tp2_free_slot = lambda sid: freed.append(sid)
+
+        slices_seen = []
+
+        def fake_feed_slice(ids_chunk, layer_start, layer_end, on_features=None, logits=False):
+            slices_seen.append((len(ids_chunk), layer_start, layer_end, logits))
+            if layer_end >= 64:
+                eng.model.pos += len(ids_chunk)
+                eng.model.hi = max(eng.model.hi, eng.model.pos)
+                lg = np.zeros(getattr(eng.model, "vocab", 64), dtype=np.float32)
+                lg[10] = 10.0
+                return (lg if logits else None), 275.0
+            return None, 275.0
+
+        eng.model.feed_pf2048_slice = fake_feed_slice
+        sched = BatchScheduler(
+            eng, S, max_batch=2, kv_pool_tokens=16384, prefill_chunk=1024,
+            decode_steps_per_prefill=1, prefill_duty=1.0, log=lambda m: None,
+        )
+        # Put slot 0 into active decoding first, then submit a 1024-tok prompt on slot 1
+        r_dec = _make_req("dec0", [1, 2, 3, 4], max_tokens=20)
+        sched.submit(r_dec)
+        sched.step_once()  # prefill + first token on slot 0 -> slot 0 is now decoding!
+        self.assertEqual(sched.pool.slots[0].state, "decoding")
+
+        r_pf = _make_req("pf1", [7] * 1024, max_tokens=10)
+        sched.submit(r_pf)
+        # 4 steps -> 4 x 16L slices (0..16, 16..32, 32..48, 48..64) interleaved with slot 0 decode!
+        for _ in range(4):
+            sched.step_once()
+        self.assertEqual(
+            slices_seen,
+            [(1024, 0, 16, True), (1024, 16, 32, True), (1024, 32, 48, True), (1024, 48, 64, True)],
+        )
+        self.assertEqual(sched.pool.slots[1].state, "decoding")
+        self.assertGreaterEqual(len(sched.pool.slots[1].fed), 1024)
+        self.assertGreaterEqual(len(r_dec.out), 5, "Decoder must keep advancing between every 16L prefill slice!")
+
+        # Test cancel mid-slice: slot 1 starts a new 1024-tok sliced prefill, cancels after layer 16 -> drops cache!
+        r_pf.cancel_event.set()
+        sched.step_once()  # clean finish of r_pf
+        freed.clear()
+        slices_seen.clear()
+        r_pf2 = _make_req("pf2", [9] * 1024, max_tokens=2)
+        sched.submit(r_pf2)
+        sched.step_once()  # runs slice 0..16 only
+        self.assertIsNotNone(r_pf2.prefill_slice)
+        r_pf2.cancel_event.set()
+        sched.step_once()  # reaps cancelled mid-slice request with keep_cache=False
+        self.assertIsNone(r_pf2.prefill_slice)
+        self.assertIn(1, freed, "Mid-slice cancel must drop partial-layer GDN/KV cache!")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,6 +63,7 @@ class BatchRequest:
     prefill_cuts: list = field(default_factory=list)
     prefill_done_cuts: set = field(default_factory=set)
     prefill_ingest: Any = None
+    prefill_slice: dict | None = None
     last_logits: Any = None
 
     # Decode & sampling state (owned exclusively by scheduler thread)
@@ -117,6 +118,9 @@ class BatchScheduler:
         self.prefill_chunk = max(64, int(prefill_chunk))
         self.decode_steps_per_prefill = max(1, int(decode_steps_per_prefill))
         self.prefill_duty = min(1.0, max(0.05, float(prefill_duty)))
+        self._pf_slice_enabled = os.environ.get("TP2_PF_SLICE", "1") != "0"
+        self._pf_slice_layers_1k = max(4, min(64, int(os.environ.get("TP2_PF_SLICE_LAYERS_1K", "16"))))
+        self._pf_slice_layers_2k = max(4, min(64, int(os.environ.get("TP2_PF_SLICE_LAYERS_2K", "8"))))
         self._dec_since_prefill = self.decode_steps_per_prefill
         self._prefill_not_before = 0.0
         self.batch_backend = batch_backend
@@ -226,10 +230,20 @@ class BatchScheduler:
            turns never starve Slot 2/3.
         """
         scored = [(self._estimate_prefill_remaining(s), s.request.t_enqueued, s.slot_id, s) for s in prefilling]
-        tiny = [x for x in scored if x[0] <= 128]
+        # 1. Tiny (<=128) and short (<=512, never touch x512!) fast-join continuations always go first
+        tiny = [x for x in scored if x[0] <= 128 and x[3].request.prefill_slice is None]
         if tiny:
             tiny.sort(key=lambda x: (x[0], x[1], x[2]))
             return tiny[0][3], tiny[0][0]
+        short_fast = [x for x in scored if x[0] <= 512 and x[3].request.prefill_slice is None]
+        if short_fast:
+            short_fast.sort(key=lambda x: (x[1], x[2]))
+            return short_fast[0][3], short_fast[0][0]
+        # 2. If any slot holds an in-progress layer-sliced pf2048 chunk in x512, finish its slices before
+        #    allowing another >512-tok prefill to touch x512!
+        sliced = [x for x in scored if x[3].request.prefill_slice is not None]
+        if sliced:
+            return sliced[0][3], sliced[0][0]
         short = [x for x in scored if x[0] <= 1024]
         if short:
             short.sort(key=lambda x: (x[1], x[2]))
@@ -283,11 +297,18 @@ class BatchScheduler:
                     self._dec_since_prefill = 0
                     t_pf0 = time.perf_counter()
                     step_chunk = self.prefill_chunk
+                    pf_layer_step = 0
                     if step_chunk >= 1024:
-                        step_chunk = 1024 if (n_dec >= 2 and n_pf == 1) else max(step_chunk, 2048)
+                        if n_dec >= 2 or n_pf == 1:
+                            step_chunk = 1024
+                            pf_layer_step = self._pf_slice_layers_1k
+                        else:
+                            step_chunk = max(step_chunk, 2048)
+                            pf_layer_step = self._pf_slice_layers_2k
                     try:
-                        self._step_prefill(slot, slot.request, step_chunk)
+                        self._step_prefill(slot, slot.request, step_chunk, layer_step=pf_layer_step)
                     except Exception as exc:  # noqa: BLE001
+                        slot.request.prefill_slice = None
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     dt_pf = time.perf_counter() - t_pf0
                     if eff_duty < 1.0 and rem_tok > fast_join_lim:
@@ -304,8 +325,9 @@ class BatchScheduler:
                     if prefilled_slots > 0 and rem_u > self.prefill_chunk:
                         break
                     try:
-                        self._step_prefill(slot, slot.request, uncontended_chunk if rem_u > uncontended_chunk else None)
+                        self._step_prefill(slot, slot.request, uncontended_chunk if rem_u > uncontended_chunk else None, layer_step=0)
                     except Exception as exc:  # noqa: BLE001
+                        slot.request.prefill_slice = None
                         self._fail_slot(slot, f"prefill error: {type(exc).__name__}: {exc}")
                     prefilled_slots += 1
                     # If the primary slot still needs more prefill chunks, yield to outer loop so
@@ -368,9 +390,13 @@ class BatchScheduler:
         for slot in self.pool.active_slots():
             req = slot.request
             if req is not None and req.cancel_event.is_set():
+                mid_slice = req.prefill_slice is not None
+                req.prefill_slice = None
                 req.finish = "stop"
                 req.stopped = True
-                self._finish_slot(slot, keep_cache=True)
+                # If cancelled mid-layer-slice, layers 0..layer_cursor-1 advanced GDN while remaining layers
+                # did not, so drop KV/GDN cache rather than retaining partial-layer state.
+                self._finish_slot(slot, keep_cache=not mid_slice)
 
     def _admit_pending(self) -> int:
         admitted = 0
@@ -654,7 +680,30 @@ class BatchScheduler:
             f"cache {how} (reused {reused}) | prefilling {len(ids) - reused} tok"
         )
 
-    def _step_prefill(self, slot: SlotState, req: BatchRequest, chunk_limit: int | None) -> None:
+    def _record_prefill_cut_snapshots(self, slot: SlotState, req: BatchRequest, cut_pos: int) -> None:
+        eng = self.engine
+        ids = req.ids
+        for c, k in req.prefill_cuts:
+            if c == cut_pos and k != "turn" and k not in req.prefill_done_cuts:
+                eng._snapshot(k, ids[:c])
+                if (
+                    k in ("system", "sys_static")
+                    and getattr(eng.model, "is_tp2_only", False)
+                    and getattr(eng.model, "has_multi_slot", False)
+                    and c >= 256
+                ):
+                    eng.model.tp2_save_sys(slot.slot_id, c)
+                    eng.model._tp2_sys_pos = c
+                    hist = list(getattr(eng.model, "_tp2_sys_positions", []))
+                    if c in hist:
+                        hist.remove(c)
+                    hist.append(c)
+                    eng.model._tp2_sys_positions = hist[-8:]
+                    if k in eng.snaps:
+                        eng.snaps[k]["tp2_sys_saved"] = True
+                req.prefill_done_cuts.add(k)
+
+    def _step_prefill(self, slot: SlotState, req: BatchRequest, chunk_limit: int | None, layer_step: int = 0) -> None:
         eng = self.engine
         self.pool.activate(slot)
         if not req.prefill_initialized:
@@ -663,11 +712,93 @@ class BatchScheduler:
         ids = req.ids
         end = len(ids)
         i = req.prefill_cursor
-        if i >= end:
+        if i >= end and req.prefill_slice is None:
             self._complete_prefill(slot, req)
             return
 
+        # Fast path: Layer-sliced TP2_OP_PREFILL2048 so active decoders interleave every ~275 ms with 0 throughput loss!
+        mb = eng.model
+        can_slice = (
+            self._pf_slice_enabled
+            and getattr(mb, "is_tp2_only", False)
+            and hasattr(mb, "feed_pf2048_slice")
+            and bool(getattr(getattr(mb, "cli", None), "has_pf2048", False))
+            and os.environ.get("TP2_PF2048", "1") == "1"
+        )
+        if req.prefill_slice is not None:
+            sl = req.prefill_slice
+            l0 = int(sl["layer_cursor"])
+            step_use = int(layer_step) if (layer_step and 0 < layer_step < 64) else 64
+            l1 = min(64, l0 + step_use)
+            lg, ms = mb.feed_pf2048_slice(
+                sl["ids_chunk"],
+                layer_start=l0,
+                layer_end=l1,
+                on_features=req.prefill_ingest,
+                logits=bool(sl["is_final"]),
+            )
+            sl["layer_cursor"] = l1
+            sl["ms_acc"] += ms
+            sl["n_slices"] += 1
+            if l1 >= 64:
+                if lg is not None:
+                    req.last_logits = lg
+                eng.fed.extend(sl["ids_chunk"])
+                i = sl["end_pos"]
+                req.prefill_cursor = i
+                req.prefill_slice = None
+                if sl["ms_acc"] > 0:
+                    nv = len(sl["ids_chunk"])
+                    self.log(
+                        f"tp2_pf: {nv} tok (1xT2048 sliced {sl['n_slices']}xL) in {sl['ms_acc']:.0f} ms "
+                        f"({nv * 1000.0 / max(sl['ms_acc'], 1e-3):.0f} tok/s)"
+                    )
+                if sl["cut_at_end"]:
+                    self._record_prefill_cut_snapshots(slot, req, i)
+            self.pool._save_active()
+            if req.prefill_slice is None and req.prefill_cursor >= end:
+                self._complete_prefill(slot, req)
+            return
+
         target_end = end if chunk_limit is None else min(end, i + chunk_limit)
+        if can_slice and layer_step and 0 < layer_step < 64:
+            next_cut = next((c for c, k in req.prefill_cuts if k != "turn" and k not in req.prefill_done_cuts and i < c <= target_end), None)
+            j = min(target_end, next_cut) if next_cut is not None else target_end
+            nv = j - i
+            np8 = (nv + 511) // 512
+            if nv > 768 and nv <= 4096 and mb.pos + np8 * 512 <= getattr(mb, "Lmax", 0):
+                ids_chunk = ids[i:j]
+                is_final = (j == end)
+                l1 = min(64, int(layer_step))
+                lg, ms = mb.feed_pf2048_slice(
+                    ids_chunk,
+                    layer_start=0,
+                    layer_end=l1,
+                    on_features=req.prefill_ingest,
+                    logits=is_final,
+                )
+                if l1 >= 64:
+                    if lg is not None:
+                        req.last_logits = lg
+                    eng.fed.extend(ids_chunk)
+                    req.prefill_cursor = j
+                    if next_cut is not None and j == next_cut:
+                        self._record_prefill_cut_snapshots(slot, req, j)
+                else:
+                    req.prefill_slice = {
+                        "ids_chunk": ids_chunk,
+                        "end_pos": j,
+                        "is_final": is_final,
+                        "cut_at_end": bool(next_cut is not None and j == next_cut),
+                        "layer_cursor": l1,
+                        "ms_acc": ms,
+                        "n_slices": 1,
+                    }
+                self.pool._save_active()
+                if req.prefill_slice is None and req.prefill_cursor >= end:
+                    self._complete_prefill(slot, req)
+                return
+
         v8 = getattr(eng, "v8", None)
         v8min = getattr(eng, "v8min", 256)
         A2 = 128
@@ -721,25 +852,7 @@ class BatchScheduler:
             eng.fed.extend(ids[i:j])
             i = j
             if next_cut is not None and i == next_cut:
-                for c, k in req.prefill_cuts:
-                    if c == next_cut and k != "turn" and k not in req.prefill_done_cuts:
-                        eng._snapshot(k, ids[:c])
-                        if (
-                            k in ("system", "sys_static")
-                            and getattr(eng.model, "is_tp2_only", False)
-                            and getattr(eng.model, "has_multi_slot", False)
-                            and c >= 256
-                        ):
-                            eng.model.tp2_save_sys(slot.slot_id, c)
-                            eng.model._tp2_sys_pos = c
-                            hist = list(getattr(eng.model, "_tp2_sys_positions", []))
-                            if c in hist:
-                                hist.remove(c)
-                            hist.append(c)
-                            eng.model._tp2_sys_positions = hist[-4:]
-                            if k in eng.snaps:
-                                eng.snaps[k]["tp2_sys_saved"] = True
-                        req.prefill_done_cuts.add(k)
+                self._record_prefill_cut_snapshots(slot, req, next_cut)
 
         req.prefill_cursor = i
         self.pool._save_active()
