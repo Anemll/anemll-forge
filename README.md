@@ -69,8 +69,8 @@ Extends the Two-Mac TP2 server to serve up to **4 concurrent coding agents (`max
 | Workload | Measured throughput / latency | Power / notes |
 | --- | ---: | --- |
 | **C=1 decode** (`temp=0`, 128 tok) | **93.1 tok/s** decode (`7.11 tok/call`) | Native `T=8/T=16` (`EXTEND16`) + GPU DFlash2 |
-| **C=4 steady decode** (`4 × 256` tok, short prompt) | **180.8 tok/s peak** / **157.8 tok/s avg** (`33.9–40.1 tok/s`/slot) | **60.1 W** cluster (**3.01 tok/s/W** peak) |
-| **C=4 long-context Pi coding** (`161K–191K` active KV) | **113.5–142.6 tok/s** aggregate (`23–51 tok/s`/slot) | **96 W** cluster (**1.18 tok/s/W**); KV-read bound |
+| **C=4 steady decode** (`4 × 512` tok, short prompt) | **187.5 tok/s peak** / **178.2 tok/s avg** (`~45 tok/s`/slot) | **88.3 W** dual-Mac wall (`45.2 + 43.0 W`, `65.9 W` SoC; **2.02 avg / 2.12 peak tok/s/W**) |
+| **C=4 long-context Pi coding** (`161K–191K` active KV) | **113.5–142.6 tok/s** aggregate (`23–51 tok/s`/slot) | **96.1 W** dual-Mac wall (`50.1 + 46.0 W`, `74.8 W` SoC; **1.18–1.48 tok/s/W**); KV-read bound |
 | **Cold prefill** (`15.2K` / `51.4K` prompt) | **1,144 tok/s** / **953 tok/s** (chunks up to **1,331 tok/s**) | Block-32 Q6 prefill RDMA (`2×` smaller wire payload) |
 | **Mixed streaming smoothness** (`3` decoders + `6.3K` cold prefill) | **87–93 ms** p95 gap, **318–322 ms** max gap | Layer-sliced `pf2048` (`4×16L`) at **1,111–1,120 tok/s** (down from `1.15–3.14 s` stalls) |
 | **Cross-slot `sys_static` GPU clone** (`3.6K` / `5.9K` tok) | **3.3–5.1 ms** / **13.2–13.8 ms** | Local GPU KV+GDN clone across distinct Pi `<cwd>` sessions (vs `3.9–5.5 s` cold prefill) |
