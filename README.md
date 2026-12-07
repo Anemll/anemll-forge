@@ -60,6 +60,53 @@ Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_work
 - The benchmark runner and prompt set live on branch `RDMA`, not this branch. The raw outputs of the 27 Nov reference run were not archived; the CSVs in `docs/papers/tp2-two-mac/data/` come from the playbook's recorded tables.
 - The Thunderbolt 4 RDMA drivers are outside Apple's supported configuration.
 
+## Continuous batching on Two-Mac TP2 (`C=1..4`), branch `continous-batching`
+
+Extends the Two-Mac TP2 server to serve up to **4 concurrent coding agents (`max_batch=4`)** across two M6 Mac minis (32 GB Rank 0 + 24 GB Rank 1) sharing a dynamic **`229,376`-token** INT8 KV pool (`8K / 16K / 24K / 32K / 48K / 64K / 80K / 96K` per-slot ladder).
+
+### Measured performance (two M6 Mac minis, `TP2_PF_Q6=1`, `TP2_PROFILE=0`)
+
+| Workload | Measured throughput / latency | Power / notes |
+| --- | ---: | --- |
+| **C=1 decode** (`temp=0`, 128 tok) | **93.1 tok/s** decode (`7.11 tok/call`) | Native `T=8/T=16` (`EXTEND16`) + GPU DFlash2 |
+| **C=4 steady decode** (`4 × 256` tok, short prompt) | **180.8 tok/s peak** / **157.8 tok/s avg** (`33.9–40.1 tok/s`/slot) | **60.1 W** cluster (**3.01 tok/s/W** peak) |
+| **C=4 long-context Pi coding** (`161K–191K` active KV) | **113.5–142.6 tok/s** aggregate (`23–51 tok/s`/slot) | **96 W** cluster (**1.18 tok/s/W**); KV-read bound |
+| **Cold prefill** (`15.2K` / `51.4K` prompt) | **1,144 tok/s** / **953 tok/s** (chunks up to **1,331 tok/s**) | Block-32 Q6 prefill RDMA (`2×` smaller wire payload) |
+| **Mixed streaming smoothness** (`3` decoders + `6.3K` cold prefill) | **87–93 ms** p95 gap, **318–322 ms** max gap | Layer-sliced `pf2048` (`4×16L`) at **1,111–1,120 tok/s** (down from `1.15–3.14 s` stalls) |
+| **Cross-slot `sys_static` GPU clone** (`3.6K` / `5.9K` tok) | **3.3–5.1 ms** / **13.2–13.8 ms** | Local GPU KV+GDN clone across distinct Pi `<cwd>` sessions (vs `3.9–5.5 s` cold prefill) |
+| **12-min live 4-agent Pi soak** (`32` turns, `32,663` gen tok) | **32/32 `stop`**, **84.1%** prompt cache hit, **0.29 s** median follow-up prefill | `0` warnings/errors, `0` warm-slot pool evictions (`81,920` KV tok reclaimed via cold-reset shrink) |
+
+### Key mechanisms
+
+- **True batched verify & GPU drafting:** `B=1` runs single-slot `T=8/T=16`; `B=2` runs `VERIFY_BATCH2` (`2 × T=8 = T=16`) + `DRAFT_BATCH`; `B=3..4` runs single-pass `VERIFY_BATCH4` (`4 × T=8 = T=32`) + batched 5-layer Metal 4 GPU DFlash2 drafting with RDMA top-K sampling and block-32 Q6 RDMA (`TP2_RDMA_Q8=2`, `TP2_PF_Q6=1`).
+- **Layer-sliced prefill micro-preemption (`TP2_PF_SLICE=1`):** slices `TP2_OP_PREFILL2048` across contiguous transformer layer groups (`16L` for `1024`-tok chunks, `8L` for `2048`-tok chunks) while decoders are active. Because `x512` and `P512` are isolated from decode, active agents decode between every `~230–285 ms` micro-slice with no prefill throughput loss; uncontended prefills run full 64-layer `4096`-tok chunks.
+- **Fair scheduling & fast-join:** adaptive `(n_pf, n_dec)` prefill duty (`clamp(n_pf / (n_pf + 1.5 * n_dec), 0.20, 0.70)`) plus a `<= 512`-tok fast-join tier lets follow-up tool turns enter batched decode in `< 0.5 s` ahead of multi-thousand-token cold prefills.
+- **Prefix sharing & dynamic KV hygiene:** an 8-entry GPU `g_sys_snaps` LRU bank and static system-prefix detection (`<cwd>`, date/env markers) share Pi's static system prompt across sessions; oversized slots shrink on cold/post-compaction reset (`80K → 32K/48K`) and under pool pressure before any warm slot is evicted; Pi compaction summary requests release KV immediately on finish.
+
+### Launch, multi-agent Pi tools, and tests
+
+```sh
+# Build and start Rank 1 (m6b), Rank 0 (m6), and the C=1..4 API server (default 0.0.0.0:8765 for LAN clients)
+zsh research/v8_prefill/pipe/tp2/start_tp2_batch.sh
+
+# Stop workers and server on both Macs
+zsh research/v8_prefill/pipe/tp2/start_tp2_batch.sh --stop
+```
+
+Key environment overrides for [`start_tp2_batch.sh`](research/v8_prefill/pipe/tp2/start_tp2_batch.sh): `BIND_HOST` (`0.0.0.0`), `PORT` (`8765`), `SLOTS` (`4`), `LMAX` (`98304`), `KV_POOL` (`229376`), `PREFILL_CHUNK` (`2048`), `PREFILL_DUTY` (`0.4`), `TP2_PF_Q6` (`1`), `TP2_PF_SLICE` (`1`).
+
+Multi-agent Pi tooling is included under [`examples/pi/`](examples/pi/):
+
+- **Live throughput & cluster power statusline (`/tps`, `/tps watch`):** [`examples/pi/extensions/live-throughput-status.ts`](examples/pi/extensions/live-throughput-status.ts) — polls `/health` for per-slot/aggregate batch TPS, prefill progress, KV pool occupancy, and two-Mac watts.
+- **Parallel subagent CLI & log viewer:** [`examples/pi/bin/pi-sub`](examples/pi/bin/pi-sub), [`examples/pi/bin/pi-sub-tail`](examples/pi/bin/pi-sub-tail), opt-in subagent extension ([`examples/pi/opt-in/subagent/`](examples/pi/opt-in/subagent/)), and agent definitions ([`examples/pi/agents/`](examples/pi/agents/)).
+
+Unit tests:
+
+```sh
+.venv/bin/python -m unittest discover -s tests -p "test_continuous_batching.py" -v
+node --experimental-strip-types --test examples/pi/extensions/tests/live-throughput-status.test.ts
+```
+
 ## Hardware and software
 
 - **M6 is the main development and performance target.** M5, M5 Pro, and M5 Max are also supported; expect roughly half the M6 throughput (about 2× slower) for comparable ANE workloads. This is approximate guidance, not a matched benchmark across every chip and context size. The release 0.2.1 long-context packages (192K) are M6 only for now.
