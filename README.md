@@ -62,7 +62,7 @@ Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_work
 
 ## Continuous batching on Two-Mac TP2 (`C=1..4`), branch `continous-batching`
 
-Extends the Two-Mac TP2 server to serve up to **4 concurrent coding agents (`max_batch=4`)** across two M6 Mac minis (32 GB Rank 0 + 24 GB Rank 1) sharing a dynamic **`229,376`-token** INT8 KV pool (`8K / 16K / 24K / 32K / 48K / 64K / 80K / 96K` per-slot ladder).
+Extends the Two-Mac TP2 server to serve up to **4 concurrent coding agents (`max_batch=4`)** across two M6 Mac minis (32 GB Rank 0 + 24 GB Rank 1) sharing a dynamic **`229,376`-token** INT8 KV pool (`8K / 16K / 24K / 32K / 48K / 64K / 80K / 96K` per-slot ladder). **Uses the exact [`anemll/anemll-forge-qwen3.8-27B-TP2-C1`](https://huggingface.co/anemll/anemll-forge-qwen3.8-27B-TP2-C1) weights and Core AI `.aimodel` packages as-is** (`VERIFY_BATCH4` runs `T=32` in Metal 4 and reuses `head_T16`/`head_T8` and `ffn8_pf`); [`start_tp2_batch.sh`](research/v8_prefill/pipe/tp2/start_tp2_batch.sh) rebuilds `tp2_worker`, `tp2_rdma_helper`, and syncs `tp2_mix_v2.metal` on both Macs automatically. *(The separate `build_dec_batch_all.sh` scripts on this branch are for single-Mac `dec_batch` only and are not used by Two-Mac TP2.)*
 
 ### Measured performance (two M6 Mac minis, `TP2_PF_Q6=1`, `TP2_PROFILE=0`, settled `smc_pstr` dual-Mac wall + SoC power)
 
