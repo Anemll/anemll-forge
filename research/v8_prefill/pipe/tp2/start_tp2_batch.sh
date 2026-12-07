@@ -11,6 +11,7 @@ PIPE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_DIR="$(cd "$PIPE_DIR/../../.." && pwd)"
 PY="${PY:-$REPO_DIR/.venv/bin/python}"
 
+BIND_HOST="${BIND_HOST:-0.0.0.0}"
 PORT="${PORT:-8765}"
 SLOTS="${SLOTS:-4}"
 LMAX="${LMAX:-98304}"
@@ -226,7 +227,7 @@ sp = subprocess.Popen(
      '--hf', '$HF_DIR',
      '--model-dir', '$MODEL_DIR',
      '--ctx', '$LMAX',
-     '--host', '127.0.0.1',
+     '--host', '$BIND_HOST',
      '--port', '$PORT',
      '--runtime', 'coreai',
      '--kv-cache-dtype', 'auto',
