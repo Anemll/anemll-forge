@@ -64,14 +64,15 @@ Three processes cooperate: the API server (`v8_server.py`, Mac 1); one `tp2_work
 
 Extends the Two-Mac TP2 server to serve up to **4 concurrent coding agents (`max_batch=4`)** across two M6 Mac minis (32 GB Rank 0 + 24 GB Rank 1) sharing a dynamic **`229,376`-token** INT8 KV pool (`8K / 16K / 24K / 32K / 48K / 64K / 80K / 96K` per-slot ladder).
 
-### Measured performance (two M6 Mac minis, `TP2_PF_Q6=1`, `TP2_PROFILE=0`)
+### Measured performance (two M6 Mac minis, `TP2_PF_Q6=1`, `TP2_PROFILE=0`, settled `smc_pstr` dual-Mac wall + SoC power)
 
-| Workload | Measured throughput / latency | Power / notes |
+| Workload | Measured throughput / latency | Dual-Mac power (`m6 + m6b`) / notes |
 | --- | ---: | --- |
-| **C=1 decode** (`temp=0`, 128 tok) | **93.1 tok/s** decode (`7.11 tok/call`) | Native `T=8/T=16` (`EXTEND16`) + GPU DFlash2 |
-| **C=4 steady decode** (`4 × 512` tok, short prompt) | **187.5 tok/s peak** / **178.2 tok/s avg** (`~45 tok/s`/slot) | **88.3 W** dual-Mac wall (`45.2 + 43.0 W`, `65.9 W` SoC; **2.02 avg / 2.12 peak tok/s/W**) |
-| **C=4 long-context Pi coding** (`161K–191K` active KV) | **113.5–142.6 tok/s** aggregate (`23–51 tok/s`/slot) | **96.1 W** dual-Mac wall (`50.1 + 46.0 W`, `74.8 W` SoC; **1.18–1.48 tok/s/W**); KV-read bound |
-| **Cold prefill** (`15.2K` / `51.4K` prompt) | **1,144 tok/s** / **953 tok/s** (chunks up to **1,331 tok/s**) | Block-32 Q6 prefill RDMA (`2×` smaller wire payload) |
+| **Idle (models + 4 slots loaded)** | `0 tok/s` | **7.0 W** wall (`4.4 + 2.6 W`), **2.6 W** SoC (`1.6 + 1.0 W`) |
+| **C=1 steady decode** (`2,400` tok, 30 s settled) | **81.3 tok/s** (`5.96 tok/call`; bursts to **93.1 tok/s**) | **85.8 W avg / 87.5 W peak** wall (`44.3 + 41.5 W`), **62.3 W** SoC (**0.95 tok/s/W**) |
+| **C=4 steady decode** (`4 × 1,600` tok, 40 s settled) | **186.1 tok/s avg / 225.1 tok/s peak** (`~46.5 tok/s`/slot) | **93.5 W avg / 95.2 W peak** wall (`48.1 + 45.4 W`), **67.5 W** SoC (**1.99 avg / 2.41 peak tok/s/W**) |
+| **C=4 long-context Pi coding** (`161K–191K` active KV) | **113.5–142.6 tok/s** aggregate (`23–51 tok/s`/slot) | **96.1 W** wall (`50.1 + 46.0 W`), **74.8 W** SoC (**1.18–1.48 tok/s/W**); KV-read bound |
+| **4× concurrent cold prefill** (`4 × ~19K = 75.7K` tok, 66 s settled) | **1,143 tok/s** sustained (chunks up to **1,331 tok/s**; `51.4K` prompt **953 tok/s**) | **112.0 W avg / 122.5 W peak** wall (`56.6 + 55.3 W`), **81.3 W avg / 94.8 W peak** SoC (**10.2 pf tok/s/W**); Q6 prefill RDMA |
 | **Mixed streaming smoothness** (`3` decoders + `6.3K` cold prefill) | **87–93 ms** p95 gap, **318–322 ms** max gap | Layer-sliced `pf2048` (`4×16L`) at **1,111–1,120 tok/s** (down from `1.15–3.14 s` stalls) |
 | **Cross-slot `sys_static` GPU clone** (`3.6K` / `5.9K` tok) | **3.3–5.1 ms** / **13.2–13.8 ms** | Local GPU KV+GDN clone across distinct Pi `<cwd>` sessions (vs `3.9–5.5 s` cold prefill) |
 | **12-min live 4-agent Pi soak** (`32` turns, `32,663` gen tok) | **32/32 `stop`**, **84.1%** prompt cache hit, **0.29 s** median follow-up prefill | `0` warnings/errors, `0` warm-slot pool evictions (`81,920` KV tok reclaimed via cold-reset shrink) |
