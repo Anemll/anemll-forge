@@ -1461,6 +1461,42 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertIsNone(r_pf2.prefill_slice)
         self.assertIn(1, freed, "Mid-slice cancel must drop partial-layer GDN/KV cache!")
 
+    def test_nullable_json_schema_tool_args_typed_correctly(self):
+        """Regression test: nullable schemas like type=['integer','null'] or anyOf (Grok CLI / Pydantic)
+        must serialize numeric/boolean/array XML tool args as JSON literals, not strings."""
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "get_command_or_subagent_output",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_ids": {"type": "array"},
+                        "timeout_ms": {"type": ["integer", "null"]},
+                        "retries": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "label": {"type": ["string", "null"]},
+                    },
+                },
+            },
+        }]
+        args = S.typed_args(
+            "get_command_or_subagent_output",
+            {"task_ids": '["t1"]', "timeout_ms": '"30000"', "retries": "2", "label": "42"},
+            tools,
+        )
+        self.assertEqual(args, {"task_ids": ["t1"], "timeout_ms": 30000, "retries": 2, "label": "42"})
+        region = (
+            "<tool_call><function=get_command_or_subagent_output>"
+            '<parameter=task_ids>["t1"]</parameter>'
+            '<parameter=timeout_ms>"30000"</parameter>'
+            "<parameter=retries>2</parameter>"
+            "<parameter=label>42</parameter>"
+            "</function></tool_call>"
+        )
+        calls = S.stream_calls(region, tools, final=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0][1]), {"task_ids": ["t1"], "timeout_ms": 30000, "retries": 2, "label": "42"})
+
 
 if __name__ == "__main__":
     unittest.main()
