@@ -131,8 +131,8 @@ class Tp2Bridge:
     def fit(self, need: int) -> bool:
         return int(need) <= self.cap(self.ctx)
 
-    def tp2_set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0) -> int:
-        lmax = self.cli.set_slot(slot_id, need_ctx=need_ctx, keep_rows=keep_rows)
+    def tp2_set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0, allow_shrink: bool = False) -> int:
+        lmax = self.cli.set_slot(slot_id, need_ctx=need_ctx, keep_rows=keep_rows, allow_shrink=allow_shrink)
         self.active_slot_id = int(slot_id)
         self._slot_lmax[int(slot_id)] = lmax
         self.Lmax = lmax

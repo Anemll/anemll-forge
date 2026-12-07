@@ -1257,6 +1257,143 @@ class ContinuousBatchingTests(unittest.TestCase):
         self.assertFalse(s0.tp2_last_was_single)
         self.assertEqual(cli.draft_batch_calls[0][2], [None, [0, 1]], "draft_batch must NOT receive slot 0's T=16 commit!")
 
+    def test_kv_shrink_on_cold_reset_and_partial_prefix(self):
+        """Verify oversized slots shrink on cold reset (keep=0) and post-compaction partial prefix reuse
+        (keep=match with fed cleared so GDN restores from snapshot), with 2k hysteresis against thrashing."""
+        eng = FakeEngine()
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model.ladder = [8192, 16384, 32768, 49152, 65536, 81920]
+        eng.model.ctx = 65536
+        eng.model.cap = lambda c: int(c) - 64
+        eng.ctx = 81920
+        calls = []
+
+        def fake_set_slot(sid, need_ctx=0, keep_rows=0, allow_shrink=False):
+            calls.append((sid, need_ctx, keep_rows, allow_shrink))
+            return need_ctx if need_ctx > 0 else 65536
+
+        eng.model.tp2_set_slot = fake_set_slot
+        eng.model.tp2_free_slot = lambda sid: None
+        sched = BatchScheduler(eng, S, max_batch=2, kv_pool_tokens=131072, slot_max_ctx=81920, prefill_chunk=256, log=lambda m: None)
+        s0 = sched.pool.slots[0]
+        s1 = sched.pool.slots[1]
+        s1.state = "decoding"  # Busy sibling so acquire must reuse s0
+        s0.ctx = 65536
+        s0.allocated_ctx = 65536
+        s0.pos = 65124
+        s0.fed = list(range(65124))
+        s0.snaps = {"sys_static": {"ids": list(range(5890))}, "gen": {"ids": list(range(65124))}}
+        eng.model.pos = 65124
+        eng.fed = list(s0.fed)
+        eng.snaps = dict(s0.snaps)
+
+        # Case 1: Cold prompt (34k) on oversized 65k slot -> shrinks to 49152 with keep_rows=0
+        cold_ids = [999] * 34000
+        got = sched.pool.acquire(cold_ids, 34000 + 192)
+        self.assertIs(got, s0)
+        self.assertEqual(s0.allocated_ctx, 49152)
+        self.assertEqual(s0.pos, 0)
+        self.assertEqual(s0.fed, [])
+        self.assertIn((0, 49152, 0, True), calls)
+
+        # Reset slot 0 back to 65k with sys_static at 5890 for Case 2 (post-compaction partial prefix)
+        sched.pool.release(s0, keep_cache=True)
+        calls.clear()
+        s0.ctx = 65536
+        s0.allocated_ctx = 65536
+        s0.pos = 65124
+        s0.fed = list(range(65124))
+        s0.snaps = {"sys_static": {"ids": list(range(5890))}, "gen": {"ids": list(range(65124))}}
+        eng.model.pos = 65124
+        eng.fed = list(s0.fed)
+        eng.snaps = dict(s0.snaps)
+
+        # Compacted 34k prompt sharing sys_static (5890 tok) -> shrinks 65536 -> 49152 keeping 5890 KV rows,
+        # clearing fed so _init_slot_prefill MUST restore GDN from sys_static, and dropping stale gen snap!
+        compacted_ids = list(range(5890)) + [777] * (34000 - 5890)
+        got = sched.pool.acquire(compacted_ids, 34000 + 192)
+        self.assertIs(got, s0)
+        self.assertEqual(s0.allocated_ctx, 49152)
+        self.assertEqual(s0.pos, 5890)
+        self.assertEqual(s0.fed, [], "Partial shrink MUST clear fed so GDN restores from snapshot!")
+        self.assertIn("sys_static", s0.snaps)
+        self.assertNotIn("gen", s0.snaps, "Snapshots past keep_rows must be dropped!")
+        self.assertIn((0, 49152, 5890, True), calls)
+
+        # Case 3: Warm prompt within 2k of 49152 cap (48000 tok) on 65536 slot -> hysteresis keeps 65536!
+        sched.pool.release(s0, keep_cache=True)
+        calls.clear()
+        s0.ctx = 65536
+        s0.allocated_ctx = 65536
+        s0.pos = 48000
+        s0.fed = list(range(48000))
+        eng.model.pos = 48000
+        eng.fed = list(s0.fed)
+        near_cap_ids = list(range(48000)) + [42] * 50
+        got = sched.pool.acquire(near_cap_ids, 48050 + 192)
+        self.assertIs(got, s0)
+        self.assertEqual(s0.allocated_ctx, 65536, "Must not thrash-shrink when within 2k of rung cap!")
+        self.assertFalse(any(c[3] for c in calls))
+
+    def test_reclaim_shrinks_oversized_idle_before_evicting(self):
+        """Under KV pool pressure, _reclaim_for must shrink oversized warm idle slots (0% cache loss)
+        before evicting any warm idle slot."""
+        eng = FakeEngine()
+        eng.model.is_tp2_only = True
+        eng.model.has_multi_slot = True
+        eng.model.ladder = [8192, 16384, 32768, 49152, 65536, 81920]
+        eng.model.ctx = 65536
+        eng.model.cap = lambda c: int(c) - 64
+        eng.ctx = 81920
+        freed_slots = []
+        eng.model.tp2_set_slot = lambda sid, need_ctx=0, keep_rows=0, allow_shrink=False: need_ctx if need_ctx > 0 else 65536
+        eng.model.tp2_free_slot = lambda sid: freed_slots.append(sid)
+
+        # Pool cap = 196608: s0=65536 (idle, pos=34000 -> oversized!), s1=65536 (idle, pos=53000), s2=65536 (decoding)
+        sched = BatchScheduler(eng, S, max_batch=3, kv_pool_tokens=196608, slot_max_ctx=81920, prefill_chunk=256, log=lambda m: None)
+        s0, s1, s2 = sched.pool.slots
+        for s, st, pos, last_u in ((s0, "idle", 34000, 100.0), (s1, "idle", 53000, 50.0), (s2, "decoding", 65460, 200.0)):
+            s.initialized = True
+            s.state = st
+            s.ctx = 65536
+            s.allocated_ctx = 65536
+            s.pos = pos
+            s.fed = list(range(pos))
+            s.last_used = last_u
+        sched.pool.active_slot = s2
+        eng.model.pos = 65460
+        eng.fed = list(s2.fed)
+
+        # Slot 2 needs to grow 65536 -> 81920 (+16384). Even though s1 is older LRU, s0 is oversized
+        # (34k fits in 49152), so shrinking s0 frees 16384 with ZERO evictions and 100% cache preserved!
+        ok = sched.pool.ensure_capacity(s2, 65600)
+        self.assertTrue(ok)
+        self.assertEqual(s2.allocated_ctx, 81920)
+        self.assertEqual(s0.allocated_ctx, 49152)
+        self.assertEqual(s0.pos, 34000)
+        self.assertEqual(len(s0.fed), 34000, "Shrinking idle slot to fit pos must preserve 100% of fed!")
+        self.assertEqual(s1.allocated_ctx, 65536, "Warm slot 1 must NOT be evicted when shrinking s0 suffices!")
+        self.assertEqual(freed_slots, [])
+
+    def test_static_sys_cut_detects_pi_xml_cwd_tag(self):
+        """Verify _find_static_sys_cut detects Pi v0.87+ <cwd> XML section tags so sessions in
+        different directories share the static system prefix."""
+        eng = FakeEngine()
+        prefix_txt = "You are an expert coding assistant. " * 20 + "<skills>\n" + ("skill line\n" * 40) + "</skills>\n"
+        cwd_txt = "<cwd>\n/Users/anemll/projects/c1\n</cwd>\n"
+        full_txt = prefix_txt + cwd_txt
+        # Byte-level fake tokenizer: 1 token per char
+        class _CharTok:
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(chr(t) for t in ids)
+        eng.tok = _CharTok()
+        sched = BatchScheduler(eng, S, max_batch=2, kv_pool_tokens=32768, prefill_chunk=256, log=lambda m: None)
+        ids = [ord(c) for c in full_txt]
+        cut = sched._find_static_sys_cut(ids, len(ids))
+        self.assertGreater(cut, 256)
+        self.assertEqual(eng.tok.decode(ids[:cut]), prefix_txt[:-1], "Must cut right before \\n<cwd>!")
+
 
 if __name__ == "__main__":
     unittest.main()

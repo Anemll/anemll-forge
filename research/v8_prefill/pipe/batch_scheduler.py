@@ -208,7 +208,7 @@ class BatchScheduler:
                 continue
             if cand is slot and len(cand.fed) > reusable and len(ids_p) > len(cand.fed) and ids_p[: len(cand.fed)] == cand.fed:
                 reusable = len(cand.fed)
-            for sk in ("system", "sysk"):
+            for sk in ("system", "sys_static", "sysk"):
                 ds = cand.snaps.get(sk)
                 if ds and "ids" in ds:
                     ns = len(ds["ids"])
@@ -411,6 +411,10 @@ class BatchScheduler:
                 self.engine.model.pending = slot.pending
 
     _SYS_DYNAMIC_MARKERS = (
+        "<cwd>",
+        "<date>",
+        "<current_date>",
+        "<env>",
         "Current date:",
         "Current date and time:",
         "Current time:",

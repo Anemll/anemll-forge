@@ -4451,15 +4451,17 @@ static void copyKvRangeLayer(id<MTLBuffer> sK8, id<MTLBuffer> sKS, id<MTLBuffer>
     }
 }
 
-static int ensureSlotKv(id<MTLDevice> dev, Rank64 *R, int s, uint32_t need_ctx, uint32_t keep_rows) {
+static int ensureSlotKv(id<MTLDevice> dev, Rank64 *R, int s, uint32_t need_ctx, uint32_t keep_rows, int allow_shrink) {
     if (s < 0 || s >= g_num_slots) return -1;
     Tp2Slot *S = &g_slots[s];
-    if (S->Lmax >= need_ctx && S->Lmax > 0u) return 0;
     uint32_t new_Lmax = chooseSlotLmax(need_ctx);
     if (new_Lmax < need_ctx) return -1;
+    if (!allow_shrink && S->Lmax >= need_ctx && S->Lmax > 0u) return 0;
+    if (allow_shrink && S->Lmax == new_Lmax && S->Lmax > 0u) return 0;
     waitM4PendingCommitCPU();
     uint32_t old_Lmax = S->Lmax;
-    uint32_t copy_n = (old_Lmax > 0u && keep_rows > 0u) ? (keep_rows < old_Lmax ? keep_rows : old_Lmax) : 0u;
+    uint32_t max_copy = (old_Lmax < new_Lmax) ? old_Lmax : new_Lmax;
+    uint32_t copy_n = (old_Lmax > 0u && keep_rows > 0u) ? (keep_rows < max_copy ? keep_rows : max_copy) : 0u;
     double t0 = now_us();
     id<MTLBuffer> nK8[TP2_NLAYERS], nKS[TP2_NLAYERS], nV8[TP2_NLAYERS], nVS[TP2_NLAYERS], nVf[TP2_NLAYERS];
     int attn_idx[TP2_NLAYERS], n_attn = 0;
@@ -4552,7 +4554,7 @@ static int freeSlotKv(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R, int
 }
 
 static int selectSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *P8, Rank64 *R,
-                      int s, uint32_t need_ctx, uint32_t keep_rows) {
+                      int s, uint32_t need_ctx, uint32_t keep_rows, int allow_shrink) {
     if (s < 0 || s >= g_num_slots) return -1;
     if (s != g_active_slot) {
         flushPendingCommit(q, P, P8, R);
@@ -4587,7 +4589,7 @@ static int selectSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT 
     }
     if (need_ctx > 0u) {
         flushPendingCommit(q, P, P8, R);
-        if (ensureSlotKv(dev, R, s, need_ctx, keep_rows) != 0) return -2;
+        if (ensureSlotKv(dev, R, s, need_ctx, keep_rows, allow_shrink) != 0) return -2;
     }
     return 0;
 }
@@ -4663,7 +4665,7 @@ static int cloneSlot(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, PipeT *
         if (!sn) return -3;
     }
     uint32_t req_ctx = (need_ctx > n_tokens) ? need_ctx : n_tokens;
-    if (ensureSlotKv(dev, R, dst, req_ctx, 0u) != 0) return -4;
+    if (ensureSlotKv(dev, R, dst, req_ctx, 0u, 0) != 0) return -4;
 
     double t0 = now_us();
     // Parallel KV copy [0..n_tokens) across all 16 Attn layers
@@ -8343,12 +8345,12 @@ static void runDraftBatch(id<MTLCommandQueue> q, PipeT *P, PipeT *P8, PipeT *P32
                 fprintf(stderr, "WORKER R%d WARNING: runDraftBatch slot %d had last_T=%d != 8 (flushing with T=16!)\n",
                         R->rank, sids[b], S[b]->last_T);
                 int prev_act = g_active_slot;
-                if (prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, sids[b], 0u, 0u);
+                if (prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, sids[b], 0u, 0u, 0);
                 TreeGDNPrm tp16; AttnPrm ap16;
                 int32_t dp16[16] = {-1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14};
                 buildTreePrm(&tp16, &ap16, dp16, hdr->commit_path[b], n_rows[b], 16);
                 @autoreleasepool { commitRank64(q, P, R, hdr->commit_p0[b], &tp16); }
-                if (prev_act >= 0 && prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, prev_act, 0u, 0u);
+                if (prev_act >= 0 && prev_act != sids[b]) selectSlot(q.device, q, P, P8, R, prev_act, 0u, 0u, 0);
                 n_rows[b] = 0;
             }
             any_cm = 0;
@@ -10235,7 +10237,8 @@ static void runRank1Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
         } else if (req.op == TP2_OP_DRAFT_STEP) {
             runDraftStep(q, P, P8, R, shm, seq, mix_send, NULL, &req, NULL);
         } else if (req.op == TP2_OP_SET_SLOT) {
-            int rc = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0);
+            int allow_shrink = (req.flags & TP2_SLOT_ALLOW_SHRINK) ? 1 : 0;
+            int rc = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0, allow_shrink);
             uint32_t out_ack = (rc == 0) ? ack : (uint32_t)rc;
             shmSendBulk(shm, seq, &out_ack, sizeof out_ack);
         } else if (req.op == TP2_OP_CLONE_SLOT) {
@@ -10619,7 +10622,8 @@ static void runRank0Loop(id<MTLDevice> dev, id<MTLCommandQueue> q, PipeT *P, Pip
                 } else {
                     double ts0 = now_us();
                     shmSendBulk(shm, seq, &req, sizeof req);
-                    int rc0 = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0);
+                    int allow_shrink = (req.flags & TP2_SLOT_ALLOW_SHRINK) ? 1 : 0;
+                    int rc0 = selectSlot(dev, q, P, P8, R, (int)req.layer, req.count, req.p0, allow_shrink);
                     shmRecvBulk(shm, seq, &ack, sizeof ack, 0);
                     resp.status = (rc0 == 0 && ack == 0xA5A50001u) ? 0 : -21;
                     resp.Lmax = R->Lmax;

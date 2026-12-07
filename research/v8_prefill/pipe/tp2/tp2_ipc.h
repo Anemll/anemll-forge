@@ -93,6 +93,7 @@ typedef struct {
 
 #define TP2_MAX_SLOTS 4u
 #define TP2_CLONE_USE_SYS    0x100u
+#define TP2_SLOT_ALLOW_SHRINK 0x1u
 
 // Feature capability bits returned in TP2_OP_PING resp.reserved:
 #define TP2_CAP_PF64       (1u << 0)

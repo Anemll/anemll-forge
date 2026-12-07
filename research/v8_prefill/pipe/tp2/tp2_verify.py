@@ -71,6 +71,7 @@ TP2_OP_VERIFY_BATCH4 = 26
 TP2_OP_DRAFT_BATCH = 27
 
 TP2_CLONE_USE_SYS = 0x100
+TP2_SLOT_ALLOW_SHRINK = 0x1
 
 TP2_CAP_PF64 = 1 << 0
 TP2_CAP_PF128 = 1 << 1
@@ -326,9 +327,10 @@ class Tp2Client:
             "has_draft_batch": bool(caps & TP2_CAP_DRAFT_BATCH),
         }
 
-    def set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0) -> int:
-        """Switch active resident slot on both Macs (optionally growing its KV to >= need_ctx). Returns slot Lmax."""
-        u = self._rpc(TP2_OP_SET_SLOT, layer=int(slot_id), p0=int(keep_rows), count=int(need_ctx))
+    def set_slot(self, slot_id: int, need_ctx: int = 0, keep_rows: int = 0, allow_shrink: bool = False) -> int:
+        """Switch active resident slot on both Macs (optionally growing or shrinking its KV to need_ctx). Returns slot Lmax."""
+        flags = TP2_SLOT_ALLOW_SHRINK if allow_shrink else 0
+        u = self._rpc(TP2_OP_SET_SLOT, layer=int(slot_id), p0=int(keep_rows), count=int(need_ctx), flags=flags)
         return int(u[2])
 
     def clone_slot(self, src_slot: int, dst_slot: int, n_tokens: int, need_ctx: int = 0, use_sys: bool = True) -> tuple[int, float]:

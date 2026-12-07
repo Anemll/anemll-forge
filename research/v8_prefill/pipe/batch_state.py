@@ -293,12 +293,15 @@ class SlotPool:
             if hasattr(d, "make_slot_ring"):
                 slot.d_ring = d.make_slot_ring(slot.slot_id)
 
-    def _alloc_slot_kv(self, slot: SlotState, target_ctx: int) -> None:
-        """Allocate or grow KV8 segment buffers for `slot` up to `target_ctx` (copies nothing on grow)."""
+    def _alloc_slot_kv(self, slot: SlotState, target_ctx: int, allow_shrink: bool = False) -> None:
+        """Allocate, grow, or (when allow_shrink=True) shrink KV8 buffers for `slot` to `target_ctx`."""
         mb = self.mb
         if self._is_tp2_multi:
             prev_id = int(getattr(mb, "active_slot_id", 0))
-            lmax = mb.tp2_set_slot(slot.slot_id, need_ctx=int(target_ctx), keep_rows=int(slot.pos))
+            if allow_shrink:
+                lmax = mb.tp2_set_slot(slot.slot_id, need_ctx=int(target_ctx), keep_rows=int(slot.pos), allow_shrink=True)
+            else:
+                lmax = mb.tp2_set_slot(slot.slot_id, need_ctx=int(target_ctx), keep_rows=int(slot.pos))
             if prev_id != slot.slot_id and self.active_slot is not slot:
                 mb.tp2_set_slot(prev_id)
             slot.ctx = lmax
@@ -449,6 +452,56 @@ class SlotPool:
             self._load_slot_into_engine(slot)
         return True
 
+    def _shrink_slot_kv(self, slot: SlotState, target_ctx: int, keep_rows: int) -> int:
+        """Shrink an idle slot's KV buffers down to `target_ctx`, preserving `keep_rows` KV rows.
+        Returns the number of KV tokens freed back to the pool."""
+        assert slot.state == "idle", f"cannot shrink active slot {slot.slot_id} ({slot.state})"
+        old_ctx = slot.allocated_ctx
+        if old_ctx <= target_ctx or target_ctx <= 0:
+            return 0
+        was_active = self.active_slot is slot
+        if was_active:
+            self._save_active()
+        cap_target = int(self.mb.cap(target_ctx))
+        keep = max(0, min(int(keep_rows), int(slot.pos), cap_target))
+        if keep == 0:
+            slot.pos = 0
+            slot.pending = 0
+            slot.hi = 0
+            slot.fed = []
+            slot.snaps = {}
+            slot.tm_memo = None
+            slot.v16_ok = 0
+            slot.tp2_deferred_commit = None
+            slot.tp2_gpu_draft_pos = -1
+            slot.tp2_gpu_ring_gen = -1
+            if slot.d_slot_pos is not None:
+                slot.d_slot_pos[:] = -1
+            slot.d_pending = []
+        elif keep < slot.pos:
+            # Partial prefix preserved (e.g., sys_static on post-compaction shrink):
+            # Clear `fed` so `_init_slot_prefill` MUST restore GDN from the matching snapshot (<= keep)
+            # rather than assuming GDN is still at `keep`!
+            slot.pos = keep
+            slot.pending = 0
+            slot.hi = keep
+            slot.fed = []
+            slot.snaps = {k: v for k, v in slot.snaps.items() if len(v.get("ids", ())) <= keep}
+            slot.tm_memo = None
+            slot.v16_ok = 0
+            slot.tp2_deferred_commit = None
+            slot.tp2_gpu_draft_pos = -1
+        self._alloc_slot_kv(slot, target_ctx, allow_shrink=True)
+        if was_active:
+            self._load_slot_into_engine(slot)
+        freed = max(0, old_ctx - slot.allocated_ctx)
+        if freed > 0:
+            self.log(
+                f"[batch] slot {slot.slot_id}: shrunk KV {old_ctx} -> {slot.allocated_ctx} "
+                f"(keep={keep}, freed {freed} tokens, pool {self.allocated_tokens()}/{self.kv_pool_tokens})"
+            )
+        return freed
+
     def _reclaim_for(self, target: SlotState, needed_delta: int) -> bool:
         if needed_delta <= 0:
             return True
@@ -459,6 +512,21 @@ class SlotPool:
             (s for s in self.slots if s is not target and s.state == "idle" and s.allocated_ctx > 0),
             key=lambda s: s.last_used,
         )
+        # Pass 1: Free empty idle slots first (0 cached tokens lost)
+        for victim in list(idle):
+            if victim.pos == 0 and not victim.fed and not victim.snaps:
+                avail += self._free_slot_kv(victim)
+                idle.remove(victim)
+                if avail >= needed_delta:
+                    return True
+        # Pass 2: Shrink oversized warm idle slots to fit their live `pos` (0 cached tokens lost!)
+        for victim in idle:
+            fit_rung = self._rung_for(max(int(victim.pos), 1))
+            if fit_rung is not None and fit_rung < victim.allocated_ctx:
+                avail += self._shrink_slot_kv(victim, fit_rung, keep_rows=int(victim.pos))
+                if avail >= needed_delta:
+                    return True
+        # Pass 3: Fall back to LRU eviction of warm idle slots
         for victim in idle:
             avail += self._free_slot_kv(victim)
             if avail >= needed_delta:
@@ -645,7 +713,18 @@ class SlotPool:
                 s,
             ))
         scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]), reverse=True)
+        match = scored[0][0]
         chosen = scored[0][5]
+        rung = self._rung_for(need_tokens)
+        if rung is not None and chosen.initialized and chosen.allocated_ctx > rung:
+            if match == 0:
+                # Cold prompt on an oversized slot (e.g., compacted 34k prompt reusing a 65k slot):
+                # immediately shrink KV down to `rung` (zero copy) so excess tokens return to the pool!
+                self._shrink_slot_kv(chosen, rung, keep_rows=0)
+            elif match <= self.mb.cap(rung) and need_tokens + 2048 <= self.mb.cap(rung):
+                # Partial prefix reuse (e.g., 5.9k sys_static on a 34k compacted prompt in a 65k/80k slot)
+                # with >=2k generation headroom: shrink KV while keeping matched prefix rows intact!
+                self._shrink_slot_kv(chosen, rung, keep_rows=match)
         if not self.ensure_capacity(chosen, need_tokens):
             return None
         chosen.state = "prefilling"
