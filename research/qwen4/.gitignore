@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.dylib
+*.air
+*.o
+*.a
+.DS_Store
+logs/
+results/
+ios_qwen4_verify/DerivedData/
+**/xcuserdata/

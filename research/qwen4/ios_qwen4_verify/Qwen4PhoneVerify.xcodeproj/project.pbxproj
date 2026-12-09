@@ -1,0 +1,197 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000001 /* App.swift */; };
+		A10000930000000000000001 /* HybridEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000940000000000000001 /* HybridEngine.swift */; };
+		A10000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */ = {isa = PBXBuildFile; fileRef = B10000950000000000000001 /* qwen4_m6_hybrid_engine.mm */; };
+		A10000950000000000000001 /* HybridChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000970000000000000001 /* HybridChatView.swift */; };
+		A10000960000000000000001 /* ModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000980000000000000001 /* ModelDownloader.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B10000010000000000000001 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		B10000940000000000000001 /* HybridEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HybridEngine.swift; sourceTree = "<group>"; };
+		B10000950000000000000001 /* qwen4_m6_hybrid_engine.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; name = qwen4_m6_hybrid_engine.mm; path = ../../m6_ane/qwen4_m6_hybrid_engine.mm; sourceTree = "<group>"; };
+		B10000960000000000000001 /* qwen4_m6_hybrid_engine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = qwen4_m6_hybrid_engine.h; path = ../../m6_ane/qwen4_m6_hybrid_engine.h; sourceTree = "<group>"; };
+		B10000970000000000000001 /* HybridChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HybridChatView.swift; sourceTree = "<group>"; };
+		B10000980000000000000001 /* ModelDownloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloader.swift; sourceTree = "<group>"; };
+		B10000040000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B10000050000000000000001 /* Qwen4PhoneVerify.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Qwen4PhoneVerify.entitlements; sourceTree = "<group>"; };
+		B10000060000000000000001 /* Qwen4PhoneVerify.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Qwen4PhoneVerify.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		C10000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		D10000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				D10000020000000000000001 /* Qwen4PhoneVerify */,
+				D10000030000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D10000020000000000000001 /* Qwen4PhoneVerify */ = {
+			isa = PBXGroup;
+			children = (
+				B10000010000000000000001 /* App.swift */,
+				B10000940000000000000001 /* HybridEngine.swift */,
+				B10000950000000000000001 /* qwen4_m6_hybrid_engine.mm */,
+				B10000960000000000000001 /* qwen4_m6_hybrid_engine.h */,
+				B10000970000000000000001 /* HybridChatView.swift */,
+				B10000980000000000000001 /* ModelDownloader.swift */,
+				B10000040000000000000001 /* Info.plist */,
+				B10000050000000000000001 /* Qwen4PhoneVerify.entitlements */,
+			);
+			path = Qwen4PhoneVerify;
+			sourceTree = "<group>";
+		};
+		D10000030000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B10000060000000000000001 /* Qwen4PhoneVerify.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		E10000010000000000000001 /* Qwen4PhoneVerify */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F10000020000000000000001 /* Build configuration list for PBXNativeTarget "Qwen4PhoneVerify" */;
+			buildPhases = (
+				E20000010000000000000001 /* Sources */,
+				C10000010000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Qwen4PhoneVerify;
+			productName = Qwen4PhoneVerify;
+			productReference = B10000060000000000000001 /* Qwen4PhoneVerify.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		E00000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = F10000010000000000000001 /* Build configuration list for PBXProject "Qwen4PhoneVerify" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+			);
+			mainGroup = D10000010000000000000001;
+			productRefGroup = D10000030000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				E10000010000000000000001 /* Qwen4PhoneVerify */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E20000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* App.swift in Sources */,
+				A10000930000000000000001 /* HybridEngine.swift in Sources */,
+				A10000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */,
+				A10000950000000000000001 /* HybridChatView.swift in Sources */,
+				A10000960000000000000001 /* ModelDownloader.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		F20000010000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				GCC_OPTIMIZATION_LEVEL = 3;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		F20000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Qwen4PhoneVerify/Qwen4PhoneVerify.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "";
+				HEADER_SEARCH_PATHS = (
+					"$(PROJECT_DIR)/../m6_ane",
+				);
+				INFOPLIST_FILE = Qwen4PhoneVerify/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
+				OTHER_LDFLAGS = (
+					"-lc++",
+					"-framework",
+					Metal,
+					"-framework",
+					Accelerate,
+					"-framework",
+					UIKit,
+					"-framework",
+					Foundation,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.qwen4phoneverify;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_OBJC_BRIDGING_HEADER = "Qwen4PhoneVerify/Qwen4PhoneVerify-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F10000010000000000000001 /* Build configuration list for PBXProject "Qwen4PhoneVerify" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F20000010000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F10000020000000000000001 /* Build configuration list for PBXNativeTarget "Qwen4PhoneVerify" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F20000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = E00000010000000000000001 /* Project object */;
+}

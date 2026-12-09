@@ -1,0 +1,1080 @@
+import CoreAI
+import Foundation
+import SwiftUI
+import UIKit
+
+// MARK: - CoreAI Cache Ledger (Tracks every specialized .aimodelc bookmark + auto-purge & clean uninstall)
+
+struct CoreAICacheEntryRecord: Codable, Identifiable, Equatable {
+    var id: String { modelPath }
+    let bundleName: String
+    let modelPath: String
+    let bookmarkBase64: String
+    let deviceArch: String
+    let sourceBytes: Int64
+    let cachedAtISO: String
+    let purgePolicy: String
+}
+
+actor CoreAICacheLedger {
+    static let shared = CoreAICacheLedger()
+
+    private static var ledgerURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("coreai_cache_log.json")
+    }
+
+    private var entries: [CoreAICacheEntryRecord] = []
+
+    init() {
+        self.entries = Self.loadFromDisk()
+    }
+
+    private static func loadFromDisk() -> [CoreAICacheEntryRecord] {
+        guard let data = try? Data(contentsOf: ledgerURL),
+              let decoded = try? JSONDecoder().decode([CoreAICacheEntryRecord].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func saveToDisk() {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(entries) {
+            try? data.write(to: Self.ledgerURL, options: .atomic)
+        }
+    }
+
+    private static func directorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { return 0 }
+        var sum: Int64 = 0
+        for case let f as URL in en {
+            if let v = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                sum += Int64(v)
+            }
+        }
+        return sum
+    }
+
+    func allEntries() -> [CoreAICacheEntryRecord] {
+        entries
+    }
+
+    func record(bundleName: String, modelURL: URL, bookmarkData: Data, deviceArch: String) {
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let rec = CoreAICacheEntryRecord(
+            bundleName: bundleName,
+            modelPath: modelURL.path,
+            bookmarkBase64: bookmarkData.base64EncodedString(),
+            deviceArch: deviceArch,
+            sourceBytes: Self.directorySize(modelURL),
+            cachedAtISO: nowISO,
+            purgePolicy: "storagePressure+sourceAssetChangedOrDeleted"
+        )
+        entries.removeAll { $0.modelPath == rec.modelPath }
+        entries.append(rec)
+        entries.sort { $0.bundleName < $1.bundleName }
+        saveToDisk()
+        print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), policy=\(rec.purgePolicy))")
+    }
+
+    func purgeAllLoggedAndDefault() -> String {
+        var bookmarkDeleted = 0
+        var urlDeleted = 0
+        var errs: [String] = []
+
+        for rec in entries {
+            if let bm = Data(base64Encoded: rec.bookmarkBase64) {
+                do {
+                    try AIModelCache.deleteEntry(referencedBy: bm)
+                    bookmarkDeleted += 1
+                } catch {
+                    // Fallback to URL deletion below
+                }
+            }
+            let u = URL(fileURLWithPath: rec.modelPath)
+            do {
+                try AIModelCache.default.deleteEntries(for: u)
+                urlDeleted += 1
+            } catch {
+                // Ignore if already deleted by bookmark
+            }
+        }
+
+        // Also delete any known default bundle paths even if not in ledger
+        let aneDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ane_h19p_chunks4")
+        for name in ["chunk_00_09.aimodelc", "chunk_10_19.aimodelc", "chunk_20_29.aimodelc", "chunk_30_39.aimodelc", "lm_head_int8.aimodelc"] {
+            try? AIModelCache.default.deleteEntries(for: aneDir.appendingPathComponent(name))
+        }
+
+        do {
+            try AIModelCache.default.deleteAll()
+        } catch {
+            errs.append("deleteAll: \(error.localizedDescription)")
+        }
+
+        let prevCount = entries.count
+        entries.removeAll()
+        try? FileManager.default.removeItem(at: Self.ledgerURL)
+
+        let msg = errs.isEmpty
+            ? "Purged CoreAI cache (\(prevCount) logged entries, \(bookmarkDeleted) bookmarks, \(urlDeleted) URLs + deleteAll OK)"
+            : "CoreAI cache purge finished with warnings: \(errs.joined(separator: "; "))"
+        print("[CoreAICache] \(msg)")
+        return msg
+    }
+}
+
+// MARK: - Weight Component Inventory
+
+struct WeightComponentStatus: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let approxGB: Double
+    let isOptional: Bool
+    var isInstalled: Bool
+    var localBytes: Int64
+}
+
+private struct HFTreeEntry: Decodable {
+    let type: String
+    let path: String
+    let size: Int64?
+}
+
+private struct PlannedDownload {
+    let url: URL
+    let destination: URL
+    let displayName: String
+    let expectedBytes: Int64
+}
+
+// MARK: - Streaming Disk-Direct Resumable File Downloader (Zero RAM Buffering for 13+ GB Files)
+
+private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
+    private var session: URLSession!
+    private var task: URLSessionDataTask?
+    private var fileHandle: FileHandle?
+    private var partURL: URL?
+    private var destURL: URL?
+    private var hfToken: String = ""
+    private var resumeOffset: Int64 = 0
+    private var writtenBytes: Int64 = 0
+    private var expectedTotal: Int64 = 0
+    private var onProgress: ((Int64, Int64) -> Void)?
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var finished = false
+
+    override init() {
+        super.init()
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = true
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 60 * 60 * 6 // 6 hours for large cellular/Wi-Fi weights
+        cfg.allowsCellularAccess = true
+        self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }
+
+    func cancel() {
+        task?.cancel()
+    }
+
+    func invalidate() {
+        task?.cancel()
+        session.invalidateAndCancel()
+    }
+
+    func download(
+        from url: URL,
+        to destination: URL,
+        expectedBytes: Int64,
+        hfToken: String,
+        onProgress: @escaping (Int64, Int64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        // Skip if final file already exists with expected size
+        if let attrs = try? fm.attributesOfItem(atPath: destination.path),
+           let fsize = attrs[.size] as? Int64,
+           fsize > 0,
+           (expectedBytes <= 0 || fsize == expectedBytes) {
+            onProgress(fsize, fsize)
+            return
+        }
+
+        let part = destination.appendingPathExtension("part")
+        var offset: Int64 = 0
+        if let attrs = try? fm.attributesOfItem(atPath: part.path),
+           let psize = attrs[.size] as? Int64, psize > 0 {
+            if expectedBytes > 0 && psize >= expectedBytes {
+                try? fm.removeItem(at: part)
+                offset = 0
+            } else {
+                offset = psize
+            }
+        }
+
+        self.partURL = part
+        self.destURL = destination
+        self.hfToken = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.resumeOffset = offset
+        self.writtenBytes = offset
+        self.expectedTotal = expectedBytes
+        self.onProgress = onProgress
+        self.finished = false
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        if !self.hfToken.isEmpty {
+            req.setValue("Bearer \(self.hfToken)", forHTTPHeaderField: "Authorization")
+        }
+        if offset > 0 {
+            req.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.continuation = cont
+                let t = self.session.dataTask(with: req)
+                self.task = t
+                t.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func completeOnce(_ result: Result<Void, Error>) {
+        guard !finished else { return }
+        finished = true
+        try? fileHandle?.close()
+        fileHandle = nil
+        task = nil
+        let cont = continuation
+        continuation = nil
+        switch result {
+        case .success: cont?.resume()
+        case .failure(let err): cont?.resume(throwing: err)
+        }
+    }
+
+    // Strip Authorization header on cross-origin redirects (HF redirects to signed CDN/XetHub/S3 URLs)
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var nextReq = request
+        let oldHost = task.originalRequest?.url?.host?.lowercased() ?? ""
+        let newHost = request.url?.host?.lowercased() ?? ""
+        if !newHost.isEmpty && newHost != oldHost && !newHost.hasSuffix("huggingface.co") {
+            nextReq.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(nextReq)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse, let part = partURL else {
+            completionHandler(.cancel)
+            completeOnce(.failure(NSError(domain: "HFDownloader", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response"])))
+            return
+        }
+        let code = http.statusCode
+        guard code == 200 || code == 206 else {
+            completionHandler(.cancel)
+            let msg = code == 401 || code == 403
+                ? "HTTP \(code) Unauthorized — add a Hugging Face token if the repo is private."
+                : "HTTP \(code) while fetching \(dataTask.originalRequest?.url?.lastPathComponent ?? "file")"
+            completeOnce(.failure(NSError(domain: "HFDownloader", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
+            return
+        }
+
+        let fm = FileManager.default
+        do {
+            if code == 200 {
+                // Server ignored Range or fresh download: truncate and start from 0
+                if fm.fileExists(atPath: part.path) {
+                    try fm.removeItem(at: part)
+                }
+                fm.createFile(atPath: part.path, contents: nil)
+                resumeOffset = 0
+                writtenBytes = 0
+                if response.expectedContentLength > 0 {
+                    expectedTotal = response.expectedContentLength
+                }
+            } else {
+                // 206 Partial Content: append to existing .part
+                if !fm.fileExists(atPath: part.path) {
+                    fm.createFile(atPath: part.path, contents: nil)
+                    resumeOffset = 0
+                    writtenBytes = 0
+                }
+                if response.expectedContentLength > 0 {
+                    expectedTotal = resumeOffset + response.expectedContentLength
+                }
+            }
+            let fh = try FileHandle(forWritingTo: part)
+            if code == 206 && resumeOffset > 0 {
+                try fh.seekToEnd()
+            }
+            self.fileHandle = fh
+            onProgress?(writtenBytes, expectedTotal)
+            completionHandler(.allow)
+        } catch {
+            completionHandler(.cancel)
+            completeOnce(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !finished, let fh = fileHandle else { return }
+        do {
+            try fh.write(contentsOf: data)
+            writtenBytes += Int64(data.count)
+            onProgress?(writtenBytes, expectedTotal)
+        } catch {
+            dataTask.cancel()
+            completeOnce(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished else { return }
+        if let error {
+            completeOnce(.failure(error))
+            return
+        }
+        guard let part = partURL, let dest = destURL else {
+            completeOnce(.failure(NSError(domain: "HFDownloader", code: -2, userInfo: [NSLocalizedDescriptionKey: "Missing file URL"])))
+            return
+        }
+        do {
+            try fileHandle?.synchronize()
+            try fileHandle?.close()
+            fileHandle = nil
+            let fm = FileManager.default
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.moveItem(at: part, to: dest)
+            onProgress?(writtenBytes, max(expectedTotal, writtenBytes))
+            completeOnce(.success(()))
+        } catch {
+            completeOnce(.failure(error))
+        }
+    }
+}
+
+// MARK: - Model Weights Manager & HF Downloader ViewModel
+
+@MainActor
+final class ModelWeightsManager: ObservableObject {
+    static let aneSubdir = "ane_h19p_chunks4"
+    static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+    static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+    static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
+    static let aneBundles   = [
+        "chunk_00_09.aimodelc",
+        "chunk_10_19.aimodelc",
+        "chunk_20_29.aimodelc",
+        "chunk_30_39.aimodelc",
+        "lm_head_int8.aimodelc",
+    ]
+
+    // Configurable Hugging Face repos (persisted in UserDefaults)
+    @Published var coreAIRepo: String {
+        didSet { UserDefaults.standard.set(coreAIRepo, forKey: "q4_hf_coreai_repo") }
+    }
+    @Published var useSingleRepo: Bool {
+        didSet { UserDefaults.standard.set(useSingleRepo, forKey: "q4_hf_single_repo") }
+    }
+    @Published var ggufURLString: String {
+        didSet { UserDefaults.standard.set(ggufURLString, forKey: "q4_hf_gguf_url") }
+    }
+    @Published var pleURLString: String {
+        didSet { UserDefaults.standard.set(pleURLString, forKey: "q4_hf_ple_url") }
+    }
+    @Published var mtpURLString: String {
+        didSet { UserDefaults.standard.set(mtpURLString, forKey: "q4_hf_mtp_url") }
+    }
+    @Published var includeMtpWeights: Bool {
+        didSet { UserDefaults.standard.set(includeMtpWeights, forKey: "q4_hf_include_mtp") }
+    }
+    @Published var hfToken: String {
+        didSet { UserDefaults.standard.set(hfToken, forKey: "q4_hf_token") }
+    }
+
+    // Live download state
+    @Published var components: [WeightComponentStatus] = []
+    @Published var cachedCoreAIEntries: [CoreAICacheEntryRecord] = []
+    @Published var cacheStatusNote: String = ""
+    @Published var isDownloading: Bool = false
+    @Published var statusLine: String = "Checking local weights..."
+    @Published var currentFileName: String = ""
+    @Published var fileCompletedBytes: Int64 = 0
+    @Published var fileTotalBytes: Int64 = 0
+    @Published var totalCompletedBytes: Int64 = 0
+    @Published var totalExpectedBytes: Int64 = 0
+    @Published var speedMBps: Double = 0
+    @Published var errorMessage: String? = nil
+    @Published var freeDiskGB: Double = 0
+
+    private var downloadTask: Task<Void, Never>?
+    private var activeDownloader: ResumableFileDownloader?
+
+    static var documentsDir: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    }
+
+    init() {
+        let ud = UserDefaults.standard
+        self.coreAIRepo = ud.string(forKey: "q4_hf_coreai_repo") ?? "anemll/Qwen4-35B-A3B-CoreAI-ANE"
+        self.useSingleRepo = (ud.object(forKey: "q4_hf_single_repo") as? Bool) ?? true
+        self.ggufURLString = ud.string(forKey: "q4_hf_gguf_url")
+            ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.ggufFileName)"
+        self.pleURLString = ud.string(forKey: "q4_hf_ple_url")
+            ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.pleFileName)"
+        self.mtpURLString = ud.string(forKey: "q4_hf_mtp_url")
+            ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.mtpFileName)"
+        self.includeMtpWeights = (ud.object(forKey: "q4_hf_include_mtp") as? Bool) ?? true
+        self.hfToken = ud.string(forKey: "q4_hf_token") ?? ""
+        refreshLocalStatus()
+    }
+
+    static func hasAllRequiredWeights() -> Bool {
+        let fm = FileManager.default
+        let docs = documentsDir
+        let aneDir = docs.appendingPathComponent(aneSubdir)
+
+        for bundle in aneBundles {
+            let meta = aneDir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
+            if !fm.fileExists(atPath: meta.path) { return false }
+        }
+        let smallBin = aneDir.appendingPathComponent("small_weights.bin")
+        let smallMan = aneDir.appendingPathComponent("small_weights_manifest.json")
+        guard fileSize(smallBin) > 400_000_000, fm.fileExists(atPath: smallMan.path) else { return false }
+
+        let gguf = docs.appendingPathComponent(ggufFileName)
+        let ple  = docs.appendingPathComponent(pleFileName)
+        guard fileSize(gguf) > 10_000_000_000, fileSize(ple) > 10_000_000_000 else { return false }
+        return true
+    }
+
+    var allRequiredReady: Bool {
+        Self.hasAllRequiredWeights()
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+    }
+
+    private static func directorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else { return 0 }
+        var sum: Int64 = 0
+        for case let f as URL in en {
+            if let v = try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                sum += Int64(v)
+            }
+        }
+        return sum
+    }
+
+    func refreshLocalStatus() {
+        let fm = FileManager.default
+        let docs = Self.documentsDir
+        let aneDir = docs.appendingPathComponent(Self.aneSubdir)
+
+        // Check free disk space
+        if let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let free = vals.volumeAvailableCapacityForImportantUsage {
+            freeDiskGB = Double(free) / 1e9
+        }
+
+        // 1. CoreAI ANE bundles (5 .aimodelc)
+        let bundlesOK = Self.aneBundles.allSatisfy {
+            fm.fileExists(atPath: aneDir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
+        }
+        let bundlesBytes = Self.aneBundles.reduce(Int64(0)) { $0 + Self.directorySize(aneDir.appendingPathComponent($1)) }
+
+        // 2. Metal 4 small_weights.bin + manifest
+        let smallBinBytes = Self.fileSize(aneDir.appendingPathComponent("small_weights.bin"))
+        let smallManOK = fm.fileExists(atPath: aneDir.appendingPathComponent("small_weights_manifest.json").path)
+        let smallOK = smallBinBytes > 400_000_000 && smallManOK
+
+        // 3. Routed MoE + Embeddings GGUF
+        let ggufBytes = Self.fileSize(docs.appendingPathComponent(Self.ggufFileName))
+        let ggufOK = ggufBytes > 10_000_000_000
+
+        // 4. Engram PLE IQ4_NL table
+        let pleBytes = Self.fileSize(docs.appendingPathComponent(Self.pleFileName))
+        let pleOK = pleBytes > 10_000_000_000
+
+        // 5. Dec 7 MTP blk.40 Routed MoE (optional, recommended)
+        let mtpBytes = Self.fileSize(docs.appendingPathComponent(Self.mtpFileName))
+        let mtpOK = mtpBytes > 1_000_000_000
+
+        components = [
+            WeightComponentStatus(
+                id: "ane",
+                title: "CoreAI ANE Bundles (h19p)",
+                subtitle: "4×10L GDN/QSA/ShExp + LM Head (.aimodelc)",
+                approxGB: 1.96,
+                isOptional: false,
+                isInstalled: bundlesOK,
+                localBytes: bundlesBytes
+            ),
+            WeightComponentStatus(
+                id: "small",
+                title: "Metal 4 Meta Weights",
+                subtitle: "small_weights.bin + manifest (mHC/Router/PLE/MTP)",
+                approxGB: 0.51,
+                isOptional: false,
+                isInstalled: smallOK,
+                localBytes: smallBinBytes
+            ),
+            WeightComponentStatus(
+                id: "gguf",
+                title: "Routed MoE + Token Emb (IQ2_S)",
+                subtitle: Self.ggufFileName,
+                approxGB: 13.39,
+                isOptional: false,
+                isInstalled: ggufOK,
+                localBytes: ggufBytes
+            ),
+            WeightComponentStatus(
+                id: "ple",
+                title: "Engram 20.5B PLE Table (IQ4_NL)",
+                subtitle: Self.pleFileName,
+                approxGB: 11.52,
+                isOptional: false,
+                isInstalled: pleOK,
+                localBytes: pleBytes
+            ),
+            WeightComponentStatus(
+                id: "mtp",
+                title: "Dec 7 MTP3 Drafter MoE (Q4_K)",
+                subtitle: Self.mtpFileName,
+                approxGB: 1.58,
+                isOptional: true,
+                isInstalled: mtpOK,
+                localBytes: mtpBytes
+            ),
+        ]
+
+        if allRequiredReady {
+            statusLine = "All required weights installed and ready."
+        } else {
+            let missingGB = components.filter { !$0.isInstalled && (!$0.isOptional || includeMtpWeights) }
+                .reduce(0.0) { $0 + $1.approxGB }
+            statusLine = String(format: "Missing ~%.2f GB of weights. Tap Download to fetch from Hugging Face.", missingGB)
+        }
+
+        Task {
+            let logged = await CoreAICacheLedger.shared.allEntries()
+            await MainActor.run {
+                self.cachedCoreAIEntries = logged
+            }
+        }
+    }
+
+    func startDownload(onComplete: @escaping () -> Void) {
+        guard !isDownloading else { return }
+        errorMessage = nil
+        isDownloading = true
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let singleRepo = useSingleRepo
+        let token = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ggufURL = ggufURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pleURL  = pleURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mtpURL  = mtpURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wantMtp = includeMtpWeights
+
+        downloadTask = Task {
+            let downloader = ResumableFileDownloader()
+            self.activeDownloader = downloader
+            defer {
+                downloader.invalidate()
+                self.activeDownloader = nil
+                self.isDownloading = false
+                self.speedMBps = 0
+                self.refreshLocalStatus()
+            }
+
+            do {
+                self.statusLine = "Querying Hugging Face file tree for \(repo)..."
+                var plan: [PlannedDownload] = []
+
+                // 1. Enumerate ane_h19p_chunks4 directory tree recursively via HF API
+                let aneFiles = try await self.fetchHFTree(repo: repo, subpath: Self.aneSubdir, token: token)
+                for entry in aneFiles where entry.type == "file" {
+                    let encodedPath = entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path
+                    guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)") else { continue }
+                    let dest = Self.documentsDir.appendingPathComponent(entry.path)
+                    plan.append(PlannedDownload(
+                        url: url,
+                        destination: dest,
+                        displayName: entry.path,
+                        expectedBytes: entry.size ?? 0
+                    ))
+                }
+
+                // 2. Add large GGUF / PLE / MTP files
+                func resolveFileURL(fileName: String, customURL: String) -> URL? {
+                    if singleRepo {
+                        return URL(string: "https://huggingface.co/\(repo)/resolve/main/\(fileName)")
+                    }
+                    return URL(string: customURL)
+                }
+
+                var largeTargets: [(String, String, Int64)] = [
+                    (Self.ggufFileName, ggufURL, Int64(13_386_391_840)),
+                    (Self.pleFileName,  pleURL,  Int64(11_520_258_240)),
+                ]
+                if wantMtp {
+                    largeTargets.append((Self.mtpFileName, mtpURL, Int64(1_578_429_920)))
+                }
+
+                for (fname, custom, approxSize) in largeTargets {
+                    guard let url = resolveFileURL(fileName: fname, customURL: custom) else {
+                        throw NSError(domain: "HFDownloader", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid URL for \(fname)"])
+                    }
+                    let exactSize = (try? await self.headContentLength(url: url, token: token)) ?? approxSize
+                    plan.append(PlannedDownload(
+                        url: url,
+                        destination: Self.documentsDir.appendingPathComponent(fname),
+                        displayName: fname,
+                        expectedBytes: exactSize > 0 ? exactSize : approxSize
+                    ))
+                }
+
+                let totalBytes = plan.reduce(Int64(0)) { $0 + max($1.expectedBytes, 0) }
+                self.totalExpectedBytes = totalBytes
+                var doneBeforeCurrent: Int64 = 0
+                let tStart = CFAbsoluteTimeGetCurrent()
+                var initialAlreadyDone: Int64 = 0
+
+                for (idx, item) in plan.enumerated() {
+                    try Task.checkCancellation()
+                    let existing = Self.fileSize(item.destination)
+                    if existing > 0 && (item.expectedBytes <= 0 || existing == item.expectedBytes) {
+                        doneBeforeCurrent += existing
+                        initialAlreadyDone += existing
+                        self.totalCompletedBytes = doneBeforeCurrent
+                        continue
+                    }
+
+                    self.currentFileName = "[\(idx + 1)/\(plan.count)] \(item.displayName)"
+                    self.statusLine = "Downloading \(item.destination.lastPathComponent)..."
+                    self.fileCompletedBytes = 0
+                    self.fileTotalBytes = item.expectedBytes
+
+                    var lastUIUpdate = CFAbsoluteTimeGetCurrent()
+                    try await downloader.download(
+                        from: item.url,
+                        to: item.destination,
+                        expectedBytes: item.expectedBytes,
+                        hfToken: token
+                    ) { written, expected in
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - lastUIUpdate >= 0.12 || written == expected {
+                            lastUIUpdate = now
+                            let curTotal = doneBeforeCurrent + written
+                            let elapsed = max(now - tStart, 0.1)
+                            let netBytes = max(Int64(0), curTotal - initialAlreadyDone)
+                            let mbps = Double(netBytes) / (1024.0 * 1024.0) / elapsed
+                            Task { @MainActor in
+                                self.fileCompletedBytes = written
+                                self.fileTotalBytes = max(expected, written)
+                                self.totalCompletedBytes = curTotal
+                                self.speedMBps = mbps
+                            }
+                        }
+                    }
+
+                    let finalSize = Self.fileSize(item.destination)
+                    doneBeforeCurrent += finalSize
+                    self.totalCompletedBytes = doneBeforeCurrent
+                    if idx % 20 == 0 || finalSize > 10_000_000 {
+                        self.refreshLocalStatus()
+                    }
+                }
+
+                self.refreshLocalStatus()
+                self.currentFileName = ""
+                if self.allRequiredReady {
+                    self.statusLine = "Download complete! Ready to boot Hybrid Engine."
+                    onComplete()
+                } else {
+                    self.statusLine = "Download finished, but some required files are still missing."
+                }
+            } catch is CancellationError {
+                self.statusLine = "Download paused (partial files kept for resume)."
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                self.statusLine = "Download paused (partial files kept for resume)."
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.statusLine = "Download failed — tap Download to resume."
+            }
+        }
+    }
+
+    func pauseDownload() {
+        activeDownloader?.cancel()
+        downloadTask?.cancel()
+    }
+
+    func purgeCoreAICacheOnly(onBeforePurge: (() -> Void)? = nil) {
+        guard !isDownloading else { return }
+        onBeforePurge?()
+        Task {
+            let summary = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+            await MainActor.run {
+                self.cacheStatusNote = summary
+                self.refreshLocalStatus()
+            }
+        }
+    }
+
+    func deleteAllWeightsAndCache(onBeforeDelete: (() -> Void)? = nil) {
+        guard !isDownloading else { return }
+        onBeforeDelete?()
+        Task {
+            // 1. Purge CoreAI system cache FIRST (while source bookmarks/URLs are still resolvable)
+            let summary = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+
+            // 2. Delete all local weight files & partial downloads from Documents/
+            let fm = FileManager.default
+            let docs = Self.documentsDir
+            let targets = [
+                docs.appendingPathComponent(Self.aneSubdir),
+                docs.appendingPathComponent(Self.ggufFileName),
+                docs.appendingPathComponent(Self.ggufFileName + ".part"),
+                docs.appendingPathComponent(Self.pleFileName),
+                docs.appendingPathComponent(Self.pleFileName + ".part"),
+                docs.appendingPathComponent(Self.mtpFileName),
+                docs.appendingPathComponent(Self.mtpFileName + ".part"),
+                docs.appendingPathComponent("coreai_cache_log.json"),
+            ]
+            for u in targets { try? fm.removeItem(at: u) }
+
+            await MainActor.run {
+                self.totalCompletedBytes = 0
+                self.totalExpectedBytes = 0
+                self.errorMessage = nil
+                self.cacheStatusNote = "\(summary) · Local weights deleted — safe to uninstall."
+                self.refreshLocalStatus()
+            }
+        }
+    }
+
+    private func fetchHFTree(repo: String, subpath: String, token: String) async throws -> [HFTreeEntry] {
+        let urlStr = "https://huggingface.co/api/models/\(repo)/tree/main/\(subpath)?recursive=true"
+        guard let url = URL(string: urlStr) else {
+            throw NSError(domain: "HFDownloader", code: -4, userInfo: [NSLocalizedDescriptionKey: "Invalid HF repo: \(repo)"])
+        }
+        var req = URLRequest(url: url)
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw NSError(domain: "HFDownloader", code: -5, userInfo: [NSLocalizedDescriptionKey: "Invalid HF API response"])
+        }
+        guard http.statusCode == 200 else {
+            let hint = http.statusCode == 404
+                ? "Folder '\(subpath)' not found in HF repo '\(repo)'. Upload ane_h19p_chunks4/ or check repo name."
+                : "HF API returned HTTP \(http.statusCode) for \(repo)."
+            throw NSError(domain: "HFDownloader", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint])
+        }
+        return try JSONDecoder().decode([HFTreeEntry].self, from: data)
+    }
+
+    private func headContentLength(url: URL, token: String) async throws -> Int64 {
+        var req = URLRequest(url: url)
+        req.httpMethod = "HEAD"
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        return resp.expectedContentLength
+    }
+}
+
+// MARK: - Weights Download Sheet UI
+
+struct ModelDownloaderSheet: View {
+    @ObservedObject var mgr: ModelWeightsManager
+    var onReadyToBoot: () -> Void
+    var onUnloadEngine: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmDelete = false
+    @State private var confirmPurgeCache = false
+
+    private func fmtBytes(_ b: Int64) -> String {
+        if b <= 0 { return "0 MB" }
+        let gb = Double(b) / 1e9
+        if gb >= 1.0 { return String(format: "%.2f GB", gb) }
+        return String(format: "%.1f MB", Double(b) / 1e6)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(mgr.statusLine)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(mgr.allRequiredReady ? .green : .white)
+                            Spacer()
+                            Text(String(format: "%.1f GB free", mgr.freeDiskGB))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(mgr.freeDiskGB < 29.0 && !mgr.allRequiredReady ? .orange : .gray)
+                        }
+
+                        if mgr.isDownloading || mgr.totalExpectedBytes > 0 {
+                            let frac = mgr.totalExpectedBytes > 0
+                                ? min(1.0, Double(mgr.totalCompletedBytes) / Double(mgr.totalExpectedBytes))
+                                : 0.0
+                            ProgressView(value: frac)
+                                .tint(.cyan)
+                            HStack {
+                                Text("\(fmtBytes(mgr.totalCompletedBytes)) / \(fmtBytes(mgr.totalExpectedBytes))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                Spacer()
+                                if mgr.speedMBps > 0.05 {
+                                    Text(String(format: "%.1f MB/s", mgr.speedMBps))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.mint)
+                                }
+                            }
+                            if !mgr.currentFileName.isEmpty {
+                                Text(mgr.currentFileName)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+
+                        if let err = mgr.errorMessage {
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundColor(.red)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    HStack(spacing: 12) {
+                        if mgr.isDownloading {
+                            Button(action: { mgr.pauseDownload() }) {
+                                Label("Pause", systemImage: "pause.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                        } else {
+                            Button(action: {
+                                mgr.startDownload {
+                                    onReadyToBoot()
+                                    dismiss()
+                                }
+                            }) {
+                                Label(mgr.allRequiredReady ? "Verify / Resume Missing" : "Download Weights", systemImage: "arrow.down.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.blue)
+                        }
+
+                        if mgr.allRequiredReady && !mgr.isDownloading {
+                            Button("Load Model") {
+                                onReadyToBoot()
+                                dismiss()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                        }
+                    }
+                } header: {
+                    Text("Qwen4-35B-A3B CoreAI ANE + Metal 4 Weights")
+                }
+
+                Section("On-Device Components") {
+                    ForEach(mgr.components) { item in
+                        HStack(spacing: 10) {
+                            Image(systemName: item.isInstalled ? "checkmark.circle.fill" : (item.isOptional ? "circle.dashed" : "arrow.down.circle"))
+                                .foregroundColor(item.isInstalled ? .green : (item.isOptional ? .gray : .orange))
+                                .font(.system(size: 18))
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.title)
+                                        .font(.system(size: 14, weight: .semibold))
+                                    if item.isOptional {
+                                        Text("Optional")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.gray.opacity(0.25))
+                                            .cornerRadius(4)
+                                    }
+                                }
+                                Text(item.subtitle)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Spacer()
+                            Text(item.isInstalled ? fmtBytes(item.localBytes) : String(format: "~%.2f GB", item.approxGB))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(item.isInstalled ? .green : .secondary)
+                        }
+                    }
+                }
+
+                Section("Hugging Face Source") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("CoreAI ANE & Weights Repo (owner/repo)")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                        TextField("anemll/Qwen4-35B-A3B-CoreAI-ANE", text: $mgr.coreAIRepo)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+
+                    Toggle("All weights hosted in same HF repo", isOn: $mgr.useSingleRepo)
+                    Toggle("Download Dec 7 MTP3 Q4_K MoE (1.58 GB)", isOn: $mgr.includeMtpWeights)
+
+                    if !mgr.useSingleRepo {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("IQ2_S Routed MoE GGUF URL")
+                                .font(.caption).foregroundColor(.gray)
+                            TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.ggufURLString)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Engram IQ4_NL PLE URL")
+                                .font(.caption).foregroundColor(.gray)
+                            TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.pleURLString)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                        if mgr.includeMtpWeights {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Dec 7 MTP Q4_K GGUF URL")
+                                    .font(.caption).foregroundColor(.gray)
+                                TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.mtpURLString)
+                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                    .font(.system(size: 11, design: .monospaced))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("HF Token (optional, for private/gated repos)")
+                            .font(.caption).foregroundColor(.gray)
+                        SecureField("hf_...", text: $mgr.hfToken)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+                }
+
+                Section {
+                    if mgr.cachedCoreAIEntries.isEmpty {
+                        Text("No CoreAI cache entries logged yet. Loaded .aimodelc bundles are registered with auto-purge on source delete/uninstall.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.gray)
+                    } else {
+                        ForEach(mgr.cachedCoreAIEntries) { rec in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(rec.bundleName)
+                                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    Text("\(rec.deviceArch) · auto-purge on uninstall · \(rec.cachedAtISO)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.gray)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text(fmtBytes(rec.sourceBytes))
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            }
+                        }
+                    }
+
+                    if !mgr.cacheStatusNote.isEmpty {
+                        Text(mgr.cacheStatusNote)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.green)
+                    }
+
+                    Button {
+                        confirmPurgeCache = true
+                    } label: {
+                        Label("Purge CoreAI Cache Only", systemImage: "sparkles.rectangle.stack")
+                            .foregroundColor(.orange)
+                    }
+                    .disabled(mgr.isDownloading)
+
+                    Button(role: .destructive) {
+                        confirmDelete = true
+                    } label: {
+                        Label("Wipe All Weights & CoreAI Cache (Before Uninstall)", systemImage: "trash")
+                    }
+                    .disabled(mgr.isDownloading)
+                } header: {
+                    Text("CoreAI ANE Cache & Uninstall Cleanup")
+                } footer: {
+                    Text("Every ANE bundle is specialized with purgeConditions: [.storagePressure, .sourceAssetChangedOrDeleted] and logged to coreai_cache_log.json so iOS reclaims cache on uninstall — or tap Wipe before uninstalling to reclaim immediately.")
+                        .font(.caption2)
+                }
+            }
+            .navigationTitle("Model Weights")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .alert("Purge CoreAI ANE cache?", isPresented: $confirmPurgeCache) {
+                Button("Purge Cache", role: .destructive) {
+                    mgr.purgeCoreAICacheOnly { onUnloadEngine() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Clears all logged CoreAI ANE cache bookmarks & AIModelCache.default while keeping downloaded weight files on disk.")
+            }
+            .alert("Wipe all weights & CoreAI cache?", isPresented: $confirmDelete) {
+                Button("Wipe Everything", role: .destructive) {
+                    mgr.deleteAllWeightsAndCache { onUnloadEngine() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Purges all logged CoreAI ANE cache entries first, then deletes ANE bundles, small_weights.bin, GGUF, PLE, and MTP files so the iPhone is 100% clean before uninstalling.")
+            }
+            .onAppear { mgr.refreshLocalStatus() }
+        }
+        .preferredColorScheme(.dark)
+    }
+}

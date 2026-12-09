@@ -1,0 +1,813 @@
+import SwiftUI
+
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let isUser: Bool
+    var text: String
+    var statsLine: String = ""
+}
+
+@MainActor
+final class HybridChatViewModel: ObservableObject {
+    @Published var messages: [ChatMessage] = []
+    @Published var inputText: String = ""
+    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (CoreAI ANE + Metal 4, Zero llama.cpp)..."
+    @Published var isLoaded: Bool = false
+    @Published var isLoading: Bool = false
+    @Published var isGenerating: Bool = false
+    @Published var showWeightsSheet: Bool = false
+    @Published var showRamSheet: Bool = false
+    @Published var targetTotalRamGB: Double = {
+        let saved = UserDefaults.standard.double(forKey: "q4_target_total_ram_gb")
+        if saved >= 3.5 { return saved }
+        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+        return physGB >= 10.0 ? 5.5 : 4.0
+    }()
+    @Published var decodeTps: Double = 0.0
+    @Published var prefillTps: Double = 0.0
+    @Published var ramGB: Double = 0.0
+    @Published var slruHitPct: Double = 0.0
+    @Published var mtpTokPerCyc: Double = 0.0
+    @Published var thermal: String = "nominal"
+    @Published var stopRequested: Bool = false
+    @Published var scrollTick: Int = 0
+
+    private var session: Qwen4HybridSession? = nil
+    private var genTask: Task<Void, Never>? = nil
+    private var trickleTask: Task<Void, Never>? = nil
+    private var monitorTask: Task<Void, Never>? = nil
+    private var pendingStreamText: String = ""
+    private var activeAssistantIdx: Int = -1
+    private var streamFinished: Bool = true
+    private var lastBurstTime: CFAbsoluteTime = 0
+    private var emaCharsPerSec: Double = 140.0
+    private var emaBurstChars: Double = 24.0
+
+    static let baseEngineRamGB: Double = 2.65 // Measured ANE 4x10L + LM Head + small_weights (0.49G) + MTP Q4_K (0.19G) + KV
+
+    var devicePhysicalRamGB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+    }
+
+    var maxSelectableTotalRamGB: Double {
+        // Leave headroom below iOS jetsam (~55-60% of physical RAM)
+        let cap = (devicePhysicalRamGB * 0.56 * 4.0).rounded(.down) / 4.0
+        return max(4.0, min(8.5, cap))
+    }
+
+    var computedMoeCacheMiB: Int {
+        let cacheGB = max(1.25, targetTotalRamGB - Self.baseEngineRamGB)
+        let mib = Int((cacheGB * 1024.0 / 64.0).rounded() * 64.0)
+        return max(1280, min(9600, mib))
+    }
+
+    var estimatedExpertsPerLayer: Int {
+        // ~37.55 MiB per slot across all 40 trunk layers (exact-slab average 961 KiB/expert)
+        return max(32, min(256, Int(Double(computedMoeCacheMiB) / 37.55)))
+    }
+
+    func applyTotalRamBudget(_ newTargetGB: Double, reloadNow: Bool) {
+        let clamped = max(3.75, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
+        targetTotalRamGB = clamped
+        UserDefaults.standard.set(clamped, forKey: "q4_target_total_ram_gb")
+        if reloadNow {
+            unloadEngine()
+            boot()
+        }
+    }
+
+    func boot() {
+        if monitorTask == nil {
+            self.thermal = hybridThermalStrPublic()
+            self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+            monitorTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    guard let self else { break }
+                    self.thermal = hybridThermalStrPublic()
+                    self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    try? await Task.sleep(nanoseconds: 1_500_000_000) // 1.5s live idle refresh
+                }
+            }
+        }
+        guard session == nil, !isLoading else { return }
+        if !ModelWeightsManager.hasAllRequiredWeights() {
+            statusText = "Weights not installed — tap Weights to download from Hugging Face"
+            showWeightsSheet = true
+            return
+        }
+        isLoading = true
+        let cacheMiB = computedMoeCacheMiB
+        statusText = String(format: "Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
+                    Task { @MainActor in
+                        self?.statusText = progress
+                        self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                        self?.thermal = hybridThermalStrPublic()
+                    }
+                }
+                await MainActor.run {
+                    self?.session = sess
+                    self?.isLoaded = true
+                    self?.isLoading = false
+                    self?.statusText = String(format: "Ready · ANE + Metal 4 · Cache %.2f GB · MTP3", Double(cacheMiB) / 1024.0)
+                    self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    self?.thermal = hybridThermalStrPublic()
+                }
+            } catch {
+                await MainActor.run {
+                    self?.isLoading = false
+                    self?.statusText = "Load failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func send(_ overridePrompt: String? = nil, displayText: String? = nil) {
+        let userText = (overridePrompt ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !userText.isEmpty, let sess = session, !isGenerating else { return }
+        if overridePrompt == nil { inputText = "" }
+        isGenerating = true
+        stopRequested = false
+
+        messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
+        let assistantIdx = messages.count
+        messages.append(ChatMessage(isUser: false, text: "", statsLine: "Prefilling..."))
+
+        // Build Qwen4 chat turn (single-turn or multi-turn cleanly)
+        let isFirstTurn = (messages.count == 2)
+        let promptTurn = isFirstTurn
+            ? "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+
+        self.pendingStreamText = ""
+        self.activeAssistantIdx = assistantIdx
+        self.streamFinished = false
+        self.lastBurstTime = CFAbsoluteTimeGetCurrent()
+        self.emaCharsPerSec = 120.0
+        self.emaBurstChars = 18.0
+
+        // 60 Hz constant-velocity EMA character pacer (spreads 4-6 token MTP5 bursts evenly across full cycle!)
+        trickleTask?.cancel()
+        trickleTask = Task { @MainActor [weak self] in
+            var tickCount = 0
+            var charBudget = 0.0
+            var lastTick = CFAbsoluteTimeGetCurrent()
+            while !Task.isCancelled {
+                guard let self else { break }
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = min(0.05, max(0.008, now - lastTick))
+                lastTick = now
+                if !self.pendingStreamText.isEmpty, self.activeAssistantIdx >= 0, self.activeAssistantIdx < self.messages.count {
+                    let qLen = self.pendingStreamText.count
+                    let take: Int
+                    if self.streamFinished {
+                        take = qLen
+                    } else {
+                        // Target ~1.25 bursts buffered (~130-160 ms cushion) so queue never drains dry between MTP cycles
+                        let targetBuf = max(18.0, self.emaBurstChars * 1.25)
+                        let ratio = Double(qLen) / targetBuf
+                        // Smooth proportional rate control around true EMA velocity (no exponential burst-freeze!)
+                        let gain = min(2.4, max(0.55, 0.55 + 0.45 * ratio))
+                        charBudget += self.emaCharsPerSec * gain * dt
+                        let want = Int(charBudget.rounded(.down))
+                        if want > 0 {
+                            take = min(qLen, want)
+                            charBudget -= Double(take)
+                        } else {
+                            take = 0
+                        }
+                    }
+                    if take > 0 {
+                        let idx = self.pendingStreamText.index(self.pendingStreamText.startIndex, offsetBy: take, limitedBy: self.pendingStreamText.endIndex) ?? self.pendingStreamText.endIndex
+                        self.messages[self.activeAssistantIdx].text.append(contentsOf: self.pendingStreamText[..<idx])
+                        self.pendingStreamText.removeSubrange(..<idx)
+                        tickCount += 1
+                        if tickCount % 2 == 0 || self.pendingStreamText.isEmpty {
+                            self.scrollTick &+= 1
+                        }
+                    }
+                } else if self.streamFinished {
+                    self.scrollTick &+= 1
+                    break
+                } else {
+                    charBudget = min(charBudget, 1.0)
+                }
+                try? await Task.sleep(nanoseconds: 16_000_000) // ~60 Hz
+            }
+        }
+
+        genTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let summary: String
+            do {
+                summary = try await sess.generateTurn(
+                    promptText: promptTurn,
+                    maxNewTokens: 2048,
+                    enableMtp: true,
+                    shouldStop: { [weak self] in
+                        await MainActor.run { self?.stopRequested ?? true }
+                    },
+                    onPrefillProgress: { doneToks, totalToks, tpsSoFar in
+                        Task { @MainActor in
+                            self?.prefillTps = tpsSoFar
+                            self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            self?.thermal = hybridThermalStrPublic()
+                            if let self, assistantIdx < self.messages.count {
+                                self.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
+                            }
+                        }
+                    },
+                    onPrefillDone: { preTps, preMs, nTok in
+                        Task { @MainActor in
+                            self?.prefillTps = preTps
+                            self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            self?.thermal = hybridThermalStrPublic()
+                            if let self, assistantIdx < self.messages.count {
+                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP3)...", nTok, preTps, preMs)
+                            }
+                        }
+                    },
+                    onToken: { piece, curTps, hitPct, tokPerCyc in
+                        Task { @MainActor in
+                            guard let self, assistantIdx < self.messages.count else { return }
+                            if !piece.isEmpty {
+                                let now = CFAbsoluteTimeGetCurrent()
+                                let dt = now - self.lastBurstTime
+                                self.lastBurstTime = now
+                                let nChars = Double(piece.count)
+                                self.emaBurstChars = 0.75 * self.emaBurstChars + 0.25 * nChars
+                                if dt > 0.02 && dt < 2.0 {
+                                    let instRate = min(650.0, max(35.0, nChars / dt))
+                                    self.emaCharsPerSec = 0.75 * self.emaCharsPerSec + 0.25 * instRate
+                                }
+                                self.pendingStreamText += piece
+                            }
+                            if curTps > 0 { self.decodeTps = curTps }
+                            if hitPct > 0 { self.slruHitPct = hitPct }
+                            if tokPerCyc > 0 { self.mtpTokPerCyc = tokPerCyc }
+                            self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            self.thermal = hybridThermalStrPublic()
+                        }
+                    }
+                )
+            } catch {
+                summary = "Error: \(error.localizedDescription)"
+            }
+            await MainActor.run {
+                if let self {
+                    self.streamFinished = true
+                    if !self.pendingStreamText.isEmpty, assistantIdx < self.messages.count {
+                        self.messages[assistantIdx].text.append(self.pendingStreamText)
+                        self.pendingStreamText = ""
+                    }
+                    if assistantIdx < self.messages.count {
+                        self.messages[assistantIdx].statsLine = summary
+                    }
+                    self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    self.thermal = hybridThermalStrPublic()
+                    self.scrollTick &+= 1
+                    self.isGenerating = false
+                }
+            }
+        }
+    }
+
+    func stop() {
+        stopRequested = true
+    }
+
+    func unloadEngine() {
+        stop()
+        genTask?.cancel()
+        genTask = nil
+        trickleTask?.cancel()
+        trickleTask = nil
+        session = nil
+        isLoaded = false
+        isLoading = false
+        isGenerating = false
+        statusText = "Engine unloaded — CoreAI cache / weights ready to manage."
+    }
+
+    func resetChat() {
+        guard !isGenerating else { return }
+        trickleTask?.cancel()
+        trickleTask = nil
+        pendingStreamText = ""
+        activeAssistantIdx = -1
+        streamFinished = true
+        messages.removeAll()
+        decodeTps = 0
+        prefillTps = 0
+        if let sess = session {
+            Task.detached {
+                await sess.resetConversation()
+            }
+        }
+    }
+}
+
+struct HybridChatView: View {
+    @StateObject private var vm = HybridChatViewModel()
+    @StateObject private var weightsMgr = ModelWeightsManager()
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @FocusState private var isInputFocused: Bool
+    @State private var userScrolledUp: Bool = false
+
+    private var isLandscape: Bool { verticalSizeClass == .compact }
+
+    private static func build2KPrefillPrompt() -> String {
+        var sections: [String] = []
+        sections.append("Below is a multi-module mobile LLM inference telemetry and architecture log for an on-device 56.4B sparse MoE runtime. Read the entire log carefully and answer the questions at the very end.\n")
+        for i in 1...12 {
+            let layerKind = (i % 4 == 0) ? "QSA Sparse Attention (top-k block selection, 16 query heads, 2 KV heads, head_dim=256)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, FP32 state)"
+            let bw = String(format: "%.2f", 2.60 + Double(i % 5) * 0.08)
+            let hit = 86 + (i % 8)
+            var sec = """
+            [Section \(i): Pipeline Stage \(i) — \(layerKind)]
+            Subsystem notes: During token generation with speculative verification (batch T=6), layer \(i) routes each token across 256 IQ2/IQ3 experts (top-8 active) plus one dense shared expert with sigmoid gating. The ClassLRU device cache maintains resident hot expert slabs in unified Metal memory while cold misses stream via 12-thread 16 KiB page-aligned F_NOCACHE pread at \(bw) GB/s with \(hit)% cache hit rate. Hyper-connection mixing applies low-rank projections across 4 residual streams before and after each block, and Engram per-layer embeddings inject hashed n-gram table lookups from lazy SSD storage. Memory footprint remains bounded under 5.6 GB while fused gate+up+SwiGLU and down+reduce Metal kernels avoid intermediate DRAM round-trips and keep sustained thermals in the fair band.
+            """
+            if i == 8 {
+                sec += "\nCRITICAL TELEMETRY CHECKPOINT: Verification passkey is FORGE-A20-9472 and the peak measured 4K single-pass SSD prefill rate was 732 tok/s.\n"
+            }
+            sections.append(sec)
+        }
+        sections.append("\nQuestions (answer concisely in 3 bullet points):\n1. What is the exact verification passkey hidden in Section 8?\n2. What was the peak measured 4K single-pass SSD prefill rate reported in that checkpoint?\n3. Summarize in one sentence how the runtime prevents intermediate MoE DRAM round-trips.")
+        return sections.joined(separator: "\n")
+    }
+
+    private let presets: [(title: String, prompt: String, display: String?)] = [
+        ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
+        ("Tetris HTML", "Make a game of tetris in HTML", nil),
+        ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
+        ("Explain Qwen4 MoE", "In 4 bullet points, explain how Qwen4-35B-A3B combines Gated DeltaNet, Sparse Attention, MoE experts, and Engram n-gram tables.", nil),
+        ("Swift Metal Kernel", "Write a minimal Metal compute shader that computes RMSNorm over a 2048-element float vector using simd_sum.", nil),
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top HUD Header
+            VStack(alignment: .leading, spacing: isLandscape ? 4 : 6) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("ANEMLL-FORGE · Qwen4-35B-A3B")
+                            .font(.system(size: isLandscape ? 14 : 16, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text(vm.statusText)
+                            .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
+                            .foregroundColor(vm.isLoaded ? .green : .yellow)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: { vm.showRamSheet = true }) {
+                        Label(String(format: "%.2gG", vm.targetTotalRamGB), systemImage: "memorychip")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, isLandscape ? 8 : 9)
+                            .padding(.vertical, isLandscape ? 5 : 6)
+                            .background(Color.orange.opacity(0.24))
+                            .foregroundColor(.orange)
+                            .cornerRadius(8)
+                    }
+                    .disabled(vm.isGenerating)
+
+                    Button(action: {
+                        weightsMgr.refreshLocalStatus()
+                        vm.showWeightsSheet = true
+                    }) {
+                        Label("Weights", systemImage: weightsMgr.allRequiredReady ? "checkmark.icloud" : "icloud.and.arrow.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, isLandscape ? 8 : 10)
+                            .padding(.vertical, isLandscape ? 5 : 6)
+                            .background(weightsMgr.allRequiredReady ? Color.white.opacity(0.12) : Color.blue.opacity(0.65))
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
+                    }
+                    .disabled(vm.isGenerating)
+
+                    Button(action: { vm.resetChat() }) {
+                        Label("Reset", systemImage: "arrow.counterclockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, isLandscape ? 8 : 10)
+                            .padding(.vertical, isLandscape ? 5 : 6)
+                            .background(Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
+                    }
+                    .disabled(vm.isGenerating || !vm.isLoaded)
+                }
+
+                // Live Telemetry Strip (single line; compact in landscape so chat stays generous)
+                HStack(spacing: 5) {
+                    metricPill(
+                        vm.isGenerating || vm.decodeTps == 0 ? "Decode t/s" : "Avg t/s",
+                        String(format: "%.1f", vm.decodeTps),
+                        .cyan,
+                        valSize: isLandscape ? 16 : 22,
+                        labelSize: isLandscape ? 10 : 11
+                    )
+                    metricPill(
+                        "MTP3 t/c",
+                        String(format: "%.2f", vm.mtpTokPerCyc),
+                        .mint,
+                        valSize: isLandscape ? 15 : 20,
+                        labelSize: isLandscape ? 10 : 11
+                    )
+                    Button(action: { vm.showRamSheet = true }) {
+                        metricPill(
+                            "RAM ▾",
+                            String(format: "%.2f", vm.ramGB),
+                            .orange,
+                            valSize: isLandscape ? 15 : 20,
+                            labelSize: isLandscape ? 10 : 11
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isGenerating)
+                    metricPill(
+                        "Cache",
+                        String(format: "%.0f%%", vm.slruHitPct),
+                        .purple,
+                        valSize: isLandscape ? 15 : 20,
+                        labelSize: isLandscape ? 10 : 11
+                    )
+                    metricPill(
+                        "Therm",
+                        vm.thermal,
+                        vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
+                        valSize: isLandscape ? 13 : 16,
+                        labelSize: isLandscape ? 10 : 11
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, isLandscape ? 5 : 10)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+            .contentShape(Rectangle())
+            .onTapGesture { isInputFocused = false }
+
+            Divider().background(Color.white.opacity(0.15))
+
+            // Preset Demo Chips (2x bigger tap targets in portrait; compact in landscape)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: isLandscape ? 8 : 10) {
+                    ForEach(presets, id: \.title) { preset in
+                        Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
+                            Text(preset.title)
+                                .font(.system(size: isLandscape ? 14 : 20, weight: .semibold))
+                                .padding(.horizontal, isLandscape ? 12 : 18)
+                                .padding(.vertical, isLandscape ? 6 : 12)
+                                .background(Color.blue.opacity(0.28))
+                                .foregroundColor(.white)
+                                .cornerRadius(isLandscape ? 14 : 20)
+                        }
+                        .disabled(!vm.isLoaded || vm.isGenerating)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, isLandscape ? 5 : 10)
+            }
+            .background(Color(red: 0.06, green: 0.07, blue: 0.09))
+
+            // Chat Transcript (smooth auto-scroll + effortless manual scroll-up!)
+            ScrollViewReader { proxy in
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if vm.messages.isEmpty {
+                                VStack(spacing: 8) {
+                                    Text("56.4B Qwen4-35B-A3B Running Locally")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.85))
+                                    Text("CoreAI ANE (GDN/QSA/ShExp/LM Head) + Standalone Metal 4 MoE (Zero llama.cpp) + Dec 7 MTP3 + SSD Engram")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.gray)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                    if !weightsMgr.allRequiredReady {
+                                        Button(action: { vm.showWeightsSheet = true }) {
+                                            Label("Download Model Weights from Hugging Face", systemImage: "icloud.and.arrow.down.fill")
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .padding(.horizontal, 18)
+                                                .padding(.vertical, 12)
+                                                .background(Color.blue)
+                                                .foregroundColor(.white)
+                                                .cornerRadius(12)
+                                        }
+                                        .padding(.top, 12)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 48)
+                            }
+
+                            ForEach(vm.messages) { msg in
+                                VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 4) {
+                                    Text(msg.text.isEmpty && !msg.isUser ? "▌" : msg.text)
+                                        .font(.system(size: msg.isUser ? 19 : 13, weight: msg.isUser ? .medium : .regular, design: msg.isUser ? .default : .monospaced))
+                                        .foregroundColor(.white)
+                                        .textSelection(.enabled)
+                                        .padding(msg.isUser ? 14 : 10)
+                                        .background(msg.isUser ? Color.blue.opacity(0.45) : Color.white.opacity(0.08))
+                                        .cornerRadius(14)
+                                    if !msg.statsLine.isEmpty {
+                                        Text(msg.statsLine)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.gray)
+                                            .padding(.horizontal, 4)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: msg.isUser ? .trailing : .leading)
+                                .id(msg.id)
+                            }
+                            Color.clear
+                                .frame(height: 2)
+                                .id("chatBottom")
+                                .onAppear { userScrolledUp = false }
+                        }
+                        .padding(12)
+                    }
+                    .background(Color.black)
+                    .scrollDismissesKeyboard(.interactively)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 6).onChanged { val in
+                            // Downward drag pulls earlier messages down -> user is scrolling UP!
+                            if val.translation.height > 10 {
+                                userScrolledUp = true
+                            }
+                        }
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture { isInputFocused = false }
+                    .onChange(of: vm.messages.count) { _, _ in
+                        userScrolledUp = false
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            proxy.scrollTo("chatBottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: vm.scrollTick) { _, _ in
+                        if !userScrolledUp {
+                            withAnimation(.linear(duration: 0.08)) {
+                                proxy.scrollTo("chatBottom", anchor: .bottom)
+                            }
+                        }
+                    }
+
+                    if userScrolledUp {
+                        Button(action: {
+                            userScrolledUp = false
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                proxy.scrollTo("chatBottom", anchor: .bottom)
+                            }
+                        }) {
+                            Label("Latest", systemImage: "arrow.down.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.blue.opacity(0.88))
+                                .foregroundColor(.white)
+                                .clipShape(Capsule())
+                                .shadow(radius: 4)
+                        }
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                    }
+                }
+            }
+
+            Divider().background(Color.white.opacity(0.15))
+
+            // Input Bar (2x larger prompt entry & buttons in portrait; compact in landscape)
+            HStack(spacing: isLandscape ? 8 : 10) {
+                if isInputFocused {
+                    Button(action: { isInputFocused = false }) {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: isLandscape ? 20 : 28))
+                            .foregroundColor(.gray)
+                            .padding(isLandscape ? 7 : 10)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(10)
+                    }
+                }
+
+                TextField("Ask Qwen4-35B-A3B...", text: $vm.inputText, axis: .vertical)
+                    .focused($isInputFocused)
+                    .lineLimit(1...(isLandscape ? 2 : 4))
+                    .font(.system(size: isLandscape ? 16 : 22))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, isLandscape ? 12 : 14)
+                    .padding(.vertical, isLandscape ? 8 : 14)
+                    .background(Color.white.opacity(0.10))
+                    .cornerRadius(isLandscape ? 11 : 14)
+                    .disabled(!vm.isLoaded || vm.isGenerating)
+                    .onTapGesture {
+                        if vm.isLoaded && !vm.isGenerating { isInputFocused = true }
+                    }
+
+                if vm.isGenerating {
+                    Button(action: { vm.stop() }) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: isLandscape ? 32 : 44))
+                            .foregroundColor(.red)
+                    }
+                } else {
+                    Button(action: {
+                        isInputFocused = false
+                        vm.send()
+                    }) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: isLandscape ? 32 : 44))
+                            .foregroundColor(vm.isLoaded && !vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? .blue : .gray)
+                    }
+                    .disabled(!vm.isLoaded || vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .padding(isLandscape ? 8 : 12)
+            .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            weightsMgr.refreshLocalStatus()
+            vm.boot()
+        }
+        .sheet(isPresented: $vm.showWeightsSheet) {
+            ModelDownloaderSheet(
+                mgr: weightsMgr,
+                onReadyToBoot: { vm.boot() },
+                onUnloadEngine: { vm.unloadEngine() }
+            )
+        }
+        .sheet(isPresented: $vm.showRamSheet) {
+            RamBudgetSheet(vm: vm)
+        }
+    }
+
+    private func metricPill(_ label: String, _ val: String, _ color: Color, valSize: CGFloat = 20, labelSize: CGFloat = 11) -> some View {
+        VStack(alignment: .leading, spacing: isLandscape ? 1 : 2) {
+            Text(label)
+                .font(.system(size: labelSize, weight: .semibold))
+                .foregroundColor(.gray)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(val)
+                .font(.system(size: valSize, weight: .bold, design: .monospaced))
+                .foregroundColor(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, isLandscape ? 6 : 8)
+        .padding(.vertical, isLandscape ? 4 : 9)
+        .background(Color.white.opacity(0.08))
+        .cornerRadius(9)
+    }
+}
+
+// MARK: - Total RAM / MoE Cache Budget Sheet (Tap "RAM ▾" Pill or Top Bar RAM Chip)
+
+private struct RamBudgetSheet: View {
+    @ObservedObject var vm: HybridChatViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var draftTotalGB: Double = 4.25
+
+    private var previewCacheMiB: Int {
+        let cacheGB = max(1.25, draftTotalGB - HybridChatViewModel.baseEngineRamGB)
+        let mib = Int((cacheGB * 1024.0 / 64.0).rounded() * 64.0)
+        return max(1280, min(9600, mib))
+    }
+
+    private var previewSlots: Int {
+        max(32, min(256, Int(Double(previewCacheMiB) / 37.55)))
+    }
+
+    private var availGB: Double {
+        hybridAvailMemMBPublic() / 1000.0
+    }
+
+    private func applyAndDismiss() {
+        vm.applyTotalRamBudget(draftTotalGB, reloadNow: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights())
+        dismiss()
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                // Primary controls & Apply pinned at the TOP so they are always visible in landscape!
+                Section {
+                    Button(action: applyAndDismiss) {
+                        Label(vm.isLoaded ? "Apply \(String(format: "%.2f", draftTotalGB)) GB & Reload Engine" : "Apply \(String(format: "%.2f", draftTotalGB)) GB RAM Budget", systemImage: "memorychip")
+                            .frame(maxWidth: .infinity)
+                            .font(.headline)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .disabled(vm.isGenerating || vm.isLoading)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Target Total RAM")
+                                .font(.headline)
+                            Spacer()
+                            Text(String(format: "%.2f GB", draftTotalGB))
+                                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                                .foregroundColor(.orange)
+                        }
+
+                        Slider(
+                            value: $draftTotalGB,
+                            in: 3.75...vm.maxSelectableTotalRamGB,
+                            step: 0.25
+                        )
+                        .tint(.orange)
+
+                        HStack {
+                            Text("3.75 GB (Safe)")
+                                .font(.caption2).foregroundColor(.gray)
+                            Spacer()
+                            Text(String(format: "%.2f GB (Max)", vm.maxSelectableTotalRamGB))
+                                .font(.caption2).foregroundColor(.gray)
+                        }
+
+                        HStack(spacing: 8) {
+                            ForEach([4.0, 5.0, 5.5, 6.25].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
+                                Button(String(format: "%.2g GB", preset)) {
+                                    draftTotalGB = preset
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(abs(draftTotalGB - preset) < 0.05 ? .orange : .gray)
+                                .frame(maxWidth: .infinity)
+                            }
+                        }
+
+                        Divider()
+
+                        HStack {
+                            Text("MoE SLRU Cache")
+                                .font(.subheadline).foregroundColor(.secondary)
+                            Spacer()
+                            Text(String(format: "%.2f GB (%d MiB · ~%d/256 exp/L)", Double(previewCacheMiB) / 1024.0, previewCacheMiB, previewSlots))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                        HStack {
+                            Text("Fixed ANE + Metal + MTP Base")
+                                .font(.subheadline).foregroundColor(.secondary)
+                            Spacer()
+                            Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("Total RAM & MoE Cache Allocation")
+                } footer: {
+                    Text("Higher RAM keeps more routed experts resident in Metal SLRU cache for faster decode and fewer SSD reads. Lower RAM reduces iOS jetsam risk on 8–12 GB devices.")
+                }
+
+                Section("Live Device Memory") {
+                    HStack {
+                        Text("Device Physical RAM")
+                        Spacer()
+                        Text(String(format: "%.1f GB", vm.devicePhysicalRamGB))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("Current App Footprint")
+                        Spacer()
+                        Text(String(format: "%.2f GB", vm.ramGB))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundColor(.orange)
+                    }
+                    HStack {
+                        Text("Available Headroom")
+                        Spacer()
+                        Text(String(format: "%.2f GB", availGB))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundColor(availGB < 1.0 ? .red : .green)
+                    }
+                }
+            }
+            .navigationTitle("RAM & Cache Budget")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Apply") { applyAndDismiss() }
+                        .fontWeight(.bold)
+                        .foregroundColor(.orange)
+                        .disabled(vm.isGenerating || vm.isLoading)
+                }
+            }
+            .onAppear {
+                draftTotalGB = min(vm.maxSelectableTotalRamGB, max(3.75, vm.targetTotalRamGB))
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}

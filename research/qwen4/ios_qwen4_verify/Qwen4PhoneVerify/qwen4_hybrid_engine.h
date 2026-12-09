@@ -1,0 +1,113 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct q4h_engine q4h_engine_t;
+
+typedef struct {
+    uint64_t slru_hits;
+    uint64_t slru_misses;
+    uint64_t mtp_hits;
+    uint64_t mtp_misses;
+    uint64_t ssd_bytes_read;
+    double   ms_embed_ple;
+    double   ms_ple_pread;
+    double   ms_ple_blk1_cpu;
+    double   ms_hc;
+    double   ms_hc_gpu_exec;
+    double   ms_hc_attn;
+    double   ms_hc_post_route;
+    double   ms_router;
+    double   ms_ssd_io;
+    double   ms_lru_cpu;
+    double   ms_moe_gpu;
+    double   ms_moe_alloc;
+    double   ms_moe_compute;
+    double   ms_moe_readback;
+    double   ms_mtp;
+} q4h_stats_t;
+
+// Initialize standalone Qwen4-35B-A3B Hybrid Engine backend (Metal 4 + ggml-metal IQ1..IQ3/Q4K + F_NOCACHE SLRU/PLE).
+q4h_engine_t *q4h_init(
+    const char *gguf_path,
+    const char *ple_path,
+    const char *small_bin_path,
+    const char *manifest_json_path,
+    int         moe_cache_mib);
+
+void q4h_free(q4h_engine_t *eng);
+
+// Reset sequence state (token history, PLE dilated conv history, position) while keeping warm SLRU expert cache.
+void q4h_reset(q4h_engine_t *eng);
+
+// Reset stats counters.
+void q4h_reset_stats(q4h_engine_t *eng);
+void q4h_get_stats(const q4h_engine_t *eng, q4h_stats_t *out);
+
+// Exact llama.cpp tokenizer / detokenizer (loaded vocab_only).
+int  q4h_tokenize(q4h_engine_t *eng, const char *text, int32_t *out_toks, int max_toks);
+int  q4h_detokenize_token(q4h_engine_t *eng, int32_t tok, char *buf, int buf_cap);
+bool q4h_is_eog(q4h_engine_t *eng, int32_t tok);
+
+// 1. Embed T tokens (BF16 pread -> res_hc [T, 4, 2048]) + PLE 16-head F_NOCACHE IQ4_NL gather -> ple_emb [T, 2048].
+void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T);
+
+// 2. Apply exact blk.1 PLE fusion into res_hc (before blk.1 attn_mix).
+void q4h_apply_ple_blk1(q4h_engine_t *eng, int T);
+
+// 3. Run mHC mixer (attn or ffn) on res_hc -> writes cur [1, 2048, 1, T] FP16 (row stride in elements = ane_T_stride)
+//    directly into ANE's zero-copy IOSurface pointer, and saves inject [T, 4].
+void q4h_hc_mix_to_ane(q4h_engine_t *eng, int il, bool is_ffn, int T, int ane_T_stride, void *ane_cur_fp16);
+
+// 4. FUSED post-attention: combine ANE mixer output into res_hc + run FFN hc_mix (into ane_ffn_cur_fp16) + run Router top-8!
+//    Saves 80 blocking Metal command buffer waits/token (1 command buffer instead of 3)!
+void q4h_post_attn_and_route(
+    q4h_engine_t *eng, int il, int T,
+    int ane_out_stride, const void *ane_attn_out_fp16,
+    int ane_cur_stride, void *ane_ffn_cur_fp16);
+
+// 5. Fetch missing experts via 8T F_NOCACHE pread into SLRU + run ggml-metal Routed-MoE (run on background thread
+//    CONCURRENTLY with ANE ShExp so ShExp hides behind BOTH SSD pread AND Metal MoE!).
+void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T);
+
+// 6. Scatter-add routed MoE outputs + ANE ShExp output [1, 2048, 1, T] FP16 and combine into res_hc!
+void q4h_moe_finish_and_combine(q4h_engine_t *eng, int il, int T, int ane_T_stride, const void *ane_shexp_fp16);
+
+// 7. Run final output_hc mixer on res_hc -> writes h [1, 2048, 1, T_out] FP16 into ANE lm_head IOSurface!
+//    Extracts only the last token if last_only=true (T_out=1), else all T tokens (T_out=T).
+void q4h_head_mix_to_ane(q4h_engine_t *eng, int T, bool last_only, int ane_T_stride, void *ane_h_fp16);
+
+// 8. Dec 7 MTP3 & exact causal rollback helpers:
+//    Snapshot/commit token_history + blk.1 PLE conv history (exact, < 0.02 ms).
+void q4h_snapshot_seq(q4h_engine_t *eng);
+void q4h_commit_prefix_seq(q4h_engine_t *eng, int n_keep);
+
+//    Save post-blk.39 trunk res_hc[0..T-1] (T <= 4) and update pending_h = saved_trunk_h[trunk_idx].
+void q4h_save_trunk_h(q4h_engine_t *eng, int T);
+void q4h_set_pending_h_from_trunk(q4h_engine_t *eng, int trunk_idx);
+
+//    Prepare blk.40 MTP input res_hc[0] = eh_proj @ concat(enorm(tok), hnorm(h)) on Metal GPU (~0.15 ms).
+//    h_src: 0 = pending_h, 1 = saved_trunk_h[trunk_idx], 2 = saved_mtp_h.
+void q4h_mtp_prep_input(q4h_engine_t *eng, int32_t tok, int h_src, int trunk_idx);
+
+//    Save post-blk.40 res_hc[0] into saved_mtp_h for the next draft step.
+void q4h_mtp_save_h(q4h_engine_t *eng);
+
+//    Run blk.40.nextn.hc_head_* mixer on res_hc[0] -> writes h [1, 2048, 1, 1] FP16 into ANE lm_head_t1 IOSurface.
+void q4h_mtp_head_mix_to_ane(q4h_engine_t *eng, int ane_T_stride, void *ane_h_fp16);
+
+// Helper: compute exact RoPE cos/sin FP16 tables (T, 64) starting at pos_start.
+void q4h_fill_rope_fp16(int pos_start, int T, void *cos_fp16, void *sin_fp16);
+
+// Helper: build C11 code prompt string matching o3_code_mtp3_c3500.log exactly.
+const char *q4h_get_code_prompt(void);
+
+#ifdef __cplusplus
+}
+#endif
