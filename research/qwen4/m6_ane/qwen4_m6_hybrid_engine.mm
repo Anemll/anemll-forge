@@ -262,11 +262,13 @@ struct q4h_engine {
     q4_bpe_tokenizer      tok;
 
     // Pure Metal 4 Routed MoE (zero ggml-metal!) + per-layer exact-slab ClassLRU expert cache
-    id<MTLComputePipelineState> pso_moe_gu[32]       = {};
-    id<MTLComputePipelineState> pso_moe_gu_grp[32]   = {};
-    id<MTLComputePipelineState> pso_moe_down[32]     = {};
-    id<MTLComputePipelineState> pso_moe_down_grp[32] = {};
-    id<MTLComputePipelineState> pso_moe_reduce8      = nil;
+    id<MTLComputePipelineState> pso_moe_gu[32]        = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp[32]    = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp8[32]   = {};
+    id<MTLComputePipelineState> pso_moe_down[32]      = {};
+    id<MTLComputePipelineState> pso_moe_down_grp[32]  = {};
+    id<MTLComputePipelineState> pso_moe_down_grp8[32] = {};
+    id<MTLComputePipelineState> pso_moe_reduce8       = nil;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
     int                   slru_slots_per_layer = 0;
@@ -1649,15 +1651,20 @@ q4h_engine_t *q4h_init(
         };
         eng->pso_moe_reduce8 = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_kernel"] error:&err];
         for (const auto &e : entries) {
-            NSString *n_gu       = [NSString stringWithFormat:@"moe_gu_%s",       e.tag];
-            NSString *n_gu_grp   = [NSString stringWithFormat:@"moe_gu_grp_%s",   e.tag];
-            NSString *n_down     = [NSString stringWithFormat:@"moe_down_%s",     e.tag];
-            NSString *n_down_grp = [NSString stringWithFormat:@"moe_down_grp_%s", e.tag];
-            eng->pso_moe_gu[e.tp]       = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu]       error:&err];
-            eng->pso_moe_gu_grp[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp]   error:&err];
-            eng->pso_moe_down[e.tp]     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down]     error:&err];
-            eng->pso_moe_down_grp[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp] error:&err];
-            if (!eng->pso_moe_gu[e.tp] || !eng->pso_moe_gu_grp[e.tp] || !eng->pso_moe_down[e.tp] || !eng->pso_moe_down_grp[e.tp] || !eng->pso_moe_reduce8) {
+            NSString *n_gu        = [NSString stringWithFormat:@"moe_gu_%s",        e.tag];
+            NSString *n_gu_grp    = [NSString stringWithFormat:@"moe_gu_grp_%s",    e.tag];
+            NSString *n_gu_grp8   = [NSString stringWithFormat:@"moe_gu_grp8_%s",   e.tag];
+            NSString *n_down      = [NSString stringWithFormat:@"moe_down_%s",      e.tag];
+            NSString *n_down_grp  = [NSString stringWithFormat:@"moe_down_grp_%s",  e.tag];
+            NSString *n_down_grp8 = [NSString stringWithFormat:@"moe_down_grp8_%s", e.tag];
+            eng->pso_moe_gu[e.tp]        = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu]        error:&err];
+            eng->pso_moe_gu_grp[e.tp]    = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp]    error:&err];
+            eng->pso_moe_gu_grp8[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp8]   error:&err];
+            eng->pso_moe_down[e.tp]      = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down]      error:&err];
+            eng->pso_moe_down_grp[e.tp]  = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp]  error:&err];
+            eng->pso_moe_down_grp8[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp8] error:&err];
+            if (!eng->pso_moe_gu[e.tp] || !eng->pso_moe_gu_grp[e.tp] || !eng->pso_moe_gu_grp8[e.tp] ||
+                !eng->pso_moe_down[e.tp] || !eng->pso_moe_down_grp[e.tp] || !eng->pso_moe_down_grp8[e.tp] || !eng->pso_moe_reduce8) {
                 fprintf(stderr, "[q4h] FATAL: MoE PSO build failed for %s: %s\n",
                         e.tag, err ? err.localizedDescription.UTF8String : "unknown");
                 q4h_free(eng);
@@ -1765,7 +1772,7 @@ q4h_engine_t *q4h_init(
     eng->layer_lru[40].init(MTP_SLRU_SLOTS);
 
     // Standalone Metal 4 MoE scratch & output buffers
-    eng->buf_moe_act       = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * Q4_FF * sizeof(float) options:MTLResourceStorageModeShared];
+    eng->buf_moe_act       = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * Q4_FF * sizeof(uint16_t) options:MTLResourceStorageModeShared];
     eng->buf_moe_down_tmp  = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * Q4_D * sizeof(float)  options:MTLResourceStorageModeShared];
     eng->buf_moe_out       = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_D * sizeof(float)             options:MTLResourceStorageModeShared];
     eng->buf_moe_slot_ids  = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * sizeof(int32_t)      options:MTLResourceStorageModeShared];
@@ -2645,9 +2652,11 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
     }
     eng->stats.ms_ssd_io += (CFAbsoluteTimeGetCurrent() - t_io0) * 1000.0;
 
-    // 3. Encode standalone Metal 4 Routed MoE (half4x4 fused Gate+Up+SwiGLU + Down) & commit ASYNC!
+    // 3. Encode standalone Metal 4 Routed MoE (vectorized half4 + post-dot dl + fp16 act + 8-tok prefill!) & commit ASYNC!
     double tg0 = CFAbsoluteTimeGetCurrent();
     const bool use_grouped = (T >= 4);
+    const bool use_grp8    = (T >= 16);
+    const uint32_t max_chk = use_grp8 ? 8u : 4u;
     uint32_t n_active = 0;
     if (use_grouped) {
         const int32_t *ids_src = (const int32_t *)ids_buf.contents;
@@ -2663,10 +2672,10 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
             uint32_t c = cnt[s];
             if (c > 0) {
                 cur_off[s] = running;
-                // Split hot experts into <= 4-token chunks so GPU cores have ZERO tail stragglers!
+                // Split hot experts into <= max_chk-token chunks (4 for T=4 decode, 8 for T>=16 prefill)
                 uint32_t off = running;
                 while (c > 0) {
-                    uint32_t take = (c > 4) ? 4 : c;
+                    uint32_t take = (c > max_chk) ? max_chk : c;
                     act_slots[n_active] = s;
                     pair_offs[n_active] = off;
                     off += take;
@@ -2699,7 +2708,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     if (use_grouped) {
-        [enc setComputePipelineState:eng->pso_moe_gu_grp[L.gate_type]];
+        [enc setComputePipelineState:(use_grp8 ? eng->pso_moe_gu_grp8[L.gate_type] : eng->pso_moe_gu_grp[L.gate_type])];
         [enc setBuffer:slab_buf               offset:0 atIndex:0];
         [enc setBuffer:eng->buf_cur_f32       offset:0 atIndex:1];
         [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:2];
@@ -2707,10 +2716,10 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:4];
         [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:5];
         [enc setBytes:&args length:sizeof(args) atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_FF / 16, (NSUInteger)n_active, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(Q4_FF / 8, (NSUInteger)n_active, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
-        [enc setComputePipelineState:eng->pso_moe_down_grp[L.down_type]];
+        [enc setComputePipelineState:(use_grp8 ? eng->pso_moe_down_grp8[L.down_type] : eng->pso_moe_down_grp[L.down_type])];
         [enc setBuffer:slab_buf               offset:0 atIndex:0];
         [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:1];
         [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
@@ -2719,7 +2728,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:5];
         [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:6];
         [enc setBytes:&args length:sizeof(args) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(Q4_D / 32, (NSUInteger)n_active, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(use_grp8 ? (Q4_D / 128) : (Q4_D / 64), (NSUInteger)n_active, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
         uint32_t uT = (uint32_t)T;

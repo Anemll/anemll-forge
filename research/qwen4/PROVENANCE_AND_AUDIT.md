@@ -362,3 +362,26 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    - `MTP_SLRU_SLOTS = 112` (`189 MiB`) was verified to be the global optimum for joint Trunk + `L40` SSD bytes at `2.0–3.0 GB` cache budgets.
    - Upgrading `ClassLRU` to **true batch-count CRF** (`crf[e] += batch_cnt[e]`), **`CRF_HALF_LIFE = 256`**, and **empirical Zipf water-filling per-layer slot weights** (`L00: 1.242x` .. `L19: 0.667x`, floor `>= 32`) cut SSD misses by **`1.63%`–`4.68%`** (`1500`–`3000 MiB`) on identical traces at zero extra RAM.
    - Wiring fused `q4h_moe_combine_and_next_hc` into iOS `HybridEngine.swift` (layers `1..38`, eliminating 38 CPU↔GPU sync round-trips/cycle) boosted `2000 MiB` 1,024-token `iPhone-A20-Pro` decode from **`13.16` → `14.60 tok/s`** (`237.1` → **`216.3 ms/cyc`**, **`+10.9%`**) while staying `thermal=fair` throughout.
+
+
+### 5.14 Fused Metal 4 MoE Kernel Fine-Tuning (V5) & Hugging Face Release (Dec 9, 2026)
+
+1. **Clock-Locked M6 GPU Roofline & 8-Quant Kernel Microbenchmark (`q4_moe_kernels.metal`):**
+   - Measured M6 GPU ceilings: **140.2 GB/s** peak DRAM bandwidth, **0.753 ms** (`2.85 TFLOPS`) dense FP16 `simdgroup_half8x8` MMA ceiling for 1 full `T=64` Gate+Up layer (`2.15 GFLOP`).
+   - Optimizations applied across all 8 quant types (`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ1_S`, `IQ1_M`, `Q4_K`):
+     1. Vectorized `uchar4` loads + native Apple GPU FP16 `select(h, -h, bool4)` + **post-dot scalar FP32 `dl`** (`fma(dl, dot4_h4(...), acc)`) + branchless `q4_K` nibble shift + factored `iq1_s`/`iq1_m` offsets.
+     2. Switched intermediate `buf_moe_act` (`[T, 8, 512]`) from `float` to `half` (`2x` less DRAM traffic between Gate+Up and Down, zero `float4->half4` convert).
+     3. Tuned `moe_gu_grp` (`NR_SG = 2`, hoisted `shX[0..cnt-1]`) + `moe_down_grp` (`NR_SG = 16`, hoisted `shA[0..cnt-1]`, `sh_tk`, `sh_wt`).
+     4. Added 8-token chunked prefill kernels `moe_gu_grp8` (`NR_SG = 2`) and `moe_down_grp8` (`NR_SG = 32`) for `T >= 16` (`~2x` fewer weight reads/dequants per hot expert).
+   - **Weighted 40L (+1 MTP) Metal 4 GPU Time (M6):**
+     - `T=1`: `3.23 ms` → **`2.64 ms` (`-18.3%`, `86–99%` of 140 GB/s DRAM roofline)**
+     - `T=4`: `8.49 ms` → **`7.72 ms` (`-9.1%`)**
+     - `T=64`: `79.05 ms` → **`66.56 ms` (`-15.8%`, `75%` of dense FP16 MMA ceiling including IQ2/IQ3 dequant)**
+     - Finite parity verified across all 8 quant types (`< 0.08%` relative FP16 error, 0 NaN/Inf).
+
+2. **End-to-End Verification (M6 + `iPhone-A20-Pro`):**
+   - **Mac M6 live 96K `ane-qwen4` server (`:8081`):** Warm C11 MTP3 decode improved **`34.87` → `38.4 t/s` (`+10.1%`)**; 4K/6K needle prefill **`269.7–276.6 t/s`** with exact `ANEMLL-QWEN4-7492-OMEGA` recall.
+   - **Physical `iPhone-A20-Pro` (`iPhone19,4`, `2000 MiB`, `1,024` tokens):** A20 Pro MoE GPU compute dropped `25.1` → `22.7` → **`21.3 ms/cyc` (`-15.1%`)**, median cycle `229.3` → `214.6` → **`210.8 ms`**, `thermal=fair`, `16/16` bit-exact `TOKEN_IDS_HEAD16`, zero `llama`/`ggml` symbols.
+
+3. **Hugging Face Weights Upload (`anemll/Qwen4-35B-A3B-CoreAI-ANE`, `private=True`):**
+   - Uploaded all 31.7 GB in `8m36s`: `README.md`, `ane_h19p_chunks4/` (`2.51 GB`, iPhone `h19p`), `ane_m6_int8/` (`2.69 GB`, Mac M6 `h18g` 96K), `mtp-Qwen4-35B-A3B-Q4_K.gguf` (`1.58 GB`), `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (`11.52 GB`), and `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` (`13.39 GB`), matching `ModelDownloader.swift` paths verbatim.
