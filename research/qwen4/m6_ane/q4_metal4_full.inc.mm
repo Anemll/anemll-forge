@@ -717,6 +717,26 @@ static size_t m4_avail_memory_bytes() {
 #endif
 }
 
+static id<MTLBuffer> m4_alloc_reclaimable_buf(id<MTLDevice> dev, size_t len) {
+    if (len < 65536) return [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    size_t al_len = (len + 16383ULL) & ~16383ULL;
+    void *ptr = ::mmap(nullptr, al_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ptr == MAP_FAILED) {
+        return [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    }
+    id<MTLBuffer> buf = [dev newBufferWithBytesNoCopy:ptr
+                                               length:al_len
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:^(void *p, NSUInteger l) {
+                                              ::munmap(p, (size_t)l);
+                                          }];
+    if (!buf) {
+        ::munmap(ptr, al_len);
+        return [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+    }
+    return buf;
+}
+
 static inline void m4_purge_and_nil(__strong id<MTLBuffer> &buf) {
     if (buf) {
         [buf setPurgeableState:MTLPurgeableStateEmpty];
@@ -741,6 +761,7 @@ static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T) {
         // Purge old non-aliased Metal buffers FIRST so AGXMetal immediately returns pages to iOS avail!
         s->buf_q_full = nil; s->buf_q_gate = nil; s->buf_sh_out = nil;
         s->buf_ple_gated = nil; s->buf_ple_normed = nil; eng->buf_moe_act = nil;
+        eng->buf_hc_scratch = nil; eng->buf_moe_out = nil; eng->buf_ple_emb = nil;
         m4_purge_and_nil(s->buf_qkvz);      m4_purge_and_nil(s->buf_ba);
         m4_purge_and_nil(s->buf_conv_out);  m4_purge_and_nil(s->buf_gdn_out);
         m4_purge_and_nil(s->buf_k_in);      m4_purge_and_nil(s->buf_v_in);
@@ -749,67 +770,79 @@ static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T) {
         m4_purge_and_nil(s->buf_sh_act);
         m4_purge_and_nil(eng->buf_res_hc);        m4_purge_and_nil(eng->buf_cur_f32);
         m4_purge_and_nil(eng->buf_inject);        m4_purge_and_nil(eng->buf_r_ids);
-        m4_purge_and_nil(eng->buf_r_wts);         m4_purge_and_nil(eng->buf_hc_scratch);
-        m4_purge_and_nil(eng->buf_ple_emb);       m4_purge_and_nil(eng->buf_ple_val);
+        m4_purge_and_nil(eng->buf_r_wts);
+        m4_purge_and_nil(eng->buf_ple_val);
         m4_purge_and_nil(eng->buf_ple_key);       m4_purge_and_nil(eng->buf_router_logits);
-        m4_purge_and_nil(eng->buf_moe_out);       m4_purge_and_nil(eng->buf_moe_slot_ids);
+        m4_purge_and_nil(eng->buf_moe_slot_ids);
         m4_purge_and_nil(eng->buf_moe_grp_slots); m4_purge_and_nil(eng->buf_moe_grp_offs);
         m4_purge_and_nil(eng->buf_moe_grp_tk);
         if (!eng->has_nax || cap_T <= M4_MAX_T) m4_purge_and_nil(eng->buf_moe_down_tmp);
 
+        // For cap_T > M4_MAX_T (large prefill), allocate via mmap+NoCopy+munmap so ALL ~820 MiB returns
+        // to XNU phys_footprint INSTANTLY on shrink (AGXMetal caches newBufferWithLength in phys_footprint!).
+        auto alloc_scr = [&](size_t bytes) -> id<MTLBuffer> {
+            return (cap_T > M4_MAX_T)
+                ? m4_alloc_reclaimable_buf(eng->dev, bytes)
+                : [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        };
+
         // Resize s buffers first so disjoint MoE buffers can alias them (saves ~180 MiB at T=2560!)
-        s->buf_qkvz      = [eng->dev newBufferWithLength:(size_t)cap_T * 12288 * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_ba        = [eng->dev newBufferWithLength:(size_t)cap_T * 64    * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_conv_out  = [eng->dev newBufferWithLength:(size_t)cap_T * 8192  * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_gdn_out   = [eng->dev newBufferWithLength:(size_t)cap_T * 4096  * sizeof(float)    options:MTLResourceStorageModeShared];
+        s->buf_qkvz      = alloc_scr((size_t)cap_T * 12288 * sizeof(float));
+        s->buf_ba        = alloc_scr((size_t)cap_T * 64    * sizeof(float));
+        s->buf_conv_out  = alloc_scr((size_t)cap_T * 8192  * sizeof(float));
+        s->buf_gdn_out   = alloc_scr((size_t)cap_T * 4096  * sizeof(float));
         s->buf_q_full    = s->buf_qkvz;     // [cap_T, 8192] f32 <= [cap_T, 12288] f32 (QSA-only)
-        s->buf_k_in      = [eng->dev newBufferWithLength:(size_t)cap_T * 512   * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_v_in      = [eng->dev newBufferWithLength:(size_t)cap_T * 512   * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_q_fp16    = [eng->dev newBufferWithLength:(size_t)cap_T * 4096  * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        s->buf_k_in      = alloc_scr((size_t)cap_T * 512   * sizeof(float));
+        s->buf_v_in      = alloc_scr((size_t)cap_T * 512   * sizeof(float));
+        s->buf_q_fp16    = alloc_scr((size_t)cap_T * 4096  * sizeof(uint16_t));
         s->buf_q_gate    = s->buf_conv_out; // [cap_T, 4096] f32 <= [cap_T, 8192] f32 (QSA-only)
-        s->buf_attn_out  = [eng->dev newBufferWithLength:(size_t)cap_T * 2048  * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_sh_g      = [eng->dev newBufferWithLength:(size_t)cap_T * 512   * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_sh_u      = [eng->dev newBufferWithLength:(size_t)cap_T * 512   * sizeof(float)    options:MTLResourceStorageModeShared];
-        s->buf_sh_act    = [eng->dev newBufferWithLength:(size_t)cap_T * 512   * sizeof(float)    options:MTLResourceStorageModeShared];
+        s->buf_attn_out  = alloc_scr((size_t)cap_T * 2048  * sizeof(float));
+        s->buf_sh_g      = alloc_scr((size_t)cap_T * 512   * sizeof(float));
+        s->buf_sh_u      = alloc_scr((size_t)cap_T * 512   * sizeof(float));
+        s->buf_sh_act    = alloc_scr((size_t)cap_T * 512   * sizeof(float));
         s->buf_sh_out    = s->buf_attn_out; // [cap_T, 2048] f32 (disjoint: attn_out consumed before FFN, sh_out consumed before next attn!)
         s->buf_ple_gated  = s->buf_qkvz;     // [cap_T, 8192] f32 <= [cap_T, 12288] f32 (blk.1 pre-attn only)
         s->buf_ple_normed = s->buf_conv_out; // [cap_T, 8192] f32 == [cap_T, 8192] f32  (blk.1 pre-attn only)
 
-        // Resize eng buffers (alias buf_moe_act onto s->buf_q_fp16; keep f32 buf_moe_down_tmp & saved_trunk_h at 128!)
-        eng->buf_res_hc        = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_HC_DIM * sizeof(float)             options:MTLResourceStorageModeShared];
-        eng->buf_cur_f32       = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_D * sizeof(float)                  options:MTLResourceStorageModeShared];
-        eng->buf_inject        = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_HC * sizeof(float)                 options:MTLResourceStorageModeShared];
-        eng->buf_r_ids         = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_TOP_K * sizeof(int32_t)            options:MTLResourceStorageModeShared];
-        eng->buf_r_wts         = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_TOP_K * sizeof(float)              options:MTLResourceStorageModeShared];
-        eng->buf_hc_scratch    = [eng->dev newBufferWithLength:(size_t)cap_T * (Q4_HC_DIM + 260) * sizeof(float)     options:MTLResourceStorageModeShared];
-        eng->buf_ple_emb       = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_D * sizeof(float)                  options:MTLResourceStorageModeShared];
-        eng->buf_ple_val       = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_D * sizeof(float)                  options:MTLResourceStorageModeShared];
-        eng->buf_ple_key       = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_HC_DIM * sizeof(float)             options:MTLResourceStorageModeShared];
-        eng->buf_router_logits = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_N_EXP * sizeof(float)              options:MTLResourceStorageModeShared];
-        eng->buf_moe_act       = s->buf_q_fp16; // [cap_T, 8, 512] f16 == [cap_T, 4096] f16 (disjoint from QSA!)
+        // Resize eng buffers with 100% disjoint aliasing (saves ~305 MiB at T=4224!):
+        //   hc_scratch (8452 f32) <= buf_qkvz (12288 f32) [disjoint: hc_mix runs strictly before/after GDN/QSA & PLE!]
+        //   ple_emb (2048 f32)    <= buf_gdn_out (4096 f32) [disjoint: read at start of L00 before L00 GDN writes gdn_out!]
+        //   moe_out (2048 f32)    <= buf_gdn_out (4096 f32) [disjoint: comb_moe_sh consumes moe_out before GDN/QSA runs!]
+        //   moe_act (4096 f16)    == buf_q_fp16 (4096 f16)  [disjoint: QSA-only vs MoE-only!]
+        eng->buf_res_hc        = alloc_scr((size_t)cap_T * Q4_HC_DIM * sizeof(float));
+        eng->buf_cur_f32       = alloc_scr((size_t)cap_T * Q4_D * sizeof(float));
+        eng->buf_inject        = alloc_scr((size_t)cap_T * Q4_HC * sizeof(float));
+        eng->buf_r_ids         = alloc_scr((size_t)cap_T * Q4_TOP_K * sizeof(int32_t));
+        eng->buf_r_wts         = alloc_scr((size_t)cap_T * Q4_TOP_K * sizeof(float));
+        eng->buf_hc_scratch    = s->buf_qkvz;
+        eng->buf_ple_emb       = s->buf_gdn_out;
+        eng->buf_ple_val       = alloc_scr((size_t)cap_T * Q4_D * sizeof(float));
+        eng->buf_ple_key       = alloc_scr((size_t)cap_T * Q4_HC_DIM * sizeof(float));
+        eng->buf_router_logits = alloc_scr((size_t)cap_T * Q4_N_EXP * sizeof(float));
+        eng->buf_moe_act       = s->buf_q_fp16;
         if (!eng->has_nax || cap_T <= M4_MAX_T) {
-            eng->buf_moe_down_tmp = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_TOP_K * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
+            eng->buf_moe_down_tmp = alloc_scr((size_t)cap_T * Q4_TOP_K * Q4_D * sizeof(float));
         }
-        eng->buf_moe_out       = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_D * sizeof(float)                  options:MTLResourceStorageModeShared];
-        eng->buf_moe_slot_ids  = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_TOP_K * sizeof(int32_t)            options:MTLResourceStorageModeShared];
-        eng->buf_moe_grp_slots = [eng->dev newBufferWithLength:(size_t)(Q4_N_EXP + cap_T * Q4_TOP_K) * sizeof(int32_t)     options:MTLResourceStorageModeShared];
-        eng->buf_moe_grp_offs  = [eng->dev newBufferWithLength:(size_t)(Q4_N_EXP + cap_T * Q4_TOP_K + 1) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        eng->buf_moe_grp_tk    = [eng->dev newBufferWithLength:(size_t)cap_T * Q4_TOP_K * sizeof(uint16_t)           options:MTLResourceStorageModeShared];
+        eng->buf_moe_out       = s->buf_gdn_out;
+        eng->buf_moe_slot_ids  = alloc_scr((size_t)cap_T * Q4_TOP_K * sizeof(int32_t));
+        eng->buf_moe_grp_slots = alloc_scr((size_t)(Q4_N_EXP + cap_T * Q4_TOP_K) * sizeof(int32_t));
+        eng->buf_moe_grp_offs  = alloc_scr((size_t)(Q4_N_EXP + cap_T * Q4_TOP_K + 1) * sizeof(uint32_t));
+        eng->buf_moe_grp_tk    = alloc_scr((size_t)cap_T * Q4_TOP_K * sizeof(uint16_t));
 
         eng->scratch_cap_T = cap_T;
         s->scratch_cap_T   = cap_T;
 
         if (cap_T > M4_MAX_T) {
-            // Parallel 8-lane page pre-fault so IOGPU does NOT single-thread fault ~500 MiB on L00!
+            // Parallel 8-lane page pre-fault so IOGPU does NOT single-thread fault scratch pages on L00!
             struct MutSpan { uint8_t *p; size_t len; };
             id<MTLBuffer> bufs[] = {
                 s->buf_qkvz, s->buf_ba, s->buf_conv_out, s->buf_gdn_out,
                 s->buf_k_in, s->buf_v_in, s->buf_q_fp16, s->buf_attn_out,
                 s->buf_sh_g, s->buf_sh_u, s->buf_sh_act,
                 eng->buf_res_hc, eng->buf_cur_f32, eng->buf_inject,
-                eng->buf_r_ids, eng->buf_r_wts, eng->buf_hc_scratch,
-                eng->buf_ple_emb, eng->buf_ple_val, eng->buf_ple_key,
-                eng->buf_router_logits, eng->buf_moe_out,
+                eng->buf_r_ids, eng->buf_r_wts,
+                eng->buf_ple_val, eng->buf_ple_key,
+                eng->buf_router_logits,
                 eng->buf_moe_slot_ids, eng->buf_moe_grp_slots,
                 eng->buf_moe_grp_offs, eng->buf_moe_grp_tk
             };
@@ -898,8 +931,8 @@ static int m4_pf_alloc(q4h_engine_t *eng, q4_m4_state *s, int want_bufs) {
     int got = 0;
     for (int i = 0; i < want_bufs && i < 2; i++) {
         if (!s->pf_slots[i].grp) s->pf_slots[i].grp = dispatch_group_create();
-        // Native Metal Shared buffer (16 KiB aligned on Apple Silicon -> zero NoCopy per-CB IOMMU re-wiring!)
-        id<MTLBuffer> buf = [eng->dev newBufferWithLength:sz options:MTLResourceStorageModeShared];
+        // 16 KiB VM-aligned mmap+NoCopy+munmap -> 100% immediate phys_footprint reclaim on release!
+        id<MTLBuffer> buf = m4_alloc_reclaimable_buf(eng->dev, sz);
         if (!buf) break;
         s->pf_slots[i].mem = buf.contents;
         s->pf_slots[i].cap = sz;
@@ -1191,8 +1224,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             }
             lru.end_batch(T);
 
-            // Partition stream_exps (already heavy-first!) into 32-expert banks; sort WITHIN each bank by ascending expert_id for NVMe locality!
-            constexpr int BANK_EXPS = q4_m4_state::M4_MISS_BANK_EXPS;
+            // Partition stream_exps (already heavy-first!) into banks (32 normal, 8 under tight headroom -> never Jetsam!)
+            const int BANK_EXPS = (m4_avail_memory_bytes() < 320ULL * 1024ULL * 1024ULL) ? 8 : q4_m4_state::M4_MISS_BANK_EXPS;
             const int n_batches = (n_stream_e + BANK_EXPS - 1) / BANK_EXPS;
             for (int b = 0; b < n_batches; b++) {
                 int b0 = b * BANK_EXPS;
@@ -1247,9 +1280,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             uint32_t g_fill_s = 0, g_fill_n = 0;
             if (n_fill_e > 0) append_groups(fill_exps, fill_slots, n_fill_e, g_fill_s, g_fill_n);
 
-            int local_slots[BANK_EXPS];
+            int local_slots[q4_m4_state::M4_MISS_BANK_EXPS];
             for (int k = 0; k < BANK_EXPS; k++) local_slots[k] = k;
-            uint32_t b_grp_s[16] = {}, b_grp_n[16] = {};
+            uint32_t b_grp_s[32] = {}, b_grp_n[32] = {};
             for (int b = 0; b < n_batches; b++) {
                 int b0 = b * BANK_EXPS;
                 int bn = std::min(BANK_EXPS, n_stream_e - b0);
@@ -1259,15 +1292,17 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             const int fetch_fd = (is_mtp && eng->mtp_fd >= 0) ? eng->mtp_fd : eng->gguf_fd;
             const layer_exp_info Li = L;
 
-            // Allocate double-buffered 32-expert miss banks lazily (~84 MiB total, purged right after prefill!)
-            if (n_batches > 0 && (!s->buf_miss_bank[0] || !s->buf_miss_bank[1] || s->miss_bank_slot_bytes < slot_bytes)) {
+            // Allocate double-buffered miss banks lazily (purged via munmap right after prefill!)
+            if (n_batches > 0 && (!s->buf_miss_bank[0] || !s->buf_miss_bank[1] ||
+                                  s->miss_bank_slot_bytes < slot_bytes ||
+                                  s->buf_miss_bank[0].length < (size_t)BANK_EXPS * slot_bytes)) {
                 size_t max_sb = slot_bytes;
                 for (int l = 0; l < 40; l++) max_sb = std::max(max_sb, eng->layers[l].slot_bytes);
                 s->miss_bank_slot_bytes = max_sb;
                 for (int k = 0; k < 2; k++) {
                     if (!s->miss_bank_grp[k]) s->miss_bank_grp[k] = dispatch_group_create();
                     m4_purge_and_nil(s->buf_miss_bank[k]);
-                    s->buf_miss_bank[k] = [eng->dev newBufferWithLength:(size_t)BANK_EXPS * max_sb options:MTLResourceStorageModeShared];
+                    s->buf_miss_bank[k] = m4_alloc_reclaimable_buf(eng->dev, (size_t)BANK_EXPS * max_sb);
                 }
             }
 
@@ -2016,6 +2051,7 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
     const float *saved_h_src = (T > M4_MAX_T) ? (const float *)s->buf_qkvz.contents : eng->saved_trunk_h.data();
     int off = 0;
     while (off < T) {
+        @autoreleasepool {
         int sub = std::min(Q4_MAX_T, T - off);
         m4_mtp_fill_eh_in_cpu(eng, toks + off, sub, false, 0, 0, use_pending_t0, off, saved_h_src);
 
@@ -2042,6 +2078,7 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
         [cb commit];
         [cb waitUntilCompleted];
         off += sub;
+        }
     }
     s->stats.ms_mtp += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
 }
@@ -2658,6 +2695,7 @@ int q4h_m4_pos(const q4h_engine_t *eng) {
 }
 
 int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, bool enable_mtp) {
+    @autoreleasepool {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || n_tokens <= 0) return -1;
 
@@ -2686,7 +2724,7 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
             size_t pf1 = s->pf_max_layer_sz;
             constexpr size_t kSeqPfMargin = 1280ULL * 1024ULL * 1024ULL; // Keep >= 1.25 GiB free to prevent iOS VM compressor storm!
             constexpr size_t kBankBytes   = 96ULL   * 1024ULL * 1024ULL; // 2 x 32-expert heavy-first read-ahead banks
-            constexpr size_t kBankMargin  = 384ULL  * 1024ULL * 1024ULL;
+            constexpr size_t kBankMargin  = 256ULL  * 1024ULL * 1024ULL;
             int want_pf = 0;
             // Tier 1 (cold/plentiful headroom): Full-layer 2-buf ping-pong ONLY if single/2-pass (cap >= min(max_want, 1280))!
             // Never shrink to 512-tok 5x-SSD seq_pf when Tier 2 (2560-tok SLRU-HIT + 2-Bank) reads 12x less SSD in 1 pass!
@@ -2768,9 +2806,11 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
     }
 
     return next_tok;
+    } // @autoreleasepool — drains ALL temporary MTLBuffer/CB autoreleases so munmap runs synchronously!
 }
 
 int32_t q4h_m4_decode_t1(q4h_engine_t *eng, int32_t tok) {
+    @autoreleasepool {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || s->pos >= s->max_ctx) return -1;
     int32_t out_tok = -1;
@@ -2783,9 +2823,11 @@ int32_t q4h_m4_decode_t1(q4h_engine_t *eng, int32_t tok) {
     s->stats.n_cycles += 1;
     s->stats.n_emitted += 1;
     return out_tok;
+    }
 }
 
 int q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, int32_t *out_emitted) {
+    @autoreleasepool {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || !out_emitted) return 0;
     if (n_draft < 1) n_draft = 1;
@@ -2845,6 +2887,7 @@ int q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, in
     s->stats.n_draft_proposed += (uint64_t)n_draft;
     s->stats.n_draft_accepted += (uint64_t)n_acc;
     return n_emit;
+    }
 }
 
 } // extern "C"

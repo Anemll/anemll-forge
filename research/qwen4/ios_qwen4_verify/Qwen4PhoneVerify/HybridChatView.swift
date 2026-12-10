@@ -43,7 +43,7 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
 
-    static let baseEngineRamGB: Double = 0.95 // Zero-footprint mmap dense (0.0G dirty) + small_weights/MTP/GDN/QSA KV (~0.95G)
+    static let baseEngineRamGB: Double = 1.05 // Zero-footprint mmap dense (0.0G dirty) + MTP (368M) + GDN/QSA 8K (332M) + runtime (~350M)
 
     var devicePhysicalRamGB: Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9
@@ -301,8 +301,12 @@ final class HybridChatViewModel: ObservableObject {
         decodeTps = 0
         prefillTps = 0
         if let sess = session {
-            Task.detached {
+            Task.detached { [weak self] in
                 await sess.resetConversation()
+                await MainActor.run {
+                    self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    self?.thermal = hybridThermalStrPublic()
+                }
             }
         }
     }
