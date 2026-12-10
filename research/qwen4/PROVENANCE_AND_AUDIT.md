@@ -443,3 +443,34 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    | **C11 Code** (`62` tok, `n=128`) | `29.19 t/s` (`2.12s`, 1.6× vs V6) | `130.19 t/s` (`476 ms`) | `31.09 t/s` (`33.76` WIN) | **`32.65 t/s`** (`79.6 ms/cyc`) | `96.3% / 99.7%` | `16/16` exact, `nominal` |
 
    *(M6 standalone parity check: `6/6` bit-identical across `16000 MiB` resident and `5000 MiB` SLRU (`RUN1==RUN2==RUN3`), 62-tok prefill `448.1 tok/s`, 2.5K pure GPU `962 tok/s`.)*
+
+
+### 5.17 100% REAL CoreAI ANE (`h19p` 12/12) + Metal 4.0 Hardware NAX + NVMe 3-Way Hybrid Engine (`803.74 tok/s` 3.2K Prefill, `717.50 tok/s` 4.1K Prefill, `38.58 tok/s` Tetris, `22.52 tok/s` C11, ZERO `llama.cpp` Symbols, Dec 9, 2026)
+
+1. **Architecture — Real CoreAI ANE for BOTH Prefill & Decode (100% Unfakeable Live Telemetry):**
+   - **Lean 18-Function `t6 + p128` `h19p` ANE Bundles (`export_qwen4_h19p_lut4.py`):**
+     - Compiled all 10 trunk chunks (`chunk_00..chunk_09.aimodelc`, LUT4, 18 functions/chunk: `t6` decode + `p128` prefill for QSA/GDN/ShExp, dropping 90 unused `t1` entrypoints), `chunk_mtp40.aimodelc` (LUT6), and `lm_head_lut6.aimodelc` (LUT6) targeting `h19p` (`12/12` bundles verified `mps.fullyPlacedOnANE` + `mps.noGPUActivity`, `1.6 GB` total on disk, `0.29–0.61s` warm `AIModelCache` boot).
+     - Added automatic stale-cache purging (`CoreAICacheLedger.shared.purgeStaleEntries(keepingSubdir:)`) in `ModelDownloader.swift` so switching ANE bundle directories automatically cleans up old `AIModelCache` entries (verified live on `iPhone-A20-Pro`: auto-purged `204` stale entries) and logs all active cache keys for clean in-app/uninstall purge.
+     - Added live unfakeable ANE badge (`ANE h19p 12/12`) and monotonically incrementing `ANE calls` + `ANE ms/cyc` telemetry in both SwiftUI (`HybridChatView.swift`) and CLI (`HybridEngine.swift`).
+   - **3-Way Parallel Reverse-Wavefront Prefill (`CoreAI ANE ‖ Metal 4 NAX GPU ‖ NVMe 10 GB Prefetch`, `q4_ane_prefill.inc.mm` + `qwen4_m6_hybrid_engine.mm`):**
+     - **3-tile Reverse Wavefront (`wantTiles = 3` for `n128 >= 6`):** overlaps CoreAI ANE (`p128` dense projections & `ShExp`), Metal 4.0 Hardware NAX GPU (`MoE`, `QSA_M`, `mHC`, `router`, `MTP40`), and 8-lane `F_NOCACHE` NVMe layer prefetch simultaneously (`wait_next = 0.0 ms` across all 40 layers!).
+     - **8-Token/TG Metal 4.0 Hardware NAX `qsa_prefill_attn_mma`** (`16×16×64` & `16×64×32` NAX tiles, `28,672 B` SRAM, `4×` less KV DRAM traffic: `53.6 GB → 13.4 GB`, zero-copy GPU `qsa_pack_qkv`) + **2-slot ping-pong `q4h_qsa_attend_async` / `q4h_qsa_attend_wait`** overlapping `ANE(qsa_in/out)` with `GPU(QSA_M)` (`s128` + `s128Alt`).
+     - **Metal 4.0 Hardware NAX FP16 Auxiliary Kernels (`kHybridMetalSource`, `Q4_HAS_TENSOR=1`):** `hc_down_q8_nax_kernel` (`64×64×32`), `hc_up_and_mix_q8_nax_kernel` (`64×32×64`, zero `shMix`), `router_logits_nax_kernel` (`64×64×32`, split onto `gpu_q` so `ANE(ShExp)` wakes immediately after `up_q8_nax`), and `mtp_eh_proj_f16_nax_kernel` (`64×64×32`) — cut `wait_ffn + wait_next` from `1,328 → 167 ms` and `MTP40` catchup from `499 → 167–180 ms`.
+   - **CoreAI ANE + Metal 4 NAX Decode Optimizations (`qwen4_m6_hybrid_engine.mm`, `HybridEngine.swift`):**
+     - Pre-cached `layer_sm[41]` small_weights offsets (eliminated `320` `snprintf`/hash-map lookups/cycle).
+     - **Single-CB Fused Decode Layer (`q4h_moe_start_fused` + `q4h_moe_finish_fused`)** on persistent `decode_moe_q` (eliminated `45` Swift `Task.detached` allocations + `45` extra Metal CBs/cycle, overlapping `GPU(MoE) ‖ ANE(ShExp)` on `n_misses == 0` hits for both `T=6` trunk and `T=1` MTP40).
+     - **100% Lossless Confidence-Gated Adaptive MTP5 Early Exit (`q4h_argmax_fp16_with_margin`):** stops drafting early when `top1 - top2 < 1.1` on uncertain prose tokens -> **`+15.7%` on C11** (`19.47 → 22.52 tok/s`, `MTP 21.3 → 12.4 ms`, `SSD 41.2 → 32.7 ms`, `16/16` bit-identical tokens) with zero regression on Tetris (`86.9%` acc, `5.10 tok/cyc`).
+     - **Zero-Footprint Memory Discipline:** `small_weights.bin` (`490 MiB`) mapped `MAP_SHARED | PROT_READ` (`zero_copy=1`, **0 MB dirty `phys_footprint`**), lazy one-time `loadP128Resources()` on first `>= 128`-tok prefill (never unloaded/reloaded mid-session), `MTP_SLRU_SLOTS = 128` (`+135 MiB` freed for trunk SLRU), skipped unused `qsa_ik_*` buffers for `max_ctx <= 6144` (`+17 MiB`), UI calibrated to `baseEngineRamGB = 2.75` (`6.00 GB` default -> **`3328 MiB` SLRU**).
+
+2. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3, `3328 MiB` SLRU, `LLAMA_GGML_SYMS = 0`, `COREAI_SYMS = 68`):**
+   | Workload (CoreAI ANE + Metal 4 NAX) | Boot | Prefill (`RUN1_COLD`) | Prefill (`RUN2_WARM`) | Decode (`RUN1` / `RUN2_WARM`) | `MTP5` Acc / `tok/cyc` | Headroom / Thermal / Parity |
+   | --- | ---: | ---: | ---: | ---: | ---: | --- |
+   | **`prefill2k`** (`3,236` tok, Section 8 needle) | `0.61s` | **`803.74 t/s`** (`4.03s`, `wait_next=0.0ms`) | **`766.01 t/s`** (`4.22s`) | `22.74` / **`23.90 t/s`** | `57.1%` / `2.73` | `avail=397–532 MB`, **`nominal`**, exact `ANEMLL-H19P-2048` |
+   | **`prefill4k`** (`4,067` tok, Section 11 needle) | `0.37s` | **`717.50 t/s`** cool (`645.78` b2b) | **`670.43 t/s`** (`6.07s`) | `24.84` / **`28.51 t/s`** (`@4.1K ctx`) | **`96.4%` / `5.08`** | `avail=502–508 MB`, `fair`/`nominal`, exact `FORGE-NAX-4096` |
+   | **`tetris`** (`256` tok, HTML/JS code) | `0.30s` | — | — | `35.18` / **`38.58 t/s`** (`nominal`) | **`86.9%` / `5.10`** | `avail=538 MB`, **`nominal`**, `16/16` exact |
+   | **`c11`** (`256` tok, prose/code) | `0.29s` | — | — | `21.62` / **`22.52 t/s`** (`nominal`) | `50.2%` / `2.50` | `avail=533 MB`, **`nominal`**, `16/16` exact |
+
+   *(Comparison vs V14 GPU-only Metal 4 NAX: CoreAI ANE + Metal 4 NAX delivers **`+32%` faster prefill** (`803.74` vs `591.83 tok/s`) and sustained `thermal=nominal` across back-to-back runs; V14 GPU-only held higher decode peak (`32.65` C11 / `55.42` Tetris) primarily because 0-MB mmap dense weights left `5,000 MiB` for SLRU (`96.3%` hit, `~12 ms/cyc` SSD) vs `3,328 MiB` SLRU (`88.6%` hit, `32.7 ms/cyc` SSD) when CoreAI holds `~2.23 GB` for the 12 ANE bundles.)*
+
+3. **Future Prefill Optimization Note (Deferred per User Direction):**
+   - For very large prompt batches (`>= 2K–4K+` tokens), dequantizing hot routed MoE MLP weight blocks on the fly to dispatch batched multi-token MLP projections onto CoreAI ANE in parallel with Metal 4 NAX GPU could augment GPU MoE throughput and push hybrid prefill beyond `800+ tok/s` toward the `~980–1,250 tok/s` NVMe bandwidth ceiling.

@@ -874,7 +874,7 @@ static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T, uin
         eng->scratch_cap_T = cap_T;
         s->scratch_cap_T   = cap_T;
 
-        if (cap_T > M4_MAX_T && !borrowed_arena) {
+        if (cap_T > M4_MAX_T) {
             // Parallel 8-lane page pre-fault so IOGPU does NOT single-thread fault scratch pages on L00!
             struct MutSpan { uint8_t *p; size_t len; };
             id<MTLBuffer> bufs[] = {
@@ -909,15 +909,26 @@ static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T, uin
     }
 }
 
-static void m4_warm_dense_mmap(const q4_m4_state *s) {
-    if (!s || s->dense_bufs.empty()) return;
+static void m4_warm_dense_mmap(const q4h_engine_t *eng, const q4_m4_state *s) {
+    if (!s) return;
     struct BufSpan { const uint8_t *p; size_t len; };
     std::vector<BufSpan> spans;
-    spans.reserve(s->dense_bufs.size());
+    spans.reserve(s->dense_bufs.size() + 36);
+    auto push_chunked = [&](const uint8_t *base, size_t total) {
+        if (!base || total == 0) return;
+        constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
+        for (size_t off = 0; off < total; off += kChunk) {
+            spans.push_back({ base + off, std::min(kChunk, total - off) });
+        }
+    };
     for (id<MTLBuffer> db : s->dense_bufs) {
-        if (db && db.length > 0) spans.push_back({ (const uint8_t *)db.contents, db.length });
+        if (db && db.length > 0) push_chunked((const uint8_t *)db.contents, db.length);
+    }
+    if (eng && eng->buf_small && eng->buf_small.length > 0) {
+        push_chunked((const uint8_t *)eng->buf_small.contents, eng->buf_small.length);
     }
     const size_t n_db = spans.size();
+    if (n_db == 0) return;
     const BufSpan *sp = spans.data();
     std::atomic<uint64_t> sink{0};
     std::atomic<uint64_t> *sink_p = &sink;
@@ -2656,7 +2667,7 @@ bool q4h_m4_init(q4h_engine_t *eng, int max_ctx) {
     warm_mma(Q4_TYPE_F16, 2 * Q4_D, Q4_D);
 
     q4h_m4_reset(eng);
-    m4_warm_dense_mmap(s);
+    m4_warm_dense_mmap(eng, s);
     // 1-CB GPU IOMMU page-table pre-wire for persistent buffers so first prompt has ZERO cold L00 stall!
     @autoreleasepool {
         id<MTLCommandBuffer> wcb = [eng->queue commandBuffer];
@@ -2755,6 +2766,8 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
     double t_alloc0 = CFAbsoluteTimeGetCurrent();
     int step_cap = M4_MAX_T;
     bool use_seq_pf = false;
+    size_t slru_borrow_start = 0;
+    size_t slru_borrow_len   = 0;
     if (n_tokens >= 192) {
         size_t avail = m4_avail_memory_bytes();
         constexpr size_t kGuard = 256ULL * 1024ULL * 1024ULL;
@@ -2780,20 +2793,12 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
             uint8_t *borrowed_scr_ptr = nullptr;
             size_t   borrowed_scr_cap = 0;
             int      n_slru_inv       = 0;
-            // Tier 1 (cold/plentiful headroom): Full-layer 2-buf ping-pong ONLY if single/2-pass (cap >= min(max_want, 1280))!
             const int min_seq_pf_cap = std::min(max_want, 1280);
-            for (int c : cands) {
-                int cap = std::min(c, max_want);
-                if (cap < min_seq_pf_cap) continue;
-                size_t scr = scr_delta_bytes(cap);
-                if (avail >= 2 * pf1 + scr + kSeqPfMargin) {
-                    step_cap = cap; want_pf = 2; break;
-                }
-            }
-            // Tier 1b (warm SLRU / post-Reset!): Zero-alloc SLRU-tail arena borrowing (0.0 MB extra RAM!)
-            // Borrows 2*pf1 + scratch directly from the already-faulted tail of eng->slru_mem (invalidates only ~10-12 tail layers,
-            // keeping ~70% of SLRU + 100% of MTP hot!) so warm 2K/4K prefill hits the EXACT SAME ~580 tok/s single-pass speed!
-            if (want_pf == 0 && n_tokens >= 512 && eng->slru_mem != nullptr) {
+
+            // Tier 1 (PREFERRED — Zero-Alloc SLRU-Tail Arena Borrowing, 0.0 MB extra RAM spike!):
+            // Borrows 2*pf1 + scratch directly from eng->slru_mem tail on BOTH cold & warm large prefills (>= 512 tok).
+            // Prevents a +1.5 GB throwaway memory spike from evicting 1.72 GB of mmap dense/small weights out of iOS UBC!
+            if (n_tokens >= 512 && eng->slru_mem != nullptr) {
                 for (int c : cands) {
                     int cap = std::min(c, max_want);
                     if (cap < min_seq_pf_cap) continue;
@@ -2805,8 +2810,8 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                             size_t end_off = eng->layers[il].slab_byte_off +
                                              (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
                             if (end_off > borrow_start) {
+                                if (eng->layer_lru[il].n_filled > 0) n_slru_inv++;
                                 eng->layer_lru[il].init(eng->layer_lru[il].n_slots);
-                                n_slru_inv++;
                             }
                         }
                         uint8_t *bptr = (uint8_t *)eng->slru_mem + borrow_start;
@@ -2818,11 +2823,24 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                             use_seq_pf = true;
                             borrowed_scr_ptr = bptr + 2 * pf1;
                             borrowed_scr_cap = scr_arena;
+                            slru_borrow_start = borrow_start;
+                            slru_borrow_len   = (eng->slru_bytes - borrow_start) & ~16383ULL;
                         } else {
                             m4_pf_release(s);
                             s->pf_borrowed_slru = false;
                         }
                         break;
+                    }
+                }
+            }
+            // Tier 1b (fallback for < 512 tok or small SLRU): Separate mmap+munmap 2-buf ping-pong
+            if (want_pf == 0) {
+                for (int c : cands) {
+                    int cap = std::min(c, max_want);
+                    if (cap < min_seq_pf_cap) continue;
+                    size_t scr = scr_delta_bytes(cap);
+                    if (avail >= 2 * pf1 + scr + kSeqPfMargin) {
+                        step_cap = cap; want_pf = 2; break;
                     }
                 }
             }
@@ -2897,8 +2915,22 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
         s->pf_borrowed_slru = false;
     }
     double free_ms = (CFAbsoluteTimeGetCurrent() - t_free0) * 1000.0;
+    // Drop dead invalidated SLRU tail pages (zero compression cost) + one-shot prefill PLE UBC pages,
+    // then keep dense_bufs + buf_small hot in UBC so post-prefill decode has ZERO IOGPU page-fault stalls!
+    double rewarm_ms = 0.0;
     if (n_tokens >= 192) {
-        printf("[q4h_m4_prefill] release=%.1f ms\n", free_ms);
+        double t_rw0 = CFAbsoluteTimeGetCurrent();
+        if (slru_borrow_len > 0 && eng->slru_mem != nullptr) {
+            ::madvise((uint8_t *)eng->slru_mem + slru_borrow_start, slru_borrow_len, MADV_FREE);
+        }
+        if (eng->ple_mmap != nullptr && eng->ple_file_size > 0) {
+            ::madvise(eng->ple_mmap, eng->ple_file_size, MADV_DONTNEED);
+        }
+        m4_warm_dense_mmap(eng, s);
+        rewarm_ms = (CFAbsoluteTimeGetCurrent() - t_rw0) * 1000.0;
+        size_t avail_post = m4_avail_memory_bytes();
+        printf("[q4h_m4_prefill] release=%.1f ms rewarm=%.1f ms avail_post=%.0f MiB\n",
+               free_ms, rewarm_ms, avail_post / (1024.0 * 1024.0));
         fflush(stdout);
     }
 

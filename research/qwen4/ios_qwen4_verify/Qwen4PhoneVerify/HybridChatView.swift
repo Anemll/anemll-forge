@@ -11,17 +11,17 @@ struct ChatMessage: Identifiable {
 final class HybridChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var inputText: String = ""
-    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (Standalone Metal 4, Zero llama.cpp)..."
+    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (CoreAI ANE + Metal 4, Zero llama.cpp)..."
     @Published var isLoaded: Bool = false
     @Published var isLoading: Bool = false
     @Published var isGenerating: Bool = false
     @Published var showWeightsSheet: Bool = false
     @Published var showRamSheet: Bool = false
     @Published var targetTotalRamGB: Double = {
-        let saved = UserDefaults.standard.double(forKey: "q4_target_total_ram_gb")
-        if saved >= 3.5 { return saved }
+        let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
+        if saved >= 4.0 { return saved }
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        return physGB >= 10.0 ? 5.75 : 4.0
+        return physGB >= 10.0 ? 6.0 : 4.25
     }()
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
@@ -29,6 +29,10 @@ final class HybridChatViewModel: ObservableObject {
     @Published var slruHitPct: Double = 0.0
     @Published var mtpTokPerCyc: Double = 0.0
     @Published var thermal: String = "nominal"
+    @Published var aneBundlesLoaded: Int = 0
+    @Published var aneArch: String = ""
+    @Published var aneCalls: UInt64 = 0
+    @Published var aneMsPerCyc: Double = 0.0
     @Published var stopRequested: Bool = false
     @Published var scrollTick: Int = 0
 
@@ -43,16 +47,16 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
 
-    static let baseEngineRamGB: Double = 1.05 // Zero-footprint mmap dense (0.0G dirty) + MTP (368M) + GDN/QSA 8K (332M) + runtime (~350M)
+    static let baseEngineRamGB: Double = 2.75 // Verified CoreAI ANE h19p 12/12 + 128 MTP + 5K QSA KV + Metal 4 NAX (6.00 GB default -> 3328 MiB SLRU)
 
     var devicePhysicalRamGB: Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9
     }
 
     var maxSelectableTotalRamGB: Double {
-        // Leave headroom below iOS jetsam (~55-60% of physical RAM)
+        // Leave safe headroom below iOS jetsam (~55% of physical RAM; 6.50 GB cap on 12 GB iPhones -> ~3.5 GiB SLRU max)
         let cap = (devicePhysicalRamGB * 0.56 * 4.0).rounded(.down) / 4.0
-        return max(4.0, min(8.5, cap))
+        return max(4.25, min(6.50, cap))
     }
 
     var computedMoeCacheMiB: Int {
@@ -67,9 +71,9 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     func applyTotalRamBudget(_ newTargetGB: Double, reloadNow: Bool) {
-        let clamped = max(3.75, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
+        let clamped = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
         targetTotalRamGB = clamped
-        UserDefaults.standard.set(clamped, forKey: "q4_target_total_ram_gb")
+        UserDefaults.standard.set(clamped, forKey: "q4_ane_target_total_ram_gb")
         if reloadNow {
             unloadEngine()
             boot()
@@ -96,8 +100,9 @@ final class HybridChatViewModel: ObservableObject {
             return
         }
         isLoading = true
+        aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
-        statusText = String(format: "Loading Standalone Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
+        statusText = String(format: "Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
@@ -107,18 +112,23 @@ final class HybridChatViewModel: ObservableObject {
                         self?.thermal = hybridThermalStrPublic()
                     }
                 }
+                let tel = await sess.getAneTelemetry()
                 await MainActor.run {
                     self?.session = sess
                     self?.isLoaded = true
                     self?.isLoading = false
-                    self?.statusText = String(format: "Ready · Metal 4 · Cache %.2f GB · MTP5", Double(cacheMiB) / 1024.0)
+                    self?.aneBundlesLoaded = tel.bundles
+                    self?.aneArch = tel.arch
+                    self?.aneCalls = tel.sessionCalls
+                    self?.statusText = String(format: "Ready · CoreAI ANE (%@ · %d/%d) · Cache %.2f GB · MTP5", tel.arch, tel.bundles, Qwen4HybridSession.expectedBundles, Double(cacheMiB) / 1024.0)
                     self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     self?.thermal = hybridThermalStrPublic()
                 }
             } catch {
                 await MainActor.run {
                     self?.isLoading = false
-                    self?.statusText = "Load failed: \(error.localizedDescription)"
+                    self?.aneBundlesLoaded = 0
+                    self?.statusText = "ANE Load failed: \(error.localizedDescription)"
                 }
             }
         }
@@ -208,27 +218,29 @@ final class HybridChatViewModel: ObservableObject {
                     shouldStop: { [weak self] in
                         await MainActor.run { self?.stopRequested ?? true }
                     },
-                    onPrefillProgress: { doneToks, totalToks, tpsSoFar in
+                    onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                         Task { @MainActor in
                             self?.prefillTps = tpsSoFar
+                            self?.aneCalls = aneCallsSoFar
                             self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self?.thermal = hybridThermalStrPublic()
                             if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
+                                self.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s · ANE %llu calls)...", doneToks, totalToks, tpsSoFar, aneCallsSoFar)
                             }
                         }
                     },
-                    onPrefillDone: { preTps, preMs, nTok in
+                    onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                         Task { @MainActor in
                             self?.prefillTps = preTps
+                            self?.aneCalls = aneCallsNow
                             self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self?.thermal = hybridThermalStrPublic()
                             if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP5)...", nTok, preTps, preMs)
+                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP3...", nTok, preTps, preMs)
                             }
                         }
                     },
-                    onToken: { piece, curTps, hitPct, tokPerCyc in
+                    onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
                         Task { @MainActor in
                             guard let self, assistantIdx < self.messages.count else { return }
                             if !piece.isEmpty {
@@ -246,6 +258,8 @@ final class HybridChatViewModel: ObservableObject {
                             if curTps > 0 { self.decodeTps = curTps }
                             if hitPct > 0 { self.slruHitPct = hitPct }
                             if tokPerCyc > 0 { self.mtpTokPerCyc = tokPerCyc }
+                            self.aneCalls = aneCallsNow
+                            if aneMsCyc > 0 { self.aneMsPerCyc = aneMsCyc }
                             self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self.thermal = hybridThermalStrPublic()
                         }
@@ -287,6 +301,9 @@ final class HybridChatViewModel: ObservableObject {
         isLoaded = false
         isLoading = false
         isGenerating = false
+        aneBundlesLoaded = 0
+        aneCalls = 0
+        aneMsPerCyc = 0
         statusText = "Engine unloaded — CoreAI cache / weights ready to manage."
     }
 
@@ -375,15 +392,43 @@ struct HybridChatView: View {
             // Top HUD Header
             VStack(alignment: .leading, spacing: isLandscape ? 4 : 6) {
                 HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("ANEMLL-FORGE · Qwen4-35B-A3B")
-                            .font(.system(size: isLandscape ? 14 : 16, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        Text(vm.statusText)
-                            .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
-                            .foregroundColor(vm.isLoaded ? .green : .yellow)
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("ANEMLL-FORGE · Qwen4")
+                                .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(vm.isLoading
+                                 ? "ANE COMPILE"
+                                 : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles
+                                    ? "ANE \(vm.aneArch) \(vm.aneBundlesLoaded)/\(Qwen4HybridSession.expectedBundles)"
+                                    : "ANE OFF"))
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(vm.isLoading
+                                            ? Color.yellow.opacity(0.25)
+                                            : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles
+                                               ? Color.green.opacity(0.28)
+                                               : Color.red.opacity(0.32)))
+                                .foregroundColor(vm.isLoading
+                                                 ? .yellow
+                                                 : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles ? .green : .red))
+                                .cornerRadius(5)
+                        }
+                        HStack(spacing: 5) {
+                            if vm.isLoading {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(.yellow)
+                                    .scaleEffect(0.65)
+                                    .frame(width: 12, height: 12)
+                            }
+                            Text(vm.statusText)
+                                .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
+                                .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 4)
                     Button(action: { vm.showRamSheet = true }) {
@@ -424,28 +469,37 @@ struct HybridChatView: View {
                 }
 
                 // Live Telemetry Strip (single line; compact in landscape so chat stays generous)
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     metricPill(
-                        vm.isGenerating || vm.decodeTps == 0 ? "Decode t/s" : "Avg t/s",
+                        vm.isGenerating || vm.decodeTps == 0 ? "Decode" : "Avg t/s",
                         String(format: "%.1f", vm.decodeTps),
                         .cyan,
-                        valSize: isLandscape ? 16 : 22,
-                        labelSize: isLandscape ? 10 : 11
+                        valSize: isLandscape ? 15 : 19,
+                        labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
-                        "MTP3 t/c",
+                        "ANE calls",
+                        vm.aneCalls >= 1000
+                            ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
+                            : "\(vm.aneCalls)",
+                        vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
+                        valSize: isLandscape ? 15 : 19,
+                        labelSize: isLandscape ? 9 : 10
+                    )
+                    metricPill(
+                        "MTP5 t/c",
                         String(format: "%.2f", vm.mtpTokPerCyc),
                         .mint,
-                        valSize: isLandscape ? 15 : 20,
-                        labelSize: isLandscape ? 10 : 11
+                        valSize: isLandscape ? 14 : 18,
+                        labelSize: isLandscape ? 9 : 10
                     )
                     Button(action: { vm.showRamSheet = true }) {
                         metricPill(
                             "RAM ▾",
                             String(format: "%.2f", vm.ramGB),
                             .orange,
-                            valSize: isLandscape ? 15 : 20,
-                            labelSize: isLandscape ? 10 : 11
+                            valSize: isLandscape ? 14 : 18,
+                            labelSize: isLandscape ? 9 : 10
                         )
                     }
                     .buttonStyle(.plain)
@@ -454,15 +508,15 @@ struct HybridChatView: View {
                         "Cache",
                         String(format: "%.0f%%", vm.slruHitPct),
                         .purple,
-                        valSize: isLandscape ? 15 : 20,
-                        labelSize: isLandscape ? 10 : 11
+                        valSize: isLandscape ? 14 : 18,
+                        labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
                         "Therm",
                         vm.thermal,
                         vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
-                        valSize: isLandscape ? 13 : 16,
-                        labelSize: isLandscape ? 10 : 11
+                        valSize: isLandscape ? 12 : 14,
+                        labelSize: isLandscape ? 9 : 10
                     )
                 }
             }
@@ -505,12 +559,37 @@ struct HybridChatView: View {
                                     Text("56.4B Qwen4-35B-A3B Running Locally")
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundColor(.white.opacity(0.85))
-                                    Text("CoreAI ANE (GDN/QSA/ShExp/LM Head) + Standalone Metal 4 MoE (Zero llama.cpp) + Dec 7 MTP3 + SSD Engram")
+                                    Text("CoreAI ANE LUT4/LUT6 (40L GDN/QSA/ShExp + LM Head + MTP5) + Metal 4 MoE (Zero llama.cpp) + 5K QSA + SSD Engram")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 24)
-                                    if !weightsMgr.allRequiredReady {
+                                    if vm.isLoading {
+                                        HStack(spacing: 10) {
+                                            ProgressView()
+                                                .tint(.yellow)
+                                            Text(vm.statusText)
+                                                .font(.system(size: 13, design: .monospaced))
+                                                .foregroundColor(.yellow)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 10)
+                                        .background(Color.white.opacity(0.08))
+                                        .cornerRadius(10)
+                                        .padding(.top, 10)
+                                    } else if !vm.isLoaded && weightsMgr.allRequiredReady {
+                                        Button(action: { vm.boot() }) {
+                                            Label("Load / Recompile CoreAI ANE Engine", systemImage: "arrow.clockwise.circle.fill")
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .padding(.horizontal, 18)
+                                                .padding(.vertical, 12)
+                                                .background(Color.green.opacity(0.85))
+                                                .foregroundColor(.white)
+                                                .cornerRadius(12)
+                                        }
+                                        .padding(.top, 12)
+                                    } else if !weightsMgr.allRequiredReady {
                                         Button(action: { vm.showWeightsSheet = true }) {
                                             Label("Download Model Weights from Hugging Face", systemImage: "icloud.and.arrow.down.fill")
                                                 .font(.system(size: 15, weight: .semibold))
@@ -657,7 +736,12 @@ struct HybridChatView: View {
             weightsMgr.refreshLocalStatus()
             vm.boot()
         }
-        .sheet(isPresented: $vm.showWeightsSheet) {
+        .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
+            weightsMgr.refreshLocalStatus()
+            if !vm.isLoaded && !vm.isLoading && ModelWeightsManager.hasAllRequiredWeights() {
+                vm.boot()
+            }
+        }) {
             ModelDownloaderSheet(
                 mgr: weightsMgr,
                 onReadyToBoot: { vm.boot() },
@@ -742,13 +826,13 @@ private struct RamBudgetSheet: View {
 
                         Slider(
                             value: $draftTotalGB,
-                            in: 3.75...vm.maxSelectableTotalRamGB,
+                            in: 4.25...vm.maxSelectableTotalRamGB,
                             step: 0.25
                         )
                         .tint(.orange)
 
                         HStack {
-                            Text("3.75 GB (Safe)")
+                            Text("4.25 GB (Safe)")
                                 .font(.caption2).foregroundColor(.gray)
                             Spacer()
                             Text(String(format: "%.2f GB (Max)", vm.maxSelectableTotalRamGB))
@@ -756,7 +840,7 @@ private struct RamBudgetSheet: View {
                         }
 
                         HStack(spacing: 8) {
-                            ForEach([4.0, 5.0, 5.75, 6.25].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
+                            ForEach([4.5, 5.25, 6.0, 6.5].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
                                 Button(String(format: "%.2g GB", preset)) {
                                     draftTotalGB = preset
                                 }
@@ -777,7 +861,7 @@ private struct RamBudgetSheet: View {
                                 .foregroundColor(.cyan)
                         }
                         HStack {
-                            Text("Fixed Metal 4 + MTP + KV Base")
+                            Text("CoreAI ANE + MTP + 5K KV Base")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
                             Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))

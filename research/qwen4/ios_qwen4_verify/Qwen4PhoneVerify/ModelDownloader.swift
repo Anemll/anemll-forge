@@ -80,6 +80,26 @@ actor CoreAICacheLedger {
         print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), policy=\(rec.purgePolicy))")
     }
 
+    /// Immediately purge any previously logged CoreAI cache entries whose source path is NOT inside `keepingSubdir`
+    /// (e.g. old ane_h19p_lut4 or ane_h19p_p128 entries after upgrading to ane_h19p_t6_p128) without touching active entries!
+    func purgeStaleEntries(keepingSubdir: String) -> Int {
+        let marker = "/\(keepingSubdir)/"
+        let stale = entries.filter { !$0.modelPath.contains(marker) }
+        guard !stale.isEmpty else { return 0 }
+        var removed = 0
+        for rec in stale {
+            if let bm = Data(base64Encoded: rec.bookmarkBase64) {
+                try? AIModelCache.deleteEntry(referencedBy: bm)
+            }
+            try? AIModelCache.default.deleteEntries(for: URL(fileURLWithPath: rec.modelPath))
+            removed += 1
+        }
+        entries.removeAll { !$0.modelPath.contains(marker) }
+        saveToDisk()
+        print("[CoreAICache] Auto-purged \(removed) stale cache entries (keeping \(keepingSubdir))")
+        return removed
+    }
+
     func purgeAllLoggedAndDefault() -> String {
         var bookmarkDeleted = 0
         var urlDeleted = 0
@@ -103,11 +123,17 @@ actor CoreAICacheLedger {
             }
         }
 
-        // Also delete any known default bundle paths even if not in ledger
-        let aneDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("ane_h19p_chunks4")
+        // Also delete any known current or legacy bundle paths even if not in ledger
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        for sub in [ModelWeightsManager.aneSubdir, "ane_h19p_p128", "ane_h19p_lut4"] {
+            let d = docs.appendingPathComponent(sub)
+            for name in ModelWeightsManager.aneBundles {
+                try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent(name))
+            }
+        }
+        let legacyDir = docs.appendingPathComponent("ane_h19p_chunks4")
         for name in ["chunk_00_09.aimodelc", "chunk_10_19.aimodelc", "chunk_20_29.aimodelc", "chunk_30_39.aimodelc", "lm_head_int8.aimodelc"] {
-            try? AIModelCache.default.deleteEntries(for: aneDir.appendingPathComponent(name))
+            try? AIModelCache.default.deleteEntries(for: legacyDir.appendingPathComponent(name))
         }
 
         do {
@@ -381,16 +407,23 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
 
 @MainActor
 final class ModelWeightsManager: ObservableObject {
-    static let aneSubdir = "ane_h19p_chunks4"
+    static let aneSubdir = "ane_h19p_t6_p128"
     static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
     static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
     static let aneBundles   = [
-        "chunk_00_09.aimodelc",
-        "chunk_10_19.aimodelc",
-        "chunk_20_29.aimodelc",
-        "chunk_30_39.aimodelc",
-        "lm_head_int8.aimodelc",
+        "chunk_00_03.aimodelc",
+        "chunk_04_07.aimodelc",
+        "chunk_08_11.aimodelc",
+        "chunk_12_15.aimodelc",
+        "chunk_16_19.aimodelc",
+        "chunk_20_23.aimodelc",
+        "chunk_24_27.aimodelc",
+        "chunk_28_31.aimodelc",
+        "chunk_32_35.aimodelc",
+        "chunk_36_39.aimodelc",
+        "chunk_mtp40.aimodelc",
+        "lm_head_lut6.aimodelc",
     ]
 
     // Configurable Hugging Face repos (persisted in UserDefaults)
@@ -529,9 +562,9 @@ final class ModelWeightsManager: ObservableObject {
         components = [
             WeightComponentStatus(
                 id: "ane",
-                title: "CoreAI ANE Bundles (h19p)",
-                subtitle: "4×10L GDN/QSA/ShExp + LM Head (.aimodelc)",
-                approxGB: 1.96,
+                title: "CoreAI ANE Bundles (h19p LUT4/LUT6)",
+                subtitle: "10×4L GDN/QSA/ShExp + MTP40 + LM Head (12 .aimodelc)",
+                approxGB: 1.19,
                 isOptional: false,
                 isInstalled: bundlesOK,
                 localBytes: bundlesBytes
@@ -738,7 +771,7 @@ final class ModelWeightsManager: ObservableObject {
         downloadTask?.cancel()
     }
 
-    func purgeCoreAICacheOnly(onBeforePurge: (() -> Void)? = nil) {
+    func purgeCoreAICacheOnly(onBeforePurge: (() -> Void)? = nil, onAfterPurge: (() -> Void)? = nil) {
         guard !isDownloading else { return }
         onBeforePurge?()
         Task {
@@ -746,6 +779,9 @@ final class ModelWeightsManager: ObservableObject {
             await MainActor.run {
                 self.cacheStatusNote = summary
                 self.refreshLocalStatus()
+                if Self.hasAllRequiredWeights() {
+                    onAfterPurge?()
+                }
             }
         }
     }
@@ -1059,11 +1095,14 @@ struct ModelDownloaderSheet: View {
             }
             .alert("Purge CoreAI ANE cache?", isPresented: $confirmPurgeCache) {
                 Button("Purge Cache", role: .destructive) {
-                    mgr.purgeCoreAICacheOnly { onUnloadEngine() }
+                    mgr.purgeCoreAICacheOnly(
+                        onBeforePurge: { onUnloadEngine() },
+                        onAfterPurge: { onReadyToBoot() }
+                    )
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Clears all logged CoreAI ANE cache bookmarks & AIModelCache.default while keeping downloaded weight files on disk.")
+                Text("Clears all logged CoreAI ANE cache bookmarks & AIModelCache.default while keeping downloaded weight files on disk, then immediately reloads / recompiles all 5 CoreAI ANE bundles.")
             }
             .alert("Wipe all weights & CoreAI cache?", isPresented: $confirmDelete) {
                 Button("Wipe Everything", role: .destructive) {

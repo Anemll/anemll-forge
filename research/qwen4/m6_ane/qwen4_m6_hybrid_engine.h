@@ -46,6 +46,9 @@ void q4h_free(q4h_engine_t *eng);
 // Reset sequence state (token history, PLE dilated conv history, position) while keeping warm SLRU expert cache.
 void q4h_reset(q4h_engine_t *eng);
 
+// Drop one-shot prefill PLE pages from UBC & keep small_weights.bin warm in UBC (zero post-prefill decode stall!).
+void q4h_post_prefill_trim(q4h_engine_t *eng);
+
 // Reset stats counters.
 void q4h_reset_stats(q4h_engine_t *eng);
 void q4h_get_stats(const q4h_engine_t *eng, q4h_stats_t *out);
@@ -86,6 +89,23 @@ void q4h_moe_combine_and_next_hc(
     int sh_out_stride, const void *ane_shexp_fp16,
     int next_il, int next_cur_stride, void *next_ane_cur_fp16);
 
+// 6c. FUSED il==39: combine routed MoE + ANE ShExp into res_hc AND immediately run output_hc head mix in 1 Metal CB!
+void q4h_moe_combine_and_head_mix(
+    q4h_engine_t *eng, int T, bool last_only,
+    int sh_out_stride, const void *ane_shexp_fp16,
+    int head_stride, void *ane_h_fp16);
+
+// 6d. SINGLE-CB FUSED DECODE LAYER (zero Task.detached, zero 2nd CB, zero snprintf/map lookups!):
+//     - q4h_moe_start_fused: starts ClassLRU + cb_hits + 3x-QD NVMe pread on persistent decode_moe_q (overlaps with ANE ShExp!)
+//     - q4h_moe_finish_fused: waits pread, encodes MISSes + reduce8 + moe_combine + (next_attn_hc | head_mix | mtp_head_mix) in ONE CB!
+//       mode: 0 = next_il attn_hc, 1 = il==39 head_mix (next_il!=0 => last_only), 2 = il==40 mtp_head_mix+save_h, 3 = combine_only (next_il!=0 => save_mtp_h)
+void q4h_moe_start_fused(q4h_engine_t *eng, int il, int T);
+void q4h_moe_finish_fused(
+    q4h_engine_t *eng, int il, int T,
+    int sh_out_stride, const void *ane_shexp_fp16,
+    int next_il, int next_stride, void *next_fp16,
+    int mode);
+
 // 7. Run final output_hc mixer on res_hc -> writes h [1, 2048, 1, T_out] FP16 into ANE lm_head IOSurface!
 //    Extracts only the last token if last_only=true (T_out=1), else all T tokens (T_out=T).
 void q4h_head_mix_to_ane(q4h_engine_t *eng, int T, bool last_only, int ane_T_stride, void *ane_h_fp16);
@@ -118,6 +138,11 @@ void q4h_mtp_save_h(q4h_engine_t *eng);
 //    Run blk.40.nextn.hc_head_* mixer on res_hc[0] -> writes h [1, 2048, 1, 1] FP16 into ANE lm_head_t1 IOSurface.
 void q4h_mtp_head_mix_to_ane(q4h_engine_t *eng, int ane_T_stride, void *ane_h_fp16);
 
+//    FUSED MTP decode helpers (eliminate 10 blocking GPU CB waits per MTP5 cycle!):
+void q4h_mtp_prep_and_hc_mix(q4h_engine_t *eng, int32_t tok, int h_src, int trunk_idx, int ane_T_stride, void *ane_cur_fp16);
+void q4h_mtp_prep_batch_and_hc_mix(q4h_engine_t *eng, const int32_t *toks, int T, bool use_pending_t0, int ane_T_stride, void *ane_cur_fp16);
+void q4h_moe_combine_save_and_mtp_head(q4h_engine_t *eng, int sh_stride, const void *ane_shexp_fp16, int head_stride, void *ane_h_fp16);
+
 // Helper: compute exact RoPE cos/sin FP16 tables (T, 64) starting at pos_start.
 void q4h_fill_rope_fp16(int pos_start, int T, void *cos_fp16, void *sin_fp16);
 
@@ -134,8 +159,27 @@ void q4h_qsa_attend(
     const void *ik_fp16, int ik_s0,
     void       *out_fp16, int out_s0);
 
+// Async non-blocking QSA attention submit/wait for 2-slot ping-pong ANE(qsa_in/out) || GPU(QSA_M) overlap!
+void q4h_qsa_attend_async(
+    q4h_engine_t *eng, int qsa_slot, int pos0, int T,
+    const void *q_fp16,  int q_s0,  int q_s1,
+    const void *k_fp16,  int k_s0,  int k_s1,
+    const void *v_fp16,  int v_s0,  int v_s1,
+    const void *iq_fp16, int iq_s0, int iq_s1,
+    const void *ik_fp16, int ik_s0,
+    void       *out_fp16, int out_s0);
+void q4h_qsa_attend_wait(q4h_engine_t *eng);
+
+// Fast KV-only append for blk.40 MTP catchup (appends K, V, IK_raw & pools 4-tok blocks with ZERO GPU dispatch!).
+void q4h_qsa_append_kv_only(
+    q4h_engine_t *eng, int qsa_slot, int pos0, int T,
+    const void *k_fp16,  int k_s0,  int k_s1,
+    const void *v_fp16,  int v_s0,  int v_s1,
+    const void *ik_fp16, int ik_s0);
+
 // Fast FP16 logits helpers (directly over ANE lm_head IOSurface!)
 void q4h_argmax_fp16(const void *logits_fp16, int T, int row_stride, int vocab, int32_t *out_ids);
+void q4h_argmax_fp16_with_margin(const void *logits_fp16, int row_stride, int vocab, int32_t *out_id, float *out_margin);
 void q4h_copy_logits_row_f32(const void *logits_fp16, int row_idx, int row_stride, int vocab, float *out_f32);
 int  q4h_vocab_size(q4h_engine_t *eng);
 
@@ -168,6 +212,23 @@ int     q4h_m4_pos(const q4h_engine_t *eng);
 int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, bool enable_mtp);
 int32_t q4h_m4_decode_t1(q4h_engine_t *eng, int32_t tok);
 int     q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, int32_t *out_emitted);
+
+// 11. TRUE 3-Way Parallel Reverse-Wavefront Single-Pass Prefill:
+//     CoreAI ANE (Mixer + ShExp, p256/p64) || Metal 4 NAX GPU (mHC + Router + Routed MoE) || F_NOCACHE NVMe (10 GB ONCE!)
+bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, int n_tiles);
+void q4h_ane_pf_prep_attn(q4h_engine_t *eng, int il);
+void q4h_ane_pf_wait_tile_attn_ready(q4h_engine_t *eng, int tile_idx);
+void q4h_ane_pf_copy_to_ane_attn(q4h_engine_t *eng, int il, int t_off, int T, int ane_stride, void *ane_cur_fp16);
+void q4h_ane_pf_copy_from_ane_attn(q4h_engine_t *eng, int t_off, int T, int ane_stride, const void *ane_out_fp16);
+void q4h_ane_pf_submit_tile_ffn_moe(q4h_engine_t *eng, int il, int tile_idx, int t_off, int tile_len);
+void q4h_ane_pf_wait_tile_ffn_ready(q4h_engine_t *eng, int tile_idx);
+void q4h_ane_pf_copy_to_ane_sh(q4h_engine_t *eng, int t_off, int T, int ane_stride, void *ane_cur_fp16);
+void q4h_ane_pf_copy_from_ane_sh(q4h_engine_t *eng, int t_off, int T, int ane_stride, const void *ane_out_fp16);
+void q4h_ane_pf_submit_tile_combine_next(q4h_engine_t *eng, int il, int tile_idx, int t_off, int tile_len);
+void q4h_ane_pf_sync_all(q4h_engine_t *eng);
+void q4h_ane_pf_head_mix(q4h_engine_t *eng, int ane_stride, void *ane_h1_fp16);
+void q4h_ane_pf_mtp_prep_block_and_hc_mix(q4h_engine_t *eng, const int32_t *tokens, int t_off, int T, bool use_pending_t0, int ane_stride, void *ane_cur_fp16);
+void q4h_ane_pf_end(q4h_engine_t *eng);
 
 #ifdef __cplusplus
 }
