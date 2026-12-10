@@ -325,6 +325,7 @@ void    q4h_m4_hybrid_mtp_catchup(
     q4h_engine_t *eng, const int32_t *toks, int T, int pos0,
     bool use_pending_t0, bool from_prefill_step);
 void    q4h_m4_hybrid_set_pending_h_prefill(q4h_engine_t *eng, int step);
+void    q4h_m4_hybrid_copy_logits_f32(q4h_engine_t *eng, int row_idx, float *out_f32);
 
 #ifdef __cplusplus
 }

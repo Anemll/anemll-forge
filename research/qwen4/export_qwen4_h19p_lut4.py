@@ -503,24 +503,24 @@ class LMHeadDraftShared(nn.Module):
         return torch.cat([p(h).reshape(-1, T).transpose(0, 1) for p in self.parts], dim=1)
 
 
-def compile_h19p(src: Path, dst: Path, expected_fns: int) -> tuple[float, int, int]:
+def compile_h19p(src: Path, dst: Path, expected_fns: int, platform: str = "iOS", arch: str = "h19p") -> tuple[float, int, int]:
     shutil.rmtree(dst, ignore_errors=True)
-    # CRITICAL for A20 Pro (h19p) dual-ANE: MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 compiles ONLY the
+    # CRITICAL for A20 Pro (h19p) / M6 (h18g) dual-ANE: MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 compiles ONLY the
     # bonded dual-ANE procedure variant (mode 0 compiles BOTH bonded + non-bonded -> ~2x wired RAM!).
     bonded_mode = os.environ.get("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
     env = {**os.environ, "MPSGRAPH_ANE_BONDED_COMPILE_MODE": bonded_mode}
     cmd = [
         "xcrun", "coreai-build", "compile", str(src),
         "--output", str(dst),
-        "--platform", "iOS",
+        "--platform", platform,
         "--preferred-compute", "neural-engine",
-        "--architecture", "h19p",
+        "--architecture", arch,
     ]
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0 or not dst.exists():
         lines = [l for l in (p.stdout + p.stderr).splitlines() if not l.startswith("objc[")]
         raise RuntimeError(f"coreai-build failed for {src.name}: " + "\n".join(lines[-25:]))
-    pkg_dir = dst / "main-h19p-delegates" / "MPSGraph" / "mpsExecutable.mpsgraphpackage"
+    pkg_dir = dst / f"main-{arch}-delegates" / "MPSGraph" / "mpsExecutable.mpsgraphpackage"
     raw = b"".join(f.read_bytes() for f in pkg_dir.iterdir() if f.is_file())
     n_ane = raw.count(b"<string>mps.fullyPlacedOnANE</string>")
     n_nogpu = raw.count(b"<string>mps.noGPUActivity</string>")
@@ -541,7 +541,7 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int) -> tuple[float, int, i
     return sz, n_ane, n_nogpu
 
 
-def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False) -> tuple[str, float, float, int]:
+def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False, platform: str = "iOS", arch: str = "h19p") -> tuple[str, float, float, int]:
     KNOWN_LUTS.clear()
     t0 = time.time()
     conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
@@ -649,11 +649,11 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
     prog.save_asset(src)
     del prog, conv
     gc.collect()
-    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns)
+    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns, platform=platform, arch=arch)
     return dst.name, sz, time.time() - t0, n_ane
 
 
-def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256), include_shexp: bool = True) -> tuple[str, float, float, int]:
+def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256), include_shexp: bool = True, platform: str = "iOS", arch: str = "h19p") -> tuple[str, float, float, int]:
     from add_dec7_mtp_to_chunk3 import load_any_f32
     KNOWN_LUTS.clear()
     t0 = time.time()
@@ -721,11 +721,11 @@ def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256), inclu
     prog.save_asset(src)
     del prog, conv, qsa_in, qsa_out, shexp
     gc.collect()
-    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns)
+    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns, platform=platform, arch=arch)
     return dst.name, sz, time.time() - t0, n_ane
 
 
-def build_lm_head(data_off: int, tmap: dict, head_bits: int = 6) -> tuple[str, float, float, int]:
+def build_lm_head(data_off: int, tmap: dict, head_bits: int = 6, platform: str = "iOS", arch: str = "h19p") -> tuple[str, float, float, int]:
     KNOWN_LUTS.clear()
     t0 = time.time()
     with open(GGUF_PATH, "rb") as f:
@@ -757,14 +757,17 @@ def build_lm_head(data_off: int, tmap: dict, head_bits: int = 6) -> tuple[str, f
     prog.save_asset(src)
     del prog, conv, head, draft_head
     gc.collect()
-    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns)
+    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns, platform=platform, arch=arch)
     return dst.name, sz, time.time() - t0, n_ane
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true", help="Build chunk_00_03 + chunk_mtp40 + lm_head only")
+    ap.add_argument("--chunks", type=str, default="", help="Optional comma-separated chunk indices (e.g. 0,5 or 0,4,8)")
     ap.add_argument("--all", action="store_true", help="Build all 10 trunk chunks + MTP40 + lm_head")
+    ap.add_argument("--platform", type=str, default="iOS", choices=["iOS", "macOS"])
+    ap.add_argument("--arch", type=str, default="h19p", help="Target ANE architecture (h19p for A20 Pro, h18g for M6)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--trunk-bits", type=int, default=4, choices=[4, 6, 8])
     ap.add_argument("--mtp-bits", type=int, default=6, choices=[4, 6, 8])
@@ -782,26 +785,28 @@ def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     data_off, tmap = parse_gguf_tensors(GGUF_PATH)
 
-    if args.smoke:
+    if args.chunks:
+        ranges = [(int(c.strip()) * 4, int(c.strip()) * 4 + 4) for c in args.chunks.split(",") if c.strip()]
+    elif args.smoke:
         ranges = [(0, 4)]
     elif args.all:
         ranges = [(i, i + 4) for i in range(0, 40, 4)]
     else:
-        ap.error("Specify --smoke or --all")
+        ap.error("Specify --smoke, --chunks, or --all")
 
     total_mb = 0.0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         futs = []
         for a, b in ranges:
-            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1, not args.no_shexp, args.rec_next))
+            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1, not args.no_shexp, args.rec_next, args.platform, args.arch))
         if not args.trunk_only:
-            futs.append(ex.submit(build_mtp40_chunk, args.mtp_bits, pf_ts, not args.no_shexp))
+            futs.append(ex.submit(build_mtp40_chunk, args.mtp_bits, pf_ts, not args.no_shexp, args.platform, args.arch))
             if not args.no_head:
-                futs.append(ex.submit(build_lm_head, data_off, tmap, args.head_bits))
+                futs.append(ex.submit(build_lm_head, data_off, tmap, args.head_bits, args.platform, args.arch))
         for fut in as_completed(futs):
             name, sz, el, n_ane = fut.result()
             total_mb += sz
-            print(f"  [OK {n_ane}/{n_ane} h19p ANE] {name:24s} {sz:6.1f} MB ({el:.1f}s)", flush=True)
+            print(f"  [OK {n_ane}/{n_ane} {args.arch} ANE] {name:24s} {sz:6.1f} MB ({el:.1f}s)", flush=True)
 
     for fn in ("small_weights.bin", "small_weights_manifest.json"):
         src = PREV_SMALL_DIR / fn
@@ -809,7 +814,7 @@ def main():
         if src.exists() and not dst.exists():
             shutil.copy2(src, dst)
     pf_tag = "+".join(f"p{pt}" for pt in pf_ts)
-    print(f"=== DONE h19p LUT{args.trunk_bits}/MTP{args.mtp_bits}/LUT{args.head_bits} ({pf_tag}, T=6 MTP5) BUNDLE: {total_mb:.1f} MB in {time.time()-t_all:.1f}s -> {OUT_DIR} ===", flush=True)
+    print(f"=== DONE {args.arch} LUT{args.trunk_bits}/MTP{args.mtp_bits}/LUT{args.head_bits} ({pf_tag}, T=6 MTP5) BUNDLE: {total_mb:.1f} MB in {time.time()-t_all:.1f}s -> {OUT_DIR} ===", flush=True)
 
 
 if __name__ == "__main__":

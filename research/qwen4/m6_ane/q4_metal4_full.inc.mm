@@ -4070,16 +4070,6 @@ void q4h_m4_hybrid_ane_post_half(
         }
         m4_collect_pending_gpu_times(s);
 
-        const int slot_idx = (s->pf_n_bufs >= 2) ? (il & 1) : 0;
-        if (is_first_half) {
-            double wait_ms = 0.0;
-            m4_pf_wait(s, il, slot_idx, wait_ms);
-            eng->stats.ssd_bytes_read += s->pf_slots[slot_idx].bytes;
-            eng->stats.ms_ssd_io += wait_ms;
-            s->stats.ms_moe_io   += wait_ms;
-        }
-        M4PrefetchSlot *ps = &s->pf_slots[slot_idx];
-
         const int32_t *r_ids = (const int32_t *)eng->buf_r_ids.contents + (size_t)t_off * Q4_TOP_K;
         uint16_t exp_cnt[Q4_N_EXP] = {};
         const int n_pairs = T_half * Q4_TOP_K;
@@ -4111,15 +4101,37 @@ void q4h_m4_hybrid_ane_post_half(
             }
         }
 
-        if (is_last_half && s->pf_n_bufs >= 2 && il + 1 < 40) {
-            m4_pf_start(eng, s, il + 1, (il + 1) & 1);
+        id<MTLBuffer> slab_buf = nil;
+        MoeMmArgsHost mm_args = {};
+        if (eng->all_experts_resident) {
+            slab_buf = eng->buf_slru;
+            mm_args = {
+                (uint64_t)L.slab_byte_off + L.slot_off_gate,
+                (uint64_t)L.slab_byte_off + L.slot_off_up,
+                (uint64_t)L.slab_byte_off + L.slot_off_down,
+                (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
+                (uint32_t)T_half, ng
+            };
+        } else {
+            const int slot_idx = (s->pf_n_bufs >= 2) ? (il & 1) : 0;
+            if (is_first_half) {
+                double wait_ms = 0.0;
+                m4_pf_wait(s, il, slot_idx, wait_ms);
+                eng->stats.ssd_bytes_read += s->pf_slots[slot_idx].bytes;
+                eng->stats.ms_ssd_io += wait_ms;
+                s->stats.ms_moe_io   += wait_ms;
+            }
+            M4PrefetchSlot *ps = &s->pf_slots[slot_idx];
+            slab_buf = ps->buf;
+            mm_args = {
+                ps->off_gate, ps->off_up, ps->off_down,
+                (uint64_t)L.gate_exp_bytes, (uint64_t)L.up_exp_bytes, (uint64_t)L.down_exp_bytes,
+                (uint32_t)T_half, ng
+            };
+            if (is_last_half && s->pf_n_bufs >= 2 && il + 1 < 40) {
+                m4_pf_start(eng, s, il + 1, (il + 1) & 1);
+            }
         }
-
-        MoeMmArgsHost mm_args = {
-            ps->off_gate, ps->off_up, ps->off_down,
-            (uint64_t)L.gate_exp_bytes, (uint64_t)L.up_exp_bytes, (uint64_t)L.down_exp_bytes,
-            (uint32_t)T_half, ng
-        };
 
         const bool fuse_pf_ane = (is_last_half && (il + 1) >= 2 && (il + 1) < 40 &&
                                   ((s->ane_layer_mask & (1ULL << (il + 1))) != 0));
@@ -4129,7 +4141,7 @@ void q4h_m4_hybrid_ane_post_half(
         id<MTLCommandBuffer> moe_cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> menc = [moe_cb computeCommandEncoder];
         m4_encode_shexp(eng, s, menc, il, T_half, t_off);
-        m4_encode_moe_mm64x32_slice(eng, s, menc, il, T_half, ps->buf, mm_args, 0, ng, true, t_off);
+        m4_encode_moe_mm64x32_slice(eng, s, menc, il, T_half, slab_buf, mm_args, 0, ng, true, t_off);
         if (fuse_pf_ane) {
             uint32_t uTf = (uint32_t)T_full;
             [menc setComputePipelineState:s->pso_comb_moe_sh];
@@ -4144,7 +4156,7 @@ void q4h_m4_hybrid_ane_post_half(
             s->fused_next_ane_ev = 0;
         }
         [menc endEncoding];
-        if (is_last_half && s->pf_n_bufs == 1 && il + 1 < 40) {
+        if (!eng->all_experts_resident && is_last_half && s->pf_n_bufs == 1 && il + 1 < 40) {
             m4_pf_prepare_and_dispatch(eng, s, il + 1, 0, moe_cb);
         }
         [moe_cb commit];
@@ -4258,6 +4270,14 @@ void q4h_m4_hybrid_set_pending_h_prefill(q4h_engine_t *eng, int step) {
     } else {
         q4h_set_pending_h_from_trunk(eng, step - 1);
     }
+}
+
+void q4h_m4_hybrid_copy_logits_f32(q4h_engine_t *eng, int row_idx, float *out_f32) {
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (!s || !out_f32 || row_idx < 0 || row_idx >= M4_MAX_VERIFY_T || !s->buf_logits) return;
+    memcpy(out_f32,
+           (const float *)s->buf_logits.contents + (size_t)row_idx * M4_FULL_VOCAB,
+           (size_t)M4_FULL_VOCAB * sizeof(float));
 }
 
 } // extern "C"

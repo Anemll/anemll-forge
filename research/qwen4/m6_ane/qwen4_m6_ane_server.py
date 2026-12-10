@@ -26,10 +26,15 @@ import time
 import uuid
 from pathlib import Path
 
+# MANDATORY Global Rule: enforce bonded Mode 2 before importing CoreAI on M6 (h18g)
+os.environ.setdefault("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
+
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from qwen4_m6_ane_engine import Qwen4M6ANEEngine, ANE_DIR, GGUF_PATH, PLE_PATH, MTP_GGUF_PATH  # noqa: E402
+from qwen4_m6_ane_engine import (  # noqa: E402
+    Qwen4M6ANEEngine, Qwen4M6HybridEngine, ANE_DIR, HYBRID_ANE_DIR, GGUF_PATH, PLE_PATH, MTP_GGUF_PATH,
+)
 
 MODEL_ID = "qwen4-35b-a3b-ane"
 
@@ -149,8 +154,9 @@ def sample_token(logits: np.ndarray, temp: float, top_p: float, top_k: int) -> i
 
 
 class ANEServerState:
-    def __init__(self, eng: Qwen4M6ANEEngine, use_mtp3: bool = True):
+    def __init__(self, eng: Qwen4M6ANEEngine | Qwen4M6HybridEngine, use_mtp3: bool = True):
         self.eng = eng
+        self.is_hybrid = isinstance(eng, Qwen4M6HybridEngine)
         self.use_mtp3 = use_mtp3 and eng.use_mtp
         self.lock = threading.Lock()
         self.cached_tokens: list[int] = []
@@ -256,21 +262,41 @@ class ANEServerState:
                 pass
 
             if not done and len(out_tokens) < max_tokens:
-                while not done and len(out_tokens) < max_tokens and eng.pos + 5 < eng.max_ctx:
-                    if not use_mtp_now or (max_tokens - len(out_tokens) < 4):
-                        lb = eng.forward_trunk_block([cur], eng.pos, need_logits=True, last_only=True)
-                        if eng.use_mtp:
-                            eng.L.q4h_save_trunk_h(eng.eng, 1)
-                            eng._run_mtp_t1(cur, eng.pos, h_src=0, trunk_idx=0, need_logits=False)
-                            eng.L.q4h_set_pending_h_from_trunk(eng.eng, 0)
-                        self.cached_tokens.append(cur)
-                        eng.pos += 1
+                mtp_margin_pos = 7 if self.is_hybrid else 5
+                while not done and len(out_tokens) < max_tokens and eng.pos + mtp_margin_pos < eng.max_ctx:
+                    if not use_mtp_now or ((not self.is_hybrid) and (max_tokens - len(out_tokens) < 4)):
+                        if self.is_hybrid:
+                            lb = eng.forward_t1(cur)
+                            self.cached_tokens.append(cur)
+                        else:
+                            lb = eng.forward_trunk_block([cur], eng.pos, need_logits=True, last_only=True)
+                            if eng.use_mtp:
+                                eng.L.q4h_save_trunk_h(eng.eng, 1)
+                                eng._run_mtp_t1(cur, eng.pos, h_src=0, trunk_idx=0, need_logits=False)
+                                eng.L.q4h_set_pending_h_from_trunk(eng.eng, 0)
+                            self.cached_tokens.append(cur)
+                            eng.pos += 1
                         cur = eng.argmax(lb, 1)[0] if temp <= 1e-5 else sample_token(eng.logits_f32(lb, 0), temp, top_p, top_k)
                         n_cycles += 1
                         evs, done = emit_tokens([cur])
                         for kind, txt in evs:
                             if kind in ("reasoning", "content"):
                                 yield kind, txt, None
+                    elif self.is_hybrid:
+                        committed_in = cur
+                        batch_new, n_acc, n_dft, bonus = eng.mtp5_step(cur)
+                        self.cached_tokens.append(committed_in)
+                        for tk in batch_new[:-1]:
+                            self.cached_tokens.append(tk)
+                        n_cycles += 1
+                        n_drafted += n_dft
+                        n_accepted += n_acc
+
+                        evs, done = emit_tokens(batch_new)
+                        for kind, txt in evs:
+                            if kind in ("reasoning", "content"):
+                                yield kind, txt, None
+                        cur = bonus
                     else:
                         # Zero-rollback MTP3 (T=4) + 81K ANE draft head + exact blk.40 KV catch-up!
                         committed_in = cur
@@ -335,7 +361,12 @@ def make_handler(state: ANEServerState):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send_json(200, {"status": "ok", "model": MODEL_ID, "backend": "m6-coreai-ane+metal4", "ctx": state.eng.max_ctx})
+                backend = (
+                    f"m6-hybrid-{state.eng.ane_layers}L-ane-m2+{40 - state.eng.ane_layers}L-metal4-nax"
+                    if state.is_hybrid
+                    else "m6-coreai-ane+metal4"
+                )
+                self._send_json(200, {"status": "ok", "model": MODEL_ID, "backend": backend, "ctx": state.eng.max_ctx})
             elif self.path in ("/v1/models", "/models"):
                 self._send_json(200, {
                     "object": "list",
@@ -477,23 +508,48 @@ def main():
     ap.add_argument("--port", type=int, default=8081)
     ap.add_argument("--ctx", type=int, default=98304)
     ap.add_argument("--mtp", type=int, default=1)
-    ap.add_argument("--ane-dir", default=str(ANE_DIR))
+    ap.add_argument("--mode", choices=["hybrid", "legacy40"], default="hybrid")
+    ap.add_argument("--ane-layers", type=int, default=4)
+    ap.add_argument("--moe-cache-mib", type=int, default=0, help="0 = full mlp-in-ram on M6")
+    ap.add_argument("--mtp-drafts", type=int, default=5)
+    ap.add_argument("--mtp-margin", type=float, default=0.6)
+    ap.add_argument("--ane-dir", default="")
     ap.add_argument("--gguf", default=GGUF_PATH)
     ap.add_argument("--ple", default=PLE_PATH)
     ap.add_argument("--mtp-gguf", default=MTP_GGUF_PATH)
     args = ap.parse_args()
 
-    eng = Qwen4M6ANEEngine(
-        ane_dir=Path(args.ane_dir),
-        gguf_path=args.gguf,
-        ple_path=args.ple,
-        mtp_gguf_path=args.mtp_gguf,
-        max_ctx=args.ctx,
-        use_mtp=bool(args.mtp),
-    )
+    if args.mode == "hybrid":
+        ane_dir = Path(args.ane_dir) if args.ane_dir else HYBRID_ANE_DIR
+        eng = Qwen4M6HybridEngine(
+            ane_dir=ane_dir,
+            gguf_path=args.gguf,
+            ple_path=args.ple,
+            mtp_gguf_path=args.mtp_gguf,
+            max_ctx=args.ctx,
+            moe_cache_mib=args.moe_cache_mib,
+            ane_layers=args.ane_layers,
+            use_mtp=bool(args.mtp),
+            mtp_max_drafts=args.mtp_drafts,
+            mtp_min_margin=args.mtp_margin,
+        )
+    else:
+        ane_dir = Path(args.ane_dir) if args.ane_dir else ANE_DIR
+        eng = Qwen4M6ANEEngine(
+            ane_dir=ane_dir,
+            gguf_path=args.gguf,
+            ple_path=args.ple,
+            mtp_gguf_path=args.mtp_gguf,
+            max_ctx=args.ctx,
+            use_mtp=bool(args.mtp),
+        )
     state = ANEServerState(eng, use_mtp3=bool(args.mtp))
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"[ane-qwen4] Listening on http://{args.host}:{args.port} (ctx={args.ctx}, mtp={args.mtp})", flush=True)
+    print(
+        f"[ane-qwen4] Listening on http://{args.host}:{args.port} "
+        f"(mode={args.mode}, ane={args.ane_layers}L, ctx={args.ctx}, mtp={args.mtp})",
+        flush=True,
+    )
     srv.serve_forever()
 
 

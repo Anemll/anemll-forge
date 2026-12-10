@@ -21,6 +21,10 @@ import sys
 import time
 from pathlib import Path
 
+# MANDATORY Global Rule for M6 (h18g) / A20 Pro (h19p) dual-ANE:
+# Enforce Mode 2 BEFORE importing CoreAI / libcoreai_bridge (avoids ~2x wired ANE RAM from mode 0).
+os.environ.setdefault("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
+
 import numpy as np
 
 BRIDGE_DIR = Path(__file__).resolve().parents[3] / "coreai" / "swift_bridge"
@@ -28,6 +32,7 @@ sys.path.insert(0, str(BRIDGE_DIR))
 import coreai_bridge as B  # noqa: E402
 
 ANE_DIR = Path(os.environ.get("QWEN4_ANE_DIR", "/Volumes/SSD4TB/Qwen4-35B-A3B/ane_m6_int8"))
+HYBRID_ANE_DIR = Path(os.environ.get("QWEN4_HYBRID_ANE_DIR", "/Volumes/SSD4TB/Qwen4-35B-A3B/ane_m6_m2_p64_int8"))
 GGUF_PATH = os.environ.get("QWEN4_GGUF", "/Volumes/SSD4TB/Qwen4-35B-A3B/ista_iq2s/Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf")
 PLE_PATH = os.environ.get("QWEN4_PLE", "/Volumes/SSD4TB/Qwen4-35B-A3B/engram/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file")
 MTP_GGUF_PATH = os.environ.get("Q4H_MTP_GGUF", os.environ.get("QWEN4_MTP_GGUF", "/Volumes/SSD4TB/Qwen4-35B-A3B/mtp/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf"))
@@ -71,10 +76,38 @@ def _load_hybrid_lib():
         "q4h_mtp_head_mix_to_ane": ([P, I, P], None),
         "q4h_fill_rope_fp16": ([I, I, P, P], None),
         "q4h_qsa_init": ([P, I], None),
+        "q4h_qsa_init_mask": ([P, I, ctypes.c_uint64], None),
         "q4h_qsa_reset": ([P], None),
         "q4h_qsa_attend": ([P, I, I, I, P, I, I, P, I, I, P, I, I, P, I, I, P, I, P, I], None),
+        "q4h_qsa_attend_async": ([P, I, I, I, P, I, I, P, I, I, P, I, I, P, I, I, P, I, P, I], None),
+        "q4h_qsa_attend_wait": ([P], None),
         "q4h_argmax_fp16": ([P, I, I, I, I32P], None),
         "q4h_copy_logits_row_f32": ([P, I, I, I, F32P], None),
+        "q4h_commit_gdn_rec_gpu": (
+            [P, I, I, B_, ctypes.POINTER(P), ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), I, I, ctypes.POINTER(P), I, I, ctypes.POINTER(P), I, I],
+            None,
+        ),
+        "q4h_m4_init_hybrid": ([P, I, ctypes.c_uint64], B_),
+        "q4h_m4_free": ([P], None),
+        "q4h_m4_reset": ([P], None),
+        "q4h_m4_reset_stats": ([P], None),
+        "q4h_m4_hybrid_prefill_begin": ([P, I, ctypes.POINTER(B_)], I),
+        "q4h_m4_hybrid_prefill_end": ([P, I], None),
+        "q4h_m4_hybrid_trunk_begin": ([P, I32P, I, B_], None),
+        "q4h_m4_hybrid_run_gpu_layers": ([P, I, I, I, I, B_, B_, B_], None),
+        "q4h_m4_hybrid_ane_pre": ([P, I, I, B_, I, P], None),
+        "q4h_m4_hybrid_pack_cur": ([P, I, I, I, P], None),
+        "q4h_m4_hybrid_unpack_out": ([P, I, I, I, P], None),
+        "q4h_m4_hybrid_ane_post": ([P, I, I, I, P, B_, B_], None),
+        "q4h_m4_hybrid_ane_post_half": ([P, I, I, I, I, B_, B_], None),
+        "q4h_m4_hybrid_trunk_finish": ([P, I, B_, B_, B_, I32P, I32P, F32P], None),
+        "q4h_m4_hybrid_commit_gpu_gdn": ([P, I, B_], None),
+        "q4h_m4_hybrid_mtp_draft_t1": ([P, ctypes.c_int32, I, I, I, F32P], ctypes.c_int32),
+        "q4h_m4_hybrid_mtp_catchup": ([P, I32P, I, I, B_, B_], None),
+        "q4h_m4_hybrid_set_pending_h_prefill": ([P, I], None),
+        "q4h_m4_hybrid_copy_logits_f32": ([P, I, F32P], None),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(L, name)
@@ -567,6 +600,681 @@ class Qwen4M6ANEEngine:
         }
 
 
+def interleaved_chunk_indices(ane_layers: int) -> list[int]:
+    if ane_layers <= 0:
+        return []
+    clamped = max(4, min(40, (ane_layers // 4) * 4))
+    table = {
+        1: [0],
+        2: [0, 5],
+        3: [0, 4, 8],
+        4: [0, 2, 6, 8],
+        5: [0, 2, 4, 6, 8],
+        6: [0, 2, 4, 5, 7, 9],
+        7: [0, 1, 3, 4, 6, 7, 9],
+        8: [0, 1, 2, 4, 5, 6, 8, 9],
+        9: [0, 1, 2, 3, 4, 5, 6, 7, 9],
+    }
+    return table.get(clamped // 4, list(range(10)))
+
+
+class Qwen4M6HybridEngine:
+    """Interleaved K/40L CoreAI ANE (INT8 Mode-2, t6 + p64, rec_next) + (40 - K)/40L Metal 4 NAX Engine.
+
+    Mirrors the verified iOS HybridEngine.swift architecture 1-to-1 on Apple M6 (h18g, 32 GB UMA):
+      - CoreAI ANE (Mode-2, zero-copy IOSurface): K/40L dense GDN/QSA mixers (default 4/40L: chunk_00_03)
+      - Metal 4.0 Hardware NAX GPU (mlp-in-ram, MAP_SHARED dense/draft/PLE):
+          (40-K)/40L dense GDN/QSA + 8-token/TG NAX FlashAttention-2 + 40L ShExp + 40L Routed MoE
+          + blk.40 MTP5 Draft (73K Q4_0 SoA Draft Head, confidence-gated min_margin=0.6)
+          + 248K Final LM Head + zero-rollback GPU GDN commit
+      - Prefill (2K / 4K / up to 96K): True 2-Half ANE || GPU NAX MoE overlap on ANE GDN layers,
+        double-buffered ANE || GPU NAX FlashAttention-2 on ANE QSA layers, single-pass up to 4,224 tok!
+    """
+
+    def __init__(
+        self,
+        ane_dir: Path = HYBRID_ANE_DIR,
+        gguf_path: str = GGUF_PATH,
+        ple_path: str = PLE_PATH,
+        mtp_gguf_path: str | None = MTP_GGUF_PATH,
+        max_ctx: int = 98304,
+        moe_cache_mib: int = 0,  # 0 = full mlp-in-ram on 32 GB M6 (ZERO SSD misses!)
+        ane_layers: int = 4,
+        use_mtp: bool = True,
+        mtp_max_drafts: int = 5,
+        mtp_min_margin: float = 0.6,
+    ):
+        t0 = time.perf_counter()
+        os.environ["MPSGRAPH_ANE_BONDED_COMPILE_MODE"] = "2"
+        self.ane_dir = Path(ane_dir)
+        self.max_ctx = int(max_ctx)
+        self.use_mtp = bool(use_mtp)
+        self.mtp_max_drafts = max(1, min(5, int(mtp_max_drafts)))
+        self.mtp_min_margin = float(mtp_min_margin)
+        self.chunk_indices = interleaved_chunk_indices(int(ane_layers))
+        self.ane_layers = len(self.chunk_indices) * 4
+
+        ane_mask = 0
+        for c in self.chunk_indices:
+            for off in range(4):
+                ane_mask |= (1 << (c * 4 + off))
+        self.ane_mask = ane_mask
+
+        if mtp_gguf_path and Path(mtp_gguf_path).exists():
+            os.environ["Q4H_MTP_GGUF"] = str(mtp_gguf_path)
+        self.L = _load_hybrid_lib()
+
+        small_bin = str(self.ane_dir / "small_weights.bin")
+        small_json = str(self.ane_dir / "small_weights_manifest.json")
+        if not Path(small_bin).exists():
+            small_bin = str(ANE_DIR / "small_weights.bin")
+            small_json = str(ANE_DIR / "small_weights_manifest.json")
+
+        self.eng = self.L.q4h_init(
+            gguf_path.encode(), ple_path.encode(), small_bin.encode(), small_json.encode(), int(moe_cache_mib)
+        )
+        if not self.eng:
+            raise RuntimeError("q4h_init failed")
+        self.L.q4h_qsa_init_mask(self.eng, int(max_ctx), ctypes.c_uint64(ane_mask))
+        if not self.L.q4h_m4_init_hybrid(self.eng, int(max_ctx), ctypes.c_uint64(ane_mask)):
+            self.L.q4h_free(self.eng)
+            self.eng = None
+            raise RuntimeError("q4h_m4_init_hybrid failed")
+        self.vocab_size = self.L.q4h_vocab_size(self.eng)
+
+        # Load ONLY selected interleaved INT8 Mode-2 ANE chunks (t6 + p64, rec_next)
+        self.chunks = []
+        self.ane_layer_set: set[int] = set()
+        self.gdn_layers: list[int] = []
+        self.layer_fns = {}
+        self.has_rec_next: dict[int, bool] = {}
+
+        if self.chunk_indices:
+            print(
+                f"[M6-HYBRID] Loading {len(self.chunk_indices)} INT8 Mode-2 ANE chunk(s) "
+                f"({self.ane_layers}/40L) from {self.ane_dir}...",
+                flush=True,
+            )
+        for ci in self.chunk_indices:
+            p_chunk = self.ane_dir / f"chunk_{ci*4:02d}_{ci*4+3:02d}.aimodelc"
+            m = B.Model(p_chunk, compute="ane")
+            self.chunks.append(m)
+            for off in range(4):
+                il = ci * 4 + off
+                self.ane_layer_set.add(il)
+                if il % 4 == 3:
+                    for T, tag in ((6, "t6"), (64, "p64")):
+                        self.layer_fns[(il, T, "qsa_in")] = m.function(f"L{il:02d}_qsa_in_{tag}")
+                        self.layer_fns[(il, T, "qsa_out")] = m.function(f"L{il:02d}_qsa_out_{tag}")
+                else:
+                    self.gdn_layers.append(il)
+                    f6 = m.function(f"L{il:02d}_t6")
+                    f64 = m.function(f"L{il:02d}_p64")
+                    self.layer_fns[(il, 6, "gdn")] = f6
+                    self.layer_fns[(il, 64, "gdn")] = f64
+                    self.has_rec_next[il] = ("new_rec" in f6.output_names)
+
+        # Shared zero-copy IOSurfaces: s6 (decode T<=6) + double-buffered s64[0..1] (prefill p64)
+        self.s6 = None
+        self.s64 = None
+        self.gdn_conv = {}
+        self.gdn_rec = {}
+        self.gdn_conv_all = {}
+        self.gdn_rec_all = {}
+        self.gdn_kh6 = {}
+        self.gdn_vh6 = {}
+        self.gdn_bg6 = {}
+        self.gdn_cur = {}
+        self.binds = {}
+
+        if self.chunk_indices:
+            il0_gdn = self.gdn_layers[0]
+            il0_qsa = self.chunk_indices[0] * 4 + 3
+
+            def _alloc_batch_bufs(T: int) -> dict:
+                fg = self.layer_fns[(il0_gdn, T, "gdn")]
+                fq_in = self.layer_fns[(il0_qsa, T, "qsa_in")]
+                fq_out = self.layer_fns[(il0_qsa, T, "qsa_out")]
+                return {
+                    "cur": fg.buffer("input", "cur"),
+                    "out": fg.buffer("output", "gdn_out"),
+                    "cos": fq_in.buffer("input", "cos"),
+                    "sin": fq_in.buffer("input", "sin"),
+                    "q": fq_in.buffer("output", "q"),
+                    "k": fq_in.buffer("output", "k"),
+                    "v": fq_in.buffer("output", "v"),
+                    "gate": fq_in.buffer("output", "gate"),
+                    "idx_q": fq_in.buffer("output", "idx_q"),
+                    "idx_k": fq_in.buffer("output", "idx_k"),
+                    "attn_o": fq_out.buffer("input", "attn_o"),
+                }
+
+            self.s6 = _alloc_batch_bufs(6)
+            self.s64 = [_alloc_batch_bufs(64), _alloc_batch_bufs(64)]
+
+            for il in self.gdn_layers:
+                f6 = self.layer_fns[(il, 6, "gdn")]
+                self.gdn_conv[il] = [f6.buffer("input", "conv_state"), f6.buffer("input", "conv_state")]
+                self.gdn_rec[il] = [f6.buffer("input", "rec_state"), f6.buffer("input", "rec_state")]
+                self.gdn_conv_all[il] = f6.buffer("output", "conv_all")
+                if self.has_rec_next[il]:
+                    self.gdn_kh6[il] = f6.buffer("output", "kh_out")
+                    self.gdn_vh6[il] = f6.buffer("output", "vh_out")
+                    self.gdn_bg6[il] = f6.buffer("output", "bg_out")
+                else:
+                    self.gdn_rec_all[il] = f6.buffer("output", "rec_all")
+                self.gdn_cur[il] = 0
+
+            # Precompute C pointer arrays for zero-rollback GDN T=6 commit
+            n_gdn = len(self.gdn_layers)
+            PtrArr = ctypes.c_void_p * n_gdn
+            self._conv_all_ptrs = PtrArr(*[self.gdn_conv_all[il].address for il in self.gdn_layers])
+            self._conv_dst_ptrs = [PtrArr(*[self.gdn_conv[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
+            self._rec_dst_ptrs = [PtrArr(*[self.gdn_rec[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
+            self._conv_dst_s1 = _stride_elems(self.gdn_conv[il0_gdn][0], 1)
+            self._conv_src_s1 = _stride_elems(self.gdn_conv_all[il0_gdn], 1)
+            self._use_rec_next = all(self.has_rec_next[il] for il in self.gdn_layers)
+            if self._use_rec_next:
+                self._kh_ptrs = PtrArr(*[self.gdn_kh6[il].address for il in self.gdn_layers])
+                self._vh_ptrs = PtrArr(*[self.gdn_vh6[il].address for il in self.gdn_layers])
+                self._bg_ptrs = PtrArr(*[self.gdn_bg6[il].address for il in self.gdn_layers])
+                self._rec_s0 = _stride_elems(self.gdn_rec[il0_gdn][0], 0)
+                self._rec_s1 = _stride_elems(self.gdn_rec[il0_gdn][0], 1)
+                self._kh_s0 = _stride_elems(self.gdn_kh6[il0_gdn], 0)
+                self._kh_s1 = _stride_elems(self.gdn_kh6[il0_gdn], 1)
+                self._vh_s0 = _stride_elems(self.gdn_vh6[il0_gdn], 0)
+                self._vh_s1 = _stride_elems(self.gdn_vh6[il0_gdn], 1)
+                self._bg_s0 = _stride_elems(self.gdn_bg6[il0_gdn], 0)
+                self._bg_s1 = _stride_elems(self.gdn_bg6[il0_gdn], 1)
+            else:
+                self._rec_all_ptrs = PtrArr(*[self.gdn_rec_all[il].address for il in self.gdn_layers])
+                self._rec_copy_bytes = int(self.gdn_rec[il0_gdn][0].np.nbytes)
+                self._rec_src_stride0 = int(self.gdn_rec_all[il0_gdn].np.strides[0])
+
+            # Pre-validate all ANE bindings once (zero per-step allocation!)
+            for il in sorted(self.ane_layer_set):
+                if il % 4 == 3:
+                    # T=6
+                    b6 = self.s6
+                    self.binds[(il, 6, "qsa_in", 0)] = self.layer_fns[(il, 6, "qsa_in")].bind(
+                        {"cur": b6["cur"], "cos": b6["cos"], "sin": b6["sin"]},
+                        {"q": b6["q"], "k": b6["k"], "v": b6["v"], "gate": b6["gate"], "idx_q": b6["idx_q"], "idx_k": b6["idx_k"]},
+                    )
+                    self.binds[(il, 6, "qsa_out", 0)] = self.layer_fns[(il, 6, "qsa_out")].bind(
+                        {"attn_o": b6["attn_o"], "gate": b6["gate"]},
+                        {"attn_out": b6["out"]},
+                    )
+                    # T=64 double-buffered slots 0 & 1
+                    for slot in (0, 1):
+                        b64 = self.s64[slot]
+                        self.binds[(il, 64, "qsa_in", slot)] = self.layer_fns[(il, 64, "qsa_in")].bind(
+                            {"cur": b64["cur"], "cos": b64["cos"], "sin": b64["sin"]},
+                            {"q": b64["q"], "k": b64["k"], "v": b64["v"], "gate": b64["gate"], "idx_q": b64["idx_q"], "idx_k": b64["idx_k"]},
+                        )
+                        self.binds[(il, 64, "qsa_out", slot)] = self.layer_fns[(il, 64, "qsa_out")].bind(
+                            {"attn_o": b64["attn_o"], "gate": b64["gate"]},
+                            {"attn_out": b64["out"]},
+                        )
+                else:
+                    for s in (0, 1):
+                        outs_t6 = (
+                            {
+                                "gdn_out": self.s6["out"],
+                                "conv_all": self.gdn_conv_all[il],
+                                "new_rec": self.gdn_rec[il][1 - s],
+                                "kh_out": self.gdn_kh6[il],
+                                "vh_out": self.gdn_vh6[il],
+                                "bg_out": self.gdn_bg6[il],
+                            }
+                            if self.has_rec_next[il]
+                            else {
+                                "gdn_out": self.s6["out"],
+                                "conv_all": self.gdn_conv_all[il],
+                                "rec_all": self.gdn_rec_all[il],
+                            }
+                        )
+                        self.binds[(il, 6, "gdn", s, 0)] = self.layer_fns[(il, 6, "gdn")].bind(
+                            {"cur": self.s6["cur"], "conv_state": self.gdn_conv[il][s], "rec_state": self.gdn_rec[il][s]},
+                            outs_t6,
+                        )
+                        for slot in (0, 1):
+                            b64 = self.s64[slot]
+                            self.binds[(il, 64, "gdn", s, slot)] = self.layer_fns[(il, 64, "gdn")].bind(
+                                {"cur": b64["cur"], "conv_state": self.gdn_conv[il][s], "rec_state": self.gdn_rec[il][s]},
+                                {"gdn_out": b64["out"], "new_conv_state": self.gdn_conv[il][1 - s], "new_rec_state": self.gdn_rec[il][1 - s]},
+                            )
+
+        self.pos = 0
+        self.last_argmax_tok = -1
+        self.reset()
+        atexit.register(self.close)
+        moe_desc = "mlp-in-ram" if moe_cache_mib <= 0 else f"moe-cache={moe_cache_mib}MiB"
+        print(
+            f"[M6-HYBRID] Ready in {time.perf_counter()-t0:.2f}s "
+            f"({self.ane_layers}/40L INT8 Mode-2 ANE + {40 - self.ane_layers}/40L Metal 4 NAX + "
+            f"GPU MTP{self.mtp_max_drafts} + 96K QSA, {moe_desc})",
+            flush=True,
+        )
+
+    def close(self):
+        if getattr(self, "eng", None):
+            eng, self.eng = self.eng, None
+            self.L.q4h_m4_free(eng)
+            self.L.q4h_free(eng)
+
+    def reset(self):
+        self.L.q4h_reset(self.eng)
+        self.L.q4h_qsa_reset(self.eng)
+        self.L.q4h_m4_reset(self.eng)
+        for il in self.gdn_layers:
+            self.gdn_cur[il] = 0
+            self.gdn_conv[il][0].np[...] = 0
+            self.gdn_conv[il][1].np[...] = 0
+            self.gdn_rec[il][0].np[...] = 0
+            self.gdn_rec[il][1].np[...] = 0
+        self.pos = 0
+        self.last_argmax_tok = -1
+
+    def tokenize(self, text: str) -> list[int]:
+        raw = text.encode("utf-8")
+        cap = max(4096, len(raw) + 64)
+        out = (ctypes.c_int32 * cap)()
+        n = self.L.q4h_tokenize(self.eng, raw, out, cap)
+        if n < 0:
+            raise RuntimeError(f"tokenize failed rc={n}")
+        return [int(out[i]) for i in range(n)]
+
+    def detokenize_token(self, tok: int) -> bytes:
+        buf = ctypes.create_string_buffer(256)
+        n = self.L.q4h_detokenize_token(self.eng, int(tok), buf, 256)
+        return buf.raw[: max(0, n)]
+
+    def is_eog(self, tok: int) -> bool:
+        return bool(self.L.q4h_is_eog(self.eng, int(tok)))
+
+    def logits_f32(self, logits_handle=None, row: int = 0) -> np.ndarray:
+        out = np.empty(self.vocab_size, dtype=np.float32)
+        self.L.q4h_m4_hybrid_copy_logits_f32(
+            self.eng, int(row), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        )
+        return out
+
+    def argmax(self, logits_handle, T: int = 1, vocab: int | None = None) -> list[int]:
+        if isinstance(logits_handle, list):
+            return logits_handle[:T]
+        return [int(self.last_argmax_tok)]
+
+    def _commit_ane_gdn_t6(self, n_acc: int, single_il: int | None = None):
+        if not self.gdn_layers:
+            return
+        if single_il is not None:
+            il = single_il
+            s_in = self.gdn_cur[il]
+            s_next = 1 - s_in
+            Ptr1 = ctypes.c_void_p * 1
+            cd = Ptr1(self.gdn_conv[il][s_next].address)
+            cs = Ptr1(self.gdn_conv_all[il].address)
+            if self.has_rec_next[il]:
+                ri = Ptr1(self.gdn_rec[il][s_in].address)
+                ro = Ptr1(self.gdn_rec[il][s_next].address)
+                kh = Ptr1(self.gdn_kh6[il].address)
+                vh = Ptr1(self.gdn_vh6[il].address)
+                bg = Ptr1(self.gdn_bg6[il].address)
+                self.L.q4h_commit_gdn_rec_gpu(
+                    self.eng, 1, int(n_acc), bool(n_acc < 5),
+                    cd, cs, self._conv_dst_s1, self._conv_src_s1,
+                    ri, ro, self._rec_s0, self._rec_s1,
+                    kh, self._kh_s0, self._kh_s1,
+                    vh, self._vh_s0, self._vh_s1,
+                    bg, self._bg_s0, self._bg_s1,
+                )
+            else:
+                rd = Ptr1(self.gdn_rec[il][s_next].address)
+                rs = Ptr1(self.gdn_rec_all[il].address)
+                self.L.q4h_commit_gdn_t4_states(
+                    1, int(n_acc), cd, cs, self._conv_dst_s1, self._conv_src_s1,
+                    rd, rs, self._rec_copy_bytes, self._rec_src_stride0,
+                )
+            self.gdn_cur[il] = s_next
+            return
+
+        s_in = self.gdn_cur[self.gdn_layers[0]]
+        s_next = 1 - s_in
+        n_gdn = len(self.gdn_layers)
+        if self._use_rec_next:
+            self.L.q4h_commit_gdn_rec_gpu(
+                self.eng, n_gdn, int(n_acc), bool(n_acc < 5),
+                self._conv_dst_ptrs[s_next], self._conv_all_ptrs, self._conv_dst_s1, self._conv_src_s1,
+                self._rec_dst_ptrs[s_in], self._rec_dst_ptrs[s_next], self._rec_s0, self._rec_s1,
+                self._kh_ptrs, self._kh_s0, self._kh_s1,
+                self._vh_ptrs, self._vh_s0, self._vh_s1,
+                self._bg_ptrs, self._bg_s0, self._bg_s1,
+            )
+        else:
+            self.L.q4h_commit_gdn_t4_states(
+                n_gdn, int(n_acc),
+                self._conv_dst_ptrs[s_next], self._conv_all_ptrs, self._conv_dst_s1, self._conv_src_s1,
+                self._rec_dst_ptrs[s_next], self._rec_all_ptrs, self._rec_copy_bytes, self._rec_src_stride0,
+            )
+        for il in self.gdn_layers:
+            self.gdn_cur[il] = s_next
+
+    def _submit_qsa_attend(self, il: int, pos0: int, T: int, b: dict, async_mode: bool = False):
+        fn = self.L.q4h_qsa_attend_async if async_mode else self.L.q4h_qsa_attend
+        fn(
+            self.eng, QSA_SLOT[il], int(pos0), int(T),
+            b["q"].address, _stride_elems(b["q"], 0), _stride_elems(b["q"], 1),
+            b["k"].address, _stride_elems(b["k"], 0), _stride_elems(b["k"], 1),
+            b["v"].address, _stride_elems(b["v"], 0), _stride_elems(b["v"], 1),
+            b["idx_q"].address, _stride_elems(b["idx_q"], 0), _stride_elems(b["idx_q"], 1),
+            b["idx_k"].address, _stride_elems(b["idx_k"], 0),
+            b["attn_o"].address, _stride_elems(b["attn_o"], 1),
+        )
+
+    def _run_ane_layer_prefill(self, il: int, T: int, pos0: int, t_off: int = 0):
+        blocks = []
+        off = 0
+        while off + 64 <= T:
+            blocks.append((off, 64))
+            off += 64
+        while off + 6 <= T:
+            blocks.append((off, 6))
+            off += 6
+        if off < T:
+            blocks.append((off, T - off))
+
+        if il % 4 == 3:
+            # QSA: double-buffered ANE qsa_in(bi) || GPU QSA FlashAttention-2(bi-1)
+            pf_count = 0
+            while pf_count < len(blocks) and blocks[pf_count][1] == 64:
+                pf_count += 1
+            if pf_count >= 2:
+                b0 = self.s64[0]
+                self.L.q4h_fill_rope_fp16(pos0 + blocks[0][0], 64, b0["cos"].address, b0["sin"].address)
+                self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + blocks[0][0], 64, _stride_elems(b0["cur"], 1), b0["cur"].address)
+                B.run([self.binds[(il, 64, "qsa_in", 0)]])
+                self._submit_qsa_attend(il, pos0 + blocks[0][0], 64, b0, async_mode=True)
+
+                for bi in range(1, pf_count):
+                    cur_slot = bi & 1
+                    prev_slot = (bi - 1) & 1
+                    cur_b = self.s64[cur_slot]
+                    prev_b = self.s64[prev_slot]
+                    cur_off = blocks[bi][0]
+                    prev_off = blocks[bi - 1][0]
+
+                    self.L.q4h_fill_rope_fp16(pos0 + cur_off, 64, cur_b["cos"].address, cur_b["sin"].address)
+                    self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + cur_off, 64, _stride_elems(cur_b["cur"], 1), cur_b["cur"].address)
+                    B.run([self.binds[(il, 64, "qsa_in", cur_slot)]])
+                    self.L.q4h_qsa_attend_wait(self.eng)
+                    self._submit_qsa_attend(il, pos0 + cur_off, 64, cur_b, async_mode=True)
+                    B.run([self.binds[(il, 64, "qsa_out", prev_slot)]])
+                    self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + prev_off, 64, _stride_elems(prev_b["out"], 1), prev_b["out"].address)
+
+                last_slot = (pf_count - 1) & 1
+                last_b = self.s64[last_slot]
+                self.L.q4h_qsa_attend_wait(self.eng)
+                B.run([self.binds[(il, 64, "qsa_out", last_slot)]])
+                self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + blocks[pf_count - 1][0], 64, _stride_elems(last_b["out"], 1), last_b["out"].address)
+
+                for blk_off, blk_len in blocks[pf_count:]:
+                    b = self.s6
+                    self.L.q4h_fill_rope_fp16(pos0 + blk_off, blk_len, b["cos"].address, b["sin"].address)
+                    self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + blk_off, blk_len, _stride_elems(b["cur"], 1), b["cur"].address)
+                    B.run([self.binds[(il, 6, "qsa_in", 0)]])
+                    self._submit_qsa_attend(il, pos0 + blk_off, blk_len, b, async_mode=False)
+                    B.run([self.binds[(il, 6, "qsa_out", 0)]])
+                    self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + blk_off, blk_len, _stride_elems(b["out"], 1), b["out"].address)
+            else:
+                for blk_off, blk_len in blocks:
+                    T_fn = 64 if blk_len == 64 else 6
+                    b = self.s64[0] if T_fn == 64 else self.s6
+                    self.L.q4h_fill_rope_fp16(pos0 + blk_off, blk_len, b["cos"].address, b["sin"].address)
+                    self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + blk_off, blk_len, _stride_elems(b["cur"], 1), b["cur"].address)
+                    B.run([self.binds[(il, T_fn, "qsa_in", 0)]])
+                    self._submit_qsa_attend(il, pos0 + blk_off, blk_len, b, async_mode=False)
+                    B.run([self.binds[(il, T_fn, "qsa_out", 0)]])
+                    self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + blk_off, blk_len, _stride_elems(b["out"], 1), b["out"].address)
+        else:
+            # GDN: p64 chunks + t6 tail
+            for blk_off, blk_len in blocks:
+                if blk_len == 64:
+                    b = self.s64[0]
+                    s_in = self.gdn_cur[il]
+                    self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + blk_off, 64, _stride_elems(b["cur"], 1), b["cur"].address)
+                    B.run([self.binds[(il, 64, "gdn", s_in, 0)]])
+                    self.gdn_cur[il] = 1 - s_in
+                    self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + blk_off, 64, _stride_elems(b["out"], 1), b["out"].address)
+                else:
+                    b = self.s6
+                    s_in = self.gdn_cur[il]
+                    self.L.q4h_m4_hybrid_pack_cur(self.eng, t_off + blk_off, blk_len, _stride_elems(b["cur"], 1), b["cur"].address)
+                    B.run([self.binds[(il, 6, "gdn", s_in, 0)]])
+                    self._commit_ane_gdn_t6(blk_len - 1, single_il=il)
+                    self.L.q4h_m4_hybrid_unpack_out(self.eng, t_off + blk_off, blk_len, _stride_elems(b["out"], 1), b["out"].address)
+
+    def _forward_trunk_hybrid(
+        self,
+        tokens: list[int],
+        need_logits: bool,
+        all_logits: bool,
+        save_for_mtp: bool,
+        save_gdn_rb: bool,
+        snapshot_seq: bool,
+        use_seq_pf: bool,
+    ) -> list[int]:
+        T = len(tokens)
+        if snapshot_seq:
+            self.L.q4h_snapshot_seq(self.eng)
+
+        tok_arr = (ctypes.c_int32 * T)(*tokens)
+        self.L.q4h_m4_hybrid_trunk_begin(self.eng, tok_arr, T, bool(use_seq_pf))
+        if T <= 6 and self.s6 is not None:
+            self.L.q4h_fill_rope_fp16(self.pos, T, self.s6["cos"].address, self.s6["sin"].address)
+
+        il = 0
+        while il < 40:
+            if il not in self.ane_layer_set:
+                end = il + 1
+                while end < 40 and end not in self.ane_layer_set:
+                    end += 1
+                self.L.q4h_m4_hybrid_run_gpu_layers(
+                    self.eng, il, end, T, self.pos, bool(save_gdn_rb), bool(use_seq_pf), False
+                )
+                il = end
+            else:
+                if T <= 6:
+                    b6 = self.s6
+                    self.L.q4h_m4_hybrid_ane_pre(self.eng, il, T, bool(save_gdn_rb), _stride_elems(b6["cur"], 1), b6["cur"].address)
+                    if il % 4 == 3:
+                        B.run([self.binds[(il, 6, "qsa_in", 0)]])
+                        self._submit_qsa_attend(il, self.pos, T, b6, async_mode=False)
+                        B.run([self.binds[(il, 6, "qsa_out", 0)]])
+                    else:
+                        s_in = self.gdn_cur[il]
+                        B.run([self.binds[(il, 6, "gdn", s_in, 0)]])
+                    self.L.q4h_m4_hybrid_ane_post(self.eng, il, T, _stride_elems(b6["out"], 1), b6["out"].address, bool(use_seq_pf), False)
+                else:
+                    self.L.q4h_m4_hybrid_ane_pre(self.eng, il, T, False, 0, None)
+                    if T >= 1024 and (il % 4 != 3):
+                        # True 2-Half ANE || GPU NAX MoE Overlap on M6 too!
+                        t_mid = ((T // 2) // 64) * 64
+                        self._run_ane_layer_prefill(il, t_mid, self.pos, t_off=0)
+                        self.L.q4h_m4_hybrid_ane_post_half(self.eng, il, 0, t_mid, T, True, False)
+                        self._run_ane_layer_prefill(il, T - t_mid, self.pos + t_mid, t_off=t_mid)
+                        self.L.q4h_m4_hybrid_ane_post_half(self.eng, il, t_mid, T - t_mid, T, False, True)
+                    else:
+                        self._run_ane_layer_prefill(il, T, self.pos, t_off=0)
+                        self.L.q4h_m4_hybrid_ane_post(self.eng, il, T, 0, None, bool(use_seq_pf), False)
+                il += 1
+
+        want_all = bool(all_logits and T > 1)
+        out_n = T if (need_logits and want_all) else 1
+        out_ids = (ctypes.c_int32 * out_n)()
+        self.L.q4h_m4_hybrid_trunk_finish(
+            self.eng, T, bool(need_logits), not want_all, bool(save_for_mtp),
+            out_ids if need_logits else None, None, None,
+        )
+        if not need_logits:
+            return []
+        res = [int(out_ids[i]) for i in range(out_n)]
+        self.last_argmax_tok = res[-1]
+        return res
+
+    def prefill(self, tokens: list[int]) -> tuple[list[int], float]:
+        t0 = time.perf_counter()
+        n = len(tokens)
+        if n <= 0:
+            return [-1], 0.0
+        use_seq_pf = ctypes.c_bool(False)
+        step_cap = int(self.L.q4h_m4_hybrid_prefill_begin(self.eng, n, ctypes.byref(use_seq_pf)))
+        next_tok = -1
+        try:
+            idx = 0
+            while idx < n:
+                step = min(step_cap, n - idx)
+                chunk = tokens[idx : idx + step]
+                start_pos = self.pos
+                is_last = (idx + step == n)
+                chunk_pf = bool(use_seq_pf.value and step >= 192)
+                preds = self._forward_trunk_hybrid(
+                    chunk,
+                    need_logits=is_last,
+                    all_logits=False,
+                    save_for_mtp=self.use_mtp,
+                    save_gdn_rb=False,
+                    snapshot_seq=False,
+                    use_seq_pf=chunk_pf,
+                )
+                if step <= 6:
+                    self._commit_ane_gdn_t6(step - 1)
+                self.L.q4h_m4_hybrid_commit_gpu_gdn(self.eng, step, True)
+                if preds:
+                    next_tok = preds[0]
+                if self.use_mtp:
+                    tok_arr = (ctypes.c_int32 * step)(*chunk)
+                    self.L.q4h_m4_hybrid_mtp_catchup(self.eng, tok_arr, step, start_pos, True, True)
+                    self.L.q4h_m4_hybrid_set_pending_h_prefill(self.eng, step)
+                self.pos += step
+                idx += step
+        finally:
+            self.L.q4h_m4_hybrid_prefill_end(self.eng, n)
+        self.last_argmax_tok = next_tok
+        return [next_tok], (time.perf_counter() - t0) * 1000.0
+
+    def forward_t1(self, tok: int) -> list[int]:
+        start_pos = self.pos
+        preds = self._forward_trunk_hybrid(
+            [int(tok)],
+            need_logits=True,
+            all_logits=False,
+            save_for_mtp=self.use_mtp,
+            save_gdn_rb=False,
+            snapshot_seq=False,
+            use_seq_pf=False,
+        )
+        self._commit_ane_gdn_t6(0)
+        self.L.q4h_m4_hybrid_commit_gpu_gdn(self.eng, 1, True)
+        if self.use_mtp:
+            tok_arr = (ctypes.c_int32 * 1)(int(tok))
+            self.L.q4h_m4_hybrid_mtp_catchup(self.eng, tok_arr, 1, start_pos, True, False)
+            self.L.q4h_set_pending_h_from_trunk(self.eng, 0)
+        self.pos += 1
+        return preds
+
+    def mtp5_step(self, cur: int) -> tuple[list[int], int, int, int]:
+        """Run 1 confidence-gated MTP5 cycle: 1..5 GPU drafts + Interleaved ANE/GPU verify + zero-rollback commit."""
+        pos0 = self.pos
+        margin = ctypes.c_float(0.0)
+        d0 = int(self.L.q4h_m4_hybrid_mtp_draft_t1(self.eng, int(cur), pos0, 0, 0, ctypes.byref(margin)))
+        drafts = [d0]
+        prev_margin = float(margin.value)
+        for k in range(1, self.mtp_max_drafts):
+            if self.mtp_min_margin > 0.0 and prev_margin < self.mtp_min_margin:
+                break
+            mk = ctypes.c_float(0.0)
+            dk = int(self.L.q4h_m4_hybrid_mtp_draft_t1(self.eng, int(drafts[k - 1]), pos0 + k, 2, 0, ctypes.byref(mk)))
+            drafts.append(dk)
+            prev_margin = float(mk.value)
+
+        n_drafts = len(drafts)
+        vtoks = [int(cur)] + drafts
+        preds = self._forward_trunk_hybrid(
+            vtoks,
+            need_logits=True,
+            all_logits=True,
+            save_for_mtp=True,
+            save_gdn_rb=True,
+            snapshot_seq=True,
+            use_seq_pf=False,
+        )
+        n_acc = 0
+        while n_acc < n_drafts and drafts[n_acc] == preds[n_acc]:
+            n_acc += 1
+        n_keep = n_acc + 1
+        bonus = preds[n_acc]
+
+        self._commit_ane_gdn_t6(n_acc)
+        self.L.q4h_m4_hybrid_commit_gpu_gdn(self.eng, n_keep, bool(n_acc == n_drafts))
+        if n_keep < len(vtoks):
+            self.L.q4h_commit_prefix_seq(self.eng, n_keep)
+        self.pos = pos0 + n_keep
+
+        if n_acc > 0:
+            acc_arr = (ctypes.c_int32 * n_acc)(*drafts[:n_acc])
+            self.L.q4h_m4_hybrid_mtp_catchup(self.eng, acc_arr, n_acc, pos0 + 1, False, False)
+        self.L.q4h_set_pending_h_from_trunk(self.eng, n_acc)
+        return drafts[:n_acc] + [bonus], n_acc, n_drafts, bonus
+
+    def generate_greedy(self, prompt_tokens: list[int], max_new: int = 128, use_mtp: bool = True):
+        self.reset()
+        first_list, pre_ms = self.prefill(prompt_tokens)
+        cur = first_list[0]
+        out_tokens = [cur]
+        t_dec0 = time.perf_counter()
+        n_cycles = 0
+        n_drafted = 0
+        n_accepted = 0
+
+        if not (use_mtp and self.use_mtp):
+            while len(out_tokens) < max_new and not self.is_eog(cur):
+                cur = self.forward_t1(cur)[0]
+                out_tokens.append(cur)
+                n_cycles += 1
+        else:
+            while len(out_tokens) < max_new and not self.is_eog(cur):
+                if self.pos + self.mtp_max_drafts + 1 >= self.max_ctx:
+                    cur = self.forward_t1(cur)[0]
+                    out_tokens.append(cur)
+                    n_cycles += 1
+                    continue
+                batch_new, n_acc, n_dft, bonus = self.mtp5_step(cur)
+                n_cycles += 1
+                n_drafted += n_dft
+                n_accepted += n_acc
+                for tk in batch_new:
+                    out_tokens.append(tk)
+                    if len(out_tokens) >= max_new or self.is_eog(tk):
+                        cur = tk
+                        break
+                else:
+                    cur = bonus
+
+        dec_ms = (time.perf_counter() - t_dec0) * 1000.0
+        text = b"".join(self.detokenize_token(t) for t in out_tokens).decode("utf-8", errors="replace")
+        return {
+            "tokens": out_tokens,
+            "text": text,
+            "pre_ms": pre_ms,
+            "pre_tps": len(prompt_tokens) / max(1e-6, pre_ms / 1000.0),
+            "dec_ms": dec_ms,
+            "dec_tps": max(1, len(out_tokens) - 1) / max(1e-6, dec_ms / 1000.0),
+            "cycles": n_cycles,
+            "drafted": n_drafted,
+            "accepted": n_accepted,
+        }
+
+
 def build_longctx4k_prompt() -> str:
     parts = [
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
@@ -592,13 +1300,25 @@ def build_longctx4k_prompt() -> str:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["hybrid", "legacy40"], default="hybrid")
+    ap.add_argument("--ane-layers", type=int, default=4)
     ap.add_argument("--ctx", type=int, default=8192)
-    ap.add_argument("--n-gen", type=int, default=64)
-    ap.add_argument("--mtp", type=int, default=0, help="0=T=1 decode parity check, 1=MTP3")
+    ap.add_argument("--n-gen", type=int, default=128)
+    ap.add_argument("--mtp", type=int, default=1, help="0=T=1 decode, 1=MTP5 (hybrid) / MTP3 (legacy40)")
+    ap.add_argument("--mtp-margin", type=float, default=0.6)
+    ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--test-4k", action="store_true")
     args = ap.parse_args()
 
-    eng = Qwen4M6ANEEngine(max_ctx=args.ctx, use_mtp=bool(args.mtp))
+    if args.mode == "hybrid":
+        eng = Qwen4M6HybridEngine(
+            max_ctx=args.ctx,
+            ane_layers=args.ane_layers,
+            use_mtp=bool(args.mtp),
+            mtp_min_margin=args.mtp_margin,
+        )
+    else:
+        eng = Qwen4M6ANEEngine(max_ctx=args.ctx, use_mtp=bool(args.mtp))
 
     code_prompt = (
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
@@ -607,20 +1327,23 @@ def main():
         "<|im_start|>assistant\n<think></think>"
     )
     ptoks = eng.tokenize(code_prompt)
-    print(f"\n=== CODE TEST ({len(ptoks)} prompt tok, n_gen={args.n_gen}, mtp={args.mtp}) ===", flush=True)
-    res = eng.generate_greedy(ptoks, max_new=args.n_gen, use_mtp3=bool(args.mtp))
-    print(f"Prefill: {len(ptoks)} tok in {res['pre_ms']:.1f} ms ({res['pre_tps']:.1f} t/s)", flush=True)
-    print(f"Decode:  {len(res['tokens'])-1} tok in {res['dec_ms']:.1f} ms ({res['dec_tps']:.2f} t/s) | cycles={res['cycles']} acc={res['accepted']}/{res['drafted']}", flush=True)
-    print(f"TOKEN_IDS[:24]: {res['tokens'][:24]}", flush=True)
-    print(f"TEXT:\n{res['text'][:400]}\n", flush=True)
+    for r in range(1, max(1, args.runs) + 1):
+        print(f"\n=== CODE TEST RUN{r} ({len(ptoks)} prompt tok, n_gen={args.n_gen}, mode={args.mode}, ane={args.ane_layers}L, mtp={args.mtp}) ===", flush=True)
+        res = eng.generate_greedy(ptoks, max_new=args.n_gen)
+        print(f"Prefill: {len(ptoks)} tok in {res['pre_ms']:.1f} ms ({res['pre_tps']:.1f} t/s)", flush=True)
+        print(f"Decode:  {len(res['tokens'])-1} tok in {res['dec_ms']:.1f} ms ({res['dec_tps']:.2f} t/s) | cycles={res['cycles']} acc={res['accepted']}/{res['drafted']}", flush=True)
+        print(f"TOKEN_IDS[:16]: {res['tokens'][:16]}", flush=True)
+        if r == 1:
+            print(f"TEXT:\n{res['text'][:300]}\n", flush=True)
 
     if args.test_4k:
         p4k = eng.tokenize(build_longctx4k_prompt())
-        print(f"=== 4K NEEDLE TEST ({len(p4k)} prompt tok) ===", flush=True)
-        res4k = eng.generate_greedy(p4k, max_new=24, use_mtp3=bool(args.mtp))
-        print(f"Prefill 4K: {len(p4k)} tok in {res4k['pre_ms']:.1f} ms ({res4k['pre_tps']:.2f} t/s)", flush=True)
-        print(f"Decode 4K:  {len(res4k['tokens'])-1} tok in {res4k['dec_ms']:.1f} ms ({res4k['dec_tps']:.2f} t/s)", flush=True)
-        print(f"4K TEXT: {res4k['text']!r}", flush=True)
+        for r in range(1, max(1, args.runs) + 1):
+            print(f"=== 4K NEEDLE TEST RUN{r} ({len(p4k)} prompt tok) ===", flush=True)
+            res4k = eng.generate_greedy(p4k, max_new=32)
+            print(f"Prefill 4K: {len(p4k)} tok in {res4k['pre_ms']:.1f} ms ({res4k['pre_tps']:.2f} t/s)", flush=True)
+            print(f"Decode 4K:  {len(res4k['tokens'])-1} tok in {res4k['dec_ms']:.1f} ms ({res4k['dec_tps']:.2f} t/s)", flush=True)
+            print(f"4K TEXT: {res4k['text']!r}", flush=True)
 
 
 if __name__ == "__main__":

@@ -470,28 +470,37 @@ struct HybridChatView: View {
                 }
 
                 // Live Telemetry Strip (single line; compact in landscape so chat stays generous)
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     metricPill(
                         vm.isGenerating || vm.decodeTps == 0 ? "Decode" : "Avg t/s",
                         String(format: "%.1f", vm.decodeTps),
                         .cyan,
-                        valSize: isLandscape ? 15 : 19,
+                        valSize: isLandscape ? 14 : 17,
                         labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
-                        "ANE calls",
+                        "Prefill",
+                        vm.prefillTps >= 100
+                            ? String(format: "%.0f", vm.prefillTps)
+                            : String(format: "%.1f", vm.prefillTps),
+                        vm.prefillTps > 0 ? .yellow : .gray,
+                        valSize: isLandscape ? 14 : 17,
+                        labelSize: isLandscape ? 9 : 10
+                    )
+                    metricPill(
+                        "ANE",
                         vm.aneCalls >= 1000
                             ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
                             : "\(vm.aneCalls)",
                         vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
-                        valSize: isLandscape ? 15 : 19,
+                        valSize: isLandscape ? 14 : 17,
                         labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
-                        "MTP5 t/c",
+                        "MTP5",
                         String(format: "%.2f", vm.mtpTokPerCyc),
                         .mint,
-                        valSize: isLandscape ? 14 : 18,
+                        valSize: isLandscape ? 14 : 17,
                         labelSize: isLandscape ? 9 : 10
                     )
                     Button(action: { vm.showRamSheet = true }) {
@@ -499,7 +508,7 @@ struct HybridChatView: View {
                             "RAM ▾",
                             String(format: "%.2f", vm.ramGB),
                             .orange,
-                            valSize: isLandscape ? 14 : 18,
+                            valSize: isLandscape ? 14 : 17,
                             labelSize: isLandscape ? 9 : 10
                         )
                     }
@@ -509,14 +518,14 @@ struct HybridChatView: View {
                         "Cache",
                         String(format: "%.0f%%", vm.slruHitPct),
                         .purple,
-                        valSize: isLandscape ? 14 : 18,
+                        valSize: isLandscape ? 13 : 16,
                         labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
                         "Therm",
                         vm.thermal,
                         vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
-                        valSize: isLandscape ? 12 : 14,
+                        valSize: isLandscape ? 11 : 13,
                         labelSize: isLandscape ? 9 : 10
                     )
                 }

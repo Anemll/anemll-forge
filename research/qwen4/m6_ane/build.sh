@@ -31,9 +31,11 @@ EOF
 echo "[build] Compiling libqwen4_m6_hybrid.dylib (Apple frameworks only, ZERO llama.cpp)..."
 clang++ -std=c++17 -O3 -ObjC++ -fobjc-arc -shared \
   -I"$SCRIPT_DIR" \
+  -install_name "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib" \
   "$SCRIPT_DIR/qwen4_m6_hybrid_engine.mm" \
   -framework Foundation -framework Metal -framework Accelerate \
-  -o "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib"
+  -o "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib.tmp"
+mv -f "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib.tmp" "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib"
 
 if [[ -x "$REPO_ROOT/coreai/swift_bridge/build.sh" ]] && [[ ! -f "$REPO_ROOT/coreai/swift_bridge/libcoreai_bridge.dylib" ]]; then
   echo "[build] Building coreai/swift_bridge/libcoreai_bridge.dylib..."
