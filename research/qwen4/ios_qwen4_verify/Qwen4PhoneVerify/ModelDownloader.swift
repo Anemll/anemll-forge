@@ -408,6 +408,7 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
 @MainActor
 final class ModelWeightsManager: ObservableObject {
     static let aneSubdir = "ane_h19p_m2_p64_int8"
+    static let aneSubdirP128 = "ane_h19p_m2_p128_int8"
     static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
     static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
@@ -422,8 +423,16 @@ final class ModelWeightsManager: ObservableObject {
         "chunk_28_31.aimodelc",
         "chunk_32_35.aimodelc",
         "chunk_36_39.aimodelc",
-        "chunk_mtp40.aimodelc",
     ]
+
+    static func activeAneDir() -> URL {
+        let docs = documentsDir
+        let p128 = docs.appendingPathComponent(aneSubdirP128)
+        if FileManager.default.fileExists(atPath: p128.appendingPathComponent("chunk_00_03.aimodelc/metadata.json").path) {
+            return p128
+        }
+        return docs.appendingPathComponent(aneSubdir)
+    }
 
     // Configurable Hugging Face repos (persisted in UserDefaults)
     @Published var coreAIRepo: String {
@@ -488,14 +497,15 @@ final class ModelWeightsManager: ObservableObject {
     static func hasAllRequiredWeights() -> Bool {
         let fm = FileManager.default
         let docs = documentsDir
-        let aneDir = docs.appendingPathComponent(aneSubdir)
+        let aneDir = activeAneDir()
+        let smallDir = docs.appendingPathComponent(aneSubdir)
 
         for bundle in aneBundles {
             let meta = aneDir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
             if !fm.fileExists(atPath: meta.path) { return false }
         }
-        let smallBin = aneDir.appendingPathComponent("small_weights.bin")
-        let smallMan = aneDir.appendingPathComponent("small_weights_manifest.json")
+        let smallBin = smallDir.appendingPathComponent("small_weights.bin")
+        let smallMan = smallDir.appendingPathComponent("small_weights_manifest.json")
         guard fileSize(smallBin) > 400_000_000, fm.fileExists(atPath: smallMan.path) else { return false }
 
         let gguf = docs.appendingPathComponent(ggufFileName)
@@ -527,7 +537,8 @@ final class ModelWeightsManager: ObservableObject {
     func refreshLocalStatus() {
         let fm = FileManager.default
         let docs = Self.documentsDir
-        let aneDir = docs.appendingPathComponent(Self.aneSubdir)
+        let aneDir = Self.activeAneDir()
+        let smallDir = docs.appendingPathComponent(Self.aneSubdir)
 
         // Check free disk space
         if let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
@@ -535,15 +546,15 @@ final class ModelWeightsManager: ObservableObject {
             freeDiskGB = Double(free) / 1e9
         }
 
-        // 1. CoreAI ANE bundles (5 .aimodelc)
+        // 1. CoreAI ANE bundles (10 .aimodelc)
         let bundlesOK = Self.aneBundles.allSatisfy {
             fm.fileExists(atPath: aneDir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
         }
         let bundlesBytes = Self.aneBundles.reduce(Int64(0)) { $0 + Self.directorySize(aneDir.appendingPathComponent($1)) }
 
         // 2. Metal 4 small_weights.bin + manifest
-        let smallBinBytes = Self.fileSize(aneDir.appendingPathComponent("small_weights.bin"))
-        let smallManOK = fm.fileExists(atPath: aneDir.appendingPathComponent("small_weights_manifest.json").path)
+        let smallBinBytes = Self.fileSize(smallDir.appendingPathComponent("small_weights.bin"))
+        let smallManOK = fm.fileExists(atPath: smallDir.appendingPathComponent("small_weights_manifest.json").path)
         let smallOK = smallBinBytes > 400_000_000 && smallManOK
 
         // 3. Routed MoE + Embeddings GGUF
