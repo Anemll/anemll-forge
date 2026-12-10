@@ -279,6 +279,37 @@ private final class BatchSurfs: @unchecked Sendable {
     }
 }
 
+private final class StreamPrefillChunk: @unchecked Sendable {
+    let chunkId: Int
+    let model: AIModel
+    let gdnP64: [Int: InferenceFunction]
+    let gdnT6: [Int: InferenceFunction]
+    let hasRecNext: Bool
+
+    init(chunkId: Int, model: AIModel, needT6: Bool) throws {
+        self.chunkId = chunkId
+        self.model = model
+        var p64Map: [Int: InferenceFunction] = [:]
+        var t6Map: [Int: InferenceFunction] = [:]
+        var recNext = true
+        for off in 0..<3 {
+            let il = chunkId * 4 + off
+            let p = String(format: "L%02d", il)
+            p64Map[il] = try model.loadFunction(named: "\(p)_p64")!
+            if needT6 {
+                let f6 = try model.loadFunction(named: "\(p)_t6")!
+                t6Map[il] = f6
+                if off == 0 {
+                    recNext = (f6.descriptor.outputDescriptor(of: "new_rec") != nil)
+                }
+            }
+        }
+        self.gdnP64 = p64Map
+        self.gdnT6 = t6Map
+        self.hasRecNext = recNext
+    }
+}
+
 // MARK: - Reusable Interactive & Benchmark Session (Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX)
 
 actor Qwen4HybridSession {
@@ -314,6 +345,8 @@ actor Qwen4HybridSession {
     private let aneLayerIndices: [Int]
     private let gdnLayerIndices: [Int]
     private let aneLayerMask: UInt64
+    private let aneDirURL: URL
+    private let hasAll10AneChunks: Bool
 
     private let s6: BatchSurfs?
     private var s128: BatchSurfs? = nil
@@ -323,6 +356,14 @@ actor Qwen4HybridSession {
     private var pfCurP64Ptrs: [UnsafeMutableRawPointer?] = []
     private var pfOutP64Ptrs: [UnsafeRawPointer?] = []
     private var pfP64Stride: Int32 = 64
+    private var pfStreamConv: [HybridBuf] = []
+    private var pfStreamRec: [HybridBuf] = []
+    private var pfStreamConvAll6: HybridBuf? = nil
+    private var pfStreamRecAll6: HybridBuf? = nil
+    private var pfStreamKh6: HybridBuf? = nil
+    private var pfStreamVh6: HybridBuf? = nil
+    private var pfStreamBg6: HybridBuf? = nil
+    private var pfStreamHasRecNext: Bool = true
     private var lastTop5: [(Int, Float, String)] = []
 
     private let ctxLimit: Int
@@ -529,6 +570,13 @@ actor Qwen4HybridSession {
         self.chunkModels = chunks
         self.layers = ls
         self.aneLayerMask = mask
+        self.aneDirURL = aneDir
+        var all10 = true
+        for c in 0..<10 {
+            let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", c * 4, c * 4 + 3))
+            if !fm.fileExists(atPath: u.path) { all10 = false; break }
+        }
+        self.hasAll10AneChunks = all10
         self.aneLayerIndices = ls.compactMap { $0?.index }
         self.gdnLayerIndices = ls.compactMap { ($0 != nil && !$0!.isQSA) ? $0!.index : nil }
         self.aneDeviceArch = AIModel.deviceArchitectureName
@@ -748,33 +796,78 @@ actor Qwen4HybridSession {
         }
     }
 
-    // Zero-Copy Batched Tile ANE GDN Prefill:
+    private func ensurePfStreamStateBufs() {
+        guard pfStreamConv.isEmpty else { return }
+        guard let firstGdn = layers.compactMap({ ($0 != nil && !$0!.isQSA) ? $0! : nil }).first,
+              let f6 = firstGdn.fnGdnT6 else { return }
+        pfStreamConv = [
+            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "conv_state")),
+            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "conv_state")),
+        ]
+        pfStreamRec = [
+            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "rec_state")),
+            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "rec_state")),
+        ]
+        pfStreamConvAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "conv_all"))
+        if f6.descriptor.outputDescriptor(of: "new_rec") != nil {
+            pfStreamHasRecNext = true
+            pfStreamKh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "kh_out"))
+            pfStreamVh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "vh_out"))
+            pfStreamBg6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "bg_out"))
+        } else {
+            pfStreamHasRecNext = false
+            pfStreamRecAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "rec_all"))
+        }
+    }
+
+    private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool) async throws -> StreamPrefillChunk {
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3))
+        let m = try await AIModel(contentsOf: u, options: opts)
+        return try StreamPrefillChunk(chunkId: chunkId, model: m, needT6: needT6)
+    }
+
+    // Zero-Copy Batched Tile ANE GDN Prefill (shared by permanent LayerSlots and streamed GDN30 prefill chunks):
     //   - Inputs already packed into pfCurP64[b0..<b0+nP64] by GPU f32_row_to_fp16_col_kernel!
     //   - Batch-encodes ALL nP64 blocks onto aneQueue with ONE single await stream.currentWorkCompleted()!
     //   - Outputs stay in pfOutP64[b0..<b0+nP64] for fused GPU mhc_combine_single_ane_f16_kernel!
-    //   - ZERO CPU pack, ZERO CPU unpack, ZERO per-block awaits!
-    private func runAneGdnTileZeroCopy(_ L: LayerSlot, T: Int, tOff: Int) async throws {
+    private func runAneGdnTileZeroCopyCore(
+        fnP64: InferenceFunction,
+        fnT6: InferenceFunction?,
+        hasRecNext: Bool,
+        convState: [HybridBuf],
+        recState: [HybridBuf],
+        convAll6: HybridBuf?,
+        recAll6: HybridBuf?,
+        kh6: HybridBuf?,
+        vh6: HybridBuf?,
+        bg6: HybridBuf?,
+        stateCur: inout Int,
+        T: Int,
+        tOff: Int
+    ) async throws {
         let tAne0 = CFAbsoluteTimeGetCurrent()
         let b0 = tOff / 64
         let nP64 = T / 64
-        if nP64 > 0, let fnP64 = L.fnGdnP128 {
+        if nP64 > 0 {
             for bi in 0..<nP64 {
-                let sIn = L.stateCur
+                let sIn = stateCur
                 let sOut = sIn ^ 1
                 try encodeANE(
                     fnP64,
                     inputs: [
                         "cur": pfCurP64[b0 + bi].asyncVal,
-                        "conv_state": L.convState[sIn].asyncVal,
-                        "rec_state": L.recState[sIn].asyncVal
+                        "conv_state": convState[sIn].asyncVal,
+                        "rec_state": recState[sIn].asyncVal
                     ],
                     outputs: [
                         ("gdn_out", pfOutP64[b0 + bi]),
-                        ("new_conv_state", L.convState[sOut]),
-                        ("new_rec_state", L.recState[sOut])
+                        ("new_conv_state", convState[sOut]),
+                        ("new_rec_state", recState[sOut])
                     ]
                 )
-                L.stateCur = sOut
+                stateCur = sOut
             }
             let tw0 = CFAbsoluteTimeGetCurrent()
             await stream.currentWorkCompleted()
@@ -782,60 +875,71 @@ actor Qwen4HybridSession {
         }
         // Optional <64 token tail on the very last tile (at most 63 tokens = 10x t6 blocks, ~0.3 ms)
         let remStart = nP64 * 64
-        if remStart < T {
+        if remStart < T, let fnT6 = fnT6 {
             var off = remStart
             while off < T {
                 let len = min(6, T - off)
                 let b = s6!
                 q4h_m4_hybrid_pack_cur(eng, Int32(tOff + off), Int32(len), Int32(b.cur.strideElems(1)), b.cur.baseAddress)
-                let sIn = L.stateCur
+                let sIn = stateCur
                 let sOut = sIn ^ 1
-                if L.hasRecNext {
+                if hasRecNext {
                     try await runANE(
-                        L.fnGdnT6!,
-                        inputs: ["cur": b.cur.asyncVal, "conv_state": L.convState[sIn].asyncVal, "rec_state": L.recState[sIn].asyncVal],
-                        outputs: [("gdn_out", b.out), ("conv_all", L.convAll6!), ("new_rec", L.recState[sOut]),
-                                  ("kh_out", L.kh6!), ("vh_out", L.vh6!), ("bg_out", L.bg6!)]
+                        fnT6,
+                        inputs: ["cur": b.cur.asyncVal, "conv_state": convState[sIn].asyncVal, "rec_state": recState[sIn].asyncVal],
+                        outputs: [("gdn_out", b.out), ("conv_all", convAll6!), ("new_rec", recState[sOut]),
+                                  ("kh_out", kh6!), ("vh_out", vh6!), ("bg_out", bg6!)]
                     )
-                    let cDstS1 = Int32(L.convState[sOut].strideElems(1))
-                    let cSrcS1 = Int32(L.convAll6!.strideElems(1))
-                    var cd: [UnsafeMutableRawPointer?] = [L.convState[sOut].baseAddress]
-                    var cs: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.convAll6!.baseAddress)]
-                    var ri: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.recState[sIn].baseAddress)]
-                    var ro: [UnsafeMutableRawPointer?] = [L.recState[sOut].baseAddress]
-                    var kh: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.kh6!.baseAddress)]
-                    var vh: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.vh6!.baseAddress)]
-                    var bg: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.bg6!.baseAddress)]
+                    let cDstS1 = Int32(convState[sOut].strideElems(1))
+                    let cSrcS1 = Int32(convAll6!.strideElems(1))
+                    var cd: [UnsafeMutableRawPointer?] = [convState[sOut].baseAddress]
+                    var cs: [UnsafeRawPointer?]        = [UnsafeRawPointer(convAll6!.baseAddress)]
+                    var ri: [UnsafeRawPointer?]        = [UnsafeRawPointer(recState[sIn].baseAddress)]
+                    var ro: [UnsafeMutableRawPointer?] = [recState[sOut].baseAddress]
+                    var kh: [UnsafeRawPointer?]        = [UnsafeRawPointer(kh6!.baseAddress)]
+                    var vh: [UnsafeRawPointer?]        = [UnsafeRawPointer(vh6!.baseAddress)]
+                    var bg: [UnsafeRawPointer?]        = [UnsafeRawPointer(bg6!.baseAddress)]
                     q4h_commit_gdn_rec_gpu(
                         eng, 1, Int32(len - 1), len < 6,
                         &cd, &cs, cDstS1, cSrcS1,
-                        &ri, &ro, Int32(L.recState[0].strideElems(0)), Int32(L.recState[0].strideElems(1)),
-                        &kh, Int32(L.kh6!.strideElems(0)), Int32(L.kh6!.strideElems(1)),
-                        &vh, Int32(L.vh6!.strideElems(0)), Int32(L.vh6!.strideElems(1)),
-                        &bg, Int32(L.bg6!.strideElems(0)), Int32(L.bg6!.strideElems(1))
+                        &ri, &ro, Int32(recState[0].strideElems(0)), Int32(recState[0].strideElems(1)),
+                        &kh, Int32(kh6!.strideElems(0)), Int32(kh6!.strideElems(1)),
+                        &vh, Int32(vh6!.strideElems(0)), Int32(vh6!.strideElems(1)),
+                        &bg, Int32(bg6!.strideElems(0)), Int32(bg6!.strideElems(1))
                     )
                 } else {
                     try await runANE(
-                        L.fnGdnT6!,
-                        inputs: ["cur": b.cur.asyncVal, "conv_state": L.convState[sIn].asyncVal, "rec_state": L.recState[sIn].asyncVal],
-                        outputs: [("gdn_out", b.out), ("conv_all", L.convAll6!), ("rec_all", L.recAll6!)]
+                        fnT6,
+                        inputs: ["cur": b.cur.asyncVal, "conv_state": convState[sIn].asyncVal, "rec_state": recState[sIn].asyncVal],
+                        outputs: [("gdn_out", b.out), ("conv_all", convAll6!), ("rec_all", recAll6!)]
                     )
-                    let cDstS1 = Int32(L.convState[sOut].strideElems(1))
-                    let cSrcS1 = Int32(L.convAll6!.strideElems(1))
-                    let recSrcStride0 = L.recAll6!.strideElems(0) * L.recAll6!.elemBytes
-                    let recCopyBytes  = min(L.recState[0].allocationSize, recSrcStride0)
-                    var cd: [UnsafeMutableRawPointer?] = [L.convState[sOut].baseAddress]
-                    var cs: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.convAll6!.baseAddress)]
-                    var rd: [UnsafeMutableRawPointer?] = [L.recState[sOut].baseAddress]
-                    var rs: [UnsafeRawPointer?]        = [UnsafeRawPointer(L.recAll6!.baseAddress)]
+                    let cDstS1 = Int32(convState[sOut].strideElems(1))
+                    let cSrcS1 = Int32(convAll6!.strideElems(1))
+                    let recSrcStride0 = recAll6!.strideElems(0) * recAll6!.elemBytes
+                    let recCopyBytes  = min(recState[0].allocationSize, recSrcStride0)
+                    var cd: [UnsafeMutableRawPointer?] = [convState[sOut].baseAddress]
+                    var cs: [UnsafeRawPointer?]        = [UnsafeRawPointer(convAll6!.baseAddress)]
+                    var rd: [UnsafeMutableRawPointer?] = [recState[sOut].baseAddress]
+                    var rs: [UnsafeRawPointer?]        = [UnsafeRawPointer(recAll6!.baseAddress)]
                     q4h_commit_gdn_t4_states(1, Int32(len - 1), &cd, &cs, cDstS1, cSrcS1, &rd, &rs, recCopyBytes, recSrcStride0)
                 }
-                L.stateCur = sOut
+                stateCur = sOut
                 q4h_m4_hybrid_unpack_out(eng, Int32(tOff + off), Int32(len), Int32(b.out.strideElems(1)), b.out.baseAddress)
                 off += len
             }
         }
         msAneGdn += (CFAbsoluteTimeGetCurrent() - tAne0) * 1e3
+    }
+
+    private func runAneGdnTileZeroCopy(_ L: LayerSlot, T: Int, tOff: Int) async throws {
+        var sc = L.stateCur
+        try await runAneGdnTileZeroCopyCore(
+            fnP64: L.fnGdnP128!, fnT6: L.fnGdnT6, hasRecNext: L.hasRecNext,
+            convState: L.convState, recState: L.recState,
+            convAll6: L.convAll6, recAll6: L.recAll6, kh6: L.kh6, vh6: L.vh6, bg6: L.bg6,
+            stateCur: &sc, T: T, tOff: tOff
+        )
+        L.stateCur = sc
     }
 
     // Run ONE ANE layer across T > 6 tokens (p64 + tail t6) during single-pass hybrid prefill!
@@ -1152,7 +1256,7 @@ actor Qwen4HybridSession {
         snapshotSeq: Bool,
         useSeqPf: Bool,
         shouldStop: (@Sendable () async -> Bool)? = nil,
-        onLayerProgress: (@Sendable (Int) -> Void)? = nil
+        onLayerProgress: (@Sendable (Int, UInt64) -> Void)? = nil
     ) async throws -> [Int32] {
         let T = tokens.count
         if snapshotSeq { q4h_snapshot_seq(eng) }
@@ -1179,8 +1283,58 @@ actor Qwen4HybridSession {
         let pfMidMax   = pfArgInt("-pf_mid_max", 1536)
         let pfUseCross = pfTileMode.hasSuffix("_x")
         let pfUseZC    = (pfTileMode != "2half_sync") && (pfArgInt("-pf_zc", 1) != 0)
+        let pfStreamOn = (pfArgInt("-pf_stream_gdn30", 1) != 0)
+        let availMemMB = hybridAvailMemMBPublic()
+        let useStreamGdn30 = useSeqPf && T >= 1024 && pfUseZC && pfUseCross &&
+            hasAll10AneChunks && aneLayerCount > 0 && aneLayerCount < 30 && pfStreamOn &&
+            (availMemMB >= 1550.0)
+        let streamPreloadAhead = (availMemMB >= 2200.0)
+
         if useSeqPf && T >= 1024 && pfUseZC && !gdnLayerIndices.isEmpty {
             ensurePfZeroCopyPool(nP64: T / 64)
+        }
+        if useStreamGdn30 {
+            ensurePfStreamStateBufs()
+        }
+
+        let activeMask: UInt64 = useStreamGdn30 ? (aneLayerMask | 0x7777777777) : aneLayerMask
+        if useStreamGdn30 {
+            q4h_m4_hybrid_set_active_ane_mask(eng, activeMask)
+        }
+        var activeStreamChunk: StreamPrefillChunk? = nil
+        var nextChunkTask: Task<StreamPrefillChunk, Error>? = nil
+        let needStreamT6 = (T % 64) != 0
+        let streamAneDir = aneDirURL
+        if useStreamGdn30 && streamPreloadAhead {
+            // Find first chunk that has a streamed (non-permanent) GDN layer
+            var firstStreamChunk: Int? = nil
+            for c in 0..<10 {
+                let il0 = c * 4
+                if layers[il0] == nil && ((activeMask & (1 << UInt64(il0))) != 0) {
+                    firstStreamChunk = c
+                    break
+                }
+            }
+            if let c0 = firstStreamChunk {
+                nextChunkTask = Task.detached(priority: .userInitiated) {
+                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: c0, needT6: needStreamT6)
+                }
+            }
+        }
+        defer {
+            nextChunkTask?.cancel()
+            nextChunkTask = nil
+            activeStreamChunk = nil
+            if useStreamGdn30 {
+                q4h_m4_hybrid_set_active_ane_mask(eng, aneLayerMask)
+            }
+        }
+
+        @inline(__always) func isAneLayer(_ idx: Int) -> Bool {
+            idx >= 0 && idx < 40 && ((activeMask & (1 << UInt64(idx))) != 0)
+        }
+        @inline(__always) func isAneGdnLayer(_ idx: Int) -> Bool {
+            isAneLayer(idx) && (idx % 4 != 3)
         }
 
         var prevTileCommitted: [DispatchSemaphore]? = nil
@@ -1190,11 +1344,11 @@ actor Qwen4HybridSession {
                 gpuPostGroup.wait()
                 return []
             }
-            if layers[il] == nil {
+            if !isAneLayer(il) {
                 var end = il + 1
-                while end < 40 && layers[end] == nil { end += 1 }
+                while end < 40 && !isAneLayer(end) { end += 1 }
                 let canHandoffToAne = useSeqPf && T >= 1024 && pfUseCross &&
-                    end >= 2 && end < 40 && layers[end] != nil && !layers[end]!.isQSA
+                    end >= 2 && end < 40 && isAneGdnLayer(end)
                 let tg0 = CFAbsoluteTimeGetCurrent()
                 if canHandoffToAne {
                     if end - 1 > il {
@@ -1245,9 +1399,8 @@ actor Qwen4HybridSession {
                     prevTileCommitted = nil
                 }
                 il = end
-                onLayerProgress?(il)
-            } else {
-                let L = layers[il]!
+                onLayerProgress?(il, aneCallsSession)
+            } else if let L = layers[il] {
                 if T <= 6, let b6 = s6 {
                     let tp0 = CFAbsoluteTimeGetCurrent()
                     q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), saveGdnRb, Int32(b6.cur.strideElems(1)), b6.cur.baseAddress)
@@ -1300,7 +1453,7 @@ actor Qwen4HybridSession {
                         } else {
                             // Decoupled 3-Engine Zero-Copy Wavefront: ANE (stream) || GPU MoE (gpuPostQueue -> eng->queue) || NVMe (early_pf on tile 0)!
                             let canFuseNextPerTile = pfUseCross && tiles.count >= 2 && tiles.count <= 16 &&
-                                (il + 1) >= 2 && (il + 1) < 40 && layers[il + 1] != nil && !layers[il + 1]!.isQSA
+                                (il + 1) >= 2 && (il + 1) < 40 && isAneGdnLayer(il + 1)
                             let curSems: [DispatchSemaphore]? = canFuseNextPerTile
                                 ? (0..<tiles.count).map { _ in DispatchSemaphore(value: 0) } : nil
                             let curIl = Int32(il)
@@ -1379,7 +1532,137 @@ actor Qwen4HybridSession {
                     }
                 }
                 il += 1
-                if il % 4 == 0 { onLayerProgress?(il) }
+                if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
+            } else {
+                // Streamed GDN30 ANE prefill layer (chunks 1..9: <=2 chunks in RAM, 0 MB kept for decode, exact GDN state sync!)
+                let chunkId = il / 4
+                if activeStreamChunk?.chunkId != chunkId {
+                    activeStreamChunk = nil
+                    if let task = nextChunkTask {
+                        activeStreamChunk = try await task.value
+                        nextChunkTask = nil
+                    } else {
+                        activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6)
+                    }
+                    // Preload the next streamed chunk asynchronously while current chunk runs (~25 ms << ~350 ms!)
+                    if streamPreloadAhead {
+                        var nextC: Int? = nil
+                        for c in (chunkId + 1)..<10 {
+                            let il0 = c * 4
+                            if layers[il0] == nil && isAneGdnLayer(il0) { nextC = c; break }
+                        }
+                        if let nc = nextC {
+                            nextChunkTask = Task.detached(priority: .userInitiated) {
+                                try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nc, needT6: needStreamT6)
+                            }
+                        }
+                    }
+                }
+                let scChunk = activeStreamChunk!
+                let fnP64 = scChunk.gdnP64[il]!
+                let fnT6  = scChunk.gdnT6[il]
+                let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax)
+
+                if prevTileCommitted == nil {
+                    let tp0 = CFAbsoluteTimeGetCurrent()
+                    let totalP64 = Int32(T / 64)
+                    let stride = pfP64Stride
+                    pfCurP64Ptrs.withUnsafeBufferPointer { bp in
+                        q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, bp.baseAddress)
+                    }
+                    msAnePreWall += (CFAbsoluteTimeGetCurrent() - tp0) * 1e3
+                }
+
+                // Initialize shared ANE GDN state from zero (pos==0) or GPU state (multi-turn pos>0)
+                if pos == 0 {
+                    pfStreamConv[0].zero()
+                    pfStreamRec[0].zero()
+                } else {
+                    q4h_m4_hybrid_sync_gdn_state(
+                        eng, Int32(il), false,
+                        pfStreamConv[0].baseAddress, Int32(pfStreamConv[0].strideElems(1)),
+                        pfStreamRec[0].baseAddress, Int32(pfStreamRec[0].strideElems(0)), Int32(pfStreamRec[0].strideElems(1))
+                    )
+                }
+                var streamStateCur = 0
+
+                let canFuseNextPerTile = pfUseCross && tiles.count >= 2 && tiles.count <= 16 &&
+                    (il + 1) >= 2 && (il + 1) < 40 && isAneGdnLayer(il + 1)
+                let curSems: [DispatchSemaphore]? = canFuseNextPerTile
+                    ? (0..<tiles.count).map { _ in DispatchSemaphore(value: 0) } : nil
+                let curIl = Int32(il)
+                let nTiles = Int32(tiles.count)
+                let tFull = Int32(T)
+                let engPtr = eng
+                let prevSems = prevTileCommitted
+                let p64Stride = pfP64Stride
+                let outPtrsSnap = pfOutP64Ptrs
+                let curPtrsSnap = canFuseNextPerTile ? pfCurP64Ptrs : []
+
+                for (ti, tile) in tiles.enumerated() {
+                    if let ps = prevSems {
+                        let tw0 = CFAbsoluteTimeGetCurrent()
+                        ps[ti].wait()
+                        q4h_m4_hybrid_wait_next_tile(engPtr, curIl, Int32(ti))
+                        msAnePreWall += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3
+                    }
+                    try await runAneGdnTileZeroCopyCore(
+                        fnP64: fnP64, fnT6: fnT6, hasRecNext: scChunk.hasRecNext && pfStreamHasRecNext,
+                        convState: pfStreamConv, recState: pfStreamRec,
+                        convAll6: pfStreamConvAll6, recAll6: pfStreamRecAll6,
+                        kh6: pfStreamKh6, vh6: pfStreamVh6, bg6: pfStreamBg6,
+                        stateCur: &streamStateCur, T: tile.len, tOff: tile.off
+                    )
+                    let semToSignal = curSems?[ti]
+                    let b0 = tile.off / 64
+                    let nP64 = Int32(tile.len / 64)
+                    gpuPostGroup.enter()
+                    gpuPostQueue.async {
+                        let outSlice = Array(outPtrsSnap[b0..<(b0 + Int(nP64))])
+                        outSlice.withUnsafeBufferPointer { obp in
+                            if canFuseNextPerTile {
+                                let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
+                                curSlice.withUnsafeBufferPointer { cbp in
+                                    q4h_m4_hybrid_ane_post_tile_zc(
+                                        engPtr, curIl, Int32(ti), nTiles,
+                                        Int32(tile.off), Int32(tile.len), tFull,
+                                        pfEarlyPf, true, nP64, p64Stride,
+                                        obp.baseAddress, cbp.baseAddress
+                                    )
+                                }
+                            } else {
+                                q4h_m4_hybrid_ane_post_tile_zc(
+                                    engPtr, curIl, Int32(ti), nTiles,
+                                    Int32(tile.off), Int32(tile.len), tFull,
+                                    pfEarlyPf, false, nP64, p64Stride,
+                                    obp.baseAddress, nil
+                                )
+                            }
+                        }
+                        semToSignal?.signal()
+                        self.gpuPostGroup.leave()
+                    }
+                }
+                // Sync final post-prefill GDN state ANE -> GPU wr_ping slot (~0.05 ms!)
+                q4h_m4_hybrid_sync_gdn_state(
+                    eng, Int32(il), true,
+                    pfStreamConv[streamStateCur].baseAddress, Int32(pfStreamConv[streamStateCur].strideElems(1)),
+                    pfStreamRec[streamStateCur].baseAddress, Int32(pfStreamRec[streamStateCur].strideElems(0)), Int32(pfStreamRec[streamStateCur].strideElems(1))
+                )
+                if il % 4 == 2 {
+                    // Release this streamed chunk immediately after its 3rd GDN layer completes on ANE!
+                    activeStreamChunk = nil
+                }
+                if canFuseNextPerTile {
+                    prevTileCommitted = curSems
+                } else {
+                    let tpo = CFAbsoluteTimeGetCurrent()
+                    gpuPostGroup.wait()
+                    msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo) * 1e3
+                    prevTileCommitted = nil
+                }
+                il += 1
+                if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
             }
         }
         gpuPostGroup.wait()
@@ -1457,10 +1740,10 @@ actor Qwen4HybridSession {
                 useSeqPf: chunkPf,
                 shouldStop: shouldStop,
                 onLayerProgress: onProgress.map { cb in
-                    { doneLayers in
+                    { doneLayers, liveAneCalls in
                         let dt = max(CFAbsoluteTimeGetCurrent() - tStart, 1e-6)
                         let est = min(N, baseDone + (step * doneLayers) / 40)
-                        cb(est, N, Double(est) / dt, callsBase)
+                        cb(est, N, Double(est) / dt, liveAneCalls)
                     }
                 }
             )

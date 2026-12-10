@@ -4397,6 +4397,82 @@ void q4h_m4_hybrid_wait_next_tile(q4h_engine_t *eng, int il, int tile_idx) {
     }
 }
 
+void q4h_m4_hybrid_set_active_ane_mask(q4h_engine_t *eng, uint64_t active_mask) {
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (!s) return;
+    s->ane_layer_mask = active_mask;
+}
+
+void q4h_m4_hybrid_sync_gdn_state(
+        q4h_engine_t *eng, int il, bool ane_to_gpu,
+        void *ane_conv_fp16, int conv_s1,
+        void *ane_rec_fp16, int rec_s0, int rec_s1) {
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (!s || il < 0 || il >= 40) return;
+    const auto &L = s->layers[il];
+    if (L.is_qsa || L.gdn_idx < 0 || L.gdn_idx >= M4_N_GDN) return;
+    const int g = L.gdn_idx;
+    if (!s->gdn_conv_state[g] || !s->gdn_rec_state[0][g] || !s->gdn_rec_state[1][g]) return;
+
+    // During forwardTrunkHybrid, GPU reads gdn_rec_state[rd_ping] and writes gdn_rec_state[wr_ping];
+    // q4h_m4_hybrid_commit_gpu_gdn then flips s->gdn_ping = wr_ping.
+    const int gpu_slot = ane_to_gpu ? (1 - s->gdn_ping) : s->gdn_ping;
+    float  *gpu_conv = (float  *)s->gdn_conv_state[g].contents;
+    __fp16 *gpu_rec  = (__fp16 *)s->gdn_rec_state[gpu_slot][g].contents;
+    __fp16 *ane_conv = (__fp16 *)ane_conv_fp16;
+    __fp16 *ane_rec  = (__fp16 *)ane_rec_fp16;
+
+    if (ane_conv && conv_s1 >= 3) {
+        if (ane_to_gpu) {
+            for (int c = 0; c < Q4_HC_DIM; c++) {
+                const __fp16 *sr = ane_conv + (size_t)c * conv_s1;
+                float *dr = gpu_conv + (size_t)c * 3;
+                dr[0] = (float)sr[0];
+                dr[1] = (float)sr[1];
+                dr[2] = (float)sr[2];
+            }
+        } else {
+            for (int c = 0; c < Q4_HC_DIM; c++) {
+                const float *sr = gpu_conv + (size_t)c * 3;
+                __fp16 *dr = ane_conv + (size_t)c * conv_s1;
+                dr[0] = (__fp16)sr[0];
+                dr[1] = (__fp16)sr[1];
+                dr[2] = (__fp16)sr[2];
+            }
+        }
+    }
+    if (ane_rec && rec_s1 >= 128 && rec_s0 >= 128 * rec_s1) {
+        // ANE GDN bundles scale V and rec_state by GDN_SV = 64.0 to lift states out of FP16 subnormals!
+        constexpr float kAneToGpuScale = 1.0f / 64.0f;
+        constexpr float kGpuToAneScale = 64.0f;
+        if (ane_to_gpu) {
+            for (int h = 0; h < 32; h++) {
+                const __fp16 *sh = ane_rec + (size_t)h * rec_s0;
+                __fp16 *dh = gpu_rec + (size_t)h * 16384;
+                for (int dk = 0; dk < 128; dk++) {
+                    const __fp16 *sr = sh + (size_t)dk * rec_s1;
+                    __fp16 *dr = dh + (size_t)dk * 128;
+                    for (int dv = 0; dv < 128; dv++) {
+                        dr[dv] = (__fp16)((float)sr[dv] * kAneToGpuScale);
+                    }
+                }
+            }
+        } else {
+            for (int h = 0; h < 32; h++) {
+                const __fp16 *sh = gpu_rec + (size_t)h * 16384;
+                __fp16 *dh = ane_rec + (size_t)h * rec_s0;
+                for (int dk = 0; dk < 128; dk++) {
+                    const __fp16 *sr = sh + (size_t)dk * 128;
+                    __fp16 *dr = dh + (size_t)dk * rec_s1;
+                    for (int dv = 0; dv < 128; dv++) {
+                        dr[dv] = (__fp16)((float)sr[dv] * kGpuToAneScale);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void q4h_m4_hybrid_ane_post_half(
         q4h_engine_t *eng, int il, int t_off, int T_half, int T_full,
         bool is_first_half, bool is_last_half) {
