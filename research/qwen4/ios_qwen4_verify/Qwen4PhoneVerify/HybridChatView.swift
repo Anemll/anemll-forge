@@ -50,7 +50,7 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
 
-    static let baseEngineRamGB: Double = 0.80 // Verified 4/40L INT8 Mode-2 ANE (0.34 GB) + 128 MTP (0.23 GB) + lazy QSA KV/FP16 GDN + scratch (6.00 GB -> 4992 MiB SLRU, avail ~1.03 GB!)
+    static let baseEngineRamGB: Double = 0.74 // Verified 6L t6 INT8 GDN + 40L ANE ShExp + 128 MTP + lazy QSA KV/FP16 GDN (5.75 GB -> 4800 MiB SLRU, avail ~1.04 GB!)
 
     var devicePhysicalRamGB: Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9

@@ -1943,6 +1943,32 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         [moe_cb commit];
         s->pending_shexp_cb = sh_cb;
         s->pending_moe_cb   = moe_cb;
+    } else if (fuse_next_ane && use_ane_shexp) {
+        // Hot 100%-hit path with ANE ShExp + next ANE layer: commit GPU MoE IMMEDIATELY so GPU(MoE) || ANE(ShExp)
+        // overlap 100%, wait for ANE ShExp while GPU runs MoE, then queue tiny fused next-ANE prefix CB!
+        id<MTLCommandBuffer> moe_cb = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [moe_cb computeCommandEncoder];
+        if (use_mm64) m4_encode_moe_mm64x32_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
+        else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8);
+        [enc endEncoding];
+        [moe_cb commit];
+
+        id<MTLCommandBuffer> pre_cb = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc_p = [pre_cb computeCommandEncoder];
+        encode_fused_next_ane(enc_p);
+        [enc_p endEncoding];
+        if (s->ane_shexp_wait) s->ane_shexp_wait(s->ane_shexp_ctx);
+        if (eng->spin_ev) {
+            uint64_t tv = ++eng->spin_val;
+            [pre_cb encodeSignalEvent:eng->spin_ev value:tv];
+            s->fused_next_ane_il = il + 1;
+            s->fused_next_ane_ev = tv;
+        } else {
+            s->fused_next_ane_il = il + 1;
+        }
+        [pre_cb commit];
+        s->pending_shexp_cb = moe_cb;
+        s->pending_moe_cb   = pre_cb;
     } else {
         // Hot 100%-hit path: fuse ShExp (if GPU) + MoE (+ fused next ANE pre) in ONE command buffer!
         id<MTLCommandBuffer> moe_cb = [eng->queue commandBuffer];
@@ -1952,9 +1978,6 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8);
         encode_fused_next_ane(enc);
         [enc endEncoding];
-        if (fuse_next_ane && use_ane_shexp && s->ane_shexp_wait) {
-            s->ane_shexp_wait(s->ane_shexp_ctx);
-        }
         if (fuse_next_ane && eng->spin_ev) {
             uint64_t tv = ++eng->spin_val;
             [moe_cb encodeSignalEvent:eng->spin_ev value:tv];
@@ -2556,10 +2579,35 @@ static int32_t m4_mtp_draft_t1(q4h_engine_t *eng, q4_m4_state *s, int32_t tok, i
         };
 
         if (n_misses > 0) {
-            // Overlap ShExp on GPU concurrently with NVMe pread of missing blk.40 experts!
+            // Overlap ShExp + ALL HIT blk.40 Q4_K experts on GPU concurrently with NVMe pread of missing experts!
+            const int n_hit = Q4_TOP_K - n_misses;
+            const bool split_hit_miss = (n_hit > 0 && eng->pso_moe_gu_grp[LM.gate_type] && eng->pso_moe_down_grp[LM.down_type]);
+            if (split_hit_miss) {
+                int32_t  *g_slots = (int32_t  *)eng->buf_moe_grp_slots.contents;
+                uint32_t *g_offs  = (uint32_t *)eng->buf_moe_grp_offs.contents;
+                uint16_t *g_tk    = (uint16_t *)eng->buf_moe_grp_tk.contents;
+                const int32_t *slot_ids = (const int32_t *)eng->buf_moe_slot_ids.contents;
+                bool is_miss_r[Q4_TOP_K] = {};
+                for (int i = 0; i < n_misses; i++) {
+                    for (int r = 0; r < Q4_TOP_K; r++) {
+                        if (!is_miss_r[r] && r_ids[r] == misses[i].exp_id) { is_miss_r[r] = true; break; }
+                    }
+                }
+                int idx = 0;
+                for (int r = 0; r < Q4_TOP_K; r++) {
+                    if (!is_miss_r[r]) { g_slots[idx] = slot_ids[r]; g_offs[idx] = (uint32_t)idx; g_tk[idx] = (uint16_t)r; idx++; }
+                }
+                for (int r = 0; r < Q4_TOP_K; r++) {
+                    if (is_miss_r[r])  { g_slots[idx] = slot_ids[r]; g_offs[idx] = (uint32_t)idx; g_tk[idx] = (uint16_t)r; idx++; }
+                }
+                g_offs[idx] = (uint32_t)idx;
+            }
             id<MTLCommandBuffer> sh_cb = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> sh_enc = [sh_cb computeCommandEncoder];
             m4_encode_shexp(eng, s, sh_enc, 40, 1);
+            if (split_hit_miss) {
+                m4_encode_moe_grouped_slice(eng, sh_enc, 40, 1, slab_buf, margs, 0, (uint32_t)n_hit, false, false);
+            }
             [sh_enc endEncoding];
             [sh_cb commit];
 
@@ -2578,7 +2626,11 @@ static int32_t m4_mtp_draft_t1(q4h_engine_t *eng, q4_m4_state *s, int32_t tok, i
 
             id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            m4_encode_moe(eng, enc, 40, 1, slab_buf, ids_buf, margs, false, false);
+            if (split_hit_miss) {
+                m4_encode_moe_grouped_slice(eng, enc, 40, 1, slab_buf, margs, (uint32_t)n_hit, (uint32_t)n_misses, false, true);
+            } else {
+                m4_encode_moe(eng, enc, 40, 1, slab_buf, ids_buf, margs, false, false);
+            }
             [enc setComputePipelineState:s->pso_comb_moe_sh];
             [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
             [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];

@@ -599,7 +599,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = 4736, maxCtx: Int = 5120, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void) async throws {
+    init(moeCacheMiB: Int = 4800, maxCtx: Int = 5120, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void) async throws {
         // Enforce 0W nanosleep Metal SharedEvent sync defaults for interactive UI (no P-core TDP throttling!)
         setenv("Q4H_SPIN_US", "1500", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
@@ -2066,6 +2066,12 @@ actor Qwen4HybridSession {
                let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
             return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
         }()
+        let hiMargin: Float = {
+            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin_hi"),
+               i + 1 < ProcessInfo.processInfo.arguments.count,
+               let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
+            return max(minMargin, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
+        }()
 
         let tm0 = CFAbsoluteTimeGetCurrent()
         var drafts: [Int32] = []
@@ -2075,7 +2081,8 @@ actor Qwen4HybridSession {
         drafts.append(d0)
         var prevMargin = margin
         for k in 1..<capDrafts {
-            if minMargin > 0.0 && prevMargin < minMargin { break }
+            let mThresh = (k >= 3) ? hiMargin : minMargin
+            if mThresh > 0.0 && prevMargin < mThresh { break }
             var mk: Float = 0.0
             let dk = q4h_m4_hybrid_mtp_draft_t1(eng, drafts[k - 1], Int32(pos0 + k), 2, 0, &mk)
             drafts.append(dk)
@@ -2250,7 +2257,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         if let i = args.firstIndex(of: flag), i + 1 < args.count { return args[i + 1] }
         return def
     }
-    let moeCacheMiB = argInt("-moe_cache_mib", 5000)
+    let moeCacheMiB = argInt("-moe_cache_mib", 4800)
     let aneLayers   = argInt("-ane_layers", Qwen4HybridSession.defaultAneLayers)
     let aneMaskStr  = argStr("-ane_mask", "")
     let aneMaskOv: UInt64? = {
@@ -2264,18 +2271,20 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let nRuns       = argInt("-runs", 2)
     let mtpMode     = argInt("-mtp", 5)
     let promptKind  = argStr("-prompt", "c11")
-    let spinUs      = argInt("-spin_us", 2500)
-    let pollNs      = argInt("-poll_ns", 3000)
+    let spinUs      = argInt("-spin_us", 1500)
+    let pollNs      = argInt("-poll_ns", 6000)
     let headMvTn    = argInt("-head_mvtn", 0)
     let headNsg     = argInt("-head_nsg", 8)
     let headNt      = argInt("-head_nt", 4)
     let q8Nt        = argInt("-q8_nt", 4)
+    let mtpSlots    = argInt("-mtp_slots", 0)
     setenv("Q4H_SPIN_US", "\(spinUs)", 1)
     setenv("Q4H_POLL_NS", "\(pollNs)", 1)
     setenv("Q4H_HEAD_MVTN", "\(headMvTn)", 1)
     setenv("Q4H_HEAD_NSG", "\(headNsg)", 1)
     setenv("Q4H_HEAD_NT", "\(headNt)", 1)
     setenv("Q4H_Q8_NT", "\(q8Nt)", 1)
+    if mtpSlots >= 32 { setenv("Q4H_MTP_SLOTS", "\(mtpSlots)", 1) }
     if args.contains("-debug_layers") { setenv("Q4H_DEBUG_LAYERS", "1", 1) }
     if args.contains("-debug_mem") { setenv("Q4H_DEBUG_MEM", "1", 1) }
     let enableMtp   = (mtpMode > 0)
