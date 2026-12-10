@@ -244,6 +244,7 @@ struct q4h_engine {
     id<MTLBuffer>               buf_ple_key = nil;    // [Q4_MAX_T, 8192] f32
     id<MTLBuffer>               buf_router_logits = nil; // [Q4_MAX_T, 256] f32
     std::unordered_map<const void *, id<MTLBuffer>> surf_buf_cache;
+    std::mutex                                      surf_buf_mu;
 
     // Small weights mmap + pre-cached per-layer tensor offsets (zero snprintf / unordered_map lookups in hot decode loop!)
     struct layer_small_cache {
@@ -2210,6 +2211,7 @@ static inline void q4h_commit_and_wait_fast(q4h_engine *eng, id<MTLCommandBuffer
 }
 
 static id<MTLBuffer> get_cached_ane_buf(q4h_engine *eng, const void *ptr, size_t min_bytes) {
+    std::lock_guard<std::mutex> lk(eng->surf_buf_mu);
     auto it = eng->surf_buf_cache.find(ptr);
     if (it != eng->surf_buf_cache.end()) return it->second;
     size_t aligned = (min_bytes + 16383ULL) & ~16383ULL;
@@ -6640,6 +6642,7 @@ void *q4h_get_metal_queue(q4h_engine_t *eng) {
 
 void q4h_register_metal_buf(q4h_engine_t *eng, const void *ptr, void *mtl_buf) {
     if (!eng || !ptr || !mtl_buf) return;
+    std::lock_guard<std::mutex> lk(eng->surf_buf_mu);
     eng->surf_buf_cache[ptr] = (__bridge id<MTLBuffer>)mtl_buf;
 }
 

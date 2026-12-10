@@ -17,7 +17,9 @@ import argparse
 import atexit
 import ctypes
 import os
+import queue
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -108,6 +110,29 @@ def _load_hybrid_lib():
         "q4h_m4_hybrid_mtp_catchup": ([P, I32P, I, I, B_, B_], None),
         "q4h_m4_hybrid_set_pending_h_prefill": ([P, I], None),
         "q4h_m4_hybrid_copy_logits_f32": ([P, I, F32P], None),
+        "q4h_m4_wf_begin": ([P, I], B_),
+        "q4h_m4_wf_end": ([P, I], None),
+        "q4h_m4_wf_tile_embed": ([P, I, I32P, I], None),
+        "q4h_m4_wf_gpu_ane_pre_blocks": ([P, I, I, I, I, I32P, I32P, ctypes.POINTER(P)], None),
+        "q4h_m4_wf_gpu_ane_post_blocks": (
+            [P, I, I, I, I, I32P, I32P, ctypes.POINTER(P), I, I, I, I, I32P, I32P, ctypes.POINTER(P)],
+            None,
+        ),
+        "q4h_m4_wf_gpu_run_layers": (
+            [P, I, I, I, I, I, I, I, I32P, I32P, ctypes.POINTER(P)],
+            None,
+        ),
+        "q4h_m4_wf_qsa_attend_blocks": (
+            [P, I, I, I, I32P,
+             ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), I, I,
+             ctypes.POINTER(P), I,
+             ctypes.POINTER(P), I],
+            None,
+        ),
+        "q4h_m4_wf_tile_finish": ([P, I, I, B_, B_, I32P], None),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(L, name)
@@ -640,9 +665,12 @@ class Qwen4M6HybridEngine:
         max_ctx: int = 98304,
         moe_cache_mib: int = 0,  # 0 = full mlp-in-ram on 32 GB M6 (ZERO SSD misses!)
         ane_layers: int = 4,
+        ane_layer_mask: int | None = None,
         use_mtp: bool = True,
         mtp_max_drafts: int = 5,
         mtp_min_margin: float = 0.6,
+        use_wavefront: bool = True,
+        wf_tile_max: int = 2048,
     ):
         t0 = time.perf_counter()
         os.environ["MPSGRAPH_ANE_BONDED_COMPILE_MODE"] = "2"
@@ -651,13 +679,22 @@ class Qwen4M6HybridEngine:
         self.use_mtp = bool(use_mtp)
         self.mtp_max_drafts = max(1, min(5, int(mtp_max_drafts)))
         self.mtp_min_margin = float(mtp_min_margin)
-        self.chunk_indices = interleaved_chunk_indices(int(ane_layers))
-        self.ane_layers = len(self.chunk_indices) * 4
+        self.use_wavefront = bool(use_wavefront)
+        self.wf_tile_max = max(256, int(wf_tile_max))
+        self.wf_pool = None
+        self.wf_last_stats: dict = {}
 
-        ane_mask = 0
-        for c in self.chunk_indices:
-            for off in range(4):
-                ane_mask |= (1 << (c * 4 + off))
+        if ane_layer_mask is not None:
+            ane_mask = int(ane_layer_mask) & ((1 << 40) - 1)
+            self.chunk_indices = sorted({il // 4 for il in range(40) if (ane_mask & (1 << il))})
+            self.ane_layers = bin(ane_mask).count("1")
+        else:
+            self.chunk_indices = interleaved_chunk_indices(int(ane_layers))
+            ane_mask = 0
+            for c in self.chunk_indices:
+                for off in range(4):
+                    ane_mask |= (1 << (c * 4 + off))
+            self.ane_layers = len(self.chunk_indices) * 4
         self.ane_mask = ane_mask
 
         if mtp_gguf_path and Path(mtp_gguf_path).exists():
@@ -701,6 +738,8 @@ class Qwen4M6HybridEngine:
             self.chunks.append(m)
             for off in range(4):
                 il = ci * 4 + off
+                if not (ane_mask & (1 << il)):
+                    continue
                 self.ane_layer_set.add(il)
                 if il % 4 == 3:
                     for T, tag in ((6, "t6"), (64, "p64")):
@@ -727,27 +766,36 @@ class Qwen4M6HybridEngine:
         self.gdn_cur = {}
         self.binds = {}
 
-        if self.chunk_indices:
-            il0_gdn = self.gdn_layers[0]
-            il0_qsa = self.chunk_indices[0] * 4 + 3
+        self.qsa_layers: list[int] = sorted(il for il in self.ane_layer_set if il % 4 == 3)
+        if self.ane_layer_set:
+            il0_gdn = self.gdn_layers[0] if self.gdn_layers else None
+            il0_qsa = self.qsa_layers[0] if self.qsa_layers else None
 
             def _alloc_batch_bufs(T: int) -> dict:
-                fg = self.layer_fns[(il0_gdn, T, "gdn")]
-                fq_in = self.layer_fns[(il0_qsa, T, "qsa_in")]
-                fq_out = self.layer_fns[(il0_qsa, T, "qsa_out")]
-                return {
-                    "cur": fg.buffer("input", "cur"),
-                    "out": fg.buffer("output", "gdn_out"),
-                    "cos": fq_in.buffer("input", "cos"),
-                    "sin": fq_in.buffer("input", "sin"),
-                    "q": fq_in.buffer("output", "q"),
-                    "k": fq_in.buffer("output", "k"),
-                    "v": fq_in.buffer("output", "v"),
-                    "gate": fq_in.buffer("output", "gate"),
-                    "idx_q": fq_in.buffer("output", "idx_q"),
-                    "idx_k": fq_in.buffer("output", "idx_k"),
-                    "attn_o": fq_out.buffer("input", "attn_o"),
-                }
+                d = {}
+                if il0_gdn is not None:
+                    fg = self.layer_fns[(il0_gdn, T, "gdn")]
+                    d["cur"] = fg.buffer("input", "cur")
+                    d["out"] = fg.buffer("output", "gdn_out")
+                if il0_qsa is not None:
+                    fq_in = self.layer_fns[(il0_qsa, T, "qsa_in")]
+                    fq_out = self.layer_fns[(il0_qsa, T, "qsa_out")]
+                    if "cur" not in d:
+                        d["cur"] = fq_in.buffer("input", "cur")
+                    if "out" not in d:
+                        d["out"] = fq_out.buffer("output", "attn_out")
+                    d.update({
+                        "cos": fq_in.buffer("input", "cos"),
+                        "sin": fq_in.buffer("input", "sin"),
+                        "q": fq_in.buffer("output", "q"),
+                        "k": fq_in.buffer("output", "k"),
+                        "v": fq_in.buffer("output", "v"),
+                        "gate": fq_in.buffer("output", "gate"),
+                        "idx_q": fq_in.buffer("output", "idx_q"),
+                        "idx_k": fq_in.buffer("output", "idx_k"),
+                        "attn_o": fq_out.buffer("input", "attn_o"),
+                    })
+                return d
 
             self.s6 = _alloc_batch_bufs(6)
             self.s64 = [_alloc_batch_bufs(64), _alloc_batch_bufs(64)]
@@ -767,29 +815,30 @@ class Qwen4M6HybridEngine:
 
             # Precompute C pointer arrays for zero-rollback GDN T=6 commit
             n_gdn = len(self.gdn_layers)
-            PtrArr = ctypes.c_void_p * n_gdn
-            self._conv_all_ptrs = PtrArr(*[self.gdn_conv_all[il].address for il in self.gdn_layers])
-            self._conv_dst_ptrs = [PtrArr(*[self.gdn_conv[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
-            self._rec_dst_ptrs = [PtrArr(*[self.gdn_rec[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
-            self._conv_dst_s1 = _stride_elems(self.gdn_conv[il0_gdn][0], 1)
-            self._conv_src_s1 = _stride_elems(self.gdn_conv_all[il0_gdn], 1)
-            self._use_rec_next = all(self.has_rec_next[il] for il in self.gdn_layers)
-            if self._use_rec_next:
-                self._kh_ptrs = PtrArr(*[self.gdn_kh6[il].address for il in self.gdn_layers])
-                self._vh_ptrs = PtrArr(*[self.gdn_vh6[il].address for il in self.gdn_layers])
-                self._bg_ptrs = PtrArr(*[self.gdn_bg6[il].address for il in self.gdn_layers])
-                self._rec_s0 = _stride_elems(self.gdn_rec[il0_gdn][0], 0)
-                self._rec_s1 = _stride_elems(self.gdn_rec[il0_gdn][0], 1)
-                self._kh_s0 = _stride_elems(self.gdn_kh6[il0_gdn], 0)
-                self._kh_s1 = _stride_elems(self.gdn_kh6[il0_gdn], 1)
-                self._vh_s0 = _stride_elems(self.gdn_vh6[il0_gdn], 0)
-                self._vh_s1 = _stride_elems(self.gdn_vh6[il0_gdn], 1)
-                self._bg_s0 = _stride_elems(self.gdn_bg6[il0_gdn], 0)
-                self._bg_s1 = _stride_elems(self.gdn_bg6[il0_gdn], 1)
-            else:
-                self._rec_all_ptrs = PtrArr(*[self.gdn_rec_all[il].address for il in self.gdn_layers])
-                self._rec_copy_bytes = int(self.gdn_rec[il0_gdn][0].np.nbytes)
-                self._rec_src_stride0 = int(self.gdn_rec_all[il0_gdn].np.strides[0])
+            if n_gdn > 0:
+                PtrArr = ctypes.c_void_p * n_gdn
+                self._conv_all_ptrs = PtrArr(*[self.gdn_conv_all[il].address for il in self.gdn_layers])
+                self._conv_dst_ptrs = [PtrArr(*[self.gdn_conv[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
+                self._rec_dst_ptrs = [PtrArr(*[self.gdn_rec[il][s].address for il in self.gdn_layers]) for s in (0, 1)]
+                self._conv_dst_s1 = _stride_elems(self.gdn_conv[il0_gdn][0], 1)
+                self._conv_src_s1 = _stride_elems(self.gdn_conv_all[il0_gdn], 1)
+                self._use_rec_next = all(self.has_rec_next[il] for il in self.gdn_layers)
+                if self._use_rec_next:
+                    self._kh_ptrs = PtrArr(*[self.gdn_kh6[il].address for il in self.gdn_layers])
+                    self._vh_ptrs = PtrArr(*[self.gdn_vh6[il].address for il in self.gdn_layers])
+                    self._bg_ptrs = PtrArr(*[self.gdn_bg6[il].address for il in self.gdn_layers])
+                    self._rec_s0 = _stride_elems(self.gdn_rec[il0_gdn][0], 0)
+                    self._rec_s1 = _stride_elems(self.gdn_rec[il0_gdn][0], 1)
+                    self._kh_s0 = _stride_elems(self.gdn_kh6[il0_gdn], 0)
+                    self._kh_s1 = _stride_elems(self.gdn_kh6[il0_gdn], 1)
+                    self._vh_s0 = _stride_elems(self.gdn_vh6[il0_gdn], 0)
+                    self._vh_s1 = _stride_elems(self.gdn_vh6[il0_gdn], 1)
+                    self._bg_s0 = _stride_elems(self.gdn_bg6[il0_gdn], 0)
+                    self._bg_s1 = _stride_elems(self.gdn_bg6[il0_gdn], 1)
+                else:
+                    self._rec_all_ptrs = PtrArr(*[self.gdn_rec_all[il].address for il in self.gdn_layers])
+                    self._rec_copy_bytes = int(self.gdn_rec[il0_gdn][0].np.nbytes)
+                    self._rec_src_stride0 = int(self.gdn_rec_all[il0_gdn].np.strides[0])
 
             # Pre-validate all ANE bindings once (zero per-step allocation!)
             for il in sorted(self.ane_layer_set):
@@ -1069,7 +1118,7 @@ class Qwen4M6HybridEngine:
 
         tok_arr = (ctypes.c_int32 * T)(*tokens)
         self.L.q4h_m4_hybrid_trunk_begin(self.eng, tok_arr, T, bool(use_seq_pf))
-        if T <= 6 and self.s6 is not None:
+        if T <= 6 and self.s6 is not None and "cos" in self.s6:
             self.L.q4h_fill_rope_fp16(self.pos, T, self.s6["cos"].address, self.s6["sin"].address)
 
         il = 0
@@ -1121,11 +1170,475 @@ class Qwen4M6HybridEngine:
         self.last_argmax_tok = res[-1]
         return res
 
+    def _ensure_wf_pool(self, max_p64_blocks: int = 32):
+        if self.wf_pool is not None and self.wf_pool["max_p64"] >= max_p64_blocks:
+            return
+        max_p64 = max(32, int(max_p64_blocks))
+        max_t6 = 11  # covers any remainder < 64 (11 * 6 = 66)
+        has_qsa = len(self.qsa_layers) > 0
+        il0_gdn = self.gdn_layers[0] if self.gdn_layers else None
+        il0_qsa = self.qsa_layers[0] if has_qsa else None
+
+        def _mk_cur_out(T: int):
+            if il0_gdn is not None:
+                fg = self.layer_fns[(il0_gdn, T, "gdn")]
+                return fg.buffer("input", "cur"), fg.buffer("output", "gdn_out")
+            fq_in = self.layer_fns[(il0_qsa, T, "qsa_in")]
+            fq_out = self.layer_fns[(il0_qsa, T, "qsa_out")]
+            return fq_in.buffer("input", "cur"), fq_out.buffer("output", "attn_out")
+
+        def _mk_qsa_bufs(T: int):
+            fq_in = self.layer_fns[(il0_qsa, T, "qsa_in")]
+            fq_out = self.layer_fns[(il0_qsa, T, "qsa_out")]
+            return {
+                "cos": fq_in.buffer("input", "cos"),
+                "sin": fq_in.buffer("input", "sin"),
+                "q": fq_in.buffer("output", "q"),
+                "k": fq_in.buffer("output", "k"),
+                "v": fq_in.buffer("output", "v"),
+                "gate": fq_in.buffer("output", "gate"),
+                "idx_q": fq_in.buffer("output", "idx_q"),
+                "idx_k": fq_in.buffer("output", "idx_k"),
+                "attn_o": fq_out.buffer("input", "attn_o"),
+            }
+
+        cur_p64, out_p64, cur_t6, out_t6 = [[], []], [[], []], [[], []], [[], []]
+        qsa_p64, qsa_t6 = [[], []], [[], []]
+        for slot in (0, 1):
+            for _ in range(max_p64):
+                c, o = _mk_cur_out(64)
+                cur_p64[slot].append(c)
+                out_p64[slot].append(o)
+                if has_qsa:
+                    qsa_p64[slot].append(_mk_qsa_bufs(64))
+            for _ in range(max_t6):
+                c, o = _mk_cur_out(6)
+                cur_t6[slot].append(c)
+                out_t6[slot].append(o)
+                if has_qsa:
+                    qsa_t6[slot].append(_mk_qsa_bufs(6))
+
+        # Pre-bind all p64 & t6 ANE functions per (il, slot, blk_idx, s_in) -> ZERO per-prefill bind cost!
+        gdn_p64_binds = {}
+        gdn_t6_binds = {}
+        for il in self.gdn_layers:
+            f64 = self.layer_fns[(il, 64, "gdn")]
+            f6 = self.layer_fns[(il, 6, "gdn")]
+            for slot in (0, 1):
+                for s_in in (0, 1):
+                    s_out = 1 - s_in
+                    gdn_p64_binds[(il, slot, s_in)] = [
+                        f64.bind(
+                            {"cur": cur_p64[slot][b], "conv_state": self.gdn_conv[il][s_in], "rec_state": self.gdn_rec[il][s_in]},
+                            {"gdn_out": out_p64[slot][b], "new_conv_state": self.gdn_conv[il][s_out], "new_rec_state": self.gdn_rec[il][s_out]},
+                        )
+                        for b in range(max_p64)
+                    ]
+                    outs_t6 = (
+                        {
+                            "conv_all": self.gdn_conv_all[il],
+                            "new_rec": self.gdn_rec[il][s_out],
+                            "kh_out": self.gdn_kh6[il],
+                            "vh_out": self.gdn_vh6[il],
+                            "bg_out": self.gdn_bg6[il],
+                        }
+                        if self.has_rec_next[il]
+                        else {
+                            "conv_all": self.gdn_conv_all[il],
+                            "rec_all": self.gdn_rec_all[il],
+                        }
+                    )
+                    gdn_t6_binds[(il, slot, s_in)] = [
+                        f6.bind(
+                            {"cur": cur_t6[slot][b], "conv_state": self.gdn_conv[il][s_in], "rec_state": self.gdn_rec[il][s_in]},
+                            {"gdn_out": out_t6[slot][b], **outs_t6},
+                        )
+                        for b in range(max_t6)
+                    ]
+
+        qsa_in_p64_binds, qsa_out_p64_binds = {}, {}
+        qsa_in_t6_binds, qsa_out_t6_binds = {}, {}
+        for il in self.qsa_layers:
+            fin64, fout64 = self.layer_fns[(il, 64, "qsa_in")], self.layer_fns[(il, 64, "qsa_out")]
+            fin6, fout6 = self.layer_fns[(il, 6, "qsa_in")], self.layer_fns[(il, 6, "qsa_out")]
+            for slot in (0, 1):
+                qsa_in_p64_binds[(il, slot)] = [
+                    fin64.bind(
+                        {"cur": cur_p64[slot][b], "cos": qsa_p64[slot][b]["cos"], "sin": qsa_p64[slot][b]["sin"]},
+                        {k: qsa_p64[slot][b][k] for k in ("q", "k", "v", "gate", "idx_q", "idx_k")},
+                    )
+                    for b in range(max_p64)
+                ]
+                qsa_out_p64_binds[(il, slot)] = [
+                    fout64.bind(
+                        {"attn_o": qsa_p64[slot][b]["attn_o"], "gate": qsa_p64[slot][b]["gate"]},
+                        {"attn_out": out_p64[slot][b]},
+                    )
+                    for b in range(max_p64)
+                ]
+                qsa_in_t6_binds[(il, slot)] = [
+                    fin6.bind(
+                        {"cur": cur_t6[slot][b], "cos": qsa_t6[slot][b]["cos"], "sin": qsa_t6[slot][b]["sin"]},
+                        {k: qsa_t6[slot][b][k] for k in ("q", "k", "v", "gate", "idx_q", "idx_k")},
+                    )
+                    for b in range(max_t6)
+                ]
+                qsa_out_t6_binds[(il, slot)] = [
+                    fout6.bind(
+                        {"attn_o": qsa_t6[slot][b]["attn_o"], "gate": qsa_t6[slot][b]["gate"]},
+                        {"attn_out": out_t6[slot][b]},
+                    )
+                    for b in range(max_t6)
+                ]
+
+        self.wf_pool = {
+            "max_p64": max_p64,
+            "max_t6": max_t6,
+            "cur_p64": cur_p64,
+            "out_p64": out_p64,
+            "cur_t6": cur_t6,
+            "out_t6": out_t6,
+            "qsa_p64": qsa_p64,
+            "qsa_t6": qsa_t6,
+            "cur_p64_stride": _stride_elems(cur_p64[0][0], 1),
+            "out_p64_stride": _stride_elems(out_p64[0][0], 1),
+            "cur_t6_stride": _stride_elems(cur_t6[0][0], 1),
+            "out_t6_stride": _stride_elems(out_t6[0][0], 1),
+            "gdn_p64_binds": gdn_p64_binds,
+            "gdn_t6_binds": gdn_t6_binds,
+            "qsa_in_p64_binds": qsa_in_p64_binds,
+            "qsa_out_p64_binds": qsa_out_p64_binds,
+            "qsa_in_t6_binds": qsa_in_t6_binds,
+            "qsa_out_t6_binds": qsa_out_t6_binds,
+        }
+
+    def _prefill_wavefront(self, tokens: list[int]) -> tuple[list[int], float]:
+        """Forge-27B mirror-flip 2-Tile Cross-Layer Wavefront Prefill:
+        ANE Mixers (batched p64, zero-copy IOSurface) || GPU MoE + QSA Attention + GPU Layers concurrently!
+        """
+        t0 = time.perf_counter()
+        n = len(tokens)
+        max_tile = min(self.wf_tile_max, 2048)
+
+        # Partition tokens into >=2 tiles (all non-final tiles are multiples of 64 -> pure batched p64!)
+        tiles: list[tuple[int, int, list[int]]] = []  # (pos_tile, T_tile, slice_tokens)
+        if n <= 2 * max_tile + 63:
+            t0_len = ((n // 2) // 64) * 64
+            if t0_len < 64:
+                t0_len = 64
+            tiles.append((self.pos, t0_len, tokens[:t0_len]))
+            tiles.append((self.pos + t0_len, n - t0_len, tokens[t0_len:]))
+        else:
+            off = 0
+            while off < n:
+                rem = n - off
+                if rem <= max_tile + 63 and rem > max_tile:
+                    tlen = max(64, ((rem // 2) // 64) * 64)
+                else:
+                    tlen = min(max_tile, rem)
+                tiles.append((self.pos + off, tlen, tokens[off : off + tlen]))
+                off += tlen
+
+        max_t = max(t[1] for t in tiles)
+        max_p64_need = (max_t + 63) // 64
+        self._ensure_wf_pool(max_p64_need)
+        pool = self.wf_pool
+
+        if not self.L.q4h_m4_wf_begin(self.eng, max_t):
+            raise RuntimeError("q4h_m4_wf_begin failed")
+
+        # Precompute per-tile block descriptors (C arrays of lens, strides, cur/out/qsa pointers)
+        tile_meta = []
+        for ti, (pos_t, T_t, t_toks) in enumerate(tiles):
+            slot = ti & 1
+            n_p64 = T_t // 64
+            rem = T_t - n_p64 * 64
+            t6_lens = []
+            while rem > 0:
+                take = min(6, rem)
+                t6_lens.append(take)
+                rem -= take
+            n_t6 = len(t6_lens)
+            n_blk = n_p64 + n_t6
+            lens = [64] * n_p64 + t6_lens
+            cur_strides = [pool["cur_p64_stride"]] * n_p64 + [pool["cur_t6_stride"]] * n_t6
+            out_strides = [pool["out_p64_stride"]] * n_p64 + [pool["out_t6_stride"]] * n_t6
+            cur_ptrs = [pool["cur_p64"][slot][b].address for b in range(n_p64)] + [pool["cur_t6"][slot][b].address for b in range(n_t6)]
+            out_ptrs = [pool["out_p64"][slot][b].address for b in range(n_p64)] + [pool["out_t6"][slot][b].address for b in range(n_t6)]
+
+            I32A = ctypes.c_int32 * n_blk
+            PA = ctypes.c_void_p * n_blk
+            meta = {
+                "ti": ti,
+                "slot": slot,
+                "pos": pos_t,
+                "T": T_t,
+                "toks": t_toks,
+                "tok_arr": (ctypes.c_int32 * T_t)(*t_toks),
+                "n_p64": n_p64,
+                "n_t6": n_t6,
+                "t6_lens": t6_lens,
+                "n_blk": n_blk,
+                "lens_c": I32A(*lens),
+                "cur_strides_c": I32A(*cur_strides),
+                "out_strides_c": I32A(*out_strides),
+                "cur_ptrs_c": PA(*cur_ptrs),
+                "out_ptrs_c": PA(*out_ptrs),
+            }
+            if self.qsa_layers:
+                q_p64 = pool["qsa_p64"][slot]
+                q_t6 = pool["qsa_t6"][slot]
+                meta["qsa_p64_c"] = None
+                meta["qsa_t6_c"] = None
+                if n_p64 > 0:
+                    I64 = ctypes.c_int32 * n_p64
+                    P64 = ctypes.c_void_p * n_p64
+                    b0 = q_p64[0]
+                    meta["qsa_p64_c"] = (
+                        n_p64,
+                        I64(*([64] * n_p64)),
+                        P64(*[q_p64[b]["q"].address for b in range(n_p64)]), _stride_elems(b0["q"], 0), _stride_elems(b0["q"], 1),
+                        P64(*[q_p64[b]["k"].address for b in range(n_p64)]), _stride_elems(b0["k"], 0), _stride_elems(b0["k"], 1),
+                        P64(*[q_p64[b]["v"].address for b in range(n_p64)]), _stride_elems(b0["v"], 0), _stride_elems(b0["v"], 1),
+                        P64(*[q_p64[b]["idx_q"].address for b in range(n_p64)]), _stride_elems(b0["idx_q"], 0), _stride_elems(b0["idx_q"], 1),
+                        P64(*[q_p64[b]["idx_k"].address for b in range(n_p64)]), _stride_elems(b0["idx_k"], 0),
+                        P64(*[q_p64[b]["attn_o"].address for b in range(n_p64)]), _stride_elems(b0["attn_o"], 1),
+                    )
+                if n_t6 > 0:
+                    It6 = ctypes.c_int32 * n_t6
+                    Pt6 = ctypes.c_void_p * n_t6
+                    b0 = q_t6[0]
+                    meta["qsa_t6_c"] = (
+                        n_t6,
+                        It6(*t6_lens),
+                        Pt6(*[q_t6[b]["q"].address for b in range(n_t6)]), _stride_elems(b0["q"], 0), _stride_elems(b0["q"], 1),
+                        Pt6(*[q_t6[b]["k"].address for b in range(n_t6)]), _stride_elems(b0["k"], 0), _stride_elems(b0["k"], 1),
+                        Pt6(*[q_t6[b]["v"].address for b in range(n_t6)]), _stride_elems(b0["v"], 0), _stride_elems(b0["v"], 1),
+                        Pt6(*[q_t6[b]["idx_q"].address for b in range(n_t6)]), _stride_elems(b0["idx_q"], 0), _stride_elems(b0["idx_q"], 1),
+                        Pt6(*[q_t6[b]["idx_k"].address for b in range(n_t6)]), _stride_elems(b0["idx_k"], 0),
+                        Pt6(*[q_t6[b]["attn_o"].address for b in range(n_t6)]), _stride_elems(b0["attn_o"], 1),
+                    )
+            tile_meta.append(meta)
+
+        # Build alternating (gpu_stages[0..M], ane_stages[0..M-1]) DAG for this ane_layer_set
+        ane_sorted = sorted(self.ane_layer_set)
+        gpu_stages = []
+        ane_stages = []
+
+        first_ane = ane_sorted[0]
+        gpu_stages.append(("start", first_ane))
+        for idx_a, il in enumerate(ane_sorted):
+            next_ane = ane_sorted[idx_a + 1] if (idx_a + 1 < len(ane_sorted)) else -1
+            next_gpu_end = next_ane if next_ane >= 0 else 40
+            if il % 4 == 3:
+                ane_stages.append(("qsa_in", il))
+                gpu_stages.append(("qsa_attend", il))
+                ane_stages.append(("qsa_out", il))
+                gpu_stages.append(("post", il, next_gpu_end, next_ane))
+            else:
+                ane_stages.append(("gdn", il))
+                gpu_stages.append(("post", il, next_gpu_end, next_ane))
+
+        n_ane_st = len(ane_stages)
+        n_gpu_st = len(gpu_stages)  # == n_ane_st + 1
+        n_tiles = len(tiles)
+
+        cond = threading.Condition()
+        gpu_done = [[False] * n_tiles for _ in range(n_gpu_st)]
+        ane_done = [[False] * n_tiles for _ in range(n_ane_st)]
+        gpu_next = [0] * n_gpu_st
+        ane_next = [0] * n_ane_st
+        slot_busy = [False, False]
+        err_box: list[BaseException] = []
+        ane_active_ms = [0.0]
+        gpu_active_ms = [0.0]
+        next_tok_out = [-1]
+
+        def run_ane_stage(st: int, ti: int):
+            kind, il = ane_stages[st]
+            m = tile_meta[ti]
+            slot = m["slot"]
+            n_p64, n_t6 = m["n_p64"], m["n_t6"]
+            t_a0 = time.perf_counter()
+            if kind == "gdn":
+                if n_p64 > 0:
+                    s_cur = self.gdn_cur[il]
+                    b_even = pool["gdn_p64_binds"][(il, slot, s_cur)]
+                    b_odd = pool["gdn_p64_binds"][(il, slot, 1 - s_cur)]
+                    chain = [b_even[b] if (b & 1) == 0 else b_odd[b] for b in range(n_p64)]
+                    B.run(chain)
+                    if n_p64 & 1:
+                        self.gdn_cur[il] = 1 - s_cur
+                if n_t6 > 0:
+                    for b, blen in enumerate(m["t6_lens"]):
+                        s_cur = self.gdn_cur[il]
+                        B.run([pool["gdn_t6_binds"][(il, slot, s_cur)][b]])
+                        self._commit_ane_gdn_t6(blen - 1, single_il=il)
+            elif kind == "qsa_in":
+                pos_b = m["pos"]
+                if n_p64 > 0:
+                    qp = pool["qsa_p64"][slot]
+                    for b in range(n_p64):
+                        self.L.q4h_fill_rope_fp16(pos_b, 64, qp[b]["cos"].address, qp[b]["sin"].address)
+                        pos_b += 64
+                    B.run(pool["qsa_in_p64_binds"][(il, slot)][:n_p64])
+                if n_t6 > 0:
+                    qt = pool["qsa_t6"][slot]
+                    for b, blen in enumerate(m["t6_lens"]):
+                        self.L.q4h_fill_rope_fp16(pos_b, blen, qt[b]["cos"].address, qt[b]["sin"].address)
+                        pos_b += blen
+                    B.run(pool["qsa_in_t6_binds"][(il, slot)][:n_t6])
+            elif kind == "qsa_out":
+                if n_p64 > 0:
+                    B.run(pool["qsa_out_p64_binds"][(il, slot)][:n_p64])
+                if n_t6 > 0:
+                    B.run(pool["qsa_out_t6_binds"][(il, slot)][:n_t6])
+            ane_active_ms[0] += (time.perf_counter() - t_a0) * 1000.0
+
+        def run_gpu_stage(st: int, ti: int):
+            spec = gpu_stages[st]
+            kind = spec[0]
+            m = tile_meta[ti]
+            slot = m["slot"]
+            t_g0 = time.perf_counter()
+            if kind == "start":
+                first_il = spec[1]
+                self.L.q4h_m4_wf_tile_embed(self.eng, slot, m["tok_arr"], m["T"])
+                if first_il == 0:
+                    self.L.q4h_m4_wf_gpu_ane_pre_blocks(
+                        self.eng, slot, 0, m["T"],
+                        m["n_blk"], m["lens_c"], m["cur_strides_c"], m["cur_ptrs_c"],
+                    )
+                else:
+                    self.L.q4h_m4_wf_gpu_run_layers(
+                        self.eng, slot, 0, first_il, m["T"], m["pos"],
+                        first_il, m["n_blk"], m["lens_c"], m["cur_strides_c"], m["cur_ptrs_c"],
+                    )
+            elif kind == "qsa_attend":
+                il = spec[1]
+                qslot = QSA_SLOT[il]
+                pos_b = m["pos"]
+                if m["qsa_p64_c"] is not None:
+                    self.L.q4h_m4_wf_qsa_attend_blocks(self.eng, qslot, pos_b, *m["qsa_p64_c"])
+                    pos_b += m["n_p64"] * 64
+                if m["qsa_t6_c"] is not None:
+                    self.L.q4h_m4_wf_qsa_attend_blocks(self.eng, qslot, pos_b, *m["qsa_t6_c"])
+            elif kind == "post":
+                _, il, next_gpu_end, next_ane_il = spec
+                self.L.q4h_m4_wf_gpu_ane_post_blocks(
+                    self.eng, slot, il, m["T"],
+                    m["n_blk"], m["lens_c"], m["out_strides_c"], m["out_ptrs_c"],
+                    next_gpu_end, m["pos"],
+                    next_ane_il,
+                    m["n_blk"] if next_ane_il >= 0 else 0,
+                    m["lens_c"] if next_ane_il >= 0 else None,
+                    m["cur_strides_c"] if next_ane_il >= 0 else None,
+                    m["cur_ptrs_c"] if next_ane_il >= 0 else None,
+                )
+                if next_ane_il < 0:
+                    is_last = (ti == n_tiles - 1)
+                    out_id = ctypes.c_int32(-1)
+                    self.L.q4h_m4_wf_tile_finish(
+                        self.eng, slot, m["T"],
+                        bool(is_last), bool(self.use_mtp),
+                        ctypes.byref(out_id) if is_last else None,
+                    )
+                    if is_last:
+                        next_tok_out[0] = int(out_id.value)
+                    if self.use_mtp:
+                        self.L.q4h_m4_hybrid_mtp_catchup(self.eng, m["tok_arr"], m["T"], m["pos"], True, True)
+                        self.L.q4h_m4_hybrid_set_pending_h_prefill(self.eng, m["T"])
+            gpu_active_ms[0] += (time.perf_counter() - t_g0) * 1000.0
+
+        def ane_thread_fn():
+            try:
+                completed = 0
+                total = n_ane_st * n_tiles
+                while completed < total:
+                    with cond:
+                        if err_box:
+                            return
+                        pick = None
+                        for st in range(n_ane_st - 1, -1, -1):
+                            ti = ane_next[st]
+                            if ti < n_tiles and gpu_done[st][ti]:
+                                pick = (st, ti)
+                                ane_next[st] = ti + 1
+                                break
+                        if pick is None:
+                            cond.wait()
+                            continue
+                    st, ti = pick
+                    run_ane_stage(st, ti)
+                    completed += 1
+                    with cond:
+                        ane_done[st][ti] = True
+                        cond.notify_all()
+            except BaseException as exc:
+                with cond:
+                    err_box.append(exc)
+                    cond.notify_all()
+
+        t_ane = threading.Thread(target=ane_thread_fn, daemon=True)
+        t_ane.start()
+        try:
+            completed = 0
+            total = n_gpu_st * n_tiles
+            while completed < total:
+                with cond:
+                    if err_box:
+                        raise err_box[0]
+                    pick = None
+                    for st in range(n_gpu_st - 1, -1, -1):
+                        ti = gpu_next[st]
+                        if ti >= n_tiles:
+                            continue
+                        if st == 0:
+                            if not slot_busy[ti & 1]:
+                                pick = (st, ti)
+                                gpu_next[st] = ti + 1
+                                slot_busy[ti & 1] = True
+                                break
+                        elif ane_done[st - 1][ti]:
+                            pick = (st, ti)
+                            gpu_next[st] = ti + 1
+                            break
+                    if pick is None:
+                        cond.wait()
+                        continue
+                st, ti = pick
+                run_gpu_stage(st, ti)
+                completed += 1
+                with cond:
+                    gpu_done[st][ti] = True
+                    if st == n_gpu_st - 1:
+                        slot_busy[ti & 1] = False
+                    cond.notify_all()
+            t_ane.join()
+            if err_box:
+                raise err_box[0]
+        finally:
+            self.L.q4h_m4_wf_end(self.eng, n_tiles)
+
+        self.pos += n
+        self.last_argmax_tok = next_tok_out[0]
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        self.wf_last_stats = {
+            "wall_ms": wall_ms,
+            "ane_ms": ane_active_ms[0],
+            "gpu_ms": gpu_active_ms[0],
+            "overlap_ms": max(0.0, ane_active_ms[0] + gpu_active_ms[0] - wall_ms),
+            "n_tiles": n_tiles,
+        }
+        return [next_tok_out[0]], wall_ms
+
     def prefill(self, tokens: list[int]) -> tuple[list[int], float]:
         t0 = time.perf_counter()
         n = len(tokens)
         if n <= 0:
             return [-1], 0.0
+        if self.use_wavefront and self.ane_layer_set and n >= 512:
+            return self._prefill_wavefront(tokens)
         use_seq_pf = ctypes.c_bool(False)
         step_cap = int(self.L.q4h_m4_hybrid_prefill_begin(self.eng, n, ctypes.byref(use_seq_pf)))
         next_tok = -1

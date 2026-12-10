@@ -300,6 +300,13 @@ void    q4h_m4_hybrid_run_gpu_layers(
     q4h_engine_t *eng, int il_start, int il_end,
     int T, int pos0, bool save_gdn_rb,
     bool use_seq_pf, bool seed_slru_from_pf);
+void    q4h_m4_hybrid_run_gpu_layer_trunk_only(
+    q4h_engine_t *eng, int il, int T, int pos0);
+void    q4h_m4_hybrid_gpu_moe_tile_zc(
+    q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
+    int t_off, int T_tile, int T_full,
+    bool early_pf, int n_p64, int p64_stride,
+    void *const *next_p64_cur_ptrs);
 void    q4h_m4_hybrid_ane_pre(
     q4h_engine_t *eng, int il, int T, bool save_gdn_rb,
     int ane_cur_stride, void *ane_cur_fp16);
@@ -312,6 +319,21 @@ void    q4h_m4_hybrid_ane_post(
 void    q4h_m4_hybrid_ane_post_half(
     q4h_engine_t *eng, int il, int t_off, int T_half, int T_full,
     bool is_first_half, bool is_last_half);
+void    q4h_m4_hybrid_ane_post_tile(
+    q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
+    int t_off, int T_tile, int T_full,
+    bool early_pf, bool fuse_next_per_tile);
+void    q4h_m4_hybrid_ane_pre_zc(
+    q4h_engine_t *eng, int il, int T,
+    int n_p64, int p64_stride, void *const *p64_cur_ptrs);
+void    q4h_m4_hybrid_ane_post_tile_zc(
+    q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
+    int t_off, int T_tile, int T_full,
+    bool early_pf, bool fuse_next_per_tile,
+    int n_p64, int p64_stride,
+    const void *const *p64_out_ptrs,
+    void *const *next_p64_cur_ptrs);
+void    q4h_m4_hybrid_wait_next_tile(q4h_engine_t *eng, int il, int tile_idx);
 void    q4h_m4_hybrid_trunk_finish(
     q4h_engine_t *eng, int T,
     bool need_logits, bool last_only, bool save_trunk_h,
@@ -326,6 +348,43 @@ void    q4h_m4_hybrid_mtp_catchup(
     bool use_pending_t0, bool from_prefill_step);
 void    q4h_m4_hybrid_set_pending_h_prefill(q4h_engine_t *eng, int step);
 void    q4h_m4_hybrid_copy_logits_f32(q4h_engine_t *eng, int row_idx, float *out_f32);
+
+// 14. Forge-Style Zero-Copy Multi-Tile Cross-Layer Wavefront Prefill (ANE Mixers || GPU MoE + QSA):
+//     Uses 2 ping-pong tile activation slots (wf_res_hc[2], wf_ple_*[2]) + per-layer GDN ping-pong
+//     + zero-copy GPU f32<->fp16 IOSurface pack/unpack (ZERO CPU transpose, ZERO per-block loop!).
+bool    q4h_m4_wf_begin(q4h_engine_t *eng, int tile_cap);
+void    q4h_m4_wf_end(q4h_engine_t *eng, int n_tiles_processed);
+void    q4h_m4_wf_tile_embed(q4h_engine_t *eng, int slot, const int32_t *tokens, int T_tile);
+void    q4h_m4_wf_gpu_ane_pre_blocks(
+    q4h_engine_t *eng, int slot, int il, int T_tile,
+    int n_blk, const int32_t *blk_lens, const int32_t *blk_strides,
+    void *const *blk_cur_ptrs);
+void    q4h_m4_wf_gpu_ane_post_blocks(
+    q4h_engine_t *eng, int slot, int il, int T_tile,
+    int n_blk, const int32_t *blk_lens, const int32_t *blk_strides,
+    const void *const *blk_out_ptrs,
+    int next_gpu_end, int pos_tile,
+    int next_ane_il, int next_n_blk,
+    const int32_t *next_blk_lens, const int32_t *next_blk_strides,
+    void *const *next_blk_cur_ptrs);
+void    q4h_m4_wf_gpu_run_layers(
+    q4h_engine_t *eng, int slot, int il_start, int il_end,
+    int T_tile, int pos_tile,
+    int next_ane_il, int next_n_blk,
+    const int32_t *next_blk_lens, const int32_t *next_blk_strides,
+    void *const *next_blk_cur_ptrs);
+void    q4h_m4_wf_qsa_attend_blocks(
+    q4h_engine_t *eng, int qsa_slot, int pos_tile, int n_blk,
+    const int32_t *blk_lens,
+    const void *const *q_ptrs, int q_s0, int q_s1,
+    const void *const *k_ptrs, int k_s0, int k_s1,
+    const void *const *v_ptrs, int v_s0, int v_s1,
+    const void *const *iq_ptrs, int iq_s0, int iq_s1,
+    const void *const *ik_ptrs, int ik_s0,
+    void *const *ao_ptrs, int ao_s1);
+void    q4h_m4_wf_tile_finish(
+    q4h_engine_t *eng, int slot, int T_tile,
+    bool need_logits, bool save_for_mtp, int32_t *out_tok);
 
 #ifdef __cplusplus
 }

@@ -3544,6 +3544,40 @@ kernel void fp16_col_to_f32_row_kernel(
     dst[(size_t)t * 2048 + d] = float(src[(size_t)d * stride + t]);
 }
 
+// Zero-copy GPU pack: f32 row-major [T_blk, 2048] -> ANE IOSurface fp16 [2048, stride] (with zero-pad up to pad_end)
+kernel void f32_row_to_fp16_col_kernel(
+        device const float *src     [[buffer(0)]],
+        device       half  *dst     [[buffer(1)]],
+        constant     uint  &T_blk   [[buffer(2)]],
+        constant     uint  &pad_end [[buffer(3)]],
+        constant     uint  &stride  [[buffer(4)]],
+        uint2 gid                   [[thread_position_in_grid]]) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= 2048 || t >= pad_end) return;
+    dst[(size_t)d * stride + t] = (t < T_blk) ? half(src[(size_t)t * 2048 + d]) : half(0.0h);
+}
+
+// Zero-copy fused GPU unpack + mHC single combine directly from ANE IOSurface fp16 [2048, stride] into res_hc [T_blk, 8192]
+kernel void mhc_combine_single_ane_f16_kernel(
+        device       float *res_hc  [[buffer(0)]],
+        device const half  *ane_out [[buffer(1)]],
+        device const float *inj     [[buffer(2)]],
+        constant     uint  &T_blk   [[buffer(3)]],
+        constant     uint  &stride  [[buffer(4)]],
+        uint2 gid                   [[thread_position_in_grid]]) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= 2048 || t >= T_blk) return;
+    float v = float(ane_out[(size_t)d * stride + t]);
+    device const float *ij = inj + (size_t)t * 4;
+    device float *rh = res_hc + (size_t)t * 8192 + d;
+    rh[0 * 2048] += v * (2.0f / (1.0f + exp(-ij[0])));
+    rh[1 * 2048] += v * (2.0f / (1.0f + exp(-ij[1])));
+    rh[2 * 2048] += v * (2.0f / (1.0f + exp(-ij[2])));
+    rh[3 * 2048] += v * (2.0f / (1.0f + exp(-ij[3])));
+}
+
 // ============================================================================
 // 3. Race-Free Register-Resident Fused Gated DeltaNet (GDN, 30 layers) + 0.4ms Rollback!
 // ============================================================================
