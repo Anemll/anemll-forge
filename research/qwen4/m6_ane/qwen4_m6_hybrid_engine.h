@@ -142,6 +142,33 @@ int  q4h_vocab_size(q4h_engine_t *eng);
 // Helper: build C11 code prompt string matching o3_code_mtp3_c3500.log exactly.
 const char *q4h_get_code_prompt(void);
 
+// 10. Standalone Zero-llama.cpp Metal 4 Full-Decode Engine (GDN + QSA + ShExp + MoE + LM Head + MTP3/4/5)
+typedef struct {
+    double   ms_trunk;
+    double   ms_trunk_gpu;
+    double   ms_shexp;
+    double   ms_moe_io;
+    double   ms_moe_gpu;
+    double   ms_head;
+    double   ms_gdn_rb;
+    double   ms_mtp;
+    double   ms_embed_ple;
+    uint64_t n_cycles;
+    uint64_t n_emitted;
+    uint64_t n_draft_proposed;
+    uint64_t n_draft_accepted;
+} q4h_m4_stats_t;
+
+bool    q4h_m4_init(q4h_engine_t *eng, int max_ctx);
+void    q4h_m4_free(q4h_engine_t *eng);
+void    q4h_m4_reset(q4h_engine_t *eng);
+void    q4h_m4_reset_stats(q4h_engine_t *eng);
+void    q4h_m4_get_stats(const q4h_engine_t *eng, q4h_m4_stats_t *out);
+int     q4h_m4_pos(const q4h_engine_t *eng);
+int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, bool enable_mtp);
+int32_t q4h_m4_decode_t1(q4h_engine_t *eng, int32_t tok);
+int     q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, int32_t *out_emitted);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,6 +8,7 @@
 #include "q4_quants.h"
 #include "q4_bpe_tokenizer.h"
 #include "q4_moe_kernels_src.h"
+#include "q4_dense_kernels_src.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,7 +44,7 @@ static constexpr size_t MTP_SLOT_OFF_UP   = 589824;
 static constexpr size_t MTP_SLOT_OFF_DOWN = 1179648;
 static constexpr size_t MTP_SLOT_BYTES    = 1769472;
 #if TARGET_OS_IPHONE
-static constexpr int    MTP_SLRU_SLOTS    = 112; // iPhone: 189 MiB ClassLRU
+static constexpr int    MTP_SLRU_SLOTS    = 208; // iPhone: 351 MiB ClassLRU (~98% MTP hit rate!)
 #else
 static constexpr int    MTP_SLRU_SLOTS    = 256; // macOS: full blk.40 MTP MoE resident in UMA RAM (453 MiB)
 #endif
@@ -75,7 +76,7 @@ struct layer_exp_info {
 // Exact per-layer ClassLRU (CRF with half-life=256 tokens, true batch-count weighting, 8 frequency classes, O(1) flat arrays)
 struct layer_class_lru {
     static constexpr int   N_CLASS = 8;
-    static constexpr float CRF_HALF_LIFE = 256.0f;
+    static constexpr float CRF_HALF_LIFE = 128.0f; // Exact llama-moe-cache.cpp half-life (128 tokens)
 
     int      n_slots = 0;
     int      n_filled = 0;
@@ -136,20 +137,27 @@ struct layer_class_lru {
         return c;
     }
 
-    void begin_batch(int T, const int32_t *r_ids) {
-        clock += T;
-        pin_gen++;
-        for (int i = 0; i < T * Q4_TOP_K; i++) pinned[r_ids[i]] = pin_gen;
-    }
-
-    int acquire(int e, float inc, bool &was_hit) {
-        // Decay CRF & increment frequency by true batch occurrence count
+    inline void touch_crf(int e, float w) {
         if (last_use[e] >= 0) {
             float dt = (float)(clock - last_use[e]);
             if (dt > 0.0f) crf[e] *= exp2f(-dt / CRF_HALF_LIFE);
         }
-        crf[e] += inc;
+        crf[e] += w;
         last_use[e] = clock;
+    }
+
+    void begin_batch(int T, const int32_t *r_ids) {
+        pin_gen++;
+        for (int i = 0; i < T * Q4_TOP_K; i++) pinned[r_ids[i]] = pin_gen;
+    }
+
+    // Exact llama-moe-cache.cpp clock advance AFTER plan: prefill advances by 1, decode by T!
+    void end_batch(int T) {
+        clock += (T > 8) ? 1 : T;
+    }
+
+    int acquire(int e, float inc, bool &was_hit) {
+        touch_crf(e, inc);
         int cls = crf_to_class(crf[e]);
 
         int s = slot_of[e];
@@ -165,20 +173,19 @@ struct layer_class_lru {
         } else {
             // Exact ClassLRU victim selection: pick unpinned head with max (age / 2^class)
             int best_s = -1;
-            float best_score = -1.0f;
+            double best_score = -1.0;
             for (int c = 0; c < N_CLASS; c++) {
                 int cand = head[c];
                 while (cand >= 0 && pinned[key_of[cand]] == pin_gen) cand = next[cand];
                 if (cand < 0) continue;
                 int ke = key_of[cand];
-                float age = (float)std::max<int64_t>(1, clock - last_use[ke]);
-                float score = age / (float)(1 << c);
+                double age = (double)std::max<int64_t>(0, clock - last_use[ke]);
+                double score = ldexp(age, -c);
                 if (score > best_score) {
                     best_score = score;
                     best_s = cand;
                 }
             }
-            // Safety guard if a large prefill batch pins all slots: fall back to oldest head
             if (best_s < 0) {
                 for (int c = 0; c < N_CLASS; c++) {
                     if (head[c] >= 0) { best_s = head[c]; break; }
@@ -228,6 +235,11 @@ struct q4h_engine {
     int gguf_fd = -1;
     int ple_fd  = -1;
     int mtp_fd  = -1;
+    std::string gguf_path;
+    std::string mtp_path;
+    std::unordered_map<std::string, gguf_tensor_info> gguf_tensors;
+    std::unordered_map<std::string, gguf_tensor_info> mtp_tensors;
+    void *m4_state = nullptr;
     gguf_tensor_info tok_embd_info;
     gguf_tensor_info ple_embd_info;
     layer_exp_info   layers[Q4_N_LAYER];
@@ -251,6 +263,7 @@ struct q4h_engine {
     void                 *ple_mmap = nullptr;
     size_t                ple_file_size = 0;
     std::vector<uint16_t> tok_embd_ram;     // [vocab * 2048] BF16 resident in M6 UMA RAM!
+    const uint16_t       *tok_embd_mmap = nullptr; // Zero-syscall mmap pointer (set by q4h_m4_init!)
     size_t                ple_row_bytes = 72;
 
     // Dec 7 MTP3 hidden states (post-blk.39 trunk h & post-blk.40 mtp h)
@@ -1483,10 +1496,14 @@ q4h_engine_t *q4h_init(
             }
         }
     }
-    eng->tok_embd_info = gmap.at("token_embd.weight");
+    eng->gguf_path = gguf_path ? gguf_path : "";
+    eng->mtp_path  = (use_sep_mtp && mtp_env) ? mtp_env : "";
+    eng->gguf_tensors = std::move(gmap);
+    eng->mtp_tensors  = std::move(mmap_mtp);
+    eng->tok_embd_info = eng->gguf_tensors.at("token_embd.weight");
     eng->ple_embd_info = pmap.at("per_layer_token_embd.weight");
     for (int il = 0; il < Q4_N_LAYER; il++) {
-        auto &src_map = (il == 40 && use_sep_mtp) ? mmap_mtp : gmap;
+        auto &src_map = (il == 40 && use_sep_mtp) ? eng->mtp_tensors : eng->gguf_tensors;
         char kbuf[64];
         snprintf(kbuf, sizeof(kbuf), "blk.%d.ffn_gate_exps.weight", il);
         auto &tg = src_map.at(kbuf);
@@ -1591,14 +1608,14 @@ q4h_engine_t *q4h_init(
 
     eng->ple_emb_cur.resize(Q4_MAX_T * Q4_D, 0.0f);
     eng->ple_conv_hist.resize(9 * Q4_HC_DIM, 0.0f);
-    eng->snap_ple_padded.resize(13 * Q4_HC_DIM, 0.0f);
+    eng->snap_ple_padded.resize(17 * Q4_HC_DIM, 0.0f);
     eng->saved_trunk_h.resize(Q4_MAX_T * Q4_HC_DIM, 0.0f);
     eng->pending_h.resize(Q4_HC_DIM, 0.0f);
     eng->saved_mtp_h.resize(Q4_HC_DIM, 0.0f);
     eng->ple_row_bytes = q4_row_size(eng->ple_embd_info.type, eng->ple_head_dim);
 
-#if !TARGET_OS_IPHONE
-    // macOS: Mmap PLE file lazily with MADV_RANDOM (zero syscall warm, 2.7x faster cold vs F_NOCACHE pread!)
+    // Zero-footprint read-only mmap(MADV_RANDOM) of PLE Engram file on BOTH macOS & iOS!
+    // (Clean file-backed pages cost 0 MB dirty phys_footprint and eliminate 96 pread syscalls/cyc -> -2.2 ms/cyc!)
     {
         struct stat pst{};
         if (::fstat(eng->ple_fd, &pst) == 0 && pst.st_size > 0) {
@@ -1610,6 +1627,8 @@ q4h_engine_t *q4h_init(
             }
         }
     }
+
+#if !TARGET_OS_IPHONE
     // macOS: Preload BF16 token_embd.weight (~970 MiB, 1 single sequential read -> 0.002 ms lookup forever!)
     if (moe_cache_mib <= 0) {
         size_t n_vocab = (eng->tok_embd_info.dims.size() >= 2) ? (size_t)eng->tok_embd_info.dims[1] : 248320ULL;
@@ -1825,7 +1844,7 @@ q4h_engine_t *q4h_init(
         if (s < min_sl) min_sl = s;
         if (s > max_sl) max_sl = s;
     }
-    printf("[ANEMLL-FORGE Qwen4] Initialized Hybrid Engine: ClassLRU=%d..%d/layer (%d total, %.1f MiB exact-slab, HL=256 water-fill) + %d MTP-Q4K (%.1f MiB) | small=%.1f MiB | PLE=%u heads\n",
+    printf("[ANEMLL-FORGE Qwen4] Initialized Hybrid Engine: ClassLRU=%d..%d/layer (%d total, %.1f MiB exact-slab, HL=128 water-fill) + %d MTP-Q4K (%.1f MiB) | small=%.1f MiB | PLE=%u heads\n",
            min_sl, max_sl, total_slots, eng->slru_bytes / (1024.0 * 1024.0),
            MTP_SLRU_SLOTS, eng->mtp_slru_bytes / (1024.0 * 1024.0),
            eng->small_size / (1024.0 * 1024.0), eng->ple_n_heads);
@@ -1835,6 +1854,7 @@ q4h_engine_t *q4h_init(
 
 void q4h_free(q4h_engine_t *eng) {
     if (!eng) return;
+    q4h_m4_free(eng);
     if (eng->pending_moe_cb) {
         [eng->pending_moe_cb waitUntilCompleted];
         eng->pending_moe_cb = nil;
@@ -1903,7 +1923,7 @@ void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) {
     size_t prev_len = eng->token_history.size();
     for (int t = 0; t < T; t++) eng->token_history.push_back(tokens[t]);
 
-    const uint16_t *tok_tbl = eng->tok_embd_ram.empty() ? nullptr : eng->tok_embd_ram.data();
+    const uint16_t *tok_tbl = !eng->tok_embd_ram.empty() ? eng->tok_embd_ram.data() : eng->tok_embd_mmap;
     const uint64_t tok_off  = eng->tok_embd_info.file_off;
     const int      gguf_fd  = eng->gguf_fd;
     auto do_tok = ^(size_t t) {
@@ -2077,7 +2097,7 @@ void q4h_apply_ple_blk1(q4h_engine_t *eng, int T) {
     std::vector<float> padded((hist + T) * Q4_HC_DIM);
     memcpy(padded.data(), eng->ple_conv_hist.data(), hist * Q4_HC_DIM * sizeof(float));
     memcpy(padded.data() + hist * Q4_HC_DIM, normed.data(), T * Q4_HC_DIM * sizeof(float));
-    if (T <= 4) {
+    if (T <= 8) {
         memcpy(eng->snap_ple_padded.data(), padded.data(), (hist + T) * Q4_HC_DIM * sizeof(float));
     }
     memcpy(eng->ple_conv_hist.data(), padded.data() + T * Q4_HC_DIM, hist * Q4_HC_DIM * sizeof(float));
@@ -2425,9 +2445,10 @@ void q4h_mtp_prep_input(q4h_engine_t *eng, int32_t tok, int h_src, int trunk_idx
     const float *w_hnorm = (const float *)(sb + s_hnorm.offset);
 
     // 1. Token embedding from resident BF16 RAM table (or pread fallback on iOS / low-RAM)
+    const uint16_t *tok_tbl = !eng->tok_embd_ram.empty() ? eng->tok_embd_ram.data() : eng->tok_embd_mmap;
     uint16_t row_buf[Q4_D];
-    const uint16_t *cached_bf16 = eng->tok_embd_ram.empty() ? row_buf : (eng->tok_embd_ram.data() + (size_t)tok * Q4_D);
-    if (eng->tok_embd_ram.empty()) {
+    const uint16_t *cached_bf16 = tok_tbl ? (tok_tbl + (size_t)tok * Q4_D) : row_buf;
+    if (!tok_tbl) {
         ::pread(eng->gguf_fd, row_buf, Q4_D * sizeof(uint16_t), (off_t)(eng->tok_embd_info.file_off + (uint64_t)tok * Q4_D * 2));
     }
     float e_f32[Q4_D];
@@ -2486,7 +2507,7 @@ void q4h_mtp_prep_input_batch(q4h_engine_t *eng, const int32_t *toks, int T, boo
     float *eh_in_all = (float *)eng->buf_mtp_eh_in.contents;
     const float *saved_h = eng->saved_trunk_h.data();
     const float *pend_h  = eng->pending_h.data();
-    const uint16_t *tok_tbl = eng->tok_embd_ram.empty() ? nullptr : eng->tok_embd_ram.data();
+    const uint16_t *tok_tbl = !eng->tok_embd_ram.empty() ? eng->tok_embd_ram.data() : eng->tok_embd_mmap;
     const uint64_t tok_off  = eng->tok_embd_info.file_off;
     const int      gguf_fd  = eng->gguf_fd;
     auto do_prep = ^(size_t t) {
@@ -3389,3 +3410,5 @@ int q4h_vocab_size(q4h_engine_t *eng) {
 }
 
 } // extern "C"
+
+#include "q4_metal4_full.inc.mm"

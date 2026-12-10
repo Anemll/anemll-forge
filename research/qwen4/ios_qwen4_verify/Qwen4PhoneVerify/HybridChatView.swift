@@ -11,7 +11,7 @@ struct ChatMessage: Identifiable {
 final class HybridChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var inputText: String = ""
-    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (CoreAI ANE + Metal 4, Zero llama.cpp)..."
+    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (Standalone Metal 4, Zero llama.cpp)..."
     @Published var isLoaded: Bool = false
     @Published var isLoading: Bool = false
     @Published var isGenerating: Bool = false
@@ -21,7 +21,7 @@ final class HybridChatViewModel: ObservableObject {
         let saved = UserDefaults.standard.double(forKey: "q4_target_total_ram_gb")
         if saved >= 3.5 { return saved }
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        return physGB >= 10.0 ? 5.5 : 4.0
+        return physGB >= 10.0 ? 5.75 : 4.0
     }()
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
@@ -43,7 +43,7 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
 
-    static let baseEngineRamGB: Double = 2.65 // Measured ANE 4x10L + LM Head + small_weights (0.49G) + MTP Q4_K (0.19G) + KV
+    static let baseEngineRamGB: Double = 0.95 // Zero-footprint mmap dense (0.0G dirty) + small_weights/MTP/GDN/QSA KV (~0.95G)
 
     var devicePhysicalRamGB: Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9
@@ -97,7 +97,7 @@ final class HybridChatViewModel: ObservableObject {
         }
         isLoading = true
         let cacheMiB = computedMoeCacheMiB
-        statusText = String(format: "Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
+        statusText = String(format: "Loading Standalone Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
@@ -111,7 +111,7 @@ final class HybridChatViewModel: ObservableObject {
                     self?.session = sess
                     self?.isLoaded = true
                     self?.isLoading = false
-                    self?.statusText = String(format: "Ready · ANE + Metal 4 · Cache %.2f GB · MTP3", Double(cacheMiB) / 1024.0)
+                    self?.statusText = String(format: "Ready · Metal 4 · Cache %.2f GB · MTP5", Double(cacheMiB) / 1024.0)
                     self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     self?.thermal = hybridThermalStrPublic()
                 }
@@ -224,7 +224,7 @@ final class HybridChatViewModel: ObservableObject {
                             self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self?.thermal = hybridThermalStrPublic()
                             if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP3)...", nTok, preTps, preMs)
+                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP4)...", nTok, preTps, preMs)
                             }
                         }
                     },
@@ -731,7 +731,7 @@ private struct RamBudgetSheet: View {
                         }
 
                         HStack(spacing: 8) {
-                            ForEach([4.0, 5.0, 5.5, 6.25].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
+                            ForEach([4.0, 5.0, 5.75, 6.25].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
                                 Button(String(format: "%.2g GB", preset)) {
                                     draftTotalGB = preset
                                 }
@@ -752,7 +752,7 @@ private struct RamBudgetSheet: View {
                                 .foregroundColor(.cyan)
                         }
                         HStack {
-                            Text("Fixed ANE + Metal + MTP Base")
+                            Text("Fixed Metal 4 + MTP + KV Base")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
                             Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))

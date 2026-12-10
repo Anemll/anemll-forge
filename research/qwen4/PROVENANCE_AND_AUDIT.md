@@ -385,3 +385,34 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
 
 3. **Hugging Face Weights Upload (`anemll/Qwen4-35B-A3B-CoreAI-ANE`, `private=True`):**
    - Uploaded all 31.7 GB in `8m36s`: `README.md`, `ane_h19p_chunks4/` (`2.51 GB`, iPhone `h19p`), `ane_m6_int8/` (`2.69 GB`, Mac M6 `h18g` 96K), `mtp-Qwen4-35B-A3B-Q4_K.gguf` (`1.58 GB`), `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (`11.52 GB`), and `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` (`13.39 GB`), matching `ModelDownloader.swift` paths verbatim.
+
+
+### 5.15 Standalone Zero-`llama.cpp` Pure Metal 4 Full-Decode Engine (V1 → V9, `50.88 tok/s` Warm Avg / `67.42 tok/s` Peak on `iPhone-A20-Pro`, Dec 9, 2026)
+
+1. **Why Pure Metal 4 (Zero ANE on Decode) for iPhone `iPhone-A20-Pro`:**
+   - Verified directly against Section 5.8: all 40L dense + GDN + QSA + 80× mHC + ShExp run **`2.1×` faster on A20 Pro GPU (`~24 ms/cyc`) than CoreAI ANE (`47.3 ms/cyc`)**, eliminating `+50 ms/cyc` ANE↔GPU sync stalls and freeing `1.23 GB` of dirty `phys_footprint` via zero-footprint `mmap(PROT_READ)` dense weight views (`165/165` NoCopy views -> `fp = 240 MB` at boot, unlocking **`4.8–5.0 GB` MoE cache** with `~0.9–1.2 GB` free headroom and `0.11s` warm boot).
+   - **Zero `llama.cpp` / `ggml` symbols** verified via `nm -u Qwen4PhoneVerify | grep -iE 'llama|ggml'` = `0`.
+
+2. **Optimization Ladder (`q4_dense_kernels.metal`, `q4_metal4_full.inc.mm`, `qwen4_m6_hybrid_engine.mm`, `HybridEngine.swift`, `HybridChatView.swift`):**
+   - **V1–V4:** Zero-footprint `mmap(PROT_READ)` tight dense views (`gap <= 64 KiB`), race-free register-resident GDN recurrence (`sh_q2`/`sh_k2` split, `0.7 ms` rollback), 8Q-per-1KV shared-SRAM FlashAttention, overlapped `ShExp + MoE(HITs)` on GPU ‖ `3×`-QD NVMe `pread` (`-11 ms/cyc` hidden I/O), and `MTP_SLRU_SLOTS = 208` (`99.7%` `L40_MTP` hit rate).
+   - **V5–V6 (Hardware `simdgroup` MMA Breakthrough):**
+     - Replaced scalar `dense_mm` for `T >= 2` with **function-constant (`FC_NSG`, `FC_K`) software-pipelined `simdgroup_half8x8 × simdgroup_float8x8` MMA** for `Q5_K`, `Q4_K`, `IQ4_XS` (`36×` attention matrices), `Q8_0`, `F16`, plus `simdgroup_float8x8` MMA for `Q6_K`/`BF16`, plus zero-staging `simdgroup_half8x8` MMA for `80× mHC`.
+     - Dedicated 2-row/SG `yl/yh`-reuse `T=1` `dense_mv_q5_K_t1` & `dense_mv_q4_K_t1` + fused single-CB `L40_MTP` hot path + lossless `M4_DRAFT_VOCAB = 73,728` (target verify remains full `248,320`).
+     - Moved `blk.1` PLE (`ple_kv`, `ple_norm_gate`, `ple_conv_add`, `ple_hist_rollback`) 100% onto GPU (zero Layer-0 blocking wait).
+   - **V7–V9 (`llama-moe-cache.cpp` Exact Cache Audit & Prefill Streaming):**
+     - Enabled zero-footprint `mmap(PROT_READ) + MADV_RANDOM` for the `11.5 GB` PLE Engram file on iOS (`ple`: `2.4 → 0.1 ms/cyc` warm, `8–14 ms` for 2,511-tok prefill).
+     - Aligned `layer_class_lru` 100% with `llama-moe-cache.cpp`: `CRF_HALF_LIFE = 128.0f`, prefill `w = 1.0f` (class 0) vs decode `w = 4.0f` (class 2), `clock += (T > 8 ? 1 : T)` post-batch, and 2-pass promote-all-HITs-first + ascending expert-ID miss sorting (`SLRU`: `95.0% → 95.7%`, `SSD`: `50.2 → 43.1 MB/cyc`, `L40_MTP`: `99.7%@208`).
+     - Added frequency-sorted SLRU admission + lazy `16`-expert (`~18 MiB`) streaming scratch buffer for large-chunk (`step = 128`) prefill so rare tail misses never evict hot experts.
+     - Calibrated `HybridChatView.swift` (`baseEngineRamGB`: `2.15 → 0.95`, default `targetTotalRamGB = 5.75 GB` -> `~4.8 GB` MoE cache, default `mtpDrafts = 5`).
+
+3. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro, `5000 MiB` MoE Cache, `MTP5`, ZERO `llama`/`ggml` Symbols):**
+   | Version / Workload | Boot | Cold Avg (`Peak WIN`) | Warm Avg (`Peak WIN`) | `trunk_gpu` | `head` (248K) | `5× MTP` | `ple` | `SLRU` / `L40` | Thermal / Parity |
+   | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+   | Old Hybrid ANE (`2000 MiB`, `MTP3`) | `10s+` | `14.2 t/s` | `14.2 t/s` | — | — | `34.3 ms` | — | `92%` | `fair` |
+   | **V4** (`C11`, `4800 MiB`, `MTP5`) | `0.77s` | — | `30.21 t/s` (`33.79`) | `45.7 ms` | `10.7 ms` | `29.3 ms` | `2.5 ms` | `94.0% / 98.4%` | `nominal` |
+   | **V5** (`C11`, `5000 MiB`, `MTP5`) | `0.14s` | `35.64 t/s` (`37.22`) | `37.38` WIN (`fair` thr.) | `31.7 ms` | `6.6 ms` | `18.6 ms` | `2.6 ms` | `95.5% / 99.8%` | `fair`, 16/16 exact |
+   | **V6** (`C11`, `5000 MiB`, `MTP5`) | `0.10s` | `30.58 t/s` (**`43.74`**) | `34.35 t/s` (`40.62`, `125.8` pre) | **`24.2 ms`** | **`5.8 ms`** | `16.3 ms` | `2.2 ms` | `95.0% / 98.4%` | `nominal` |
+   | **V6** (**`Tetris HTML`**, `n=256`, `5000 MiB`, `MTP5`) | **`0.10s`** | **`45.63 t/s`** (**`67.42`**) | **`50.88 t/s`** (**`58.94`**) | **`24.4 ms`** | **`6.0 ms`** | **`12.6 ms`** | `1.8 ms` | `94.0% / 98.3%` | **`nominal`** |
+   | **V9** (`C11` + `Tetris`, exact `ClassLRU`, `mmap` PLE) | **`0.11s`** | `57.96` WIN (`serious`) | `56.6–58.0` WIN (`serious` thr.) | `29.3 ms` (`ser`) | `6.8 ms` (`ser`) | — | **`0.1 ms`** | **`95.7% / 99.7%`** | `16/16` exact (`RUN1==RUN2`) |
+
+   *(M6 standalone parity check `test_m4_full 64 5000`: **`64/64` bit-exact `T=1` vs `MTP5`**, `trunk_gpu = 16.06 ms`, `head = 3.37 ms`, `ple = 0.12 ms`, 62-tok prefill `211.1 tok/s`.)*
