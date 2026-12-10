@@ -1284,11 +1284,22 @@ actor Qwen4HybridSession {
         let pfUseCross = pfTileMode.hasSuffix("_x")
         let pfUseZC    = (pfTileMode != "2half_sync") && (pfArgInt("-pf_zc", 1) != 0)
         let pfStreamOn = (pfArgInt("-pf_stream_gdn30", 1) != 0)
+        let pfGpuTailArg = pfArgInt("-pf_gpu_tail", 0)
         let availMemMB = hybridAvailMemMBPublic()
         let useStreamGdn30 = useSeqPf && T >= 1024 && pfUseZC && pfUseCross &&
             hasAll10AneChunks && aneLayerCount > 0 && aneLayerCount < 30 && pfStreamOn &&
             (availMemMB >= 1550.0)
         let streamPreloadAhead = (availMemMB >= 2200.0)
+        // Interleaved ANE+GPU split for streamed GDN layers (L04..L38):
+        //   pfGpuTailArg <= 0: 100% ANE (p64 + t6 tail)
+        //   pfGpuTailArg == 1: exact p64 blocks on ANE, <64 remainder tail on GPU (0 t6 loaded!)
+        //   pfGpuTailArg >  1: last ~pfGpuTailArg tokens on GPU GDN (overlapped with next layer ANE!), rest p64 on ANE!
+        let streamAneTokens: Int = {
+            if pfGpuTailArg <= 0 { return T }
+            if pfGpuTailArg == 1 { return (T / 64) * 64 }
+            let wantAne = max(64, T - pfGpuTailArg)
+            return max(64, (wantAne / 64) * 64)
+        }()
 
         if useSeqPf && T >= 1024 && pfUseZC && !gdnLayerIndices.isEmpty {
             ensurePfZeroCopyPool(nP64: T / 64)
@@ -1303,7 +1314,7 @@ actor Qwen4HybridSession {
         }
         var activeStreamChunk: StreamPrefillChunk? = nil
         var nextChunkTask: Task<StreamPrefillChunk, Error>? = nil
-        let needStreamT6 = (T % 64) != 0
+        let needStreamT6 = (pfGpuTailArg <= 0) && ((T % 64) != 0)
         let streamAneDir = aneDirURL
         if useStreamGdn30 && streamPreloadAhead {
             // Find first chunk that has a streamed (non-permanent) GDN layer
@@ -1366,13 +1377,16 @@ actor Qwen4HybridSession {
                     let engPtr = eng
                     let p64Stride = pfP64Stride
                     let curPtrsSnap = useZC ? pfCurP64Ptrs : []
+                    let nextIsStreamed = (layers[end] == nil)
+                    let nextAneLimit = nextIsStreamed ? streamAneTokens : T
                     for (ti, tile) in tiles.enumerated() {
                         let semToSignal = curSems[ti]
                         let b0 = tile.off / 64
-                        let nP64 = Int32(tile.len / 64)
+                        let aneLen = max(0, min(tile.off + tile.len, nextAneLimit) - tile.off)
+                        let nP64 = Int32(aneLen / 64)
                         gpuPostGroup.enter()
                         gpuPostQueue.async {
-                            if useZC {
+                            if useZC && nP64 > 0 {
                                 let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
                                 curSlice.withUnsafeBufferPointer { cbp in
                                     q4h_m4_hybrid_gpu_moe_tile_zc(
@@ -1491,7 +1505,7 @@ actor Qwen4HybridSession {
                                                     q4h_m4_hybrid_ane_post_tile_zc(
                                                         engPtr, curIl, Int32(ti), nTiles,
                                                         Int32(tile.off), Int32(tile.len), tFull,
-                                                        pfEarlyPf, true, nP64, p64Stride,
+                                                        pfEarlyPf, true, false, nP64, p64Stride,
                                                         obp.baseAddress, cbp.baseAddress
                                                     )
                                                 }
@@ -1499,7 +1513,7 @@ actor Qwen4HybridSession {
                                                 q4h_m4_hybrid_ane_post_tile_zc(
                                                     engPtr, curIl, Int32(ti), nTiles,
                                                     Int32(tile.off), Int32(tile.len), tFull,
-                                                    pfEarlyPf, false, nP64, p64Stride,
+                                                    pfEarlyPf, false, false, nP64, p64Stride,
                                                     obp.baseAddress, nil
                                                 )
                                             }
@@ -1565,7 +1579,7 @@ actor Qwen4HybridSession {
 
                 if prevTileCommitted == nil {
                     let tp0 = CFAbsoluteTimeGetCurrent()
-                    let totalP64 = Int32(T / 64)
+                    let totalP64 = Int32(streamAneTokens / 64)
                     let stride = pfP64Stride
                     pfCurP64Ptrs.withUnsafeBufferPointer { bp in
                         q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, bp.baseAddress)
@@ -1579,7 +1593,7 @@ actor Qwen4HybridSession {
                     pfStreamRec[0].zero()
                 } else {
                     q4h_m4_hybrid_sync_gdn_state(
-                        eng, Int32(il), false,
+                        eng, Int32(il), false, false,
                         pfStreamConv[0].baseAddress, Int32(pfStreamConv[0].strideElems(1)),
                         pfStreamRec[0].baseAddress, Int32(pfStreamRec[0].strideElems(0)), Int32(pfStreamRec[0].strideElems(1))
                     )
@@ -1598,6 +1612,7 @@ actor Qwen4HybridSession {
                 let p64Stride = pfP64Stride
                 let outPtrsSnap = pfOutP64Ptrs
                 let curPtrsSnap = canFuseNextPerTile ? pfCurP64Ptrs : []
+                let useGpuTailSplit = (pfGpuTailArg >= 1)
 
                 for (ti, tile) in tiles.enumerated() {
                     if let ps = prevSems {
@@ -1606,49 +1621,67 @@ actor Qwen4HybridSession {
                         q4h_m4_hybrid_wait_next_tile(engPtr, curIl, Int32(ti))
                         msAnePreWall += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3
                     }
-                    try await runAneGdnTileZeroCopyCore(
-                        fnP64: fnP64, fnT6: fnT6, hasRecNext: scChunk.hasRecNext && pfStreamHasRecNext,
-                        convState: pfStreamConv, recState: pfStreamRec,
-                        convAll6: pfStreamConvAll6, recAll6: pfStreamRecAll6,
-                        kh6: pfStreamKh6, vh6: pfStreamVh6, bg6: pfStreamBg6,
-                        stateCur: &streamStateCur, T: tile.len, tOff: tile.off
-                    )
+                    let aneLen = useGpuTailSplit
+                        ? max(0, min(tile.off + tile.len, streamAneTokens) - tile.off)
+                        : tile.len
+                    let hasGpuTail = useGpuTailSplit && (aneLen < tile.len)
+                    if aneLen > 0 {
+                        try await runAneGdnTileZeroCopyCore(
+                            fnP64: fnP64, fnT6: fnT6, hasRecNext: scChunk.hasRecNext && pfStreamHasRecNext,
+                            convState: pfStreamConv, recState: pfStreamRec,
+                            convAll6: pfStreamConvAll6, recAll6: pfStreamRecAll6,
+                            kh6: pfStreamKh6, vh6: pfStreamVh6, bg6: pfStreamBg6,
+                            stateCur: &streamStateCur, T: aneLen, tOff: tile.off
+                        )
+                    }
+                    // On the final tile, sync ANE -> GPU BEFORE enqueueing post_tile_zc so GPU GDN tail (if any)
+                    // reads exact post-ANE state from rd_ping and writes final post-T state to wr_ping!
+                    if ti == tiles.count - 1 {
+                        q4h_m4_hybrid_sync_gdn_state(
+                            eng, Int32(il), true, hasGpuTail,
+                            pfStreamConv[streamStateCur].baseAddress, Int32(pfStreamConv[streamStateCur].strideElems(1)),
+                            pfStreamRec[streamStateCur].baseAddress, Int32(pfStreamRec[streamStateCur].strideElems(0)), Int32(pfStreamRec[streamStateCur].strideElems(1))
+                        )
+                    }
                     let semToSignal = curSems?[ti]
                     let b0 = tile.off / 64
-                    let nP64 = Int32(tile.len / 64)
+                    let nP64 = Int32(aneLen / 64)
                     gpuPostGroup.enter()
                     gpuPostQueue.async {
-                        let outSlice = Array(outPtrsSnap[b0..<(b0 + Int(nP64))])
-                        outSlice.withUnsafeBufferPointer { obp in
-                            if canFuseNextPerTile {
-                                let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
-                                curSlice.withUnsafeBufferPointer { cbp in
+                        if nP64 > 0 {
+                            let outSlice = Array(outPtrsSnap[b0..<(b0 + Int(nP64))])
+                            outSlice.withUnsafeBufferPointer { obp in
+                                if canFuseNextPerTile {
+                                    let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
+                                    curSlice.withUnsafeBufferPointer { cbp in
+                                        q4h_m4_hybrid_ane_post_tile_zc(
+                                            engPtr, curIl, Int32(ti), nTiles,
+                                            Int32(tile.off), Int32(tile.len), tFull,
+                                            pfEarlyPf, true, hasGpuTail, nP64, p64Stride,
+                                            obp.baseAddress, cbp.baseAddress
+                                        )
+                                    }
+                                } else {
                                     q4h_m4_hybrid_ane_post_tile_zc(
                                         engPtr, curIl, Int32(ti), nTiles,
                                         Int32(tile.off), Int32(tile.len), tFull,
-                                        pfEarlyPf, true, nP64, p64Stride,
-                                        obp.baseAddress, cbp.baseAddress
+                                        pfEarlyPf, false, hasGpuTail, nP64, p64Stride,
+                                        obp.baseAddress, nil
                                     )
                                 }
-                            } else {
-                                q4h_m4_hybrid_ane_post_tile_zc(
-                                    engPtr, curIl, Int32(ti), nTiles,
-                                    Int32(tile.off), Int32(tile.len), tFull,
-                                    pfEarlyPf, false, nP64, p64Stride,
-                                    obp.baseAddress, nil
-                                )
                             }
+                        } else {
+                            q4h_m4_hybrid_ane_post_tile_zc(
+                                engPtr, curIl, Int32(ti), nTiles,
+                                Int32(tile.off), Int32(tile.len), tFull,
+                                pfEarlyPf, canFuseNextPerTile, hasGpuTail, 0, p64Stride,
+                                nil, nil
+                            )
                         }
                         semToSignal?.signal()
                         self.gpuPostGroup.leave()
                     }
                 }
-                // Sync final post-prefill GDN state ANE -> GPU wr_ping slot (~0.05 ms!)
-                q4h_m4_hybrid_sync_gdn_state(
-                    eng, Int32(il), true,
-                    pfStreamConv[streamStateCur].baseAddress, Int32(pfStreamConv[streamStateCur].strideElems(1)),
-                    pfStreamRec[streamStateCur].baseAddress, Int32(pfStreamRec[streamStateCur].strideElems(0)), Int32(pfStreamRec[streamStateCur].strideElems(1))
-                )
                 if il % 4 == 2 {
                     // Release this streamed chunk immediately after its 3rd GDN layer completes on ANE!
                     activeStreamChunk = nil

@@ -4538,7 +4538,7 @@ void q4h_m4_hybrid_set_active_ane_mask(q4h_engine_t *eng, uint64_t active_mask) 
 }
 
 void q4h_m4_hybrid_sync_gdn_state(
-        q4h_engine_t *eng, int il, bool ane_to_gpu,
+        q4h_engine_t *eng, int il, bool ane_to_gpu, bool to_rd_ping,
         void *ane_conv_fp16, int conv_s1,
         void *ane_rec_fp16, int rec_s0, int rec_s1) {
     auto *s = (q4_m4_state *)eng->m4_state;
@@ -4548,9 +4548,9 @@ void q4h_m4_hybrid_sync_gdn_state(
     const int g = L.gdn_idx;
     if (!s->gdn_conv_state[g] || !s->gdn_rec_state[0][g] || !s->gdn_rec_state[1][g]) return;
 
-    // During forwardTrunkHybrid, GPU reads gdn_rec_state[rd_ping] and writes gdn_rec_state[wr_ping];
-    // q4h_m4_hybrid_commit_gpu_gdn then flips s->gdn_ping = wr_ping.
-    const int gpu_slot = ane_to_gpu ? (1 - s->gdn_ping) : s->gdn_ping;
+    // If GPU will subsequently run a GDN tail on this layer, write ANE's mid-layer state to rd_ping
+    // so GPU GDN reads rd_ping and writes the final post-T state to wr_ping (1 - s->gdn_ping).
+    const int gpu_slot = (ane_to_gpu && !to_rd_ping) ? (1 - s->gdn_ping) : s->gdn_ping;
     float  *gpu_conv = (float  *)s->gdn_conv_state[g].contents;
     __fp16 *gpu_rec  = (__fp16 *)s->gdn_rec_state[gpu_slot][g].contents;
     __fp16 *ane_conv = (__fp16 *)ane_conv_fp16;
@@ -4924,10 +4924,93 @@ void q4h_m4_hybrid_ane_pre_zc(
     }
 }
 
+// Encode Metal 4 NAX GPU GDN for a contiguous token slice [slice_off .. slice_off + T_slice)
+// Reading buf_cur_f32[slice_off..] and writing buf_attn_out[slice_off..], reading gdn_rec_state[rd_ping] -> wr_ping.
+static inline void m4_encode_gpu_gdn_slice(
+        q4h_engine_t *eng, q4_m4_state *s,
+        id<MTLComputeCommandEncoder> enc,
+        int il, int slice_off, int T_slice) {
+    if (T_slice <= 0) return;
+    const auto &L = s->layers[il];
+    if (L.is_qsa || L.gdn_idx < 0 || L.gdn_idx >= M4_N_GDN) return;
+    const int g = L.gdn_idx;
+    const int rd_ping = s->gdn_ping;
+    const int wr_ping = 1 - rd_ping;
+    const uint32_t uT = (uint32_t)T_slice;
+    const size_t cur_byte_off = (size_t)slice_off * Q4_D * sizeof(float);
+
+    m4_encode_dense_mm(enc, s, eng->dev, L.attn_qkv_gate,  eng->buf_cur_f32, cur_byte_off, s->buf_qkvz, 0, T_slice);
+    m4_encode_dense_mm(enc, s, eng->dev, L.ssm_beta_alpha, eng->buf_cur_f32, cur_byte_off, s->buf_ba,   0, T_slice);
+
+    GdnArgsHost ga = { uT, (uint32_t)g, 0u, 0u };
+    if (T_slice >= 32 && s->pso_gdn_conv_par && s->pso_gdn_conv_upd) {
+        [enc setComputePipelineState:s->pso_gdn_conv_par];
+        [enc setBuffer:s->buf_qkvz                         offset:0 atIndex:0];
+        [enc setBuffer:s->dense_bufs[L.ssm_conv1d.buf_idx] offset:L.ssm_conv1d.off atIndex:1];
+        [enc setBuffer:s->gdn_conv_state[g]                offset:0 atIndex:2];
+        [enc setBuffer:s->buf_conv_out                     offset:0 atIndex:3];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(8192, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        [enc setComputePipelineState:s->pso_gdn_conv_upd];
+        [enc setBuffer:s->buf_qkvz          offset:0 atIndex:0];
+        [enc setBuffer:s->gdn_conv_state[g] offset:0 atIndex:1];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(8192 / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    } else {
+        [enc setComputePipelineState:s->pso_gdn_conv];
+        [enc setBuffer:s->buf_qkvz                         offset:0 atIndex:0];
+        [enc setBuffer:s->dense_bufs[L.ssm_conv1d.buf_idx] offset:L.ssm_conv1d.off atIndex:1];
+        [enc setBuffer:s->gdn_conv_state[g]                offset:0 atIndex:2];
+        [enc setBuffer:s->gdn_conv_bak[g]                  offset:0 atIndex:3];
+        [enc setBuffer:s->buf_conv_out                     offset:0 atIndex:4];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(8192 / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    if (T_slice >= 32 && s->pso_gdn_chunk16) {
+        [enc setComputePipelineState:s->pso_gdn_chunk16];
+        [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
+        [enc setBuffer:s->buf_ba                         offset:0 atIndex:1];
+        [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]    offset:L.ssm_a.off  atIndex:2];
+        [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]   offset:L.ssm_dt.off atIndex:3];
+        [enc setBuffer:s->gdn_rec_state[rd_ping][g]      offset:0 atIndex:4];
+        [enc setBuffer:s->gdn_rec_state[wr_ping][g]      offset:0 atIndex:5];
+        [enc setBuffer:s->buf_gdn_out                    offset:0 atIndex:6];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:7];
+        [enc setThreadgroupMemoryLength:23296 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    } else {
+        [enc setComputePipelineState:s->pso_gdn_recur];
+        [enc setBuffer:s->buf_conv_out                         offset:0 atIndex:0];
+        [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
+        [enc setBuffer:s->buf_ba                               offset:0 atIndex:2];
+        [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]          offset:L.ssm_a.off    atIndex:3];
+        [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]         offset:L.ssm_dt.off   atIndex:4];
+        [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:5];
+        [enc setBuffer:s->gdn_rec_state[rd_ping][g]            offset:0 atIndex:6];
+        [enc setBuffer:s->gdn_rec_state[wr_ping][g]            offset:0 atIndex:7];
+        [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:8];
+        [enc setBuffer:s->gdn_step_kvbg[g]                     offset:0 atIndex:9];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+
+    [enc setComputePipelineState:s->pso_gdn_norm_gate];
+    [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:0];
+    [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
+    [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:2];
+    [enc setBytes:&uT length:4 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(32, uT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    m4_encode_dense_mm(enc, s, eng->dev, L.ssm_out, s->buf_gdn_out, 0, s->buf_attn_out, cur_byte_off, T_slice);
+}
+
 void q4h_m4_hybrid_ane_post_tile_zc(
         q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
         int t_off, int T_tile, int T_full,
         bool early_pf, bool fuse_next_per_tile,
+        bool run_gpu_gdn_tail,
         int n_p64, int p64_stride,
         const void *const *p64_out_ptrs,
         void *const *next_p64_cur_ptrs) {
@@ -4944,11 +5027,15 @@ void q4h_m4_hybrid_ane_post_tile_zc(
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (n_p64 > 0 && p64_out_ptrs && s->pso_comb_single_ane_f16) {
+        int ane_t  = (n_p64 > 0 && p64_out_ptrs && s->pso_comb_single_ane_f16) ? (n_p64 * 64) : 0;
+        int tail_t = T_tile - ane_t;
+        if (run_gpu_gdn_tail && tail_t > 0) {
+            m4_encode_gpu_gdn_slice(eng, s, enc, il, t_off + ane_t, tail_t);
+        }
+        if (ane_t > 0) {
             m4_encode_comb_p64_uniform(eng, s, enc, n_p64, p64_stride, p64_out_ptrs, t_off);
-            int tail_t = T_tile - n_p64 * 64;
             if (tail_t > 0) {
-                int tail_off = t_off + n_p64 * 64;
+                int tail_off = t_off + ane_t;
                 uint32_t uTail = (uint32_t)tail_t;
                 [enc setComputePipelineState:s->pso_comb_single];
                 [enc setBuffer:eng->buf_res_hc offset:(size_t)tail_off * Q4_HC_DIM * sizeof(float) atIndex:0];
