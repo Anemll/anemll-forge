@@ -3228,6 +3228,8 @@ int q4h_m4_pos(const q4h_engine_t *eng) {
     return ((const q4_m4_state *)eng->m4_state)->pos;
 }
 
+static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes);
+
 int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, bool enable_mtp) {
     @autoreleasepool {
     auto *s = (q4_m4_state *)eng->m4_state;
@@ -3278,6 +3280,9 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                     size_t need = 2 * pf1 + scr_arena;
                     if (eng->slru_bytes >= need) {
                         size_t borrow_start = (eng->slru_bytes - need) & ~16383ULL;
+                        // Evict low-frequency/cold SLRU slots (keeping hot decode experts!) so iOS keeps >= 3.6 GiB free!
+                        m4_slru_trim_cold_for_prefill(eng, borrow_start, 3600ULL * 1024ULL * 1024ULL);
+                        avail = m4_avail_memory_bytes();
                         for (int il = 0; il < 40; il++) {
                             size_t end_off = eng->layers[il].slab_byte_off +
                                              (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
@@ -3503,6 +3508,132 @@ int q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, in
 // Interleaved Hybrid K CoreAI ANE (INT8 Mode-2) + (40 - K) Metal 4 NAX API
 // ============================================================================
 
+// Compact hot (highest-CRF) SLRU experts to [0..keep_n) per layer and MADV_FREE_REUSABLE the cold/low-frequency tail
+// before a large prefill so iOS XNU keeps >= ~3.6 GiB free (prevents UBC dense eviction & VM compressor storms on 2nd+ 4K prefills!).
+static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes) {
+    if (!eng || eng->all_experts_resident || !eng->slru_mem) return;
+    size_t avail_now = m4_avail_memory_bytes();
+    if (avail_now >= target_avail_bytes) return;
+
+    size_t filled_bytes = 0;
+    for (int il = 0; il < 40; il++) {
+        size_t end_off = eng->layers[il].slab_byte_off +
+                         (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
+        if (end_off > borrow_start) continue; // borrowed tail is invalidated separately
+        filled_bytes += (size_t)eng->layer_lru[il].n_filled * eng->layers[il].slot_bytes;
+    }
+    if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return;
+
+    size_t deficit = target_avail_bytes - avail_now;
+    // Keep at least 35% of filled slots (hot decode core), at most what leaves target_avail_bytes free
+    double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
+    if (keep_frac < 0.35) keep_frac = 0.35;
+    if (keep_frac > 0.90) return;
+
+    double t0 = CFAbsoluteTimeGetCurrent();
+    std::atomic<size_t> reclaimed_bytes{0};
+    std::atomic<size_t> copied_bytes{0};
+    std::atomic<int>    kept_slots_total{0};
+    std::atomic<int>    evicted_slots_total{0};
+    std::atomic<size_t> *rec_p  = &reclaimed_bytes;
+    std::atomic<size_t> *cop_p  = &copied_bytes;
+    std::atomic<int>    *kept_p = &kept_slots_total;
+    std::atomic<int>    *ev_p   = &evicted_slots_total;
+
+    dispatch_apply(40, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t il_sz) {
+        int il = (int)il_sz;
+        const auto &L = eng->layers[il];
+        auto &lru = eng->layer_lru[il];
+        size_t end_off = L.slab_byte_off + (size_t)lru.n_slots * L.slot_bytes;
+        if (end_off > borrow_start) return;
+        int old_filled = lru.n_filled;
+        if (old_filled <= 24) return;
+
+        int keep_n = std::max(24, (int)floor((double)old_filled * keep_frac));
+        if (keep_n >= old_filled - 4) return;
+
+        // Rank filled slots [0..old_filled) by current decayed ClassLRU frequency (CRF)
+        struct SlotScore { int slot; float score; };
+        SlotScore sc[Q4_N_EXP];
+        for (int s = 0; s < old_filled; s++) {
+            int e = lru.key_of[s];
+            float v = 0.0f;
+            if (e >= 0 && e < Q4_N_EXP) {
+                v = lru.crf[e];
+                if (lru.last_use[e] >= 0) {
+                    float dt = (float)(lru.clock - lru.last_use[e]);
+                    if (dt > 0.0f) v *= exp2f(-dt / layer_class_lru::CRF_HALF_LIFE);
+                }
+            }
+            sc[s] = { s, v };
+        }
+        std::nth_element(sc, sc + keep_n, sc + old_filled, [](const SlotScore &a, const SlotScore &b) {
+            return a.score > b.score;
+        });
+
+        bool is_keep[Q4_N_EXP] = {};
+        for (int i = 0; i < keep_n; i++) is_keep[sc[i].slot] = true;
+
+        uint8_t *slab = (uint8_t *)eng->slru_mem + L.slab_byte_off;
+        size_t sb = L.slot_bytes;
+
+        // Minimal in-place compaction: move ONLY hot experts at s >= keep_n into evicted slots < keep_n
+        int cold_idx = 0;
+        size_t local_copy = 0;
+        for (int hot_s = keep_n; hot_s < old_filled; hot_s++) {
+            if (!is_keep[hot_s]) {
+                int old_e = lru.key_of[hot_s];
+                if (old_e >= 0) lru.slot_of[old_e] = -1;
+                lru.key_of[hot_s] = -1;
+                continue;
+            }
+            while (cold_idx < keep_n && is_keep[cold_idx]) cold_idx++;
+            if (cold_idx >= keep_n) break;
+            int cold_e = lru.key_of[cold_idx];
+            int hot_e  = lru.key_of[hot_s];
+            if (cold_e >= 0) lru.slot_of[cold_e] = -1;
+            memcpy(slab + (size_t)cold_idx * sb, slab + (size_t)hot_s * sb, sb);
+            local_copy += sb;
+            lru.key_of[cold_idx] = hot_e;
+            if (hot_e >= 0) lru.slot_of[hot_e] = cold_idx;
+            lru.key_of[hot_s] = -1;
+            is_keep[cold_idx] = true;
+            cold_idx++;
+        }
+
+        // Rebuild ClassLRU doubly-linked frequency lists for [0..keep_n)
+        for (int c = 0; c < layer_class_lru::N_CLASS; c++) { lru.head[c] = -1; lru.tail[c] = -1; }
+        for (int s = 0; s < lru.n_slots; s++) { lru.prev[s] = -1; lru.next[s] = -1; lru.list_of[s] = -1; }
+        for (int s = 0; s < keep_n; s++) {
+            int e = lru.key_of[s];
+            if (e < 0) continue;
+            int cls = lru.crf_to_class(lru.crf[e]);
+            lru.push_tail(cls, s);
+        }
+        lru.n_filled = keep_n;
+
+        // Page-aligned MADV_FREE_REUSABLE on the evicted cold tail [keep_n..old_filled)
+        uintptr_t p0 = ((uintptr_t)(slab + (size_t)keep_n * sb) + 16383ULL) & ~16383ULL;
+        uintptr_t p1 = ((uintptr_t)(slab + (size_t)old_filled * sb)) & ~16383ULL;
+        if (p1 > p0) {
+            size_t len = (size_t)(p1 - p0);
+            ::madvise((void *)p0, len, MADV_FREE_REUSABLE);
+            rec_p->fetch_add(len, std::memory_order_relaxed);
+        }
+        cop_p->fetch_add(local_copy, std::memory_order_relaxed);
+        kept_p->fetch_add(keep_n, std::memory_order_relaxed);
+        ev_p->fetch_add(old_filled - keep_n, std::memory_order_relaxed);
+    });
+
+    double dt_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    size_t avail_post = m4_avail_memory_bytes();
+    printf("[q4h_slru_trim] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB\n",
+           kept_slots_total.load(), evicted_slots_total.load(),
+           copied_bytes.load() / 1048576.0, reclaimed_bytes.load() / 1048576.0,
+           dt_ms, avail_now / 1048576.0, avail_post / 1048576.0);
+    fflush(stdout);
+}
+
 int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || n_tokens <= 0) { if (out_use_seq_pf) *out_use_seq_pf = false; return M4_MAX_T; }
@@ -3548,6 +3679,9 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
                     size_t need = 2 * pf1 + scr_arena;
                     if (eng->slru_bytes >= need) {
                         size_t borrow_start = (eng->slru_bytes - need) & ~16383ULL;
+                        // Evict low-frequency/cold SLRU slots (keeping hot decode experts!) so iOS keeps >= 3.6 GiB free!
+                        m4_slru_trim_cold_for_prefill(eng, borrow_start, 3600ULL * 1024ULL * 1024ULL);
+                        avail = m4_avail_memory_bytes();
                         for (int il = 0; il < 40; il++) {
                             size_t end_off = eng->layers[il].slab_byte_off +
                                              (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
