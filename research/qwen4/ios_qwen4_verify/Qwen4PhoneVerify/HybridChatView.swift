@@ -31,6 +31,8 @@ final class HybridChatViewModel: ObservableObject {
     @Published var mtpTokPerCyc: Double = 0.0
     @Published var thermal: String = "nominal"
     @Published var aneBundlesLoaded: Int = 0
+    @Published var aneGdnLayers: Int = 0
+    @Published var aneShExpActive: Bool = false
     @Published var aneArch: String = ""
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
@@ -119,9 +121,12 @@ final class HybridChatViewModel: ObservableObject {
                     self?.isLoaded = true
                     self?.isLoading = false
                     self?.aneBundlesLoaded = tel.bundles
+                    self?.aneGdnLayers = tel.gdnLayers
+                    self?.aneShExpActive = tel.shExpActive
                     self?.aneArch = tel.arch
                     self?.aneCalls = tel.sessionCalls
-                    self?.statusText = String(format: "Ready · ANE %@ %d/40L INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, tel.bundles * 4, Double(cacheMiB) / 1024.0)
+                    let aneDesc = tel.shExpActive ? "\(tel.gdnLayers)L GDN+40L ShExp" : "\(tel.gdnLayers)/40L"
+                    self?.statusText = String(format: "Ready · ANE %@ %@ INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, aneDesc, Double(cacheMiB) / 1024.0)
                     self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     self?.thermal = hybridThermalStrPublic()
                 }
@@ -401,20 +406,20 @@ struct HybridChatView: View {
                                 .lineLimit(1)
                             Text(vm.isLoading
                                  ? "ANE COMPILE"
-                                 : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles
-                                    ? "ANE \(vm.aneArch) \(vm.aneBundlesLoaded)/\(Qwen4HybridSession.expectedBundles)"
+                                 : (vm.aneBundlesLoaded > 0
+                                    ? "ANE \(vm.aneArch) \(vm.aneShExpActive ? "\(vm.aneGdnLayers)L+40Sh" : "\(vm.aneGdnLayers)L")"
                                     : "ANE OFF"))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(vm.isLoading
                                             ? Color.yellow.opacity(0.25)
-                                            : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles
+                                            : (vm.aneBundlesLoaded > 0
                                                ? Color.green.opacity(0.28)
                                                : Color.red.opacity(0.32)))
                                 .foregroundColor(vm.isLoading
                                                  ? .yellow
-                                                 : (vm.aneBundlesLoaded == Qwen4HybridSession.expectedBundles ? .green : .red))
+                                                 : (vm.aneBundlesLoaded > 0 ? .green : .red))
                                 .cornerRadius(5)
                         }
                         HStack(spacing: 5) {
@@ -569,7 +574,7 @@ struct HybridChatView: View {
                                     Text("56.4B Qwen4-35B-A3B Running Locally")
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundColor(.white.opacity(0.85))
-                                    Text("CoreAI ANE LUT4/LUT6 (40L GDN/QSA/ShExp + LM Head + MTP5) + Metal 4 MoE (Zero llama.cpp) + 5K QSA + SSD Engram")
+                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE (Zero llama.cpp) + 5K QSA + SSD Engram")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)

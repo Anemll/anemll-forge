@@ -409,7 +409,7 @@ private let q4hAneShExpWaitTrampoline: q4h_ane_shexp_wait_fn = { ctx in
 
 actor Qwen4HybridSession {
     static let defaultAneLayers = 6 // 2 t6-only INT8 Mode-2 GDN chunks (L00..02, L16..18) + 40L ANE ShExp (46 ANE calls/cyc, 536 MB wired, 741+ t/s 4K, 43+ t/s C11!)
-    static let expectedBundles = 1
+    static let expectedBundles = 3 // 2 t6-only INT8 GDN chunks + 1 40L INT8 ShExp bundle
     static let draftVocabSize = 73728
 
     static func interleavedChunkIndices(aneLayers: Int) -> [Int] {
@@ -518,11 +518,11 @@ actor Qwen4HybridSession {
         aneActiveMsTotal += dtMs
     }
 
-    func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int) {
+    func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int, gdnLayers: Int, shExpActive: Bool) {
         let shC = aneShExpRunner?.calls ?? 0
         let shS = aneShExpRunner?.sessionCalls ?? 0
         let shW = aneShExpRunner?.waitMs ?? 0
-        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit)
+        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpRunner != nil)
     }
 
     private static func loadBundlesAndVerify(
