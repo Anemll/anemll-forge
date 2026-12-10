@@ -47,21 +47,21 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
 
-    static let baseEngineRamGB: Double = 2.75 // Verified CoreAI ANE h19p 12/12 + 128 MTP + 5K QSA KV + Metal 4 NAX (6.00 GB default -> 3328 MiB SLRU)
+    static let baseEngineRamGB: Double = 0.80 // Verified 4/40L INT8 Mode-2 ANE (0.34 GB) + 128 MTP (0.23 GB) + lazy QSA KV/FP16 GDN + scratch (6.00 GB -> 4992 MiB SLRU, avail ~1.03 GB!)
 
     var devicePhysicalRamGB: Double {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9
     }
 
     var maxSelectableTotalRamGB: Double {
-        // Leave safe headroom below iOS jetsam (~55% of physical RAM; 6.50 GB cap on 12 GB iPhones -> ~3.5 GiB SLRU max)
-        let cap = (devicePhysicalRamGB * 0.56 * 4.0).rounded(.down) / 4.0
-        return max(4.25, min(6.50, cap))
+        // Keep >= ~980 MB free so XNU never evicts lm_head from clean UBC (6.00 GB cap on 12 GB iPhones -> 4992 MiB SLRU)
+        let cap = (devicePhysicalRamGB * 0.53 * 4.0).rounded(.down) / 4.0
+        return max(4.25, min(6.00, cap))
     }
 
     var computedMoeCacheMiB: Int {
         let cacheGB = max(1.25, targetTotalRamGB - Self.baseEngineRamGB)
-        let mib = Int((cacheGB * 1024.0 / 64.0).rounded() * 64.0)
+        let mib = Int((cacheGB * (1000.0 / 1.048576) / 64.0).rounded() * 64.0)
         return max(1280, min(9600, mib))
     }
 
@@ -120,7 +120,7 @@ final class HybridChatViewModel: ObservableObject {
                     self?.aneBundlesLoaded = tel.bundles
                     self?.aneArch = tel.arch
                     self?.aneCalls = tel.sessionCalls
-                    self?.statusText = String(format: "Ready · CoreAI ANE (%@ · %d/%d) · Cache %.2f GB · MTP5", tel.arch, tel.bundles, Qwen4HybridSession.expectedBundles, Double(cacheMiB) / 1024.0)
+                    self?.statusText = String(format: "Ready · ANE %@ %d/40L INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, tel.bundles * 4, Double(cacheMiB) / 1024.0)
                     self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     self?.thermal = hybridThermalStrPublic()
                 }

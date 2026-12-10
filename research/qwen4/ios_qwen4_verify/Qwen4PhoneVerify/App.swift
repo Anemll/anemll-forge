@@ -8,6 +8,10 @@ import UIKit
 
 @main
 struct Qwen4PhoneVerifyApp: App {
+    init() {
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+    }
+
     private var isBenchMode: Bool {
         let args = ProcessInfo.processInfo.arguments
         return args.contains("-autoexit") || args.contains("-hybrid_full") || args.contains("-hybrid_bench")

@@ -1,5 +1,5 @@
 #pragma once
-// Auto-generated embedded Metal 4 MoE shader source from q4_moe_kernels.metal (V11 NAX)
+// Auto-generated embedded Metal 4 shader source from q4_moe_kernels.metal
 static const char kQ4MoeMetalSource[] = R"Q4MOE(
 // Standalone Self-Contained Metal 4 MoE Kernels for Qwen4-35B-A3B (ZERO ggml / llama.cpp runtime dependency!)
 // Quantization block formats, codebooks, and dequantizers adapted from ggml (MIT License, Georgi Gerganov / ggml-org).
@@ -1987,6 +1987,10 @@ kernel void moe_gu_nax_t(
     auto cT1_g = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
     auto cT0_u = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
     auto cT1_u = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+    #pragma unroll
+    for (uint i = 0; i < cT0_g.get_capacity(); ++i) {
+        if (cT0_g.is_valid_element(i)) { cT0_g[i] = 0.0f; cT1_g[i] = 0.0f; cT0_u[i] = 0.0f; cT1_u[i] = 0.0f; }
+    }
 
     const bool has_hi = (cnt > (uint)NR1H);
     threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row * NK + k_base);
@@ -2110,6 +2114,10 @@ kernel void moe_down_nax_t(
 
     auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
     auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+    #pragma unroll
+    for (uint i = 0; i < cT0.get_capacity(); ++i) {
+        if (cT0.is_valid_element(i)) { cT0[i] = 0.0f; cT1[i] = 0.0f; }
+    }
     const bool has_hi = (cnt > (uint)NR1H);
 
     threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row * NK + k_base);

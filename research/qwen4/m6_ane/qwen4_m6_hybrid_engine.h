@@ -148,6 +148,7 @@ void q4h_fill_rope_fp16(int pos_start, int T, void *cos_fp16, void *sin_fp16);
 
 // 9. M6 96K Metal QSA Block-4 Sparse Attention + KV Cache (10 trunk QSA layers + 1 MTP blk.40)
 void q4h_qsa_init(q4h_engine_t *eng, int max_ctx);
+void q4h_qsa_init_mask(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask);
 void q4h_qsa_reset(q4h_engine_t *eng);
 void q4h_qsa_truncate(q4h_engine_t *eng, int qsa_slot, int n_keep);
 void q4h_qsa_attend(
@@ -229,6 +230,101 @@ void q4h_ane_pf_sync_all(q4h_engine_t *eng);
 void q4h_ane_pf_head_mix(q4h_engine_t *eng, int ane_stride, void *ane_h1_fp16);
 void q4h_ane_pf_mtp_prep_block_and_hc_mix(q4h_engine_t *eng, const int32_t *tokens, int t_off, int T, bool use_pending_t0, int ane_stride, void *ane_cur_fp16);
 void q4h_ane_pf_end(q4h_engine_t *eng);
+
+// 12. ComputeStream Direct MTLBuffer Hardware ANE<->Metal Chaining + 0-MB mmap Metal 4 Q5_K LM Head:
+void *q4h_get_metal_device(q4h_engine_t *eng);
+void *q4h_get_metal_queue(q4h_engine_t *eng);
+void  q4h_register_metal_buf(q4h_engine_t *eng, const void *ptr, void *mtl_buf);
+
+// Non-blocking hardware-chained Metal encoders on eng->queue (ordered in HW with CoreAI ComputeStream!):
+void q4h_hc_mix_to_ane_async(q4h_engine_t *eng, int il, bool is_ffn, int T, int ane_T_stride, void *ane_cur_fp16);
+void q4h_mtp_prep_and_hc_mix_async(q4h_engine_t *eng, int32_t tok, int h_src, int trunk_idx, int ane_T_stride, void *ane_cur_fp16);
+void q4h_mtp_prep_batch_and_hc_mix_async(q4h_engine_t *eng, const int32_t *toks, int T, bool use_pending_t0, int ane_T_stride, void *ane_cur_fp16);
+void q4h_moe_finish_fused_async(
+    q4h_engine_t *eng, int il, int T,
+    int sh_out_stride, const void *ane_shexp_fp16,
+    int next_il, int next_stride, void *next_fp16,
+    int mode);
+void q4h_qsa_attend_stream(
+    q4h_engine_t *eng, int qsa_slot, int pos0, int T,
+    const void *q_fp16,  int q_s0,  int q_s1,
+    const void *k_fp16,  int k_s0,  int k_s1,
+    const void *v_fp16,  int v_s0,  int v_s1,
+    const void *iq_fp16, int iq_s0, int iq_s1,
+    const void *ik_fp16, int ik_s0,
+    void       *out_fp16, int out_s0);
+void q4h_qsa_append_kv_only_stream(
+    q4h_engine_t *eng, int qsa_slot, int pos0, int T,
+    const void *k_fp16,  int k_s0,  int k_s1,
+    const void *v_fp16,  int v_s0,  int v_s1,
+    const void *ik_fp16, int ik_s0);
+
+// 0-MB dirty mmap(PROT_READ) Q5_K Metal 4 LM Head (frees 382 MB wired ANE RAM + 30 dB exact Q5_K precision!):
+bool q4h_gpu_head_init(q4h_engine_t *eng);
+// Fused layer 39/40 MoE finish + combine + head_mix + Q5_K lm_head + argmax/margin in ONE Metal CB!
+// mode=1: il==39 trunk verify (vocab=248320, last_only=(next_il!=0)); mode=2: il==40 MTP draft (vocab=vocab_limit, T=1, saves mtp_h).
+void q4h_moe_finish_and_gpu_head(
+    q4h_engine_t *eng, int il, int T,
+    int sh_out_stride, const void *ane_shexp_fp16,
+    int mode, bool last_only, int vocab_limit,
+    int32_t *out_ids, float *out_margin,
+    int32_t *out_top5_ids, float *out_top5_vals);
+// Standalone head_mix + Q5_K lm_head + top5 from current buf_res_hc (used after 3-way p64 prefill!).
+void q4h_gpu_head_after_prefill(
+    q4h_engine_t *eng,
+    int32_t *out_id,
+    int32_t *out_top5_ids, float *out_top5_vals);
+
+// Enable 0-MB dirty mmap Metal GPU ShExp (eliminates 40 ANE ShExp calls/cyc + 126 MB ANE RAM!).
+void q4h_set_gpu_shexp(q4h_engine_t *eng, bool enable);
+
+// Zero-RAM GPU GDN prefix commit for rec_next bundles (eliminates 180 MB recAll6!):
+//   run_gpu_rec=false (nAcc==5): copies conv_all only (0.08 ms), ANE already wrote exact new_rec!
+//   run_gpu_rec=true  (nAcc<5):  copies conv_all + runs 1-CB Metal GPU prefix commit across n_layers (~0.7 ms)!
+void q4h_commit_gdn_rec_gpu(
+    q4h_engine_t *eng,
+    int n_layers, int n_acc, bool run_gpu_rec,
+    void *const *conv_dsts, const void *const *conv_all_srcs, int conv_dst_s1, int conv_src_s1,
+    const void *const *rec_ins, void *const *rec_outs, int rec_s0, int rec_s1,
+    const void *const *kh_srcs, int kh_s0, int kh_s1,
+    const void *const *vh_srcs, int vh_s0, int vh_s1,
+    const void *const *bg_srcs, int bg_s0, int bg_s1);
+
+// 13. Interleaved Hybrid K CoreAI ANE (INT8 Mode-2) + (40 - K) Metal 4 NAX Engine:
+//     Zero duplicate weights, zero duplicate GDN states, zero duplicate QSA KV caches!
+bool    q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask);
+int     q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf);
+void    q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens);
+void    q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf);
+void    q4h_m4_hybrid_run_gpu_layers(
+    q4h_engine_t *eng, int il_start, int il_end,
+    int T, int pos0, bool save_gdn_rb,
+    bool use_seq_pf, bool seed_slru_from_pf);
+void    q4h_m4_hybrid_ane_pre(
+    q4h_engine_t *eng, int il, int T, bool save_gdn_rb,
+    int ane_cur_stride, void *ane_cur_fp16);
+void    q4h_m4_hybrid_pack_cur(q4h_engine_t *eng, int t_off, int T_blk, int ane_stride, void *ane_cur_fp16);
+void    q4h_m4_hybrid_unpack_out(q4h_engine_t *eng, int t_off, int T_blk, int ane_stride, const void *ane_out_fp16);
+void    q4h_m4_hybrid_ane_post(
+    q4h_engine_t *eng, int il, int T,
+    int ane_out_stride, const void *ane_out_fp16,
+    bool use_seq_pf, bool seed_slru_from_pf);
+void    q4h_m4_hybrid_ane_post_half(
+    q4h_engine_t *eng, int il, int t_off, int T_half, int T_full,
+    bool is_first_half, bool is_last_half);
+void    q4h_m4_hybrid_trunk_finish(
+    q4h_engine_t *eng, int T,
+    bool need_logits, bool last_only, bool save_trunk_h,
+    int32_t *out_toks,
+    int32_t *out_top5_ids, float *out_top5_vals);
+void    q4h_m4_hybrid_commit_gpu_gdn(q4h_engine_t *eng, int n_keep, bool full_accept);
+int32_t q4h_m4_hybrid_mtp_draft_t1(
+    q4h_engine_t *eng, int32_t tok, int pos,
+    int h_src, int trunk_idx, float *out_margin);
+void    q4h_m4_hybrid_mtp_catchup(
+    q4h_engine_t *eng, const int32_t *toks, int T, int pos0,
+    bool use_pending_t0, bool from_prefill_step);
+void    q4h_m4_hybrid_set_pending_h_prefill(q4h_engine_t *eng, int step);
 
 #ifdef __cplusplus
 }

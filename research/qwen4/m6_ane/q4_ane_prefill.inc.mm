@@ -39,6 +39,10 @@ struct q4_ane_pf_state {
     id<MTLBuffer> buf_ffn_io       = nil; // [2048, n_pad] f16 ffn_cur for ANE ShExp!
     id<MTLBuffer> buf_attn_out     = nil; // [2048, n_pad] f16 attn_out from ANE Mixer!
     id<MTLBuffer> buf_sh_out       = nil; // [2048, n_pad] f16 sh_out from ANE ShExp!
+    id<MTLBuffer> buf_sh_g         = nil; // [max_tile, 512] f32 GPU ShExp scratch
+    id<MTLBuffer> buf_sh_u         = nil; // [max_tile, 512] f32 GPU ShExp scratch
+    id<MTLBuffer> buf_sh_act       = nil; // [max_tile, 512] f32 GPU ShExp scratch
+    id<MTLBuffer> buf_sh_out_f32   = nil; // [max_tile, 2048] f32 GPU ShExp output
     id<MTLBuffer> buf_moe_out      = nil; // [n_pad, 2048] f32 (also holds ple_emb before blk.1!)
     id<MTLBuffer> buf_moe_act      = nil; // [n_pad, 8, 512] f16
     std::vector<uint16_t> tok_emb_bf16;   // [n_tokens * 2048] BF16 saved once -> ZERO SSD preads during MTP40 catchup!
@@ -224,7 +228,14 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
     pf.buf_ane_io[1]   = m4_alloc_reclaimable_buf(eng->dev, (size_t)Q4_D * np * sizeof(uint16_t));
     pf.buf_ffn_io      = m4_alloc_reclaimable_buf(eng->dev, (size_t)Q4_D * np * sizeof(uint16_t));
     pf.buf_attn_out    = m4_alloc_reclaimable_buf(eng->dev, (size_t)Q4_D * np * sizeof(uint16_t));
-    pf.buf_sh_out      = m4_alloc_reclaimable_buf(eng->dev, (size_t)Q4_D * np * sizeof(uint16_t));
+    pf.buf_sh_out      = eng->use_gpu_shexp ? nil : m4_alloc_reclaimable_buf(eng->dev, (size_t)Q4_D * np * sizeof(uint16_t));
+    if (eng->use_gpu_shexp) {
+        size_t max_tile = (size_t)((n_tokens + std::max(1, n_tiles) - 1) / std::max(1, n_tiles)) + 64;
+        pf.buf_sh_g       = m4_alloc_reclaimable_buf(eng->dev, max_tile * Q4_FF * sizeof(float));
+        pf.buf_sh_u       = m4_alloc_reclaimable_buf(eng->dev, max_tile * Q4_FF * sizeof(float));
+        pf.buf_sh_act     = m4_alloc_reclaimable_buf(eng->dev, max_tile * Q4_FF * sizeof(float));
+        pf.buf_sh_out_f32 = m4_alloc_reclaimable_buf(eng->dev, max_tile * Q4_D  * sizeof(float));
+    }
     pf.buf_moe_out     = m4_alloc_reclaimable_buf(eng->dev, np * Q4_D * sizeof(float));
     pf.buf_moe_act     = m4_alloc_reclaimable_buf(eng->dev, np * Q4_TOP_K * Q4_FF * sizeof(uint16_t));
     for (int g = 0; g < Q4_PF_GRP_BUFS; g++) {
@@ -233,7 +244,7 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
         pf.buf_grp_tk[g]    = m4_alloc_reclaimable_buf(eng->dev, np * Q4_TOP_K * sizeof(uint16_t));
     }
 
-    if (pf.pf_n_bufs < 2 || !pf.buf_res_hc || !pf.buf_hc_scratch || !pf.buf_ffn_scratch || !pf.buf_moe_act || !pf.buf_ane_io[1] || !pf.buf_sh_out) {
+    if (pf.pf_n_bufs < 2 || !pf.buf_res_hc || !pf.buf_hc_scratch || !pf.buf_ffn_scratch || !pf.buf_moe_act || !pf.buf_ane_io[1] || (!eng->use_gpu_shexp && !pf.buf_sh_out) || (eng->use_gpu_shexp && !pf.buf_sh_out_f32)) {
         fprintf(stderr, "[q4h_ane_pf] alloc failed (n_tok=%d avail=%.0f MiB)\n",
                 n_tokens, m4_avail_memory_bytes() / (1024.0 * 1024.0));
         return false;
@@ -873,14 +884,23 @@ void q4h_ane_pf_submit_tile_combine_next(q4h_engine_t *eng, int il, int tile_idx
         id<MTLCommandBuffer> cb = [pf.moe_queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        [enc setComputePipelineState:ep.pso_moe_combine];
-        [enc setBuffer:pf.buf_res_hc  offset:off_res atIndex:0];
-        [enc setBuffer:pf.buf_moe_out offset:off_cur atIndex:1];
-        [enc setBuffer:pf.buf_sh_out  offset:off_col atIndex:2];
-        [enc setBuffer:pf.buf_inject  offset:off_inj atIndex:3];
-        [enc setBytes:&uT      length:4 atIndex:4];
-        [enc setBytes:&uStride length:4 atIndex:5];
-        [enc dispatchThreads:MTLSizeMake(Q4_D, (NSUInteger)uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (eng->use_gpu_shexp) {
+            encode_gpu_shexp_pf(eng, enc, pf.buf_cur_f32, off_cur,
+                                pf.buf_sh_g, pf.buf_sh_u, pf.buf_sh_act, pf.buf_sh_out_f32,
+                                il, tile_len);
+            encode_gpu_combine_f32_pf(eng, enc, pf.buf_res_hc, off_res,
+                                      pf.buf_moe_out, off_cur, pf.buf_sh_out_f32,
+                                      pf.buf_inject, off_inj, tile_len);
+        } else {
+            [enc setComputePipelineState:ep.pso_moe_combine];
+            [enc setBuffer:pf.buf_res_hc  offset:off_res atIndex:0];
+            [enc setBuffer:pf.buf_moe_out offset:off_cur atIndex:1];
+            [enc setBuffer:pf.buf_sh_out  offset:off_col atIndex:2];
+            [enc setBuffer:pf.buf_inject  offset:off_inj atIndex:3];
+            [enc setBytes:&uT      length:4 atIndex:4];
+            [enc setBytes:&uStride length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(Q4_D, (NSUInteger)uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
 
         // For il in 1..38: FUSE next layer's attn hc_mix for this tile into buf_ane_io[(il+1)&1]!
         const bool fuse_next = (il >= 1 && il < 39);

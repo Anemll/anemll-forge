@@ -34,9 +34,9 @@ import torch.nn.functional as F
 import coreai_torch
 import coreai_torch._compression.custom_layers  # noqa: F401
 from coreai_opt.casting import cast_to_16_bit_precision
-from coreai_opt.coreai_utils.common import CompressionGranularity
+from coreai_opt.coreai_utils.common import CompressionGranularity, DType, QScheme
 from coreai_opt.coreai_utils._utils.palettize_utils import LutParams
-from coreai_opt.coreai_utils.passes import weight_palettization as wp
+from coreai_opt.coreai_utils.passes import weight_palettization as wp, weight_quantization as wq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_qwen4_all40_ane import (
@@ -83,25 +83,43 @@ def fit_1d_lloyd(vals_np: np.ndarray, n_bits: int, iters: int = 12) -> tuple[np.
 
 
 class LutConv(nn.Module):
-    """1x1 Conv2d compressed to per-tensor LUT4 or LUT6 (100% h19p ANE!) with exact per-channel LS scale."""
+    """1x1 Conv2d compressed to per-tensor LUT4/LUT6 (with LS scale) OR native per-channel INT8 (n_bits=8, no extra mul!)."""
     def __init__(self, w2d: torch.Tensor, n_bits: int = 4):
         super().__init__()
         oc, ic = w2d.shape
-        w_np = w2d.detach().cpu().numpy().astype(np.float32)
-        sc0 = np.maximum(np.abs(w_np).max(axis=1, keepdims=True) / 3.5, 1e-7)
-        wn = w_np / sc0
-        lut, idx = fit_1d_lloyd(wn, n_bits, iters=12)
-        q = lut[idx].astype(np.float32)
-        # Exact per-channel least-squares scale refinement (minimizes ||w - sc * q||_2^2!)
-        sc_opt = (w_np * q).sum(axis=1) / np.maximum((q * q).sum(axis=1), 1e-12)
-        w_q = lut[idx].astype(np.float16).reshape(oc, ic, 1, 1)
-        KNOWN_LUTS[wkey(w_q)] = (lut, idx, n_bits)
+        self.use_scale = (n_bits != 8)
         self.conv = nn.Conv2d(ic, oc, 1, bias=False)
-        self.conv.weight = nn.Parameter(torch.from_numpy(w_q), requires_grad=False)
-        self.register_buffer("sc", torch.from_numpy(sc_opt.astype(np.float16)).view(1, oc, 1, 1))
+        if n_bits == 8:
+            self.conv.weight = nn.Parameter(w2d.detach().cpu().to(torch.float16).reshape(oc, ic, 1, 1).contiguous(), requires_grad=False)
+            self.register_buffer("sc", None)
+        else:
+            w_np = w2d.detach().cpu().numpy().astype(np.float32)
+            sc0 = np.maximum(np.abs(w_np).max(axis=1, keepdims=True) / 3.5, 1e-7)
+            wn = w_np / sc0
+            lut, idx = fit_1d_lloyd(wn, n_bits, iters=12)
+            q = lut[idx].astype(np.float32)
+            # Exact per-channel least-squares scale refinement (minimizes ||w - sc * q||_2^2!)
+            sc_opt = (w_np * q).sum(axis=1) / np.maximum((q * q).sum(axis=1), 1e-12)
+            w_q = lut[idx].astype(np.float16).reshape(oc, ic, 1, 1)
+            KNOWN_LUTS[wkey(w_q)] = (lut, idx, n_bits)
+            self.conv.weight = nn.Parameter(torch.from_numpy(w_q), requires_grad=False)
+            self.register_buffer("sc", torch.from_numpy(sc_opt.astype(np.float16)).view(1, oc, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.conv(x) * self.sc
+        y = self.conv(x)
+        return y * self.sc if self.use_scale else y
+
+
+def compress_prog(prog, default_bits: int = 4):
+    if default_bits == 8:
+        return wq.quantize_weights(
+            prog,
+            dtype=DType.INT8,
+            qscheme=QScheme.SYMMETRIC,
+            granularity=CompressionGranularity.PER_CHANNEL,
+            weight_num_threshold=262144,
+        )
+    return palettize_prog_exact(prog, default_bits=default_bits)
 
 
 def palettize_prog_exact(prog, default_bits: int = 4):
@@ -245,20 +263,23 @@ class LayerGDNLut4(nn.Module):
 
 
 class LayerGDNVerifyK(nn.Module):
-    """Zero-rollback T=K (K=6 for MTP5) GDN wrapper: outputs ALL K intermediate states
-    conv_all (1, 8192, 1, 3+K) and rec_all (K, 32, 128, 128) -> commit any accepted prefix in <0.5 ms!"""
-    def __init__(self, gdn: LayerGDNLut4, K: int = 6):
+    """Zero-rollback T=K (K=6 for MTP5) GDN wrapper.
+    rec_next=False: outputs (gdn_out, conv_all, rec_all) (6 MB/layer).
+    rec_next=True:  outputs (gdn_out, conv_all, new_rec, kh_out, vh_out, bg_out) (1.07 MB/layer -> saves 178 MB RAM!)."""
+    def __init__(self, gdn: LayerGDNLut4, K: int = 6, rec_next: bool = False):
         super().__init__()
         self.gdn = gdn
         self.K = K
+        self.rec_next = rec_next
 
     def forward(self, cur, conv_state, rec_state):
         K = self.K
         qh, kh, vh, beta, g, z, conv_in = self.gdn._prep(cur, conv_state)
+        g_exp_all = torch.exp(torch.clamp(g, min=-20.0, max=0.0))
         s = rec_state
         outs, recs = [], []
         for t in range(K):
-            g_exp = torch.exp(torch.clamp(g[:, t : t + 1, :], min=-20.0, max=0.0))
+            g_exp = g_exp_all[:, t : t + 1, :]
             s_dec = s * g_exp
             kt = kh[:, t : t + 1, :]
             vt = vh[:, t : t + 1, :]
@@ -267,8 +288,12 @@ class LayerGDNVerifyK(nn.Module):
             vn = (vt - kt @ s_dec) * bt
             s = s_dec + kt.transpose(1, 2) @ vn
             outs.append(qt @ s)
-            recs.append(s)
+            if not self.rec_next:
+                recs.append(s)
         o = torch.cat(outs, dim=1)
+        if self.rec_next:
+            bg = torch.cat([beta, g_exp_all], dim=-1)  # (32, K, 2)
+            return self.gdn._finish(o, z, K), conv_in, s, kh[:NK], vh, bg
         rec_all = torch.stack(recs, dim=0)  # (K, 32, 128, 128)
         return self.gdn._finish(o, z, K), conv_in, rec_all
 
@@ -340,6 +365,121 @@ class LayerShExpLut4(nn.Module):
         return self.down(ane_silu(g) * u) * torch.sigmoid(self.s_gate(h))
 
 
+class LayerGDN2D(nn.Module):
+    """2D (1, C, H, W) Conv2d wrapper for T=64 (H=2, W=32) so ANE never triggers W>=64 spatial-splitting duplication!
+    Mathematically identical to 1x64 Conv2d, keeps wired neural memory at 1.04x (~77 MB/chunk vs 146 MB for 1x64!)."""
+    def __init__(self, gdn: LayerGDNLut4, H: int, W: int):
+        super().__init__()
+        self.gdn = gdn
+        self.H = H
+        self.W = W
+
+    def forward(self, cur, conv_state, rec_state):
+        T = self.H * self.W
+        x = cur.reshape(1, D, self.H, self.W)
+        qkv = self.gdn.qkv(x).reshape(1, CDIM, 1, T)
+        z = self.gdn.z(x).reshape(NV, DV, T).permute(0, 2, 1)
+        b = self.gdn.b(x).reshape(NV, T, 1)
+        a = self.gdn.a(x).reshape(NV, T, 1)
+
+        conv_in = torch.cat([conv_state, qkv], dim=-1)
+        conv = ane_silu(F.conv2d(conv_in, self.gdn.cw, groups=CDIM)).reshape(CDIM, T)
+        qq, kk, vv = conv[:KD], conv[KD : 2 * KD], conv[2 * KD :]
+
+        def l2n_tiled(t, s):
+            t = t.reshape(NK, DK, T).permute(0, 2, 1)
+            tn = t * torch.rsqrt((t * t).sum(-1, keepdim=True) + EPS) * s
+            return torch.cat([tn, tn], dim=0)
+
+        qh = l2n_tiled(qq, (DK ** -0.5) * GDN_SQ)
+        kh = l2n_tiled(kk, 1.0)
+        vh = vv.reshape(NV, DV, T).permute(0, 2, 1) * GDN_SV
+        beta = torch.sigmoid(b)
+        g = ane_softplus(a + self.gdn.dt) * self.gdn.neg_a
+        new_conv_state = conv_in[:, :, :, -3:]
+
+        NB, C = T // C_SUB, C_SUB
+        l_inc, l_str = self.gdn.l_inc_8, self.gdn.l_str_8
+        q4 = qh.reshape(NV, NB, C, DK)
+        k4 = kh.reshape(NV, NB, C, DK)
+        v4 = vh.reshape(NV, NB, C, DV)
+        b4 = beta.reshape(NV, NB, C, 1)
+        g4 = g.reshape(NV, NB, C, 1)
+        cum = (g4.reshape(NV, NB, 1, C) @ l_inc.T).reshape(NV, NB, C, 1)
+        pair = torch.exp(torch.clamp(cum - cum.reshape(NV, NB, 1, C), min=-20.0, max=0.0)) * l_inc
+        kb, vb = k4 * b4, v4 * b4
+        n = (kb @ k4.transpose(-1, -2)) * (pair * l_str)
+        inv_n = inv_unit_lower(n, C)
+        xx = inv_n @ torch.cat([vb, kb * torch.exp(torch.clamp(cum, min=-20.0, max=0.0))], dim=-1)
+        u, wk = xx[..., :DV], xx[..., DV:]
+        total = cum[:, :, C - 1 : C, :]
+        qd = q4 * torch.exp(torch.clamp(cum, min=-20.0, max=0.0))
+        kdc = k4 * torch.exp(torch.clamp(total - cum, min=-20.0, max=0.0))
+        intra = (q4 @ k4.transpose(-1, -2)) * pair
+        wq = torch.cat([wk, qd], dim=2)
+        s = rec_state
+        outs = []
+        for bi in range(NB):
+            ws = wq[:, bi] @ s
+            vn = u[:, bi] - ws[:, :C]
+            outs.append(ws[:, C:] + intra[:, bi] @ vn)
+            s = s * torch.exp(torch.clamp(total[:, bi], min=-20.0, max=0.0)) + kdc[:, bi].transpose(1, 2) @ vn
+        o = torch.cat(outs, dim=1)
+        o = o * torch.rsqrt((o * o).mean(-1, keepdim=True) + (EPS * (GDN_SQ * GDN_SV) ** 2)) * self.gdn.normw
+        o = (o * torch.sigmoid(z)).permute(0, 2, 1).reshape(1, VD, self.H, self.W)
+        return self.gdn.out(o).reshape(1, D, 1, T), new_conv_state, s
+
+
+class LayerQSAIn2D(nn.Module):
+    def __init__(self, m: LayerQSAInLut4, H: int, W: int):
+        super().__init__()
+        self.m = m
+        self.H = H
+        self.W = W
+
+    def forward(self, cur, cos, sin):
+        T = self.H * self.W
+        x = cur.reshape(1, D, self.H, self.W)
+        def tmajor(t, c):
+            return t.reshape(c, T).transpose(0, 1)
+        q_full = tmajor(self.m.q(x), 2 * NH * HD).reshape(T, NH, 2 * HD)
+        qh = rms_last(q_full[:, :, :HD], self.m.qn)
+        gate = torch.sigmoid(q_full[:, :, HD:].reshape(T, NH * HD)).transpose(0, 1).reshape(1, NH * HD, 1, T)
+        kh = rms_last(tmajor(self.m.k(x), NKV * HD).reshape(T, NKV, HD), self.m.kn)
+        vh = tmajor(self.m.v(x), NKV * HD).reshape(T, NKV, HD)
+        def apply_rope(t):
+            r, rest = t[..., :ROT], t[..., ROT:]
+            r_rot = r * cos + torch.cat([-r[..., ROT // 2 :], r[..., : ROT // 2]], dim=-1) * sin
+            return torch.cat([r_rot, rest], dim=-1)
+        qh, kh = apply_rope(qh), apply_rope(kh)
+        iq = rms_last(tmajor(self.m.idx_q(x), IDX_H * IDX_D).reshape(T, IDX_H, IDX_D), self.m.idx_qn)
+        iq = apply_rope(iq)
+        ik = tmajor(self.m.idx_k(x), IDX_D).reshape(T, IDX_D)
+        return qh, kh, vh, gate, iq, ik
+
+
+class LayerQSAOut2D(nn.Module):
+    def __init__(self, m: LayerQSAOutLut4, H: int, W: int):
+        super().__init__()
+        self.m = m
+        self.H = H
+        self.W = W
+
+    def forward(self, attn_o, gate):
+        return self.m.o((attn_o * gate).reshape(1, NH * HD, self.H, self.W)).reshape(1, D, 1, self.H * self.W)
+
+
+class LayerShExp2D(nn.Module):
+    def __init__(self, sh: LayerShExpLut4, H: int, W: int):
+        super().__init__()
+        self.sh = sh
+        self.H = H
+        self.W = W
+
+    def forward(self, h):
+        return self.sh(h.reshape(1, D, self.H, self.W)).reshape(1, D, 1, self.H * self.W)
+
+
 class LMHeadLut(nn.Module):
     """16-split LUT6 LM Head (248320 x 2048 -> 16 x 15520). Draft head shares parts[:5] (77,600 vocab, 0 MB extra!)."""
     def __init__(self, w_out: torch.Tensor, n_bits: int = 6, parts: int = 16):
@@ -365,6 +505,10 @@ class LMHeadDraftShared(nn.Module):
 
 def compile_h19p(src: Path, dst: Path, expected_fns: int) -> tuple[float, int, int]:
     shutil.rmtree(dst, ignore_errors=True)
+    # CRITICAL for A20 Pro (h19p) dual-ANE: MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 compiles ONLY the
+    # bonded dual-ANE procedure variant (mode 0 compiles BOTH bonded + non-bonded -> ~2x wired RAM!).
+    bonded_mode = os.environ.get("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
+    env = {**os.environ, "MPSGRAPH_ANE_BONDED_COMPILE_MODE": bonded_mode}
     cmd = [
         "xcrun", "coreai-build", "compile", str(src),
         "--output", str(dst),
@@ -372,7 +516,7 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int) -> tuple[float, int, i
         "--preferred-compute", "neural-engine",
         "--architecture", "h19p",
     ]
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if p.returncode != 0 or not dst.exists():
         lines = [l for l in (p.stdout + p.stderr).splitlines() if not l.startswith("objc[")]
         raise RuntimeError(f"coreai-build failed for {src.name}: " + "\n".join(lines[-25:]))
@@ -380,14 +524,24 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int) -> tuple[float, int, i
     raw = b"".join(f.read_bytes() for f in pkg_dir.iterdir() if f.is_file())
     n_ane = raw.count(b"<string>mps.fullyPlacedOnANE</string>")
     n_nogpu = raw.count(b"<string>mps.noGPUActivity</string>")
+    mf_raw = (pkg_dir / "manifest.plist").read_bytes()
+    n_mode = mf_raw.count(f'\\"aneBondedCompileMode\\" : {bonded_mode}'.encode())
+    if n_mode == 0:
+        n_mode = mf_raw.count(f'"aneBondedCompileMode" : {bonded_mode}'.encode())
     sz = sum(f.stat().st_size for f in dst.rglob("*") if f.is_file()) / 1e6
     shutil.rmtree(src, ignore_errors=True)
     if n_ane != expected_fns or n_nogpu != expected_fns:
         raise RuntimeError(f"{dst.name}: expected {expected_fns} fullyPlacedOnANE, got ane={n_ane} nogpu={n_nogpu}!")
+    n_mode0 = mf_raw.count(b'\\"aneBondedCompileMode\\" : 0') + mf_raw.count(b'"aneBondedCompileMode" : 0')
+    if n_mode < expected_fns or (bonded_mode != "0" and n_mode0 > 0):
+        raise RuntimeError(
+            f"{dst.name}: bonded mode check FAILED (expected mode={bonded_mode} on {expected_fns} fns, "
+            f"got mode{bonded_mode}={n_mode}, mode0={n_mode0})!"
+        )
     return sz, n_ane, n_nogpu
 
 
-def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True) -> tuple[str, float, float, int]:
+def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False) -> tuple[str, float, float, int]:
     KNOWN_LUTS.clear()
     t0 = time.time()
     conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
@@ -398,10 +552,12 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
         for il in range(start_l, end_l):
             p = f"blk.{il}."
             qsa = is_qsa_layer(il)
-            keys = [
-                p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight",
-                p + "ffn_down_shexp.weight", p + "ffn_gate_inp_shexp.weight",
-            ]
+            keys = []
+            if include_shexp:
+                keys += [
+                    p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight",
+                    p + "ffn_down_shexp.weight", p + "ffn_gate_inp_shexp.weight",
+                ]
             if qsa:
                 keys += [
                     p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "attn_output.weight",
@@ -414,7 +570,7 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                     p + "ssm_a", p + "ssm_dt.bias", p + "ssm_norm.weight", p + "ssm_out.weight",
                 ]
             w = {k: load_tensor_f32(f, data_off, tmap[k]) for k in keys}
-            shexp = LayerShExpLut4(w, il, n_bits).eval().to(torch.float16)
+            shexp = LayerShExpLut4(w, il, n_bits).eval().to(torch.float16) if include_shexp else None
 
             if qsa:
                 qsa_in = LayerQSAInLut4(w, il, n_bits).eval().to(torch.float16)
@@ -422,33 +578,40 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                 del w
                 with torch.no_grad():
                     for ename, T in shapes:
+                        use_2d = (T == 64)
+                        m_in  = LayerQSAIn2D(qsa_in, 2, 32)   if use_2d else qsa_in
+                        m_out = LayerQSAOut2D(qsa_out, 2, 32) if use_2d else qsa_out
                         ex_in = (
                             torch.zeros(1, D, 1, T, dtype=torch.float16),
                             torch.ones(T, 1, ROT, dtype=torch.float16),
                             torch.zeros(T, 1, ROT, dtype=torch.float16),
                         )
-                        ep_in = torch.export.export(qsa_in, ex_in, strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                        ep_in = torch.export.export(m_in, ex_in, strict=False).run_decompositions(coreai_torch.get_decomp_table())
                         cast_to_16_bit_precision(ep_in)
                         conv.add_exported_program(ep_in, input_names=["cur", "cos", "sin"], output_names=["q", "k", "v", "gate", "idx_q", "idx_k"], entrypoint_name=f"L{il:02d}_qsa_in_{ename}")
                         n_fns += 1
 
                         ex_out = (torch.zeros(1, NH * HD, 1, T, dtype=torch.float16), torch.zeros(1, NH * HD, 1, T, dtype=torch.float16))
-                        ep_out = torch.export.export(qsa_out, ex_out, strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                        ep_out = torch.export.export(m_out, ex_out, strict=False).run_decompositions(coreai_torch.get_decomp_table())
                         cast_to_16_bit_precision(ep_out)
                         conv.add_exported_program(ep_out, input_names=["attn_o", "gate"], output_names=["attn_out"], entrypoint_name=f"L{il:02d}_qsa_out_{ename}")
                         n_fns += 1
 
-                        ep_sh = torch.export.export(shexp, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
-                        cast_to_16_bit_precision(ep_sh)
-                        conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
-                        n_fns += 1
+                        if include_shexp:
+                            m_sh = LayerShExp2D(shexp, 2, 32) if use_2d else shexp
+                            ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                            cast_to_16_bit_precision(ep_sh)
+                            conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
+                            n_fns += 1
                 del qsa_in, qsa_out, shexp
             else:
                 gdn = LayerGDNLut4(w, il, n_bits).eval().to(torch.float16)
-                gdn_v6 = LayerGDNVerifyK(gdn, K=6).eval().to(torch.float16)
+                gdn_v6 = LayerGDNVerifyK(gdn, K=6, rec_next=rec_next).eval().to(torch.float16)
                 del w
                 with torch.no_grad():
                     for ename, T in shapes:
+                        use_2d = (T == 64)
+                        m_gdn = LayerGDN2D(gdn, 2, 32) if use_2d else gdn
                         ex = (
                             torch.zeros(1, D, 1, T, dtype=torch.float16),
                             torch.zeros(1, CDIM, 1, 3, dtype=torch.float16),
@@ -457,17 +620,22 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                         if T == 6:
                             ep = torch.export.export(gdn_v6, ex, strict=False).run_decompositions(coreai_torch.get_decomp_table())
                             cast_to_16_bit_precision(ep)
-                            conv.add_exported_program(ep, input_names=["cur", "conv_state", "rec_state"], output_names=["gdn_out", "conv_all", "rec_all"], entrypoint_name=f"L{il:02d}_{ename}")
+                            if rec_next:
+                                conv.add_exported_program(ep, input_names=["cur", "conv_state", "rec_state"], output_names=["gdn_out", "conv_all", "new_rec", "kh_out", "vh_out", "bg_out"], entrypoint_name=f"L{il:02d}_{ename}")
+                            else:
+                                conv.add_exported_program(ep, input_names=["cur", "conv_state", "rec_state"], output_names=["gdn_out", "conv_all", "rec_all"], entrypoint_name=f"L{il:02d}_{ename}")
                         else:
-                            ep = torch.export.export(gdn, ex, strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                            ep = torch.export.export(m_gdn, ex, strict=False).run_decompositions(coreai_torch.get_decomp_table())
                             cast_to_16_bit_precision(ep)
                             conv.add_exported_program(ep, input_names=["cur", "conv_state", "rec_state"], output_names=["gdn_out", "new_conv_state", "new_rec_state"], entrypoint_name=f"L{il:02d}_{ename}")
                         n_fns += 1
 
-                        ep_sh = torch.export.export(shexp, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
-                        cast_to_16_bit_precision(ep_sh)
-                        conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
-                        n_fns += 1
+                        if include_shexp:
+                            m_sh = LayerShExp2D(shexp, 2, 32) if use_2d else shexp
+                            ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                            cast_to_16_bit_precision(ep_sh)
+                            conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
+                            n_fns += 1
                 del gdn_v6, gdn, shexp
             gc.collect()
 
@@ -476,7 +644,7 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
     dst = OUT_DIR / f"{tag}.aimodelc"
     shutil.rmtree(src, ignore_errors=True)
     prog = conv.to_coreai()
-    prog = palettize_prog_exact(prog, default_bits=n_bits)
+    prog = compress_prog(prog, default_bits=n_bits)
     prog.optimize()
     prog.save_asset(src)
     del prog, conv
@@ -485,7 +653,7 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
     return dst.name, sz, time.time() - t0, n_ane
 
 
-def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256)) -> tuple[str, float, float, int]:
+def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256), include_shexp: bool = True) -> tuple[str, float, float, int]:
     from add_dec7_mtp_to_chunk3 import load_any_f32
     KNOWN_LUTS.clear()
     t0 = time.time()
@@ -493,17 +661,20 @@ def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256)) -> tu
     il = 40
     p = f"blk.{il}."
     keys = [
-        p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight",
-        p + "ffn_down_shexp.weight", p + "ffn_gate_inp_shexp.weight",
         p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight", p + "attn_output.weight",
         p + "attn_q_norm.weight", p + "attn_k_norm.weight",
         p + "indexer.q_proj.weight", p + "indexer.k_proj.weight", p + "indexer.q_norm.weight",
     ]
+    if include_shexp:
+        keys += [
+            p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight",
+            p + "ffn_down_shexp.weight", p + "ffn_gate_inp_shexp.weight",
+        ]
     with open(MTP_GGUF_PATH, "rb") as f:
         w = {k: load_any_f32(f, data_off, tmap[k]) for k in keys}
     qsa_in = LayerQSAInLut4(w, il, n_bits).eval().to(torch.float16)
     qsa_out = LayerQSAOutLut4(w, il, n_bits).eval().to(torch.float16)
-    shexp = LayerShExpLut4(w, il, n_bits).eval().to(torch.float16)
+    shexp = LayerShExpLut4(w, il, n_bits).eval().to(torch.float16) if include_shexp else None
     del w
 
     conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
@@ -511,8 +682,11 @@ def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256)) -> tu
     shapes = [("t1", 1), ("t6", 6)] + [(f"p{pt}", pt) for pt in pf_ts]
     with torch.no_grad():
         for ename, T in shapes:
+            use_2d = (T == 64)
+            m_in  = LayerQSAIn2D(qsa_in, 2, 32)   if use_2d else qsa_in
+            m_out = LayerQSAOut2D(qsa_out, 2, 32) if use_2d else qsa_out
             ep_in = torch.export.export(
-                qsa_in,
+                m_in,
                 (torch.zeros(1, D, 1, T, dtype=torch.float16), torch.ones(T, 1, ROT, dtype=torch.float16), torch.zeros(T, 1, ROT, dtype=torch.float16)),
                 strict=False,
             ).run_decompositions(coreai_torch.get_decomp_table())
@@ -520,25 +694,29 @@ def build_mtp40_chunk(n_bits: int = 6, pf_ts: tuple[int, ...] = (64, 256)) -> tu
             conv.add_exported_program(ep_in, input_names=["cur", "cos", "sin"], output_names=["q", "k", "v", "gate", "idx_q", "idx_k"], entrypoint_name=f"L40_qsa_in_{ename}")
             n_fns += 1
 
-            ep_out = torch.export.export(
-                qsa_out,
-                (torch.zeros(1, NH * HD, 1, T, dtype=torch.float16), torch.zeros(1, NH * HD, 1, T, dtype=torch.float16)),
-                strict=False,
-            ).run_decompositions(coreai_torch.get_decomp_table())
-            cast_to_16_bit_precision(ep_out)
-            conv.add_exported_program(ep_out, input_names=["attn_o", "gate"], output_names=["attn_out"], entrypoint_name=f"L40_qsa_out_{ename}")
-            n_fns += 1
+            # MTP40 only needs qsa_out on t1 (t6 and p64 are KV-only catchup!)
+            if T == 1 or include_shexp:
+                ep_out = torch.export.export(
+                    m_out,
+                    (torch.zeros(1, NH * HD, 1, T, dtype=torch.float16), torch.zeros(1, NH * HD, 1, T, dtype=torch.float16)),
+                    strict=False,
+                ).run_decompositions(coreai_torch.get_decomp_table())
+                cast_to_16_bit_precision(ep_out)
+                conv.add_exported_program(ep_out, input_names=["attn_o", "gate"], output_names=["attn_out"], entrypoint_name=f"L40_qsa_out_{ename}")
+                n_fns += 1
 
-            ep_sh = torch.export.export(shexp, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
-            cast_to_16_bit_precision(ep_sh)
-            conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L40_sh_{ename}")
-            n_fns += 1
+            if include_shexp:
+                m_sh = LayerShExp2D(shexp, 2, 32) if use_2d else shexp
+                ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                cast_to_16_bit_precision(ep_sh)
+                conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L40_sh_{ename}")
+                n_fns += 1
 
     src = OUT_DIR / "chunk_mtp40.aimodel"
     dst = OUT_DIR / "chunk_mtp40.aimodelc"
     shutil.rmtree(src, ignore_errors=True)
     prog = conv.to_coreai()
-    prog = palettize_prog_exact(prog, default_bits=n_bits)
+    prog = compress_prog(prog, default_bits=n_bits)
     prog.optimize()
     prog.save_asset(src)
     del prog, conv, qsa_in, qsa_out, shexp
@@ -588,11 +766,14 @@ def main():
     ap.add_argument("--smoke", action="store_true", help="Build chunk_00_03 + chunk_mtp40 + lm_head only")
     ap.add_argument("--all", action="store_true", help="Build all 10 trunk chunks + MTP40 + lm_head")
     ap.add_argument("--workers", type=int, default=4)
-    ap.add_argument("--trunk-bits", type=int, default=4, choices=[4, 6])
-    ap.add_argument("--mtp-bits", type=int, default=6, choices=[4, 6])
+    ap.add_argument("--trunk-bits", type=int, default=4, choices=[4, 6, 8])
+    ap.add_argument("--mtp-bits", type=int, default=6, choices=[4, 6, 8])
     ap.add_argument("--head-bits", type=int, default=6, choices=[4, 6])
     ap.add_argument("--pf-t", type=str, default="64,256", help="Comma-separated prefill T shapes (e.g. 64,256)")
-    ap.add_argument("--no-trunk-t1", action="store_true", help="Omit unused t1 entrypoints from trunk chunks (18 fns/chunk -> saves ~400-550 MB ANE RAM!)")
+    ap.add_argument("--no-trunk-t1", action="store_true", help="Omit unused t1 entrypoints from trunk chunks")
+    ap.add_argument("--no-shexp", action="store_true", help="Omit ShExp from ANE (runs on 0-MB Metal GPU fused with MoE)")
+    ap.add_argument("--rec-next", action="store_true", help="Output new_rec + (kh,vh,bg) instead of 6x rec_all (-178 MB RAM!)")
+    ap.add_argument("--no-head", action="store_true", help="Omit ANE lm_head (runs on 0-MB GPU Q5_K head)")
     ap.add_argument("--trunk-only", action="store_true", help="Only export trunk chunks (reuse existing chunk_mtp40 & lm_head)")
     args = ap.parse_args()
     pf_ts = tuple(int(x.strip()) for x in args.pf_t.split(",") if x.strip())
@@ -612,10 +793,11 @@ def main():
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         futs = []
         for a, b in ranges:
-            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1))
+            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1, not args.no_shexp, args.rec_next))
         if not args.trunk_only:
-            futs.append(ex.submit(build_mtp40_chunk, args.mtp_bits, pf_ts))
-            futs.append(ex.submit(build_lm_head, data_off, tmap, args.head_bits))
+            futs.append(ex.submit(build_mtp40_chunk, args.mtp_bits, pf_ts, not args.no_shexp))
+            if not args.no_head:
+                futs.append(ex.submit(build_lm_head, data_off, tmap, args.head_bits))
         for fut in as_completed(futs):
             name, sz, el, n_ane = fut.result()
             total_mb += sz

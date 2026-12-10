@@ -125,7 +125,7 @@ actor CoreAICacheLedger {
 
         // Also delete any known current or legacy bundle paths even if not in ledger
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        for sub in [ModelWeightsManager.aneSubdir, "ane_h19p_p128", "ane_h19p_lut4"] {
+        for sub in [ModelWeightsManager.aneSubdir, "ane_h19p_m2_p32", "ane_h19p_m2", "ane_h19p_t6_p128", "ane_h19p_p128", "ane_h19p_lut4"] {
             let d = docs.appendingPathComponent(sub)
             for name in ModelWeightsManager.aneBundles {
                 try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent(name))
@@ -407,7 +407,7 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
 
 @MainActor
 final class ModelWeightsManager: ObservableObject {
-    static let aneSubdir = "ane_h19p_t6_p128"
+    static let aneSubdir = "ane_h19p_m2_p64_int8"
     static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
     static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
@@ -423,7 +423,6 @@ final class ModelWeightsManager: ObservableObject {
         "chunk_32_35.aimodelc",
         "chunk_36_39.aimodelc",
         "chunk_mtp40.aimodelc",
-        "lm_head_lut6.aimodelc",
     ]
 
     // Configurable Hugging Face repos (persisted in UserDefaults)
