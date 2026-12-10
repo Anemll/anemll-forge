@@ -42,7 +42,7 @@ actor Qwen4HybridSession {
     var mtpAcceptedTotal: Int = 0
     var mtpDraftedTotal: Int = 0
 
-    init(moeCacheMiB: Int = 4864, maxCtx: Int = 8192, mtpDrafts: Int = 5, onProgress: @escaping @Sendable (String) -> Void) async throws {
+    init(moeCacheMiB: Int = 4864, maxCtx: Int = 5120, mtpDrafts: Int = 5, onProgress: @escaping @Sendable (String) -> Void) async throws {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         let aneDir = docs.appendingPathComponent("ane_h19p_chunks4")
@@ -190,6 +190,10 @@ actor Qwen4HybridSession {
         let ptoks = tokenize(promptText)
         let nPtoks = ptoks.count
         guard nPtoks > 0 else { return "Empty prompt" }
+        let curPos = currentPos()
+        if curPos + nPtoks >= ctxLimit - 8 {
+            return "Context limit (\(ctxLimit) tok) reached (\(curPos) + \(nPtoks)) — tap Reset to start a new chat."
+        }
 
         let tPre0 = CFAbsoluteTimeGetCurrent()
         var nextTok = try await prefillTokens(
@@ -268,7 +272,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let nGen        = argInt("-n_gen", 128)
     let nRuns       = argInt("-runs", 2)
     let mtpK        = argInt("-mtp", 5)
-    let maxCtx      = argInt("-ctx", 8192)
+    let maxCtx      = argInt("-ctx", 5120)
     let promptKind  = argStr("-prompt", "c11")
     let enableMtp   = (mtpK > 0)
 

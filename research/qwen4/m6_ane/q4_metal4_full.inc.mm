@@ -218,6 +218,7 @@ struct q4_m4_state {
     M4PrefetchSlot pf_slots[2];
     int            pf_n_bufs        = 0;
     size_t         pf_max_layer_sz  = 0;
+    bool           pf_borrowed_slru = false;
 
     id<MTLCommandBuffer> pending_shexp_cb = nil;
     id<MTLCommandBuffer> pending_moe_cb   = nil;
@@ -737,11 +738,39 @@ static id<MTLBuffer> m4_alloc_reclaimable_buf(id<MTLDevice> dev, size_t len) {
     return buf;
 }
 
-static inline void m4_purge_and_nil(__strong id<MTLBuffer> &buf) {
+static inline void m4_purge_and_nil(__strong id<MTLBuffer> &buf, bool do_purge = true) {
     if (buf) {
-        [buf setPurgeableState:MTLPurgeableStateEmpty];
+        if (do_purge) [buf setPurgeableState:MTLPurgeableStateEmpty];
         buf = nil;
     }
+}
+
+static size_t m4_compute_scratch_arena_bytes(const q4h_engine_t *eng, int cap_T) {
+    auto al = [](size_t b) -> size_t { return (b + 16383ULL) & ~16383ULL; };
+    size_t sum = 0;
+    sum += al((size_t)cap_T * 12288 * sizeof(float));
+    sum += al((size_t)cap_T * 64    * sizeof(float));
+    sum += al((size_t)cap_T * 8192  * sizeof(float));
+    sum += al((size_t)cap_T * 4096  * sizeof(float));
+    sum += al((size_t)cap_T * 512   * sizeof(float));
+    sum += al((size_t)cap_T * 512   * sizeof(float));
+    sum += al((size_t)cap_T * 4096  * sizeof(uint16_t));
+    sum += al((size_t)cap_T * 2048  * sizeof(float));
+    sum += al((size_t)cap_T * 512   * sizeof(float)) * 3;
+    sum += al((size_t)cap_T * Q4_HC_DIM * sizeof(float));
+    sum += al((size_t)cap_T * Q4_D * sizeof(float));
+    sum += al((size_t)cap_T * Q4_HC * sizeof(float));
+    sum += al((size_t)cap_T * Q4_TOP_K * sizeof(int32_t));
+    sum += al((size_t)cap_T * Q4_TOP_K * sizeof(float));
+    sum += al((size_t)cap_T * Q4_D * sizeof(float));
+    sum += al((size_t)cap_T * Q4_HC_DIM * sizeof(float));
+    sum += al((size_t)cap_T * Q4_N_EXP * sizeof(float));
+    if (!eng->has_nax) sum += al((size_t)cap_T * Q4_TOP_K * Q4_D * sizeof(float));
+    sum += al((size_t)cap_T * Q4_TOP_K * sizeof(int32_t));
+    sum += al((size_t)(Q4_N_EXP + cap_T * Q4_TOP_K) * sizeof(int32_t));
+    sum += al((size_t)(Q4_N_EXP + cap_T * Q4_TOP_K + 1) * sizeof(uint32_t));
+    sum += al((size_t)cap_T * Q4_TOP_K * sizeof(uint16_t));
+    return sum;
 }
 
 static void m4_miss_banks_release(q4_m4_state *s) {
@@ -754,33 +783,46 @@ static void m4_miss_banks_release(q4_m4_state *s) {
     s->miss_bank_slot_bytes = 0;
 }
 
-static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T) {
+static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T, uint8_t *borrowed_arena = nullptr, size_t borrowed_cap = 0) {
     if (cap_T < M4_MAX_T) cap_T = M4_MAX_T;
-    if (s->scratch_cap_T == cap_T && eng->scratch_cap_T == cap_T) return;
+    if (s->scratch_cap_T == cap_T && eng->scratch_cap_T == cap_T && !borrowed_arena) return;
     @autoreleasepool {
-        // Purge old non-aliased Metal buffers FIRST so AGXMetal immediately returns pages to iOS avail!
+        // NEVER purge NoCopy views pointing into eng->slru_mem!
+        const bool do_purge = !s->pf_borrowed_slru;
         s->buf_q_full = nil; s->buf_q_gate = nil; s->buf_sh_out = nil;
         s->buf_ple_gated = nil; s->buf_ple_normed = nil; eng->buf_moe_act = nil;
         eng->buf_hc_scratch = nil; eng->buf_moe_out = nil; eng->buf_ple_emb = nil;
-        m4_purge_and_nil(s->buf_qkvz);      m4_purge_and_nil(s->buf_ba);
-        m4_purge_and_nil(s->buf_conv_out);  m4_purge_and_nil(s->buf_gdn_out);
-        m4_purge_and_nil(s->buf_k_in);      m4_purge_and_nil(s->buf_v_in);
-        m4_purge_and_nil(s->buf_q_fp16);    m4_purge_and_nil(s->buf_attn_out);
-        m4_purge_and_nil(s->buf_sh_g);      m4_purge_and_nil(s->buf_sh_u);
-        m4_purge_and_nil(s->buf_sh_act);
-        m4_purge_and_nil(eng->buf_res_hc);        m4_purge_and_nil(eng->buf_cur_f32);
-        m4_purge_and_nil(eng->buf_inject);        m4_purge_and_nil(eng->buf_r_ids);
-        m4_purge_and_nil(eng->buf_r_wts);
-        m4_purge_and_nil(eng->buf_ple_val);
-        m4_purge_and_nil(eng->buf_ple_key);       m4_purge_and_nil(eng->buf_router_logits);
-        m4_purge_and_nil(eng->buf_moe_slot_ids);
-        m4_purge_and_nil(eng->buf_moe_grp_slots); m4_purge_and_nil(eng->buf_moe_grp_offs);
-        m4_purge_and_nil(eng->buf_moe_grp_tk);
-        if (!eng->has_nax || cap_T <= M4_MAX_T) m4_purge_and_nil(eng->buf_moe_down_tmp);
+        m4_purge_and_nil(s->buf_qkvz, do_purge);      m4_purge_and_nil(s->buf_ba, do_purge);
+        m4_purge_and_nil(s->buf_conv_out, do_purge);  m4_purge_and_nil(s->buf_gdn_out, do_purge);
+        m4_purge_and_nil(s->buf_k_in, do_purge);      m4_purge_and_nil(s->buf_v_in, do_purge);
+        m4_purge_and_nil(s->buf_q_fp16, do_purge);    m4_purge_and_nil(s->buf_attn_out, do_purge);
+        m4_purge_and_nil(s->buf_sh_g, do_purge);      m4_purge_and_nil(s->buf_sh_u, do_purge);
+        m4_purge_and_nil(s->buf_sh_act, do_purge);
+        m4_purge_and_nil(eng->buf_res_hc, do_purge);        m4_purge_and_nil(eng->buf_cur_f32, do_purge);
+        m4_purge_and_nil(eng->buf_inject, do_purge);        m4_purge_and_nil(eng->buf_r_ids, do_purge);
+        m4_purge_and_nil(eng->buf_r_wts, do_purge);
+        m4_purge_and_nil(eng->buf_ple_val, do_purge);
+        m4_purge_and_nil(eng->buf_ple_key, do_purge);       m4_purge_and_nil(eng->buf_router_logits, do_purge);
+        m4_purge_and_nil(eng->buf_moe_slot_ids, do_purge);
+        m4_purge_and_nil(eng->buf_moe_grp_slots, do_purge); m4_purge_and_nil(eng->buf_moe_grp_offs, do_purge);
+        m4_purge_and_nil(eng->buf_moe_grp_tk, do_purge);
+        if (!eng->has_nax || cap_T <= M4_MAX_T) m4_purge_and_nil(eng->buf_moe_down_tmp, do_purge);
 
-        // For cap_T > M4_MAX_T (large prefill), allocate via mmap+NoCopy+munmap so ALL ~820 MiB returns
-        // to XNU phys_footprint INSTANTLY on shrink (AGXMetal caches newBufferWithLength in phys_footprint!).
+        // Allocation modes:
+        //   1) borrowed_arena != nullptr: zero-alloc 16 KiB NoCopy slices out of already-faulted eng->slru_mem tail (0 MB extra RAM!)
+        //   2) cap_T > M4_MAX_T: mmap+NoCopy+munmap -> 100% immediate XNU phys_footprint reclaim on shrink!
+        //   3) cap_T == M4_MAX_T: normal small persistent decode buffers
+        size_t arena_cur = 0;
         auto alloc_scr = [&](size_t bytes) -> id<MTLBuffer> {
+            if (borrowed_arena) {
+                size_t al_len = (bytes + 16383ULL) & ~16383ULL;
+                if (arena_cur + al_len <= borrowed_cap) {
+                    void *p = borrowed_arena + arena_cur;
+                    arena_cur += al_len;
+                    id<MTLBuffer> b = [eng->dev newBufferWithBytesNoCopy:p length:al_len options:MTLResourceStorageModeShared deallocator:nil];
+                    if (b) return b;
+                }
+            }
             return (cap_T > M4_MAX_T)
                 ? m4_alloc_reclaimable_buf(eng->dev, bytes)
                 : [eng->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -832,7 +874,7 @@ static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T) {
         eng->scratch_cap_T = cap_T;
         s->scratch_cap_T   = cap_T;
 
-        if (cap_T > M4_MAX_T) {
+        if (cap_T > M4_MAX_T && !borrowed_arena) {
             // Parallel 8-lane page pre-fault so IOGPU does NOT single-thread fault scratch pages on L00!
             struct MutSpan { uint8_t *p; size_t len; };
             id<MTLBuffer> bufs[] = {
@@ -911,11 +953,12 @@ static size_t m4_compute_max_pf_layer_bytes(const q4h_engine_t *eng) {
 }
 
 static void m4_pf_release(q4_m4_state *s) {
+    const bool do_purge = !s->pf_borrowed_slru;
     for (int i = 0; i < 2; i++) {
         if (s->pf_slots[i].grp) {
             dispatch_group_wait(s->pf_slots[i].grp, DISPATCH_TIME_FOREVER);
         }
-        m4_purge_and_nil(s->pf_slots[i].buf);
+        m4_purge_and_nil(s->pf_slots[i].buf, do_purge);
         s->pf_slots[i].mem = nullptr;
         s->pf_slots[i].cap = 0;
         s->pf_slots[i].il  = -1;
@@ -924,15 +967,23 @@ static void m4_pf_release(q4_m4_state *s) {
     s->pf_n_bufs = 0;
 }
 
-static int m4_pf_alloc(q4h_engine_t *eng, q4_m4_state *s, int want_bufs) {
+static int m4_pf_alloc(q4h_engine_t *eng, q4_m4_state *s, int want_bufs, uint8_t *borrowed_base = nullptr) {
     if (want_bufs <= 0) return 0;
     if (s->pf_max_layer_sz == 0) s->pf_max_layer_sz = m4_compute_max_pf_layer_bytes(eng);
     size_t sz = s->pf_max_layer_sz;
     int got = 0;
     for (int i = 0; i < want_bufs && i < 2; i++) {
         if (!s->pf_slots[i].grp) s->pf_slots[i].grp = dispatch_group_create();
-        // 16 KiB VM-aligned mmap+NoCopy+munmap -> 100% immediate phys_footprint reclaim on release!
-        id<MTLBuffer> buf = m4_alloc_reclaimable_buf(eng->dev, sz);
+        id<MTLBuffer> buf = nil;
+        if (borrowed_base) {
+            buf = [eng->dev newBufferWithBytesNoCopy:(borrowed_base + (size_t)i * sz)
+                                              length:sz
+                                             options:MTLResourceStorageModeShared
+                                         deallocator:nil];
+        } else {
+            // 16 KiB VM-aligned mmap+NoCopy+munmap -> 100% immediate phys_footprint reclaim on release!
+            buf = m4_alloc_reclaimable_buf(eng->dev, sz);
+        }
         if (!buf) break;
         s->pf_slots[i].mem = buf.contents;
         s->pf_slots[i].cap = sz;
@@ -2726,8 +2777,10 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
             constexpr size_t kBankBytes   = 96ULL   * 1024ULL * 1024ULL; // 2 x 32-expert heavy-first read-ahead banks
             constexpr size_t kBankMargin  = 256ULL  * 1024ULL * 1024ULL;
             int want_pf = 0;
+            uint8_t *borrowed_scr_ptr = nullptr;
+            size_t   borrowed_scr_cap = 0;
+            int      n_slru_inv       = 0;
             // Tier 1 (cold/plentiful headroom): Full-layer 2-buf ping-pong ONLY if single/2-pass (cap >= min(max_want, 1280))!
-            // Never shrink to 512-tok 5x-SSD seq_pf when Tier 2 (2560-tok SLRU-HIT + 2-Bank) reads 12x less SSD in 1 pass!
             const int min_seq_pf_cap = std::min(max_want, 1280);
             for (int c : cands) {
                 int cap = std::min(c, max_want);
@@ -2737,7 +2790,43 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                     step_cap = cap; want_pf = 2; break;
                 }
             }
-            // Tier 2 (warm 5 GB SLRU!): Keep SLRU-HITs in RAM + 2-bank (84 MiB) Heavy-First Async Read-Ahead!
+            // Tier 1b (warm SLRU / post-Reset!): Zero-alloc SLRU-tail arena borrowing (0.0 MB extra RAM!)
+            // Borrows 2*pf1 + scratch directly from the already-faulted tail of eng->slru_mem (invalidates only ~10-12 tail layers,
+            // keeping ~70% of SLRU + 100% of MTP hot!) so warm 2K/4K prefill hits the EXACT SAME ~580 tok/s single-pass speed!
+            if (want_pf == 0 && n_tokens >= 512 && eng->slru_mem != nullptr) {
+                for (int c : cands) {
+                    int cap = std::min(c, max_want);
+                    if (cap < min_seq_pf_cap) continue;
+                    size_t scr_arena = m4_compute_scratch_arena_bytes(eng, cap);
+                    size_t need = 2 * pf1 + scr_arena;
+                    if (eng->slru_bytes >= need) {
+                        size_t borrow_start = (eng->slru_bytes - need) & ~16383ULL;
+                        for (int il = 0; il < 40; il++) {
+                            size_t end_off = eng->layers[il].slab_byte_off +
+                                             (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
+                            if (end_off > borrow_start) {
+                                eng->layer_lru[il].init(eng->layer_lru[il].n_slots);
+                                n_slru_inv++;
+                            }
+                        }
+                        uint8_t *bptr = (uint8_t *)eng->slru_mem + borrow_start;
+                        s->pf_borrowed_slru = true;
+                        int got = m4_pf_alloc(eng, s, 2, bptr);
+                        if (got == 2) {
+                            step_cap = cap;
+                            want_pf = 2;
+                            use_seq_pf = true;
+                            borrowed_scr_ptr = bptr + 2 * pf1;
+                            borrowed_scr_cap = scr_arena;
+                        } else {
+                            m4_pf_release(s);
+                            s->pf_borrowed_slru = false;
+                        }
+                        break;
+                    }
+                }
+            }
+            // Tier 2 (fallback if SLRU too small to borrow): Keep SLRU-HITs in RAM + 2-bank Heavy-First Read-Ahead!
             if (want_pf == 0) {
                 for (int c : cands) {
                     int cap = std::min(c, max_want);
@@ -2748,19 +2837,26 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                     }
                 }
             }
-            if (want_pf > 0) {
+            if (want_pf > 0 && !s->pf_borrowed_slru) {
                 int got = m4_pf_alloc(eng, s, want_pf);
                 use_seq_pf = (got > 0);
             }
+            if (step_cap > M4_MAX_T) {
+                m4_set_scratch_cap(eng, s, step_cap, borrowed_scr_ptr, borrowed_scr_cap);
+            }
+            double alloc_ms = (CFAbsoluteTimeGetCurrent() - t_alloc0) * 1000.0;
+            printf("[q4h_m4_prefill] n_tok=%d step_cap=%d seq_pf=%d (bufs=%d, borrow=%d inv=%dL, nax=%d, layer=%.1f MiB, avail=%.0f MiB, alloc=%.1f ms)\n",
+                   n_tokens, step_cap, (int)use_seq_pf, s->pf_n_bufs, (int)s->pf_borrowed_slru, n_slru_inv, (int)s->has_nax,
+                   s->pf_max_layer_sz / (1024.0 * 1024.0), avail / (1024.0 * 1024.0), alloc_ms);
+            fflush(stdout);
         }
-        if (step_cap > M4_MAX_T) {
-            m4_set_scratch_cap(eng, s, step_cap);
+        if (eng->all_experts_resident) {
+            if (step_cap > M4_MAX_T) m4_set_scratch_cap(eng, s, step_cap);
+            double alloc_ms = (CFAbsoluteTimeGetCurrent() - t_alloc0) * 1000.0;
+            printf("[q4h_m4_prefill] n_tok=%d step_cap=%d seq_pf=0 (resident, nax=%d, avail=%.0f MiB, alloc=%.1f ms)\n",
+                   n_tokens, step_cap, (int)s->has_nax, avail / (1024.0 * 1024.0), alloc_ms);
+            fflush(stdout);
         }
-        double alloc_ms = (CFAbsoluteTimeGetCurrent() - t_alloc0) * 1000.0;
-        printf("[q4h_m4_prefill] n_tok=%d step_cap=%d seq_pf=%d (bufs=%d, nax=%d, layer=%.1f MiB, avail=%.0f MiB, alloc=%.1f ms)\n",
-               n_tokens, step_cap, (int)use_seq_pf, s->pf_n_bufs, (int)s->has_nax,
-               s->pf_max_layer_sz / (1024.0 * 1024.0), avail / (1024.0 * 1024.0), alloc_ms);
-        fflush(stdout);
     }
 
     int32_t next_tok = -1;
@@ -2768,7 +2864,7 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
     while (i < n_tokens) {
         int step = std::min(step_cap, n_tokens - i);
         bool is_last = (i + step == n_tokens);
-        bool chunk_pf = use_seq_pf && (step >= 192);
+        bool chunk_pf = use_seq_pf && (step >= 192 || s->pf_borrowed_slru);
         m4_forward_trunk(eng, s, tokens + i, step, s->pos,
                          /*need_logits=*/is_last, /*last_only=*/true,
                          /*save_trunk_h=*/enable_mtp, /*save_gdn_rb=*/false,
@@ -2798,6 +2894,7 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
         if (s->pf_n_bufs > 0) m4_pf_release(s);
         m4_miss_banks_release(s);
         if (s->scratch_cap_T > M4_MAX_T) m4_set_scratch_cap(eng, s, M4_MAX_T);
+        s->pf_borrowed_slru = false;
     }
     double free_ms = (CFAbsoluteTimeGetCurrent() - t_free0) * 1000.0;
     if (n_tokens >= 192) {

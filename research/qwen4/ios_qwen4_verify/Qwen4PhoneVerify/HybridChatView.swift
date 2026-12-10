@@ -224,7 +224,7 @@ final class HybridChatViewModel: ObservableObject {
                             self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self?.thermal = hybridThermalStrPublic()
                             if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP4)...", nTok, preTps, preMs)
+                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding (MTP5)...", nTok, preTps, preMs)
                             }
                         }
                     },
