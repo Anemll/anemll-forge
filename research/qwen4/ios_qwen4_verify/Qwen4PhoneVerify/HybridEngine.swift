@@ -51,7 +51,7 @@ private final class HybridBuf: @unchecked Sendable {
     let baseAddress: UnsafeMutableRawPointer
     let asyncVal: InferenceFunction.AsyncValue
 
-    init(dev: MTLDevice, eng: OpaquePointer, desc d: NDArrayDescriptor) {
+    init(dev: MTLDevice, eng: OpaquePointer?, desc d: NDArrayDescriptor) {
         self.d = d
         let es = hybridDtypeBytes(d.scalarType)
         self.elemBytes = es
@@ -69,7 +69,9 @@ private final class HybridBuf: @unchecked Sendable {
         memset(buf.contents(), 0, alloc)
         self.buffer = buf
         self.baseAddress = buf.contents()
-        q4h_register_metal_buf(eng, self.baseAddress, Unmanaged.passUnretained(buf).toOpaque())
+        if let eng {
+            q4h_register_metal_buf(eng, self.baseAddress, Unmanaged.passUnretained(buf).toOpaque())
+        }
         self.asyncVal = InferenceFunction.AsyncValue(
             unsafeBuffer: buf, byteOffset: 0,
             scalarType: d.scalarType, shape: shape, strides: st
@@ -157,9 +159,11 @@ private final class LayerSlot: @unchecked Sendable {
     let isQSA: Bool
     let qsaSlot: Int // 0..9 for trunk QSA, 10 for MTP40, -1 for GDN
     let model: AIModel
-    // GDN fns (t6 resident for decode; p128 loaded lazily ONLY during single-pass prefill -> saves ANE RAM!)
+    // GDN fns (t6 resident for decode; p128/p64 + optional p32 tail loaded for prefill!)
     let fnGdnT6: InferenceFunction?
     var fnGdnP128: InferenceFunction? = nil
+    var fnGdnP32: InferenceFunction? = nil
+    var gdnPfStep: Int = 64
     // QSA split fns (t1 ONLY on MTP blk.40; t6 resident; p128 lazy!)
     let fnQsaInT1: InferenceFunction?
     let fnQsaInT6: InferenceFunction?
@@ -230,13 +234,24 @@ private final class LayerSlot: @unchecked Sendable {
             if fnQsaInP128  == nil { fnQsaInP128  = try model.loadFunction(named: "\(p)_qsa_in_p64")! }
             if fnQsaOutP128 == nil { fnQsaOutP128 = try? model.loadFunction(named: "\(p)_qsa_out_p64") }
         } else {
-            if fnGdnP128 == nil { fnGdnP128 = try model.loadFunction(named: "\(p)_p64")! }
+            if fnGdnP128 == nil {
+                if let f128 = try? model.loadFunction(named: "\(p)_p128") {
+                    fnGdnP128 = f128
+                    gdnPfStep = 128
+                    fnGdnP32 = try? model.loadFunction(named: "\(p)_p32")
+                } else {
+                    fnGdnP128 = try model.loadFunction(named: "\(p)_p64")!
+                    gdnPfStep = 64
+                    fnGdnP32 = nil
+                }
+            }
         }
     }
 
     func releaseP128() {
         fnShP128 = nil
         fnGdnP128 = nil
+        fnGdnP32 = nil
         fnQsaInP128 = nil
         fnQsaOutP128 = nil
     }
@@ -283,19 +298,29 @@ private final class StreamPrefillChunk: @unchecked Sendable {
     let chunkId: Int
     let model: AIModel
     let gdnP64: [Int: InferenceFunction]
+    let gdnP32: [Int: InferenceFunction]
     let gdnT6: [Int: InferenceFunction]
+    let pfStep: Int
     let hasRecNext: Bool
 
-    init(chunkId: Int, model: AIModel, needT6: Bool) throws {
+    init(chunkId: Int, model: AIModel, needT6: Bool, pfStep: Int) throws {
         self.chunkId = chunkId
         self.model = model
         var p64Map: [Int: InferenceFunction] = [:]
+        var p32Map: [Int: InferenceFunction] = [:]
         var t6Map: [Int: InferenceFunction] = [:]
         var recNext = true
+        var actualStep = pfStep
         for off in 0..<3 {
             let il = chunkId * 4 + off
             let p = String(format: "L%02d", il)
-            p64Map[il] = try model.loadFunction(named: "\(p)_p64")!
+            if pfStep == 128, let f128 = try? model.loadFunction(named: "\(p)_p128") {
+                p64Map[il] = f128
+                if let f32 = try? model.loadFunction(named: "\(p)_p32") { p32Map[il] = f32 }
+            } else {
+                p64Map[il] = try model.loadFunction(named: "\(p)_p64")!
+                actualStep = 64
+            }
             if needT6 {
                 let f6 = try model.loadFunction(named: "\(p)_t6")!
                 t6Map[il] = f6
@@ -305,7 +330,9 @@ private final class StreamPrefillChunk: @unchecked Sendable {
             }
         }
         self.gdnP64 = p64Map
+        self.gdnP32 = p32Map
         self.gdnT6 = t6Map
+        self.pfStep = actualStep
         self.hasRecNext = recNext
     }
 }
@@ -356,6 +383,9 @@ actor Qwen4HybridSession {
     private var pfCurP64Ptrs: [UnsafeMutableRawPointer?] = []
     private var pfOutP64Ptrs: [UnsafeRawPointer?] = []
     private var pfP64Stride: Int32 = 64
+    private var anePfStep: Int = 64
+    private var pfCurP32: [HybridBuf] = []
+    private var pfOutP32: [HybridBuf] = []
     private var pfStreamConv: [HybridBuf] = []
     private var pfStreamRec: [HybridBuf] = []
     private var pfStreamConvAll6: HybridBuf? = nil
@@ -503,11 +533,21 @@ actor Qwen4HybridSession {
         setenv("Q4H_POLL_NS", "6000", 0)
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
-        for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
+        for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
             let oldDir = docs.appendingPathComponent(oldName)
             if fm.fileExists(atPath: oldDir.path) { try? fm.removeItem(at: oldDir) }
         }
-        let aneSubdir = (aneQuant == "lut4") ? "ane_h19p_m2_p64_lut4" : "ane_h19p_m2_p64_int8"
+        let forceP64 = ProcessInfo.processInfo.arguments.contains("-ane_pf_p64")
+        let p128Dir = docs.appendingPathComponent("ane_h19p_m2_p128_int8")
+        let hasP128Bundle = !forceP64 && fm.fileExists(atPath: p128Dir.appendingPathComponent("chunk_00_03.aimodelc").path)
+        let aneSubdir: String
+        if aneQuant == "lut4" {
+            aneSubdir = "ane_h19p_m2_p64_lut4"
+        } else if hasP128Bundle && (aneLayers == 3 || aneMaskOverride == 0x7 || aneMaskOverride == nil) {
+            aneSubdir = "ane_h19p_m2_p128_int8"
+        } else {
+            aneSubdir = "ane_h19p_m2_p64_int8"
+        }
         let aneDir = docs.appendingPathComponent(aneSubdir)
         let smallDir = docs.appendingPathComponent("ane_h19p_m2_p64_int8")
         let ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
@@ -596,14 +636,15 @@ actor Qwen4HybridSession {
         } else if let firstGdn = ls.compactMap({ ($0 != nil && !$0!.isQSA) ? $0! : nil }).first {
             self.s6 = BatchSurfs(dev: dev, eng: e, gdnFn: firstGdn.fnGdnT6!)
             for L in ls { try L?.loadP128() }
+            self.anePfStep = firstGdn.gdnPfStep
             self.s128    = BatchSurfs(dev: dev, eng: e, gdnFn: firstGdn.fnGdnP128!)
             self.s128Alt = BatchSurfs(dev: dev, eng: e, gdnFn: firstGdn.fnGdnP128!)
         } else {
             self.s6 = nil
         }
 
-        onProgress(String(format: "Ready: %d/40L INT8 Mode-2 ANE + %d/40L Metal 4 NAX in %.2fs | fp=%.0f MB | avail=%.0f MB",
-                          self.aneLayerCount, 40 - self.aneLayerCount,
+        onProgress(String(format: "Ready: %d/40L INT8 Mode-2 ANE (p%d) + %d/40L Metal 4 NAX in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                          self.aneLayerCount, self.anePfStep, 40 - self.aneLayerCount,
                           CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
     }
 
@@ -783,9 +824,17 @@ actor Qwen4HybridSession {
     }
 
     private func ensurePfZeroCopyPool(nP64: Int) {
-        guard nP64 > pfCurP64.count else { return }
         guard let firstGdn = layers.compactMap({ ($0 != nil && !$0!.isQSA) ? $0! : nil }).first,
               let fnP64 = firstGdn.fnGdnP128 else { return }
+        if pfCurP32.isEmpty, let fnP32 = firstGdn.fnGdnP32 {
+            let c32d = descIn(fnP32, "cur")
+            let o32d = descOut(fnP32, "gdn_out")
+            for _ in 0..<3 {
+                pfCurP32.append(HybridBuf(dev: mtlDev, eng: eng, desc: c32d))
+                pfOutP32.append(HybridBuf(dev: mtlDev, eng: eng, desc: o32d))
+            }
+        }
+        guard nP64 > pfCurP64.count else { return }
         let curDesc = descIn(fnP64, "cur")
         let outDesc = descOut(fnP64, "gdn_out")
         pfP64Stride = Int32(curDesc.preferredStrides[1])
@@ -823,20 +872,21 @@ actor Qwen4HybridSession {
         }
     }
 
-    private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool) async throws -> StreamPrefillChunk {
+    private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int) async throws -> StreamPrefillChunk {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
         let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3))
         let m = try await AIModel(contentsOf: u, options: opts)
-        return try StreamPrefillChunk(chunkId: chunkId, model: m, needT6: needT6)
+        return try StreamPrefillChunk(chunkId: chunkId, model: m, needT6: needT6, pfStep: pfStep)
     }
 
     // Zero-Copy Batched Tile ANE GDN Prefill (shared by permanent LayerSlots and streamed GDN30 prefill chunks):
-    //   - Inputs already packed into pfCurP64[b0..<b0+nP64] by GPU f32_row_to_fp16_col_kernel!
-    //   - Batch-encodes ALL nP64 blocks onto aneQueue with ONE single await stream.currentWorkCompleted()!
-    //   - Outputs stay in pfOutP64[b0..<b0+nP64] for fused GPU mhc_combine_single_ane_f16_kernel!
+    //   - Inputs already packed into pfCurP64[b0..<b0+nBlk] by GPU f32_row_to_fp16_col_kernel!
+    //   - Batch-encodes ALL nBlk (p128/p64) + <=3 p32 tail blocks onto aneQueue with ONE single await!
+    //   - Outputs stay in pfOutP64[b0..<b0+nBlk] for fused GPU mhc_combine_single_ane_f16_kernel!
     private func runAneGdnTileZeroCopyCore(
         fnP64: InferenceFunction,
+        fnP32: InferenceFunction?,
         fnT6: InferenceFunction?,
         hasRecNext: Bool,
         convState: [HybridBuf],
@@ -851,9 +901,18 @@ actor Qwen4HybridSession {
         tOff: Int
     ) async throws {
         let tAne0 = CFAbsoluteTimeGetCurrent()
-        let b0 = tOff / 64
-        let nP64 = T / 64
-        if nP64 > 0 {
+        let step = anePfStep
+        let b0 = tOff / step
+        let nP64 = T / step
+        let remStart = nP64 * step
+        let nP32 = (fnP32 != nil && pfCurP32.count >= 3) ? min(3, (T - remStart) / 32) : 0
+        if nP32 > 0 {
+            for pi in 0..<nP32 {
+                let bCur = pfCurP32[pi]
+                q4h_m4_hybrid_pack_cur(eng, Int32(tOff + remStart + pi * 32), 32, Int32(bCur.strideElems(1)), bCur.baseAddress)
+            }
+        }
+        if nP64 > 0 || nP32 > 0 {
             for bi in 0..<nP64 {
                 let sIn = stateCur
                 let sOut = sIn ^ 1
@@ -872,14 +931,40 @@ actor Qwen4HybridSession {
                 )
                 stateCur = sOut
             }
+            if nP32 > 0, let f32 = fnP32 {
+                for pi in 0..<nP32 {
+                    let sIn = stateCur
+                    let sOut = sIn ^ 1
+                    try encodeANE(
+                        f32,
+                        inputs: [
+                            "cur": pfCurP32[pi].asyncVal,
+                            "conv_state": convState[sIn].asyncVal,
+                            "rec_state": recState[sIn].asyncVal
+                        ],
+                        outputs: [
+                            ("gdn_out", pfOutP32[pi]),
+                            ("new_conv_state", convState[sOut]),
+                            ("new_rec_state", recState[sOut])
+                        ]
+                    )
+                    stateCur = sOut
+                }
+            }
             let tw0 = CFAbsoluteTimeGetCurrent()
             await stream.currentWorkCompleted()
             aneActiveMsTotal += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3
+            if nP32 > 0 {
+                for pi in 0..<nP32 {
+                    let bOut = pfOutP32[pi]
+                    q4h_m4_hybrid_unpack_out(eng, Int32(tOff + remStart + pi * 32), 32, Int32(bOut.strideElems(1)), bOut.baseAddress)
+                }
+            }
         }
-        // Optional <64 token tail on the very last tile (at most 63 tokens = 10x t6 blocks, ~0.3 ms)
-        let remStart = nP64 * 64
-        if remStart < T, let fnT6 = fnT6 {
-            var off = remStart
+        // Optional <32 (or <64) token tail on the very last tile (at most 5x t6 calls with p32!)
+        let tailStart = remStart + nP32 * 32
+        if tailStart < T, let fnT6 = fnT6 {
+            var off = tailStart
             while off < T {
                 let len = min(6, T - off)
                 let b = s6!
@@ -937,7 +1022,7 @@ actor Qwen4HybridSession {
     private func runAneGdnTileZeroCopy(_ L: LayerSlot, T: Int, tOff: Int) async throws {
         var sc = L.stateCur
         try await runAneGdnTileZeroCopyCore(
-            fnP64: L.fnGdnP128!, fnT6: L.fnGdnT6, hasRecNext: L.hasRecNext,
+            fnP64: L.fnGdnP128!, fnP32: L.fnGdnP32, fnT6: L.fnGdnT6, hasRecNext: L.hasRecNext,
             convState: L.convState, recState: L.recState,
             convAll6: L.convAll6, recAll6: L.recAll6, kh6: L.kh6, vh6: L.vh6, bg6: L.bg6,
             stateCur: &sc, T: T, tOff: tOff
@@ -945,9 +1030,9 @@ actor Qwen4HybridSession {
         L.stateCur = sc
     }
 
-    // Run ONE ANE layer across T > 6 tokens (p64 + tail t6) during single-pass hybrid prefill!
+    // Run ONE ANE layer across T > 6 tokens (p128/p64 + tail t6) during single-pass hybrid prefill!
     private func runAneLayerPrefill(_ L: LayerSlot, T: Int, pos0: Int, tOff: Int = 0) async throws {
-        let pfT = 64
+        let pfT = L.isQSA ? 64 : L.gdnPfStep
         var blocks: [(off: Int, len: Int)] = []
         var off = 0
         while off + pfT <= T { blocks.append((off, pfT)); off += pfT }
@@ -1058,10 +1143,10 @@ actor Qwen4HybridSession {
             }
         } else {
             let tAne0 = CFAbsoluteTimeGetCurrent()
-            let pfCount = blocks.prefix(while: { $0.len == 64 }).count
+            let pfCount = blocks.prefix(while: { $0.len == pfT }).count
             if pfCount >= 2, let bA = s128, let bB = s128Alt, let fnP64 = L.fnGdnP128 {
                 let bufs = [bA, bB]
-                q4h_m4_hybrid_pack_cur(eng, Int32(tOff + blocks[0].off), 64, Int32(bufs[0].cur.strideElems(1)), bufs[0].cur.baseAddress)
+                q4h_m4_hybrid_pack_cur(eng, Int32(tOff + blocks[0].off), Int32(pfT), Int32(bufs[0].cur.strideElems(1)), bufs[0].cur.baseAddress)
                 for bi in 0..<pfCount {
                     let curB = bufs[bi & 1]
                     let sIn = L.stateCur
@@ -1073,11 +1158,11 @@ actor Qwen4HybridSession {
                     )
                     if bi > 0 {
                         let prevB = bufs[(bi - 1) & 1]
-                        q4h_m4_hybrid_unpack_out(eng, Int32(tOff + blocks[bi - 1].off), 64, Int32(prevB.out.strideElems(1)), prevB.out.baseAddress)
+                        q4h_m4_hybrid_unpack_out(eng, Int32(tOff + blocks[bi - 1].off), Int32(pfT), Int32(prevB.out.strideElems(1)), prevB.out.baseAddress)
                     }
                     if bi + 1 < pfCount {
                         let nextB = bufs[(bi + 1) & 1]
-                        q4h_m4_hybrid_pack_cur(eng, Int32(tOff + blocks[bi + 1].off), 64, Int32(nextB.cur.strideElems(1)), nextB.cur.baseAddress)
+                        q4h_m4_hybrid_pack_cur(eng, Int32(tOff + blocks[bi + 1].off), Int32(pfT), Int32(nextB.cur.strideElems(1)), nextB.cur.baseAddress)
                     }
                     let tw0 = CFAbsoluteTimeGetCurrent()
                     await stream.currentWorkCompleted()
@@ -1085,7 +1170,7 @@ actor Qwen4HybridSession {
                     L.stateCur = sOut
                 }
                 let lastB = bufs[(pfCount - 1) & 1]
-                q4h_m4_hybrid_unpack_out(eng, Int32(tOff + blocks[pfCount - 1].off), 64, Int32(lastB.out.strideElems(1)), lastB.out.baseAddress)
+                q4h_m4_hybrid_unpack_out(eng, Int32(tOff + blocks[pfCount - 1].off), Int32(pfT), Int32(lastB.out.strideElems(1)), lastB.out.baseAddress)
                 for bi in pfCount..<blocks.count {
                     let blk = blocks[bi]
                     let b = batchSurfs(blk.len)
@@ -1207,18 +1292,19 @@ actor Qwen4HybridSession {
         }
     }
 
-    private static func makePrefillTiles(T: Int, mode: String, headTok: Int, midMax: Int) -> [(off: Int, len: Int)] {
+    private static func makePrefillTiles(T: Int, mode: String, headTok: Int, midMax: Int, step: Int = 64) -> [(off: Int, len: Int)] {
+        let s = max(64, step)
         if mode == "2half" || mode == "2half_sync" || mode == "2half_x" || T < 1024 {
-            let tMid = max(64, ((T / 2) / 64) * 64)
+            let tMid = max(s, min(T - s, ((T / 2 + s / 2) / s) * s))
             return [(0, tMid), (tMid, T - tMid)]
         }
         if mode == "n4" || mode == "n4_x" || mode == "n6" || mode == "n6_x" || mode == "n8" || mode == "n8_x" {
             let n = mode.hasPrefix("n8") ? 8 : (mode.hasPrefix("n6") ? 6 : 4)
-            let base = max(64, ((T / n) / 64) * 64)
+            let base = max(s, ((T / n) / s) * s)
             var out: [(off: Int, len: Int)] = []
             var off = 0
             for i in 0..<n {
-                let len = (i == n - 1) ? (T - off) : min(base, T - off - 64)
+                let len = (i == n - 1) ? (T - off) : min(base, T - off - s)
                 if len <= 0 { break }
                 out.append((off, len))
                 off += len
@@ -1226,21 +1312,19 @@ actor Qwen4HybridSession {
             }
             return out
         }
-        // Smart Ramp tiling ("ramp" / "ramp_x"): small head (e.g. 512) wakes up GPU MoE + NVMe prefetch(il+1) fast,
-        // fat middle tiles (1024-1536) saturate NAX 32-tok MMA with minimal weight re-reads, small tail (512) minimizes drain!
-        let h = max(128, (headTok / 64) * 64)
+        let h = max(128, (headTok / s) * s)
         let tailBase = h
         if T <= h + tailBase + 256 {
-            let tMid = max(64, ((T / 2) / 64) * 64)
+            let tMid = max(s, min(T - s, ((T / 2 + s / 2) / s) * s))
             return [(0, tMid), (tMid, T - tMid)]
         }
-        let midTotal = ((T - h - tailBase) / 64) * 64
+        let midTotal = ((T - h - tailBase) / s) * s
         let nMid = max(1, (midTotal + midMax - 1) / max(256, midMax))
         var out: [(off: Int, len: Int)] = [(0, h)]
         var off = h
         var remMid = midTotal
         for i in 0..<nMid {
-            let want = (i == nMid - 1) ? remMid : max(64, ((remMid / (nMid - i)) / 64) * 64)
+            let want = (i == nMid - 1) ? remMid : max(s, ((remMid / (nMid - i)) / s) * s)
             out.append((off, want))
             off += want
             remMid -= want
@@ -1297,15 +1381,17 @@ actor Qwen4HybridSession {
         //   pfGpuTailArg <= 0: 100% ANE (p64 + t6 tail)
         //   pfGpuTailArg == 1: exact p64 blocks on ANE, <64 remainder tail on GPU (0 t6 loaded!)
         //   pfGpuTailArg >  1: last ~pfGpuTailArg tokens on GPU GDN (overlapped with next layer ANE!), rest p64 on ANE!
+        let pfStep = anePfStep
+        let pfStep32 = Int32(pfStep)
         let streamAneTokens: Int = {
             if pfGpuTailArg <= 0 { return T }
-            if pfGpuTailArg == 1 { return (T / 64) * 64 }
-            let wantAne = max(64, T - pfGpuTailArg)
-            return max(64, (wantAne / 64) * 64)
+            if pfGpuTailArg == 1 { return (T / pfStep) * pfStep }
+            let wantAne = max(pfStep, T - pfGpuTailArg)
+            return max(pfStep, (wantAne / pfStep) * pfStep)
         }()
 
         if useSeqPf && T >= 1024 && pfUseZC && !gdnLayerIndices.isEmpty {
-            ensurePfZeroCopyPool(nP64: T / 64)
+            ensurePfZeroCopyPool(nP64: T / pfStep)
         }
         if useStreamGdn30 {
             ensurePfStreamStateBufs()
@@ -1317,7 +1403,7 @@ actor Qwen4HybridSession {
         }
         var activeStreamChunk: StreamPrefillChunk? = nil
         var nextChunkTask: Task<StreamPrefillChunk, Error>? = nil
-        let needStreamT6 = (pfGpuTailArg <= 0) && ((T % 64) != 0)
+        let needStreamT6 = (pfGpuTailArg <= 0) && ((T % 32) != 0 || (pfStep == 64 && (T % 64) != 0))
         let streamAneDir = aneDirURL
         // Defer loading chunk c+1 until entering QSA layer (il % 4 == 2 -> il+1 is QSA, where NVMe has ~75 ms idle slack!)
         // so CoreAI cache reads NEVER contend with GDN layers' 8-lane MoE NVMe prefetcher!
@@ -1357,8 +1443,8 @@ actor Qwen4HybridSession {
                     q4h_m4_hybrid_run_gpu_layer_trunk_only(eng, Int32(end - 1), Int32(T), Int32(pos))
                     msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tg0) * 1e3
 
-                    let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax)
-                    let useZC = pfUseZC && pfCurP64.count >= (T / 64)
+                    let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax, step: pfStep)
+                    let useZC = pfUseZC && pfCurP64.count >= (T / pfStep)
                     let curSems = (0..<tiles.count).map { _ in DispatchSemaphore(value: 0) }
                     let gpuIl = Int32(end - 1)
                     let nTiles = Int32(tiles.count)
@@ -1370,9 +1456,9 @@ actor Qwen4HybridSession {
                     let nextAneLimit = nextIsStreamed ? streamAneTokens : T
                     for (ti, tile) in tiles.enumerated() {
                         let semToSignal = curSems[ti]
-                        let b0 = tile.off / 64
+                        let b0 = tile.off / pfStep
                         let aneLen = max(0, min(tile.off + tile.len, nextAneLimit) - tile.off)
-                        let nP64 = Int32(aneLen / 64)
+                        let nP64 = Int32(aneLen / pfStep)
                         gpuPostGroup.enter()
                         gpuPostQueue.async {
                             if useZC && nP64 > 0 {
@@ -1381,14 +1467,14 @@ actor Qwen4HybridSession {
                                     q4h_m4_hybrid_gpu_moe_tile_zc(
                                         engPtr, gpuIl, Int32(ti), nTiles,
                                         Int32(tile.off), Int32(tile.len), tFull,
-                                        pfEarlyPf, nP64, p64Stride, cbp.baseAddress
+                                        pfEarlyPf, nP64, p64Stride, pfStep32, cbp.baseAddress
                                     )
                                 }
                             } else {
                                 q4h_m4_hybrid_gpu_moe_tile_zc(
                                     engPtr, gpuIl, Int32(ti), nTiles,
                                     Int32(tile.off), Int32(tile.len), tFull,
-                                    pfEarlyPf, 0, p64Stride, nil
+                                    pfEarlyPf, 0, p64Stride, pfStep32, nil
                                 )
                             }
                             semToSignal.signal()
@@ -1429,15 +1515,15 @@ actor Qwen4HybridSession {
                     msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo0) * 1e3
                 } else {
                     if useSeqPf && T >= 1024 && !L.isQSA {
-                        let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax)
-                        let useZC = pfUseZC && pfCurP64.count >= (T / 64)
+                        let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax, step: pfStep)
+                        let useZC = pfUseZC && pfCurP64.count >= (T / pfStep)
                         if prevTileCommitted == nil {
                             let tp0 = CFAbsoluteTimeGetCurrent()
                             if useZC {
-                                let totalP64 = Int32(T / 64)
+                                let totalP64 = Int32(T / pfStep)
                                 let stride = pfP64Stride
                                 pfCurP64Ptrs.withUnsafeBufferPointer { bp in
-                                    q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, bp.baseAddress)
+                                    q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, pfStep32, bp.baseAddress)
                                 }
                             } else {
                                 q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), false, 0, nil)
@@ -1481,8 +1567,8 @@ actor Qwen4HybridSession {
                                     try await runAneLayerPrefill(L, T: tile.len, pos0: pos + tile.off, tOff: tile.off)
                                 }
                                 let semToSignal = curSems?[ti]
-                                let b0 = tile.off / 64
-                                let nP64 = Int32(tile.len / 64)
+                                let b0 = tile.off / pfStep
+                                let nP64 = Int32(tile.len / pfStep)
                                 gpuPostGroup.enter()
                                 gpuPostQueue.async {
                                     if useZC {
@@ -1494,7 +1580,7 @@ actor Qwen4HybridSession {
                                                     q4h_m4_hybrid_ane_post_tile_zc(
                                                         engPtr, curIl, Int32(ti), nTiles,
                                                         Int32(tile.off), Int32(tile.len), tFull,
-                                                        pfEarlyPf, true, false, nP64, p64Stride,
+                                                        pfEarlyPf, true, false, nP64, p64Stride, pfStep32,
                                                         obp.baseAddress, cbp.baseAddress
                                                     )
                                                 }
@@ -1502,7 +1588,7 @@ actor Qwen4HybridSession {
                                                 q4h_m4_hybrid_ane_post_tile_zc(
                                                     engPtr, curIl, Int32(ti), nTiles,
                                                     Int32(tile.off), Int32(tile.len), tFull,
-                                                    pfEarlyPf, false, false, nP64, p64Stride,
+                                                    pfEarlyPf, false, false, nP64, p64Stride, pfStep32,
                                                     obp.baseAddress, nil
                                                 )
                                             }
@@ -1528,7 +1614,7 @@ actor Qwen4HybridSession {
                             let nextC = (il / 4) + 1
                             if nextC < 10 && layers[nextC * 4] == nil && isAneGdnLayer(nextC * 4) {
                                 nextChunkTask = Task.detached(priority: .userInitiated) {
-                                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6)
+                                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep)
                                 }
                             }
                         }
@@ -1554,20 +1640,21 @@ actor Qwen4HybridSession {
                         activeStreamChunk = try await task.value
                         nextChunkTask = nil
                     } else {
-                        activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6)
+                        activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6, pfStep: pfStep)
                     }
                 }
                 let scChunk = activeStreamChunk!
                 let fnP64 = scChunk.gdnP64[il]!
+                let fnP32 = scChunk.gdnP32[il]
                 let fnT6  = scChunk.gdnT6[il]
-                let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax)
+                let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax, step: pfStep)
 
                 if prevTileCommitted == nil {
                     let tp0 = CFAbsoluteTimeGetCurrent()
-                    let totalP64 = Int32(streamAneTokens / 64)
+                    let totalP64 = Int32(streamAneTokens / pfStep)
                     let stride = pfP64Stride
                     pfCurP64Ptrs.withUnsafeBufferPointer { bp in
-                        q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, bp.baseAddress)
+                        q4h_m4_hybrid_ane_pre_zc(eng, Int32(il), Int32(T), totalP64, stride, pfStep32, bp.baseAddress)
                     }
                     msAnePreWall += (CFAbsoluteTimeGetCurrent() - tp0) * 1e3
                 }
@@ -1612,7 +1699,7 @@ actor Qwen4HybridSession {
                     let hasGpuTail = useGpuTailSplit && (aneLen < tile.len)
                     if aneLen > 0 {
                         try await runAneGdnTileZeroCopyCore(
-                            fnP64: fnP64, fnT6: fnT6, hasRecNext: scChunk.hasRecNext && pfStreamHasRecNext,
+                            fnP64: fnP64, fnP32: fnP32, fnT6: fnT6, hasRecNext: scChunk.hasRecNext && pfStreamHasRecNext,
                             convState: pfStreamConv, recState: pfStreamRec,
                             convAll6: pfStreamConvAll6, recAll6: pfStreamRecAll6,
                             kh6: pfStreamKh6, vh6: pfStreamVh6, bg6: pfStreamBg6,
@@ -1629,8 +1716,8 @@ actor Qwen4HybridSession {
                         )
                     }
                     let semToSignal = curSems?[ti]
-                    let b0 = tile.off / 64
-                    let nP64 = Int32(aneLen / 64)
+                    let b0 = tile.off / pfStep
+                    let nP64 = Int32(aneLen / pfStep)
                     gpuPostGroup.enter()
                     gpuPostQueue.async {
                         if nP64 > 0 {
@@ -1642,7 +1729,7 @@ actor Qwen4HybridSession {
                                         q4h_m4_hybrid_ane_post_tile_zc(
                                             engPtr, curIl, Int32(ti), nTiles,
                                             Int32(tile.off), Int32(tile.len), tFull,
-                                            pfEarlyPf, true, hasGpuTail, nP64, p64Stride,
+                                            pfEarlyPf, true, hasGpuTail, nP64, p64Stride, pfStep32,
                                             obp.baseAddress, cbp.baseAddress
                                         )
                                     }
@@ -1650,7 +1737,7 @@ actor Qwen4HybridSession {
                                     q4h_m4_hybrid_ane_post_tile_zc(
                                         engPtr, curIl, Int32(ti), nTiles,
                                         Int32(tile.off), Int32(tile.len), tFull,
-                                        pfEarlyPf, false, hasGpuTail, nP64, p64Stride,
+                                        pfEarlyPf, false, hasGpuTail, nP64, p64Stride, pfStep32,
                                         obp.baseAddress, nil
                                     )
                                 }
@@ -1659,7 +1746,7 @@ actor Qwen4HybridSession {
                             q4h_m4_hybrid_ane_post_tile_zc(
                                 engPtr, curIl, Int32(ti), nTiles,
                                 Int32(tile.off), Int32(tile.len), tFull,
-                                pfEarlyPf, canFuseNextPerTile, hasGpuTail, 0, p64Stride,
+                                pfEarlyPf, canFuseNextPerTile, hasGpuTail, 0, p64Stride, pfStep32,
                                 nil, nil
                             )
                         }
@@ -1685,7 +1772,7 @@ actor Qwen4HybridSession {
                     let nextC = (il / 4) + 1
                     if nextC < 10 && layers[nextC * 4] == nil && isAneGdnLayer(nextC * 4) {
                         nextChunkTask = Task.detached(priority: .userInitiated) {
-                            try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6)
+                            try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep)
                         }
                     }
                 }

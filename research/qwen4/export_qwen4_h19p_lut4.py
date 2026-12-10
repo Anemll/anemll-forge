@@ -541,7 +541,7 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int, platform: str = "iOS",
     return sz, n_ane, n_nogpu
 
 
-def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False, platform: str = "iOS", arch: str = "h19p") -> tuple[str, float, float, int]:
+def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False, platform: str = "iOS", arch: str = "h19p", include_qsa: bool = True) -> tuple[str, float, float, int]:
     KNOWN_LUTS.clear()
     t0 = time.time()
     conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
@@ -552,6 +552,8 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
         for il in range(start_l, end_l):
             p = f"blk.{il}."
             qsa = is_qsa_layer(il)
+            if qsa and not include_qsa:
+                continue
             keys = []
             if include_shexp:
                 keys += [
@@ -578,9 +580,10 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                 del w
                 with torch.no_grad():
                     for ename, T in shapes:
-                        use_2d = (T == 64)
-                        m_in  = LayerQSAIn2D(qsa_in, 2, 32)   if use_2d else qsa_in
-                        m_out = LayerQSAOut2D(qsa_out, 2, 32) if use_2d else qsa_out
+                        use_2d = (T >= 64 and T % 32 == 0)
+                        h2d = T // 32
+                        m_in  = LayerQSAIn2D(qsa_in, h2d, 32)   if use_2d else qsa_in
+                        m_out = LayerQSAOut2D(qsa_out, h2d, 32) if use_2d else qsa_out
                         ex_in = (
                             torch.zeros(1, D, 1, T, dtype=torch.float16),
                             torch.ones(T, 1, ROT, dtype=torch.float16),
@@ -598,7 +601,7 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                         n_fns += 1
 
                         if include_shexp:
-                            m_sh = LayerShExp2D(shexp, 2, 32) if use_2d else shexp
+                            m_sh = LayerShExp2D(shexp, h2d, 32) if use_2d else shexp
                             ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
                             cast_to_16_bit_precision(ep_sh)
                             conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
@@ -610,8 +613,9 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                 del w
                 with torch.no_grad():
                     for ename, T in shapes:
-                        use_2d = (T == 64)
-                        m_gdn = LayerGDN2D(gdn, 2, 32) if use_2d else gdn
+                        use_2d = (T >= 64 and T % 32 == 0)
+                        h2d = T // 32
+                        m_gdn = LayerGDN2D(gdn, h2d, 32) if use_2d else gdn
                         ex = (
                             torch.zeros(1, D, 1, T, dtype=torch.float16),
                             torch.zeros(1, CDIM, 1, 3, dtype=torch.float16),
@@ -631,7 +635,7 @@ def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bit
                         n_fns += 1
 
                         if include_shexp:
-                            m_sh = LayerShExp2D(shexp, 2, 32) if use_2d else shexp
+                            m_sh = LayerShExp2D(shexp, h2d, 32) if use_2d else shexp
                             ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
                             cast_to_16_bit_precision(ep_sh)
                             conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
@@ -777,6 +781,7 @@ def main():
     ap.add_argument("--no-shexp", action="store_true", help="Omit ShExp from ANE (runs on 0-MB Metal GPU fused with MoE)")
     ap.add_argument("--rec-next", action="store_true", help="Output new_rec + (kh,vh,bg) instead of 6x rec_all (-178 MB RAM!)")
     ap.add_argument("--no-head", action="store_true", help="Omit ANE lm_head (runs on 0-MB GPU Q5_K head)")
+    ap.add_argument("--no-qsa", action="store_true", help="Omit QSA layers from trunk chunks (GDN-only chunks for mask=0x7 + streaming GDN30)")
     ap.add_argument("--trunk-only", action="store_true", help="Only export trunk chunks (reuse existing chunk_mtp40 & lm_head)")
     args = ap.parse_args()
     pf_ts = tuple(int(x.strip()) for x in args.pf_t.split(",") if x.strip())
@@ -798,7 +803,7 @@ def main():
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
         futs = []
         for a, b in ranges:
-            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1, not args.no_shexp, args.rec_next, args.platform, args.arch))
+            futs.append(ex.submit(build_trunk_chunk, a, b, data_off, tmap, args.trunk_bits, pf_ts, not args.no_trunk_t1, not args.no_shexp, args.rec_next, args.platform, args.arch, not args.no_qsa))
         if not args.trunk_only:
             futs.append(ex.submit(build_mtp40_chunk, args.mtp_bits, pf_ts, not args.no_shexp, args.platform, args.arch))
             if not args.no_head:

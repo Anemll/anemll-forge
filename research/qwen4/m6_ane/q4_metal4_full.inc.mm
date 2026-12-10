@@ -4396,12 +4396,12 @@ void q4h_m4_hybrid_ane_post_tile(
 static inline void m4_encode_pack_p64_uniform(
         q4h_engine_t *eng, q4_m4_state *s,
         id<MTLComputeCommandEncoder> enc,
-        int n_p64, int p64_stride, void *const *p64_cur_ptrs, int base_t_off);
+        int n_p64, int p64_stride, int block_t, void *const *p64_cur_ptrs, int base_t_off);
 
 void q4h_m4_hybrid_gpu_moe_tile_zc(
         q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
         int t_off, int T_tile, int T_full,
-        bool early_pf, int n_p64, int p64_stride,
+        bool early_pf, int n_p64, int p64_stride, int block_t,
         void *const *next_p64_cur_ptrs) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || T_tile <= 0) return;
@@ -4505,7 +4505,7 @@ void q4h_m4_hybrid_gpu_moe_tile_zc(
             [menc dispatchThreads:MTLSizeMake(Q4_D, uTh, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             m4_encode_hc_mix(eng, s, menc, il + 1, false, T_tile, t_off);
             if (n_p64 > 0 && next_p64_cur_ptrs && s->pso_f32_to_ane_f16) {
-                m4_encode_pack_p64_uniform(eng, s, menc, n_p64, p64_stride, next_p64_cur_ptrs, t_off);
+                m4_encode_pack_p64_uniform(eng, s, menc, n_p64, p64_stride, block_t, next_p64_cur_ptrs, t_off);
             }
         }
         [menc endEncoding];
@@ -4840,17 +4840,18 @@ static inline void m4_wf_encode_comb_ane_blocks(
 static inline void m4_encode_pack_p64_uniform(
         q4h_engine_t *eng, q4_m4_state *s,
         id<MTLComputeCommandEncoder> enc,
-        int n_p64, int p64_stride, void *const *p64_cur_ptrs, int base_t_off) {
+        int n_p64, int p64_stride, int block_t, void *const *p64_cur_ptrs, int base_t_off) {
     if (!s->pso_f32_to_ane_f16 || n_p64 <= 0 || !p64_cur_ptrs) return;
+    if (block_t <= 0) block_t = 64;
     [enc setComputePipelineState:s->pso_f32_to_ane_f16];
-    uint32_t blen = 64u;
-    uint32_t pad  = 64u;
+    uint32_t blen = (uint32_t)block_t;
+    uint32_t pad  = (uint32_t)block_t;
     uint32_t bstr = (uint32_t)p64_stride;
     size_t dst_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
     for (int b = 0; b < n_p64; b++) {
         id<MTLBuffer> dst_buf = get_cached_ane_buf(eng, p64_cur_ptrs[b], dst_bytes);
         if (!dst_buf) continue;
-        int t_off = base_t_off + b * 64;
+        int t_off = base_t_off + b * block_t;
         [enc setBuffer:eng->buf_cur_f32 offset:(size_t)t_off * Q4_D * sizeof(float) atIndex:0];
         [enc setBuffer:dst_buf          offset:0 atIndex:1];
         [enc setBytes:&blen length:4 atIndex:2];
@@ -4863,16 +4864,17 @@ static inline void m4_encode_pack_p64_uniform(
 static inline void m4_encode_comb_p64_uniform(
         q4h_engine_t *eng, q4_m4_state *s,
         id<MTLComputeCommandEncoder> enc,
-        int n_p64, int p64_stride, const void *const *p64_out_ptrs, int base_t_off) {
+        int n_p64, int p64_stride, int block_t, const void *const *p64_out_ptrs, int base_t_off) {
     if (!s->pso_comb_single_ane_f16 || n_p64 <= 0 || !p64_out_ptrs) return;
+    if (block_t <= 0) block_t = 64;
     [enc setComputePipelineState:s->pso_comb_single_ane_f16];
-    uint32_t blen = 64u;
+    uint32_t blen = (uint32_t)block_t;
     uint32_t bstr = (uint32_t)p64_stride;
     size_t src_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
     for (int b = 0; b < n_p64; b++) {
         id<MTLBuffer> src_buf = get_cached_ane_buf(eng, p64_out_ptrs[b], src_bytes);
         if (!src_buf) continue;
-        int t_off = base_t_off + b * 64;
+        int t_off = base_t_off + b * block_t;
         [enc setBuffer:eng->buf_res_hc offset:(size_t)t_off * Q4_HC_DIM * sizeof(float) atIndex:0];
         [enc setBuffer:src_buf         offset:0 atIndex:1];
         [enc setBuffer:eng->buf_inject offset:(size_t)t_off * Q4_HC * sizeof(float) atIndex:2];
@@ -4884,7 +4886,7 @@ static inline void m4_encode_comb_p64_uniform(
 
 void q4h_m4_hybrid_ane_pre_zc(
         q4h_engine_t *eng, int il, int T,
-        int n_p64, int p64_stride, void *const *p64_cur_ptrs) {
+        int n_p64, int p64_stride, int block_t, void *const *p64_cur_ptrs) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
     s->cur_save_gdn_rb = false;
@@ -4895,7 +4897,7 @@ void q4h_m4_hybrid_ane_pre_zc(
             if (n_p64 > 0 && p64_cur_ptrs && s->pso_f32_to_ane_f16) {
                 id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                m4_encode_pack_p64_uniform(eng, s, enc, n_p64, p64_stride, p64_cur_ptrs, 0);
+                m4_encode_pack_p64_uniform(eng, s, enc, n_p64, p64_stride, block_t, p64_cur_ptrs, 0);
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -4911,7 +4913,7 @@ void q4h_m4_hybrid_ane_pre_zc(
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             m4_encode_layer_prefix(eng, s, enc, il, T, false);
             if (n_p64 > 0 && p64_cur_ptrs && s->pso_f32_to_ane_f16) {
-                m4_encode_pack_p64_uniform(eng, s, enc, n_p64, p64_stride, p64_cur_ptrs, 0);
+                m4_encode_pack_p64_uniform(eng, s, enc, n_p64, p64_stride, block_t, p64_cur_ptrs, 0);
             }
             [enc endEncoding];
             [cb commit];
@@ -5011,11 +5013,12 @@ void q4h_m4_hybrid_ane_post_tile_zc(
         int t_off, int T_tile, int T_full,
         bool early_pf, bool fuse_next_per_tile,
         bool run_gpu_gdn_tail,
-        int n_p64, int p64_stride,
+        int n_p64, int p64_stride, int block_t,
         const void *const *p64_out_ptrs,
         void *const *next_p64_cur_ptrs) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || T_tile <= 0) return;
+    if (block_t <= 0) block_t = 64;
     const bool is_first = (tile_idx == 0);
     const bool is_last  = (tile_idx == n_tiles - 1);
     @autoreleasepool {
@@ -5027,13 +5030,13 @@ void q4h_m4_hybrid_ane_post_tile_zc(
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        int ane_t  = (n_p64 > 0 && p64_out_ptrs && s->pso_comb_single_ane_f16) ? (n_p64 * 64) : 0;
+        int ane_t  = (n_p64 > 0 && p64_out_ptrs && s->pso_comb_single_ane_f16) ? (n_p64 * block_t) : 0;
         int tail_t = T_tile - ane_t;
         if (run_gpu_gdn_tail && tail_t > 0) {
             m4_encode_gpu_gdn_slice(eng, s, enc, il, t_off + ane_t, tail_t);
         }
         if (ane_t > 0) {
-            m4_encode_comb_p64_uniform(eng, s, enc, n_p64, p64_stride, p64_out_ptrs, t_off);
+            m4_encode_comb_p64_uniform(eng, s, enc, n_p64, p64_stride, block_t, p64_out_ptrs, t_off);
             if (tail_t > 0) {
                 int tail_off = t_off + ane_t;
                 uint32_t uTail = (uint32_t)tail_t;
@@ -5151,7 +5154,7 @@ void q4h_m4_hybrid_ane_post_tile_zc(
             [menc dispatchThreads:MTLSizeMake(Q4_D, uTh, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             m4_encode_hc_mix(eng, s, menc, il + 1, false, T_tile, t_off);
             if (n_p64 > 0 && next_p64_cur_ptrs && s->pso_f32_to_ane_f16) {
-                m4_encode_pack_p64_uniform(eng, s, menc, n_p64, p64_stride, next_p64_cur_ptrs, t_off);
+                m4_encode_pack_p64_uniform(eng, s, menc, n_p64, p64_stride, block_t, next_p64_cur_ptrs, t_off);
             }
         } else if (fuse_pf_ane) {
             uint32_t uTf = (uint32_t)T_full;

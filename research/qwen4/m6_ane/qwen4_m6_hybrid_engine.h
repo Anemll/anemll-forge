@@ -305,7 +305,7 @@ void    q4h_m4_hybrid_run_gpu_layer_trunk_only(
 void    q4h_m4_hybrid_gpu_moe_tile_zc(
     q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
     int t_off, int T_tile, int T_full,
-    bool early_pf, int n_p64, int p64_stride,
+    bool early_pf, int n_p64, int p64_stride, int block_t,
     void *const *next_p64_cur_ptrs);
 void    q4h_m4_hybrid_ane_pre(
     q4h_engine_t *eng, int il, int T, bool save_gdn_rb,
@@ -325,13 +325,13 @@ void    q4h_m4_hybrid_ane_post_tile(
     bool early_pf, bool fuse_next_per_tile);
 void    q4h_m4_hybrid_ane_pre_zc(
     q4h_engine_t *eng, int il, int T,
-    int n_p64, int p64_stride, void *const *p64_cur_ptrs);
+    int n_p64, int p64_stride, int block_t, void *const *p64_cur_ptrs);
 void    q4h_m4_hybrid_ane_post_tile_zc(
     q4h_engine_t *eng, int il, int tile_idx, int n_tiles,
     int t_off, int T_tile, int T_full,
     bool early_pf, bool fuse_next_per_tile,
     bool run_gpu_gdn_tail,
-    int n_p64, int p64_stride,
+    int n_p64, int p64_stride, int block_t,
     const void *const *p64_out_ptrs,
     void *const *next_p64_cur_ptrs);
 void    q4h_m4_hybrid_wait_next_tile(q4h_engine_t *eng, int il, int tile_idx);
