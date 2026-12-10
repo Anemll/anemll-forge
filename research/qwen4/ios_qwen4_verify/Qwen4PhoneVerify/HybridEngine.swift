@@ -139,7 +139,11 @@ actor Qwen4HybridSession {
         let t0 = CFAbsoluteTimeGetCurrent()
         var idx = 0
         var nextTok: Int32 = -1
-        let sliceLen = (onProgress != nil && total > 128) ? 128 : total
+        // Use 2560-token slices so q4h_m4_prefill runs single-pass Metal 4 NAX + async sequential prefetch!
+        let sliceLen = (onProgress != nil && total > 2560) ? 2560 : total
+        if let onProgress, total > 128 {
+            onProgress(0, total, 0)
+        }
         while idx < total {
             if let shouldStop, await shouldStop() { return -1 }
             let step = min(sliceLen, total - idx)

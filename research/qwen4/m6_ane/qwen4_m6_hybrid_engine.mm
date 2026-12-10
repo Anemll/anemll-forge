@@ -275,13 +275,20 @@ struct q4h_engine {
     q4_bpe_tokenizer      tok;
 
     // Pure Metal 4 Routed MoE (zero ggml-metal!) + per-layer exact-slab ClassLRU expert cache
+    bool                        has_nax               = false;
     id<MTLComputePipelineState> pso_moe_gu[32]        = {};
     id<MTLComputePipelineState> pso_moe_gu_grp[32]    = {};
     id<MTLComputePipelineState> pso_moe_gu_grp8[32]   = {};
+    id<MTLComputePipelineState> pso_moe_gu_mm[32]     = {};
+    id<MTLComputePipelineState> pso_moe_gu_nax[32]    = {};
     id<MTLComputePipelineState> pso_moe_down[32]      = {};
     id<MTLComputePipelineState> pso_moe_down_grp[32]  = {};
     id<MTLComputePipelineState> pso_moe_down_grp8[32] = {};
+    id<MTLComputePipelineState> pso_moe_down_mm[32]   = {};
+    id<MTLComputePipelineState> pso_moe_down_nax[32]  = {};
     id<MTLComputePipelineState> pso_moe_reduce8       = nil;
+    id<MTLComputePipelineState> pso_moe_reduce8_f16   = nil;
+    int                   scratch_cap_T               = Q4_MAX_T;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
     int                   slru_slots_per_layer = 0;
@@ -1649,14 +1656,30 @@ q4h_engine_t *q4h_init(
 
     // 5. Compile standalone Metal 4 Routed MoE kernels (ALL 8 IQ1/IQ2/IQ3/Q4_K quant types, ZERO ggml-metal!)
     {
+        bool want_nax = [eng->dev supportsFamily:(MTLGPUFamily)5002] && [eng->dev supportsFamily:(MTLGPUFamily)1010];
         NSString *moeSrc = [NSString stringWithUTF8String:kQ4MoeMetalSource];
-        id<MTLLibrary> moe_lib = [eng->dev newLibraryWithSource:moeSrc options:nil error:&err];
+        id<MTLLibrary> moe_lib = nil;
+        if (want_nax) {
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            opts.languageVersion = (MTLLanguageVersion)(4 << 16);
+            opts.preprocessorMacros = @{ @"Q4_HAS_TENSOR": @(1) };
+            moe_lib = [eng->dev newLibraryWithSource:moeSrc options:opts error:&err];
+            if (!moe_lib) {
+                fprintf(stderr, "[q4h] WARN: Metal 4 NAX MoE compile failed (%s), falling back to Metal 3\n",
+                        err ? err.localizedDescription.UTF8String : "");
+                want_nax = false;
+            }
+        }
+        if (!moe_lib) {
+            moe_lib = [eng->dev newLibraryWithSource:moeSrc options:nil error:&err];
+        }
         if (!moe_lib) {
             fprintf(stderr, "[q4h] FATAL: Standalone Metal MoE shader compile failed: %s\n",
                     err ? err.localizedDescription.UTF8String : "unknown");
             q4h_free(eng);
             return nullptr;
         }
+        eng->has_nax = want_nax;
         struct moe_type_entry { uint32_t tp; const char *tag; };
         const moe_type_entry entries[] = {
             { Q4_TYPE_Q4_K,    "q4_K"    },
@@ -1668,22 +1691,35 @@ q4h_engine_t *q4h_init(
             { Q4_TYPE_IQ1_S,   "iq1_s"   },
             { Q4_TYPE_IQ1_M,   "iq1_m"   },
         };
-        eng->pso_moe_reduce8 = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_kernel"] error:&err];
+        eng->pso_moe_reduce8     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_kernel"] error:&err];
+        eng->pso_moe_reduce8_f16 = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_f16_kernel"] error:&err];
         for (const auto &e : entries) {
             NSString *n_gu        = [NSString stringWithFormat:@"moe_gu_%s",        e.tag];
             NSString *n_gu_grp    = [NSString stringWithFormat:@"moe_gu_grp_%s",    e.tag];
             NSString *n_gu_grp8   = [NSString stringWithFormat:@"moe_gu_grp8_%s",   e.tag];
+            NSString *n_gu_mm     = [NSString stringWithFormat:@"moe_gu_mm_%s",     e.tag];
             NSString *n_down      = [NSString stringWithFormat:@"moe_down_%s",      e.tag];
             NSString *n_down_grp  = [NSString stringWithFormat:@"moe_down_grp_%s",  e.tag];
             NSString *n_down_grp8 = [NSString stringWithFormat:@"moe_down_grp8_%s", e.tag];
+            NSString *n_down_mm   = [NSString stringWithFormat:@"moe_down_mm_%s",   e.tag];
             eng->pso_moe_gu[e.tp]        = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu]        error:&err];
             eng->pso_moe_gu_grp[e.tp]    = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp]    error:&err];
             eng->pso_moe_gu_grp8[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp8]   error:&err];
+            eng->pso_moe_gu_mm[e.tp]     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_mm]     error:&err];
             eng->pso_moe_down[e.tp]      = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down]      error:&err];
             eng->pso_moe_down_grp[e.tp]  = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp]  error:&err];
             eng->pso_moe_down_grp8[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp8] error:&err];
-            if (!eng->pso_moe_gu[e.tp] || !eng->pso_moe_gu_grp[e.tp] || !eng->pso_moe_gu_grp8[e.tp] ||
-                !eng->pso_moe_down[e.tp] || !eng->pso_moe_down_grp[e.tp] || !eng->pso_moe_down_grp8[e.tp] || !eng->pso_moe_reduce8) {
+            eng->pso_moe_down_mm[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_mm]   error:&err];
+            if (eng->has_nax) {
+                NSString *n_gu_nax   = [NSString stringWithFormat:@"moe_gu_nax_%s",   e.tag];
+                NSString *n_down_nax = [NSString stringWithFormat:@"moe_down_nax_%s", e.tag];
+                eng->pso_moe_gu_nax[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_nax]   error:&err];
+                eng->pso_moe_down_nax[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_nax] error:&err];
+                if (!eng->pso_moe_gu_nax[e.tp] || !eng->pso_moe_down_nax[e.tp]) eng->has_nax = false;
+            }
+            if (!eng->pso_moe_gu[e.tp] || !eng->pso_moe_gu_grp[e.tp] || !eng->pso_moe_gu_grp8[e.tp] || !eng->pso_moe_gu_mm[e.tp] ||
+                !eng->pso_moe_down[e.tp] || !eng->pso_moe_down_grp[e.tp] || !eng->pso_moe_down_grp8[e.tp] || !eng->pso_moe_down_mm[e.tp] ||
+                !eng->pso_moe_reduce8 || !eng->pso_moe_reduce8_f16) {
                 fprintf(stderr, "[q4h] FATAL: MoE PSO build failed for %s: %s\n",
                         e.tag, err ? err.localizedDescription.UTF8String : "unknown");
                 q4h_free(eng);
@@ -2424,12 +2460,12 @@ void q4h_commit_prefix_seq(q4h_engine_t *eng, int n_keep) {
 }
 
 void q4h_save_trunk_h(q4h_engine_t *eng, int T) {
-    int n = std::min(T, Q4_MAX_T);
+    int n = std::min(T, eng->scratch_cap_T);
     memcpy(eng->saved_trunk_h.data(), eng->buf_res_hc.contents, (size_t)n * Q4_HC_DIM * sizeof(float));
 }
 
 void q4h_set_pending_h_from_trunk(q4h_engine_t *eng, int trunk_idx) {
-    if (trunk_idx < 0 || trunk_idx >= Q4_MAX_T) return;
+    if (trunk_idx < 0 || trunk_idx >= eng->scratch_cap_T) return;
     memcpy(eng->pending_h.data(),
            eng->saved_trunk_h.data() + (size_t)trunk_idx * Q4_HC_DIM,
            Q4_HC_DIM * sizeof(float));

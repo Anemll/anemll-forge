@@ -416,3 +416,30 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    | **V9** (`C11` + `Tetris`, exact `ClassLRU`, `mmap` PLE) | **`0.11s`** | `57.96` WIN (`serious`) | `56.6–58.0` WIN (`serious` thr.) | `29.3 ms` (`ser`) | `6.8 ms` (`ser`) | — | **`0.1 ms`** | **`95.7% / 99.7%`** | `16/16` exact (`RUN1==RUN2`) |
 
    *(M6 standalone parity check `test_m4_full 64 5000`: **`64/64` bit-exact `T=1` vs `MTP5`**, `trunk_gpu = 16.06 ms`, `head = 3.37 ms`, `ple = 0.12 ms`, 62-tok prefill `211.1 tok/s`.)*
+
+
+### 5.16 Metal 4.0 Hardware NAX Prefill Engine + Heavy-First Banked Read-Ahead (V10 → V14, `591.83 tok/s` 2.5K Prefill & `55.42 tok/s` Warm Tetris Avg / `67.40 tok/s` Peak on `iPhone-A20-Pro`, Dec 9, 2026)
+
+1. **Root Cause of `157 tok/s` UI Prefill & `135 tok/s` CLI 2.5K Prefill:**
+   - **UI slicing bug (`HybridEngine.swift`):** `prefillTokens` sliced prompts into `128`-token chunks whenever `onProgress != nil`, forcing `20×` full-model MoE sweeps in the interactive app. Raising `sliceLen` from `128 → 2560` unlocked the full single-pass prefill engine in the UI app.
+   - **Compute & I/O bottlenecks (`q4_dense_kernels.metal`, `q4_moe_kernels.metal`, `q4_metal4_full.inc.mm`):** Previously used per-token `simdgroup_half8x8` MMA (`step=128`, `50.4 GB` redundant SSD traffic), serial `for (t=0..2510)` GDN conv1d/recurrence, scalar QSA attention, and cold `mmap` dense views causing `IOGPU` single-threaded page faults (`30–50 ms/layer`) + retained `AGXMetal` heap pages after prefill.
+
+2. **V10 → V14 Engineering Breakthroughs (ZERO `llama.cpp`/`ggml` Symbols):**
+   - **Metal 4.0 Hardware NAX (`#ifdef Q4_HAS_TENSOR`, `mpp::tensor_ops::matmul2d`, Apple10+/A20 Pro/M6):**
+     - Dense `q4_mm_nax_*` (`64×128×32`, `4 KB` SRAM, direct device `X` read) across all 7 dense quant types (`Q5_K`, `Q4_K`, `IQ4_XS`, `Q6_K`, `Q8_0`, `BF16`, `F16`) + `m4_hc_down_q8_nax` / `m4_hc_up_mix_q8_nax` (`64×64`), with automatic Metal 3 `64×32` `simdgroup_half8x8` fallback.
+     - MoE `moe_gu_nax_*` (fused Gate+Up+SwiGLU `64×32`, `16 KB` SRAM) + `moe_down_nax_*` (`64×32`, `8 KB` SRAM, FP16 `down_tmp` aliased onto `buf_conv_out`) + `moe_reduce_8_f16_kernel` across all 8 MoE quant types, supporting zero-copy raw tensor-major sequential prefetch (`slot = expert_id`, zero CPU `memcpy`).
+     - **Zero-Spill 2-Token × 2-SG/Token Metal 4 NAX FlashAttention** (`qsa_attend_prefill_kernel`, `27,648 B` SRAM: `sh_q = 8 KB`, `sh_kv = 16 KB`, `sh_s = 2 KB`, `sh_p = 1 KB`, `QK^T` split 16/16 keys with zero duplication, `PV` split 128/128 D-cols with `32` float regs/thread -> `qsa10_gpu`: `1,614 → 906 ms`, unit-tested `max_abs_err = 0.000118`).
+   - **Parallel GDN Prefill:** Chunk-16 WY-form `simdgroup_float8x8` MMA recurrence (`gdn_recur_chunk16_kernel`, `23,296 B` SRAM) + 2D parallel `gdn_conv1d_silu_parallel_kernel` + `gdn_conv_update_state_kernel`.
+   - **Adaptive Two-Tier Prefill SSD Overlap (inspired by `anemll-flash-llama.cpp` & `ds4`):**
+     - **Tier 1 (Cold / high headroom, `avail >= 2*pf1 + scr + 1280 MiB`):** Single-pass `step_cap = 2560` (`10,082 MB` read ONCE) with native Shared 2-buffer ping-pong (`pf_slots[2]`) + 8-lane `2 MiB`-chunked `F_NOCACHE` `pread` -> **`moe_io = 36–49 ms` across all `10.08 GB` (`99.2%` hidden behind GPU NAX compute!)**.
+     - **Tier 2 (Warm 5 GB SLRU, lower headroom):** Single-pass `step_cap = 2560` (`max_admit = 0` -> zero SLRU growth/eviction) running `ShExp + ALL SLRU-HIT` experts on GPU concurrently with **double-buffered `2 × 32`-expert (`~84 MiB`) Heavy-First Async Read-Ahead** (miss experts sorted by descending token count so heavy NAX blocks hide SSD latency of the next bank, sorted by ascending expert ID within each bank, 8-worker fixed `pread` pool -> cuts SSD reads **55–57%** from `10.08 GB → 4.3–4.5 GB`).
+   - **Zero-Leak Memory & IOMMU Hygiene:** Parallel 8-lane dense `mmap` warm-touch + 1-CB `MTLBlitCommandEncoder` boot IOMMU pre-wire (`L00 tk`: `475 → 7.1 ms`) + parallel 8-lane prefill scratch pre-fault + `[buf setPurgeableState:MTLPurgeableStateEmpty]` on every released prefill buffer (`final fp = 192 MB`, `avail = 6,787 MB`, `0 MB` decode RAM penalty).
+
+3. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro, `5000 MiB` MoE Cache, `MTP5`, `thermal = nominal`, `LLAMA_GGML_SYMS = 0`):**
+   | Workload (V14 Release) | Prefill (`RUN1_COLD`) | Prefill (`RUN2_WARM`) | Decode (`RUN1_COLD`) | Decode (`RUN2_WARM` Avg / Peak) | `SLRU` / `L40` | Parity / Thermal |
+   | --- | ---: | ---: | ---: | ---: | ---: | --- |
+   | **2.5K Prefill** (`2,511` tok, `n=32`) | **`590.57–591.83 t/s`** (`4.24s`, `moe_io=36–42 ms`) | **`334.1–490.4 t/s`** (`4.3–4.5 GB` SSD, `avail=1.25–1.56 GB`) | `4.42–6.21 t/s` | `11.31–15.79 t/s` | **`99.0% / 99.7%`** | **`16/16` `RUN1==RUN2`**, `nominal` |
+   | **Tetris HTML** (`20` tok, `n=256`) | `15.04 t/s` (`1.33s`, 2.1× vs V6) | `67.55 t/s` (`296 ms`) | **`45.43 t/s`** (`59.36` WIN) | **`55.42 t/s`** (**`67.40`** WIN) | `93.7% / 98.8%` | `nominal`, `fp=322 MB` |
+   | **C11 Code** (`62` tok, `n=128`) | `29.19 t/s` (`2.12s`, 1.6× vs V6) | `130.19 t/s` (`476 ms`) | `31.09 t/s` (`33.76` WIN) | **`32.65 t/s`** (`79.6 ms/cyc`) | `96.3% / 99.7%` | `16/16` exact, `nominal` |
+
+   *(M6 standalone parity check: `6/6` bit-identical across `16000 MiB` resident and `5000 MiB` SLRU (`RUN1==RUN2==RUN3`), 62-tok prefill `448.1 tok/s`, 2.5K pure GPU `962 tok/s`.)*
