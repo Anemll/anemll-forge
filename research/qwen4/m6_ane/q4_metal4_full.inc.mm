@@ -161,6 +161,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState> pso_shexp_swiglu    = nil;
     id<MTLComputePipelineState> pso_shexp_gate      = nil;
     id<MTLComputePipelineState> pso_comb_moe_sh     = nil;
+    id<MTLComputePipelineState> pso_comb_moe_sh_ane_f16 = nil;
     id<MTLComputePipelineState> pso_comb_single     = nil;
     id<MTLComputePipelineState> pso_fp16_to_f32     = nil;
     id<MTLComputePipelineState> pso_f32_to_ane_f16  = nil;
@@ -195,7 +196,19 @@ struct q4_m4_state {
     uint64_t ane_layer_mask = 0;
     int      fused_next_ane_il = -1;
     uint64_t fused_next_ane_ev = 0;
+    bool     fused_next_ane_packed = false;
+    void    *t6_ane_cur_ptr    = nullptr;
+    int      t6_ane_cur_stride = 0;
     bool     cur_save_gdn_rb   = false;
+    // Parallel ANE Shared Expert (ShExp) || GPU Routed MoE callbacks + zero-copy IOSurfaces (T <= 6)
+    void                   *ane_shexp_ctx     = nullptr;
+    q4h_ane_shexp_launch_fn ane_shexp_launch  = nullptr;
+    q4h_ane_shexp_wait_fn   ane_shexp_wait    = nullptr;
+    void                   *ane_sh_in_ptr     = nullptr;
+    int                     ane_sh_in_stride  = 0;
+    const void             *ane_sh_out_ptr    = nullptr;
+    int                     ane_sh_out_stride = 0;
+    bool                    ane_shexp_pending = false;
 
     // Single-pass iOS N-tile within-layer + cross-layer wavefront handoff CBs (2-buffered by target layer parity, 0 MB RAM!)
     static constexpr int M4_IOS_MAX_TILES = 16;
@@ -1834,28 +1847,54 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         n_active,
     };
 
+    const bool use_ane_shexp = (!is_mtp && T <= 6 && s->ane_shexp_launch != nullptr && s->ane_sh_out_ptr != nullptr);
+    if (use_ane_shexp) {
+        s->ane_shexp_launch(s->ane_shexp_ctx, il, T);
+        s->ane_shexp_pending = true;
+    }
+
     const bool fuse_next_ane = (!is_mtp && T <= 8 && (il + 1) >= 1 && (il + 1) < 40 &&
                                 ((s->ane_layer_mask & (1ULL << (il + 1))) != 0));
     s->fused_next_ane_il = -1;
     s->fused_next_ane_ev = 0;
+    s->fused_next_ane_packed = false;
 
     auto encode_fused_next_ane = [&](id<MTLComputeCommandEncoder> e_next) {
         if (!fuse_next_ane) return;
         m4_encode_layer_prefix(eng, s, e_next, il + 1, T, s->cur_save_gdn_rb);
+        if (T <= 6 && s->t6_ane_cur_ptr && s->t6_ane_cur_stride > 0 && s->pso_f32_to_ane_f16) {
+            uint32_t blen = (uint32_t)T;
+            uint32_t bstr = (uint32_t)s->t6_ane_cur_stride;
+            uint32_t pad  = (blen < 6u && bstr >= 6u) ? 6u : blen;
+            size_t dst_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
+            id<MTLBuffer> dst_buf = get_cached_ane_buf(eng, s->t6_ane_cur_ptr, dst_bytes);
+            if (dst_buf) {
+                [e_next setComputePipelineState:s->pso_f32_to_ane_f16];
+                [e_next setBuffer:eng->buf_cur_f32 offset:0 atIndex:0];
+                [e_next setBuffer:dst_buf          offset:0 atIndex:1];
+                [e_next setBytes:&blen length:4 atIndex:2];
+                [e_next setBytes:&pad  length:4 atIndex:3];
+                [e_next setBytes:&bstr length:4 atIndex:4];
+                [e_next dispatchThreads:MTLSizeMake(Q4_D, pad, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                s->fused_next_ane_packed = true;
+            }
+        }
     };
 
     id<MTLCommandBuffer> sh_cb = nil;
     if (n_misses > 0) {
-        // CB 1 (ASYNC): Run ShExp + ALL HIT MoE experts on GPU RIGHT NOW while CPU runs 3x-QD NVMe pread!
-        sh_cb = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [sh_cb computeCommandEncoder];
-        m4_encode_shexp(eng, s, enc, il, T);
-        if (use_grouped && n_act_hit > 0) {
-            if (use_mm64) m4_encode_moe_mm64x32_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_act_hit, false);
-            else          m4_encode_moe_grouped_slice(eng, enc, il, T, slab_buf, args, 0, n_act_hit, use_grp8, false);
+        // CB 1 (ASYNC): Run ShExp (if GPU) + ALL HIT MoE experts on GPU RIGHT NOW while CPU runs 3x-QD NVMe pread!
+        if (!use_ane_shexp || (use_grouped && n_act_hit > 0)) {
+            sh_cb = [eng->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [sh_cb computeCommandEncoder];
+            if (!use_ane_shexp) m4_encode_shexp(eng, s, enc, il, T);
+            if (use_grouped && n_act_hit > 0) {
+                if (use_mm64) m4_encode_moe_mm64x32_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_act_hit, false);
+                else          m4_encode_moe_grouped_slice(eng, enc, il, T, slab_buf, args, 0, n_act_hit, use_grp8, false);
+            }
+            [enc endEncoding];
+            [sh_cb commit];
         }
-        [enc endEncoding];
-        [sh_cb commit];
 
         double t_io0 = CFAbsoluteTimeGetCurrent();
         int fetch_fd = (is_mtp && eng->mtp_fd >= 0) ? eng->mtp_fd : eng->gguf_fd;
@@ -1890,6 +1929,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         }
         encode_fused_next_ane(enc2);
         [enc2 endEncoding];
+        if (fuse_next_ane && use_ane_shexp && s->ane_shexp_wait) {
+            s->ane_shexp_wait(s->ane_shexp_ctx);
+        }
         if (fuse_next_ane && eng->spin_ev) {
             uint64_t tv = ++eng->spin_val;
             [moe_cb encodeSignalEvent:eng->spin_ev value:tv];
@@ -1902,14 +1944,17 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         s->pending_shexp_cb = sh_cb;
         s->pending_moe_cb   = moe_cb;
     } else {
-        // Hot 100%-hit path: fuse ShExp + MoE (+ fused next ANE pre) in ONE command buffer!
+        // Hot 100%-hit path: fuse ShExp (if GPU) + MoE (+ fused next ANE pre) in ONE command buffer!
         id<MTLCommandBuffer> moe_cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [moe_cb computeCommandEncoder];
-        m4_encode_shexp(eng, s, enc, il, T);
+        if (!use_ane_shexp) m4_encode_shexp(eng, s, enc, il, T);
         if (use_mm64) m4_encode_moe_mm64x32_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8);
         encode_fused_next_ane(enc);
         [enc endEncoding];
+        if (fuse_next_ane && use_ane_shexp && s->ane_shexp_wait) {
+            s->ane_shexp_wait(s->ane_shexp_ctx);
+        }
         if (fuse_next_ane && eng->spin_ev) {
             uint64_t tv = ++eng->spin_val;
             [moe_cb encodeSignalEvent:eng->spin_ev value:tv];
@@ -2725,6 +2770,7 @@ bool q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask)
     s->pso_shexp_swiglu       = mk("shexp_swiglu_kernel");
     s->pso_shexp_gate         = mk("shexp_gate_scale_kernel");
     s->pso_comb_moe_sh        = mk("mhc_combine_moe_sh_f32_kernel");
+    s->pso_comb_moe_sh_ane_f16 = mk("mhc_combine_moe_sh_ane_f16_kernel");
     s->pso_comb_single        = mk("mhc_combine_single_f32_kernel");
     s->pso_fp16_to_f32        = mk("fp16_col_to_f32_row_kernel");
     s->pso_f32_to_ane_f16     = mk("f32_row_to_fp16_col_kernel");
@@ -3809,6 +3855,62 @@ void q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, 
     s->stats.ms_embed_ple += (CFAbsoluteTimeGetCurrent() - t_ep0) * 1000.0;
 }
 
+static inline void m4_wait_pending_ane_shexp(q4_m4_state *s) {
+    if (s->ane_shexp_pending && s->ane_shexp_wait) {
+        s->ane_shexp_wait(s->ane_shexp_ctx);
+    }
+}
+
+static inline void m4_encode_comb_moe_sh_auto(
+        q4h_engine_t *eng, q4_m4_state *s,
+        id<MTLComputeCommandEncoder> enc, int T) {
+    uint32_t uT = (uint32_t)T;
+    if (s->ane_shexp_pending && s->ane_sh_out_ptr && s->ane_sh_out_stride > 0 && s->pso_comb_moe_sh_ane_f16) {
+        s->ane_shexp_pending = false;
+        uint32_t bstr = (uint32_t)s->ane_sh_out_stride;
+        size_t src_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
+        id<MTLBuffer> sh_buf = get_cached_ane_buf(eng, s->ane_sh_out_ptr, src_bytes);
+        if (sh_buf) {
+            [enc setComputePipelineState:s->pso_comb_moe_sh_ane_f16];
+            [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];
+            [enc setBuffer:sh_buf           offset:0 atIndex:2];
+            [enc setBuffer:eng->buf_inject  offset:0 atIndex:3];
+            [enc setBytes:&uT   length:4 atIndex:4];
+            [enc setBytes:&bstr length:4 atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        }
+    }
+    s->ane_shexp_pending = false;
+    [enc setComputePipelineState:s->pso_comb_moe_sh];
+    [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
+    [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];
+    [enc setBuffer:s->buf_sh_out    offset:0 atIndex:2];
+    [enc setBuffer:eng->buf_inject  offset:0 atIndex:3];
+    [enc setBytes:&uT length:4 atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+static inline void m4_encode_pack_shexp_ane(
+        q4h_engine_t *eng, q4_m4_state *s,
+        id<MTLComputeCommandEncoder> enc, int T) {
+    if (T > 6 || !s->ane_shexp_launch || !s->ane_sh_in_ptr || s->ane_sh_in_stride <= 0 || !s->pso_f32_to_ane_f16) return;
+    uint32_t blen = (uint32_t)T;
+    uint32_t bstr = (uint32_t)s->ane_sh_in_stride;
+    uint32_t pad  = (blen < 6u && bstr >= 6u) ? 6u : blen;
+    size_t dst_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
+    id<MTLBuffer> dst_buf = get_cached_ane_buf(eng, s->ane_sh_in_ptr, dst_bytes);
+    if (!dst_buf) return;
+    [enc setComputePipelineState:s->pso_f32_to_ane_f16];
+    [enc setBuffer:eng->buf_cur_f32 offset:0 atIndex:0];
+    [enc setBuffer:dst_buf          offset:0 atIndex:1];
+    [enc setBytes:&blen length:4 atIndex:2];
+    [enc setBytes:&pad  length:4 atIndex:3];
+    [enc setBytes:&bstr length:4 atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(Q4_D, pad, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
 static inline void m4_encode_layer_prefix(
         q4h_engine_t *eng, q4_m4_state *s,
         id<MTLComputeCommandEncoder> enc,
@@ -3823,13 +3925,7 @@ static inline void m4_encode_layer_prefix(
                          Q4_D, Q4_HC_DIM, eng->buf_ple_emb, 0, eng->buf_ple_key, 0, T);
     }
     if (il >= 1) {
-        [enc setComputePipelineState:s->pso_comb_moe_sh];
-        [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
-        [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];
-        [enc setBuffer:s->buf_sh_out    offset:0 atIndex:2];
-        [enc setBuffer:eng->buf_inject  offset:0 atIndex:3];
-        [enc setBytes:&uT length:4 atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        m4_encode_comb_moe_sh_auto(eng, s, enc, T);
     }
     if (il == 1) {
         const auto &si_nk   = eng->small_map.at("blk.1.ple_norm_key.weight");
@@ -3877,6 +3973,7 @@ static void m4_hybrid_run_gpu_layers_impl(
         if (T >= 192 && (il == 4 || il == 39)) m4_log_mem(il == 4 ? "pf_L04" : "pf_L39");
         @autoreleasepool {
         const auto &L = s->layers[il];
+        const bool need_wait_sh = (il >= 1 && s->ane_shexp_pending);
 
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -4020,8 +4117,12 @@ static void m4_hybrid_run_gpu_layers_impl(
 
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
+        if (!(skip_last_moe && il == il_end - 1)) {
+            m4_encode_pack_shexp_ane(eng, s, enc, T);
+        }
 
         [enc endEncoding];
+        if (need_wait_sh && s->ane_shexp_wait) s->ane_shexp_wait(s->ane_shexp_ctx);
         q4h_commit_and_wait_fast(eng, cb, (T > 8) ? -2 : -1);
         if (cb.GPUEndTime > cb.GPUStartTime) {
             s->stats.ms_trunk_gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -4178,20 +4279,45 @@ void q4h_m4_hybrid_ane_pre(
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
     s->cur_save_gdn_rb = save_gdn_rb;
+    if (T <= 6 && ane_cur_fp16 && ane_cur_stride > 0) {
+        s->t6_ane_cur_ptr = ane_cur_fp16;
+        s->t6_ane_cur_stride = ane_cur_stride;
+    }
+    bool gpu_packed = false;
     if (s->fused_next_ane_il == il && s->pending_moe_cb) {
         if (T > 8 || s->fused_next_ane_ev == 0) {
             [s->pending_moe_cb waitUntilCompleted];
         } else {
             q4h_wait_committed_fast(eng, s->pending_moe_cb, s->fused_next_ane_ev);
         }
+        gpu_packed = (s->fused_next_ane_packed && ane_cur_fp16 == s->t6_ane_cur_ptr);
         s->fused_next_ane_il = -1;
         s->fused_next_ane_ev = 0;
+        s->fused_next_ane_packed = false;
         m4_collect_pending_gpu_times(s);
     } else {
+        if (il >= 1) m4_wait_pending_ane_shexp(s);
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             m4_encode_layer_prefix(eng, s, enc, il, T, save_gdn_rb);
+            if (T <= 6 && ane_cur_fp16 && ane_cur_stride > 0 && s->pso_f32_to_ane_f16) {
+                uint32_t blen = (uint32_t)T;
+                uint32_t bstr = (uint32_t)ane_cur_stride;
+                uint32_t pad  = (blen < 6u && bstr >= 6u) ? 6u : blen;
+                size_t dst_bytes = (size_t)Q4_D * (size_t)bstr * sizeof(uint16_t);
+                id<MTLBuffer> dst_buf = get_cached_ane_buf(eng, ane_cur_fp16, dst_bytes);
+                if (dst_buf) {
+                    [enc setComputePipelineState:s->pso_f32_to_ane_f16];
+                    [enc setBuffer:eng->buf_cur_f32 offset:0 atIndex:0];
+                    [enc setBuffer:dst_buf          offset:0 atIndex:1];
+                    [enc setBytes:&blen length:4 atIndex:2];
+                    [enc setBytes:&pad  length:4 atIndex:3];
+                    [enc setBytes:&bstr length:4 atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(Q4_D, pad, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    gpu_packed = true;
+                }
+            }
             [enc endEncoding];
             q4h_commit_and_wait_fast(eng, cb, (T > 8) ? -2 : -1);
             if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -4200,7 +4326,7 @@ void q4h_m4_hybrid_ane_pre(
             m4_collect_pending_gpu_times(s);
         }
     }
-    if (ane_cur_fp16 && ane_cur_stride > 0) {
+    if (!gpu_packed && ane_cur_fp16 && ane_cur_stride > 0) {
         q4h_m4_hybrid_pack_cur(eng, 0, T, ane_cur_stride, ane_cur_fp16);
     }
 }
@@ -4211,22 +4337,39 @@ void q4h_m4_hybrid_ane_post(
         bool use_seq_pf, bool seed_slru_from_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    if (ane_out_fp16 && ane_out_stride > 0) {
+    id<MTLBuffer> ane_out_buf = nil;
+    if (ane_out_fp16 && ane_out_stride > 0 && s->pso_comb_single_ane_f16) {
+        size_t src_bytes = (size_t)Q4_D * (size_t)ane_out_stride * sizeof(uint16_t);
+        ane_out_buf = get_cached_ane_buf(eng, ane_out_fp16, src_bytes);
+    }
+    if (!ane_out_buf && ane_out_fp16 && ane_out_stride > 0) {
         q4h_m4_hybrid_unpack_out(eng, 0, T, ane_out_stride, ane_out_fp16);
     }
     @autoreleasepool {
         uint32_t uT = (uint32_t)T;
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:s->pso_comb_single];
-        [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
-        [enc setBuffer:s->buf_attn_out  offset:0 atIndex:1];
-        [enc setBuffer:eng->buf_inject  offset:0 atIndex:2];
-        [enc setBytes:&uT length:4 atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (ane_out_buf) {
+            uint32_t bstr = (uint32_t)ane_out_stride;
+            [enc setComputePipelineState:s->pso_comb_single_ane_f16];
+            [enc setBuffer:eng->buf_res_hc offset:0 atIndex:0];
+            [enc setBuffer:ane_out_buf     offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_inject offset:0 atIndex:2];
+            [enc setBytes:&uT   length:4 atIndex:3];
+            [enc setBytes:&bstr length:4 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [enc setComputePipelineState:s->pso_comb_single];
+            [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
+            [enc setBuffer:s->buf_attn_out  offset:0 atIndex:1];
+            [enc setBuffer:eng->buf_inject  offset:0 atIndex:2];
+            [enc setBytes:&uT length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
 
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
+        m4_encode_pack_shexp_ane(eng, s, enc, T);
 
         [enc endEncoding];
         q4h_commit_and_wait_fast(eng, cb);
@@ -4537,6 +4680,24 @@ void q4h_m4_hybrid_set_active_ane_mask(q4h_engine_t *eng, uint64_t active_mask) 
     s->ane_layer_mask = active_mask;
 }
 
+void q4h_m4_hybrid_set_ane_shexp(
+        q4h_engine_t *eng, void *ctx,
+        q4h_ane_shexp_launch_fn launch_fn,
+        q4h_ane_shexp_wait_fn wait_fn,
+        void *sh_in_fp16, int sh_in_stride,
+        const void *sh_out_fp16, int sh_out_stride) {
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (!s) return;
+    s->ane_shexp_ctx     = ctx;
+    s->ane_shexp_launch  = launch_fn;
+    s->ane_shexp_wait    = wait_fn;
+    s->ane_sh_in_ptr     = sh_in_fp16;
+    s->ane_sh_in_stride  = sh_in_stride;
+    s->ane_sh_out_ptr    = sh_out_fp16;
+    s->ane_sh_out_stride = sh_out_stride;
+    s->ane_shexp_pending = false;
+}
+
 void q4h_m4_hybrid_sync_gdn_state(
         q4h_engine_t *eng, int il, bool ane_to_gpu, bool to_rd_ping,
         void *ane_conv_fp16, int conv_s1,
@@ -4622,17 +4783,11 @@ void q4h_m4_hybrid_trunk_finish(
         int32_t *out_top5_ids, float *out_top5_vals) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    uint32_t uT = (uint32_t)T;
+    m4_wait_pending_ane_shexp(s);
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:s->pso_comb_moe_sh];
-        [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
-        [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];
-        [enc setBuffer:s->buf_sh_out    offset:0 atIndex:2];
-        [enc setBuffer:eng->buf_inject  offset:0 atIndex:3];
-        [enc setBytes:&uT length:4 atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        m4_encode_comb_moe_sh_auto(eng, s, enc, T);
 
         if (need_logits) {
             m4_encode_head_and_argmax(eng, s, enc, T, last_only, false, M4_FULL_VOCAB);

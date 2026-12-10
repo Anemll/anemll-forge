@@ -765,6 +765,46 @@ def build_lm_head(data_off: int, tmap: dict, head_bits: int = 6, platform: str =
     return dst.name, sz, time.time() - t0, n_ane
 
 
+def build_shexp_all40(data_off: int, tmap: dict, n_bits: int = 8, pf_ts: tuple[int, ...] = (), include_t6: bool = True, platform: str = "iOS", arch: str = "h19p", tag: str = "shexp_all40") -> tuple[str, float, float, int]:
+    KNOWN_LUTS.clear()
+    t0 = time.time()
+    conv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
+    n_fns = 0
+    shapes = ([("t6", 6)] if include_t6 else []) + [(f"p{pt}", pt) for pt in pf_ts]
+    with open(GGUF_PATH, "rb") as f:
+        for il in range(40):
+            p = f"blk.{il}."
+            keys = [
+                p + "ffn_gate_shexp.weight", p + "ffn_up_shexp.weight",
+                p + "ffn_down_shexp.weight", p + "ffn_gate_inp_shexp.weight",
+            ]
+            w = {k: load_tensor_f32(f, data_off, tmap[k]) for k in keys}
+            shexp = LayerShExpLut4(w, il, n_bits).eval().to(torch.float16)
+            del w
+            with torch.no_grad():
+                for ename, T in shapes:
+                    use_2d = (T >= 64 and T % 32 == 0)
+                    h2d = T // 32
+                    m_sh = LayerShExp2D(shexp, h2d, 32) if use_2d else shexp
+                    ep_sh = torch.export.export(m_sh, (torch.zeros(1, D, 1, T, dtype=torch.float16),), strict=False).run_decompositions(coreai_torch.get_decomp_table())
+                    cast_to_16_bit_precision(ep_sh)
+                    conv.add_exported_program(ep_sh, input_names=["h"], output_names=["sh_out"], entrypoint_name=f"L{il:02d}_sh_{ename}")
+                    n_fns += 1
+            del shexp
+        gc.collect()
+    src = OUT_DIR / f"{tag}.aimodel"
+    dst = OUT_DIR / f"{tag}.aimodelc"
+    shutil.rmtree(src, ignore_errors=True)
+    prog = conv.to_coreai()
+    prog = compress_prog(prog, default_bits=n_bits)
+    prog.optimize()
+    prog.save_asset(src)
+    del prog, conv
+    gc.collect()
+    sz, n_ane, _ = compile_h19p(src, dst, expected_fns=n_fns, platform=platform, arch=arch)
+    return dst.name, sz, time.time() - t0, n_ane
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true", help="Build chunk_00_03 + chunk_mtp40 + lm_head only")
@@ -782,6 +822,7 @@ def main():
     ap.add_argument("--rec-next", action="store_true", help="Output new_rec + (kh,vh,bg) instead of 6x rec_all (-178 MB RAM!)")
     ap.add_argument("--no-head", action="store_true", help="Omit ANE lm_head (runs on 0-MB GPU Q5_K head)")
     ap.add_argument("--no-qsa", action="store_true", help="Omit QSA layers from trunk chunks (GDN-only chunks for mask=0x7 + streaming GDN30)")
+    ap.add_argument("--shexp-all40", action="store_true", help="Build standalone all-40-layer ShExp bundle(s) for parallel ANE ShExp || GPU MoE")
     ap.add_argument("--trunk-only", action="store_true", help="Only export trunk chunks (reuse existing chunk_mtp40 & lm_head)")
     args = ap.parse_args()
     pf_ts = tuple(int(x.strip()) for x in args.pf_t.split(",") if x.strip())
@@ -789,6 +830,15 @@ def main():
     t_all = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     data_off, tmap = parse_gguf_tensors(GGUF_PATH)
+
+    if args.shexp_all40:
+        name, sz, el, n_ane = build_shexp_all40(
+            data_off, tmap, n_bits=args.trunk_bits, pf_ts=pf_ts,
+            include_t6=True, platform=args.platform, arch=args.arch,
+            tag=("shexp_all40_t6" if not pf_ts else "shexp_all40_" + "_".join(f"p{t}" for t in pf_ts)),
+        )
+        print(f"  [OK {n_ane}/{n_ane} {args.arch} ANE] {name:24s} {sz:6.1f} MB ({el:.1f}s)", flush=True)
+        return
 
     if args.chunks:
         ranges = [(int(c.strip()) * 4, int(c.strip()) * 4 + 4) for c in args.chunks.split(",") if c.strip()]

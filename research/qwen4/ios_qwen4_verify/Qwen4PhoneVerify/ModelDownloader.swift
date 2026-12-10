@@ -125,12 +125,13 @@ actor CoreAICacheLedger {
 
         // Also delete any known current or legacy bundle paths even if not in ledger
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        for sub in [ModelWeightsManager.aneSubdir, "ane_h19p_m2_p32", "ane_h19p_m2", "ane_h19p_t6_p128", "ane_h19p_p128", "ane_h19p_lut4"] {
+        for sub in [ModelWeightsManager.aneSubdirP128, "ane_h19p_m2_t6_int8", ModelWeightsManager.aneSubdir, "ane_h19p_m2_p32", "ane_h19p_m2", "ane_h19p_t6_p128", "ane_h19p_p128", "ane_h19p_lut4"] {
             let d = docs.appendingPathComponent(sub)
             for name in ModelWeightsManager.aneBundles {
                 try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent(name))
             }
         }
+        try? AIModelCache.default.deleteEntries(for: docs.appendingPathComponent("ane_h19p_m2_shexp40_int8/shexp_all40_t6.aimodelc"))
         let legacyDir = docs.appendingPathComponent("ane_h19p_chunks4")
         for name in ["chunk_00_09.aimodelc", "chunk_10_19.aimodelc", "chunk_20_29.aimodelc", "chunk_30_39.aimodelc", "lm_head_int8.aimodelc"] {
             try? AIModelCache.default.deleteEntries(for: legacyDir.appendingPathComponent(name))

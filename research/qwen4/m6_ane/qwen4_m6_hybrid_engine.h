@@ -336,6 +336,14 @@ void    q4h_m4_hybrid_ane_post_tile_zc(
     void *const *next_p64_cur_ptrs);
 void    q4h_m4_hybrid_wait_next_tile(q4h_engine_t *eng, int il, int tile_idx);
 void    q4h_m4_hybrid_set_active_ane_mask(q4h_engine_t *eng, uint64_t active_mask);
+typedef void (*q4h_ane_shexp_launch_fn)(void *ctx, int il, int T);
+typedef void (*q4h_ane_shexp_wait_fn)(void *ctx);
+void    q4h_m4_hybrid_set_ane_shexp(
+    q4h_engine_t *eng, void *ctx,
+    q4h_ane_shexp_launch_fn launch_fn,
+    q4h_ane_shexp_wait_fn wait_fn,
+    void *sh_in_fp16, int sh_in_stride,
+    const void *sh_out_fp16, int sh_out_stride);
 void    q4h_m4_hybrid_sync_gdn_state(
     q4h_engine_t *eng, int il, bool ane_to_gpu, bool to_rd_ping,
     void *ane_conv_fp16, int conv_s1,

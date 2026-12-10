@@ -3514,6 +3514,27 @@ kernel void mhc_combine_moe_sh_f32_kernel(
     rh[3 * 2048] += v * (2.0f / (1.0f + exp(-ij[3])));
 }
 
+// Zero-copy fused MoE (f32 [T, 2048]) + ANE ShExp (fp16 [2048, stride]) mHC combine
+kernel void mhc_combine_moe_sh_ane_f16_kernel(
+        device       float *res_hc  [[buffer(0)]],
+        device const float *moe_out [[buffer(1)]],
+        device const half  *sh_ane  [[buffer(2)]],
+        device const float *inj     [[buffer(3)]],
+        constant     uint  &T       [[buffer(4)]],
+        constant     uint  &stride  [[buffer(5)]],
+        uint2 gid                   [[thread_position_in_grid]]) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (d >= 2048 || t >= T) return;
+    float v = moe_out[(size_t)t * 2048 + d] + float(sh_ane[(size_t)d * stride + t]);
+    device const float *ij = inj + (size_t)t * 4;
+    device float *rh = res_hc + (size_t)t * 8192 + d;
+    rh[0 * 2048] += v * (2.0f / (1.0f + exp(-ij[0])));
+    rh[1 * 2048] += v * (2.0f / (1.0f + exp(-ij[1])));
+    rh[2 * 2048] += v * (2.0f / (1.0f + exp(-ij[2])));
+    rh[3 * 2048] += v * (2.0f / (1.0f + exp(-ij[3])));
+}
+
 kernel void mhc_combine_single_f32_kernel(
         device       float *res_hc   [[buffer(0)]],
         device const float *attn_out [[buffer(1)]],
