@@ -410,6 +410,8 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
 final class ModelWeightsManager: ObservableObject {
     static let aneSubdir = "ane_h19p_m2_p64_int8"
     static let aneSubdirP128 = "ane_h19p_m2_p128_int8"
+    static let aneSubdirT6 = "ane_h19p_m2_t6_int8"
+    static let aneSubdirShExp40 = "ane_h19p_m2_shexp40_int8"
     static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
     static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
@@ -425,12 +427,43 @@ final class ModelWeightsManager: ObservableObject {
         "chunk_32_35.aimodelc",
         "chunk_36_39.aimodelc",
     ]
+    static let aneT6DecodeBundles = [
+        "chunk_00_03.aimodelc",
+        "chunk_16_19.aimodelc",
+    ]
+
+    static var detectedDeviceArch: String {
+        AIModel.deviceArchitectureName
+    }
+
+    // For iPhone, allow Apple A20 / A20 Pro (h19p) only for now
+    static var isSupportedIphoneA20: Bool {
+        let arch = detectedDeviceArch.lowercased()
+        return arch.hasPrefix("h19")
+    }
 
     static func activeAneDir() -> URL {
         let docs = documentsDir
         let p128 = docs.appendingPathComponent(aneSubdirP128)
         if FileManager.default.fileExists(atPath: p128.appendingPathComponent("chunk_00_03.aimodelc/metadata.json").path) {
             return p128
+        }
+        return docs.appendingPathComponent(aneSubdir)
+    }
+
+    static func activeSmallWeightsDir() -> URL {
+        let fm = FileManager.default
+        let docs = documentsDir
+        for cand in [
+            docs.appendingPathComponent(aneSubdir),
+            docs.appendingPathComponent(aneSubdirP128),
+            docs.appendingPathComponent("ane_h19p_chunks4"),
+            docs,
+        ] {
+            if fm.fileExists(atPath: cand.appendingPathComponent("small_weights.bin").path) &&
+               fm.fileExists(atPath: cand.appendingPathComponent("small_weights_manifest.json").path) {
+                return cand
+            }
         }
         return docs.appendingPathComponent(aneSubdir)
     }
@@ -499,12 +532,21 @@ final class ModelWeightsManager: ObservableObject {
         let fm = FileManager.default
         let docs = documentsDir
         let aneDir = activeAneDir()
-        let smallDir = docs.appendingPathComponent(aneSubdir)
+        let t6Dir = docs.appendingPathComponent(aneSubdirT6)
+        let shDir = docs.appendingPathComponent(aneSubdirShExp40)
+        let smallDir = activeSmallWeightsDir()
 
         for bundle in aneBundles {
             let meta = aneDir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
             if !fm.fileExists(atPath: meta.path) { return false }
         }
+        for bundle in aneT6DecodeBundles {
+            let meta = t6Dir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
+            if !fm.fileExists(atPath: meta.path) { return false }
+        }
+        let shMeta = shDir.appendingPathComponent("shexp_all40_t6.aimodelc/metadata.json")
+        if !fm.fileExists(atPath: shMeta.path) { return false }
+
         let smallBin = smallDir.appendingPathComponent("small_weights.bin")
         let smallMan = smallDir.appendingPathComponent("small_weights_manifest.json")
         guard fileSize(smallBin) > 400_000_000, fm.fileExists(atPath: smallMan.path) else { return false }
@@ -539,7 +581,9 @@ final class ModelWeightsManager: ObservableObject {
         let fm = FileManager.default
         let docs = Self.documentsDir
         let aneDir = Self.activeAneDir()
-        let smallDir = docs.appendingPathComponent(Self.aneSubdir)
+        let t6Dir = docs.appendingPathComponent(Self.aneSubdirT6)
+        let shDir = docs.appendingPathComponent(Self.aneSubdirShExp40)
+        let smallDir = Self.activeSmallWeightsDir()
 
         // Check free disk space
         if let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
@@ -547,11 +591,20 @@ final class ModelWeightsManager: ObservableObject {
             freeDiskGB = Double(free) / 1e9
         }
 
-        // 1. CoreAI ANE bundles (10 .aimodelc)
+        // 1. CoreAI ANE prefill bundles (10 p128 INT8 Mode-2 .aimodelc)
         let bundlesOK = Self.aneBundles.allSatisfy {
             fm.fileExists(atPath: aneDir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
         }
         let bundlesBytes = Self.aneBundles.reduce(Int64(0)) { $0 + Self.directorySize(aneDir.appendingPathComponent($1)) }
+
+        // 1b. CoreAI ANE decode bundles (6L t6-only INT8 GDN + 40L INT8 ShExp)
+        let t6OK = Self.aneT6DecodeBundles.allSatisfy {
+            fm.fileExists(atPath: t6Dir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
+        }
+        let shOK = fm.fileExists(atPath: shDir.appendingPathComponent("shexp_all40_t6.aimodelc/metadata.json").path)
+        let decodeAneOK = t6OK && shOK
+        let decodeAneBytes = Self.aneT6DecodeBundles.reduce(Int64(0)) { $0 + Self.directorySize(t6Dir.appendingPathComponent($1)) }
+            + Self.directorySize(shDir.appendingPathComponent("shexp_all40_t6.aimodelc"))
 
         // 2. Metal 4 small_weights.bin + manifest
         let smallBinBytes = Self.fileSize(smallDir.appendingPathComponent("small_weights.bin"))
@@ -566,19 +619,28 @@ final class ModelWeightsManager: ObservableObject {
         let pleBytes = Self.fileSize(docs.appendingPathComponent(Self.pleFileName))
         let pleOK = pleBytes > 10_000_000_000
 
-        // 5. Dec 7 MTP blk.40 Routed MoE (optional, recommended)
+        // 5. MTP5 blk.40 Routed MoE (optional, recommended)
         let mtpBytes = Self.fileSize(docs.appendingPathComponent(Self.mtpFileName))
         let mtpOK = mtpBytes > 1_000_000_000
 
         components = [
             WeightComponentStatus(
-                id: "ane",
-                title: "CoreAI ANE Bundles (h19p LUT4/LUT6)",
-                subtitle: "10×4L GDN/QSA/ShExp + MTP40 + LM Head (12 .aimodelc)",
-                approxGB: 1.19,
+                id: "ane_p128",
+                title: "CoreAI ANE Prefill (A20 Mode-2 INT8)",
+                subtitle: "10× GDN p128+p32 bundles (30L wavefront prefill)",
+                approxGB: 1.04,
                 isOptional: false,
                 isInstalled: bundlesOK,
                 localBytes: bundlesBytes
+            ),
+            WeightComponentStatus(
+                id: "ane_decode",
+                title: "CoreAI ANE Decode (6L GDN + 40L ShExp)",
+                subtitle: "2× t6 GDN chunks + 40L Shared Expert (46 ANE/cyc)",
+                approxGB: 0.33,
+                isOptional: false,
+                isInstalled: decodeAneOK,
+                localBytes: decodeAneBytes
             ),
             WeightComponentStatus(
                 id: "small",
@@ -609,7 +671,7 @@ final class ModelWeightsManager: ObservableObject {
             ),
             WeightComponentStatus(
                 id: "mtp",
-                title: "Dec 7 MTP3 Drafter MoE (Q4_K)",
+                title: "MTP5 Drafter MoE (Q4_K)",
                 subtitle: Self.mtpFileName,
                 approxGB: 1.58,
                 isOptional: true,
@@ -636,6 +698,11 @@ final class ModelWeightsManager: ObservableObject {
 
     func startDownload(onComplete: @escaping () -> Void) {
         guard !isDownloading else { return }
+        guard Self.isSupportedIphoneA20 else {
+            errorMessage = "Unsupported iPhone chip (\(Self.detectedDeviceArch)). Anemll Forge requires Apple A20 / A20 Pro (h19p) for CoreAI ANE Mode-2."
+            statusLine = "Apple A20 (h19p) required."
+            return
+        }
         errorMessage = nil
         isDownloading = true
         UIApplication.shared.isIdleTimerDisabled = true
@@ -663,18 +730,76 @@ final class ModelWeightsManager: ObservableObject {
                 self.statusLine = "Querying Hugging Face file tree for \(repo)..."
                 var plan: [PlannedDownload] = []
 
-                // 1. Enumerate ane_h19p_chunks4 directory tree recursively via HF API
-                let aneFiles = try await self.fetchHFTree(repo: repo, subpath: Self.aneSubdir, token: token)
-                for entry in aneFiles where entry.type == "file" {
-                    let encodedPath = entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path
-                    guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)") else { continue }
-                    let dest = Self.documentsDir.appendingPathComponent(entry.path)
-                    plan.append(PlannedDownload(
-                        url: url,
-                        destination: dest,
-                        displayName: entry.path,
-                        expectedBytes: entry.size ?? 0
-                    ))
+                // 1. Enumerate A20 Mode-2 INT8 ANE folders via HF API
+                //    - ane_h19p_m2_p128_int8 (10 chunks for 30L wavefront prefill)
+                //    - ane_h19p_m2_t6_int8 (chunk_00_03 + chunk_16_19 for 6L decode GDN)
+                //    - ane_h19p_m2_shexp40_int8 (shexp_all40_t6.aimodelc for 40L ANE ShExp)
+                var hasSmallBinInPlan = false
+                var hasSmallManInPlan = false
+                let docsDir = Self.documentsDir
+
+                func enqueueTree(_ subpath: String, filterPrefix: [String]? = nil) async throws {
+                    let entries = try await self.fetchHFTree(repo: repo, subpath: subpath, token: token)
+                    for entry in entries where entry.type == "file" {
+                        if let prefixes = filterPrefix {
+                            let ok = prefixes.contains { entry.path.hasPrefix("\(subpath)/\($0)/") || entry.path == "\(subpath)/\($0)" }
+                            if !ok { continue }
+                        }
+                        let encodedPath = entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path
+                        guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)") else { continue }
+                        if entry.path.hasSuffix("/small_weights.bin") || entry.path == "small_weights.bin" { hasSmallBinInPlan = true }
+                        if entry.path.hasSuffix("/small_weights_manifest.json") || entry.path == "small_weights_manifest.json" { hasSmallManInPlan = true }
+                        let dest = docsDir.appendingPathComponent(entry.path)
+                        plan.append(PlannedDownload(
+                            url: url,
+                            destination: dest,
+                            displayName: entry.path,
+                            expectedBytes: entry.size ?? 0
+                        ))
+                    }
+                }
+
+                try await enqueueTree(Self.aneSubdirP128)
+                try await enqueueTree(Self.aneSubdirT6, filterPrefix: Self.aneT6DecodeBundles)
+                try await enqueueTree(Self.aneSubdirShExp40)
+
+                // Ensure small_weights.bin + manifest are fetched (fallback to ane_h19p_chunks4/ or root if not inside ane_h19p_m2_p128_int8/)
+                if !hasSmallBinInPlan || !hasSmallManInPlan {
+                    let smallDestDir = Self.documentsDir.appendingPathComponent(Self.aneSubdir)
+                    let candidates = [
+                        "\(Self.aneSubdirP128)/small_weights.bin",
+                        "small_weights.bin",
+                        "ane_h19p_chunks4/small_weights.bin",
+                    ]
+                    var resolvedPrefix: String? = nil
+                    for cand in candidates {
+                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(cand)"),
+                           let sz = try? await self.headContentLength(url: u, token: token),
+                           sz > 400_000_000 {
+                            resolvedPrefix = cand.replacingOccurrences(of: "small_weights.bin", with: "")
+                            if !hasSmallBinInPlan {
+                                plan.append(PlannedDownload(
+                                    url: u,
+                                    destination: smallDestDir.appendingPathComponent("small_weights.bin"),
+                                    displayName: cand,
+                                    expectedBytes: sz
+                                ))
+                            }
+                            break
+                        }
+                    }
+                    if !hasSmallManInPlan, let pfx = resolvedPrefix {
+                        let manPath = "\(pfx)small_weights_manifest.json"
+                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(manPath)") {
+                            let sz = (try? await self.headContentLength(url: u, token: token)) ?? 50_707
+                            plan.append(PlannedDownload(
+                                url: u,
+                                destination: smallDestDir.appendingPathComponent("small_weights_manifest.json"),
+                                displayName: manPath,
+                                expectedBytes: max(sz, 0)
+                            ))
+                        }
+                    }
                 }
 
                 // 2. Add large GGUF / PLE / MTP files
@@ -809,6 +934,11 @@ final class ModelWeightsManager: ObservableObject {
             let docs = Self.documentsDir
             let targets = [
                 docs.appendingPathComponent(Self.aneSubdir),
+                docs.appendingPathComponent(Self.aneSubdirP128),
+                docs.appendingPathComponent(Self.aneSubdirT6),
+                docs.appendingPathComponent(Self.aneSubdirShExp40),
+                docs.appendingPathComponent("ane_h19p_chunks4"),
+                docs.appendingPathComponent("draft_head_q4_0_73k.bin"),
                 docs.appendingPathComponent(Self.ggufFileName),
                 docs.appendingPathComponent(Self.ggufFileName + ".part"),
                 docs.appendingPathComponent(Self.pleFileName),
@@ -844,7 +974,7 @@ final class ModelWeightsManager: ObservableObject {
         }
         guard http.statusCode == 200 else {
             let hint = http.statusCode == 404
-                ? "Folder '\(subpath)' not found in HF repo '\(repo)'. Upload ane_h19p_chunks4/ or check repo name."
+                ? "Folder '\(subpath)' not found in HF repo '\(repo)'. Upload A20 Mode-2 bundles (\(Self.aneSubdirP128)/, \(Self.aneSubdirT6)/, \(Self.aneSubdirShExp40)/) or check repo name."
                 : "HF API returned HTTP \(http.statusCode) for \(repo)."
             throw NSError(domain: "HFDownloader", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint])
         }
@@ -906,7 +1036,12 @@ struct ModelDownloaderSheet: View {
                                     .foregroundColor(.cyan)
                                 Spacer()
                                 if mgr.speedMBps > 0.05 {
-                                    Text(String(format: "%.1f MB/s", mgr.speedMBps))
+                                    let remBytes = max(Int64(0), mgr.totalExpectedBytes - mgr.totalCompletedBytes)
+                                    let etaSec = Double(remBytes) / (mgr.speedMBps * 1024.0 * 1024.0)
+                                    let etaStr = etaSec >= 60.0
+                                        ? String(format: "%dm %02ds", Int(etaSec) / 60, Int(etaSec) % 60)
+                                        : String(format: "%ds", Int(etaSec))
+                                    Text(String(format: "%.1f MB/s · ETA %@", mgr.speedMBps, etaStr))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(.mint)
                                 }
@@ -960,7 +1095,7 @@ struct ModelDownloaderSheet: View {
                         }
                     }
                 } header: {
-                    Text("Qwen4-35B-A3B CoreAI ANE + Metal 4 Weights")
+                    Text("Anemll Forge · Qwen4-35B-A3B (A20 Pro \(ModelWeightsManager.detectedDeviceArch))")
                 }
 
                 Section("On-Device Components") {
@@ -1008,7 +1143,7 @@ struct ModelDownloaderSheet: View {
                     }
 
                     Toggle("All weights hosted in same HF repo", isOn: $mgr.useSingleRepo)
-                    Toggle("Download Dec 7 MTP3 Q4_K MoE (1.58 GB)", isOn: $mgr.includeMtpWeights)
+                    Toggle("Download MTP5 Q4_K MoE (1.58 GB)", isOn: $mgr.includeMtpWeights)
 
                     if !mgr.useSingleRepo {
                         VStack(alignment: .leading, spacing: 4) {

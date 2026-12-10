@@ -618,7 +618,20 @@ actor Qwen4HybridSession {
         let p128Dir = docs.appendingPathComponent("ane_h19p_m2_p128_int8")
         let t6Dir   = docs.appendingPathComponent("ane_h19p_m2_t6_int8")
         let hasP128Bundle = !forceP64 && fm.fileExists(atPath: p128Dir.appendingPathComponent("chunk_00_03.aimodelc").path)
-        let smallDir = docs.appendingPathComponent("ane_h19p_m2_p64_int8")
+        let smallDir: URL = {
+            for cand in [
+                docs.appendingPathComponent("ane_h19p_m2_p64_int8"),
+                p128Dir,
+                docs.appendingPathComponent("ane_h19p_chunks4"),
+                docs,
+            ] {
+                if fm.fileExists(atPath: cand.appendingPathComponent("small_weights.bin").path) &&
+                   fm.fileExists(atPath: cand.appendingPathComponent("small_weights_manifest.json").path) {
+                    return cand
+                }
+            }
+            return docs.appendingPathComponent("ane_h19p_m2_p64_int8")
+        }()
         let ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
         let plePath  = docs.appendingPathComponent("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file").path
         let mtpPath  = docs.appendingPathComponent("mtp-Qwen4-35B-A3B-Q4_K.gguf").path
@@ -711,7 +724,14 @@ actor Qwen4HybridSession {
         var shRunner: AneShExpRunner? = nil
         if wantAneShExp && fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
             do {
+                onProgress("Compiling / loading 40/40L ANE Shared Expert (Mode-2 INT8)...")
                 let r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                await CoreAICacheLedger.shared.record(
+                    bundleName: "shexp_all40_t6.aimodelc",
+                    modelURL: shURL,
+                    bookmarkData: r.model.bookmarkData,
+                    deviceArch: AIModel.deviceArchitectureName
+                )
                 q4h_m4_hybrid_set_ane_shexp(
                     e, Unmanaged.passUnretained(r).toOpaque(),
                     q4hAneShExpLaunchTrampoline, q4hAneShExpWaitTrampoline,

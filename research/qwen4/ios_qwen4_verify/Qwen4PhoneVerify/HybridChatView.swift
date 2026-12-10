@@ -11,7 +11,7 @@ struct ChatMessage: Identifiable {
 final class HybridChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var inputText: String = ""
-    @Published var statusText: String = "Starting ANEMLL-FORGE Qwen4-35B-A3B (CoreAI ANE + Metal 4, Zero llama.cpp)..."
+    @Published var statusText: String = "Starting Anemll Forge · Qwen4-35B-A3B (CoreAI ANE + Metal 4)..."
     @Published var isLoaded: Bool = false
     @Published var isLoading: Bool = false
     @Published var isGenerating: Bool = false
@@ -97,15 +97,20 @@ final class HybridChatViewModel: ObservableObject {
             }
         }
         guard session == nil, !isLoading else { return }
+        guard ModelWeightsManager.isSupportedIphoneA20 else {
+            statusText = "Apple A20 (h19p) required — detected \(ModelWeightsManager.detectedDeviceArch)"
+            return
+        }
         if !ModelWeightsManager.hasAllRequiredWeights() {
-            statusText = "Weights not installed — tap Weights to download from Hugging Face"
+            statusText = "Weights not installed — tap Download to fetch Qwen4-35B-A3B from Hugging Face"
             showWeightsSheet = true
             return
         }
         isLoading = true
+        UIApplication.shared.isIdleTimerDisabled = true
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
-        statusText = String(format: "Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
+        statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
@@ -394,13 +399,34 @@ struct HybridChatView: View {
     ]
 
     var body: some View {
+        if !ModelWeightsManager.isSupportedIphoneA20 {
+            VStack(spacing: 18) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 52))
+                    .foregroundColor(.orange)
+                Text("Anemll Forge")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                Text("Apple A20 (iPhone 18 Pro) Required")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.orange)
+                Text("This build uses h19p Mode-2 CoreAI ANE bundles optimized for Apple A20 silicon.\n\nDetected chip: \(ModelWeightsManager.detectedDeviceArch)")
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .preferredColorScheme(.dark)
+        } else {
         VStack(spacing: 0) {
             // Top HUD Header
             VStack(alignment: .leading, spacing: isLandscape ? 4 : 6) {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("ANEMLL-FORGE · Qwen4")
+                            Text("Anemll Forge")
                                 .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
@@ -570,32 +596,43 @@ struct HybridChatView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             if vm.messages.isEmpty {
-                                VStack(spacing: 8) {
-                                    Text("56.4B Qwen4-35B-A3B Running Locally")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundColor(.white.opacity(0.85))
-                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE (Zero llama.cpp) + 5K QSA + SSD Engram")
+                                VStack(spacing: 10) {
+                                    Text("Anemll Forge · Qwen4-35B-A3B")
+                                        .font(.system(size: 17, weight: .bold, design: .rounded))
+                                        .foregroundColor(.white)
+                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE + 5K QSA + SSD Engram")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 24)
                                     if vm.isLoading {
-                                        HStack(spacing: 10) {
-                                            ProgressView()
-                                                .tint(.yellow)
+                                        VStack(spacing: 10) {
+                                            HStack(spacing: 10) {
+                                                ProgressView()
+                                                    .tint(.yellow)
+                                                Text("Compiling & Loading CoreAI ANE Engine")
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundColor(.yellow)
+                                            }
                                             Text(vm.statusText)
-                                                .font(.system(size: 13, design: .monospaced))
-                                                .foregroundColor(.yellow)
-                                                .multilineTextAlignment(.leading)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.9))
+                                                .multilineTextAlignment(.center)
+                                            Text("First-time ANE compilation caches binaries on A20 Pro (~30–60s). Please keep Anemll Forge open — future launches take < 0.5s.")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(.gray)
+                                                .multilineTextAlignment(.center)
                                         }
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 10)
-                                        .background(Color.white.opacity(0.08))
-                                        .cornerRadius(10)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 14)
+                                        .background(Color.yellow.opacity(0.10))
+                                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow.opacity(0.35), lineWidth: 1))
+                                        .cornerRadius(12)
+                                        .padding(.horizontal, 20)
                                         .padding(.top, 10)
                                     } else if !vm.isLoaded && weightsMgr.allRequiredReady {
                                         Button(action: { vm.boot() }) {
-                                            Label("Load / Recompile CoreAI ANE Engine", systemImage: "arrow.clockwise.circle.fill")
+                                            Label("Compile & Load CoreAI ANE Engine", systemImage: "arrow.clockwise.circle.fill")
                                                 .font(.system(size: 15, weight: .semibold))
                                                 .padding(.horizontal, 18)
                                                 .padding(.vertical, 12)
@@ -605,14 +642,19 @@ struct HybridChatView: View {
                                         }
                                         .padding(.top, 12)
                                     } else if !weightsMgr.allRequiredReady {
-                                        Button(action: { vm.showWeightsSheet = true }) {
-                                            Label("Download Model Weights from Hugging Face", systemImage: "icloud.and.arrow.down.fill")
-                                                .font(.system(size: 15, weight: .semibold))
-                                                .padding(.horizontal, 18)
-                                                .padding(.vertical, 12)
-                                                .background(Color.blue)
-                                                .foregroundColor(.white)
-                                                .cornerRadius(12)
+                                        VStack(spacing: 8) {
+                                            Text("Apple A20 (\(ModelWeightsManager.detectedDeviceArch)) Verified · Ready to Download")
+                                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                                .foregroundColor(.green)
+                                            Button(action: { vm.showWeightsSheet = true }) {
+                                                Label("Download Model from Hugging Face (~28.4 GB)", systemImage: "icloud.and.arrow.down.fill")
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .padding(.horizontal, 18)
+                                                    .padding(.vertical, 12)
+                                                    .background(Color.blue)
+                                                    .foregroundColor(.white)
+                                                    .cornerRadius(12)
+                                            }
                                         }
                                         .padding(.top, 12)
                                     }
@@ -765,6 +807,7 @@ struct HybridChatView: View {
         }
         .sheet(isPresented: $vm.showRamSheet) {
             RamBudgetSheet(vm: vm)
+        }
         }
     }
 
