@@ -3785,7 +3785,7 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
                 ext_pre_rw = (size_t)vmi.external;
             }
         }
-        if (ext_pre_rw > 0 && ext_pre_rw < 1500ULL * 1024ULL * 1024ULL) {
+        if (ext_pre_rw > 0 && ext_pre_rw < 500ULL * 1024ULL * 1024ULL) {
             m4_warm_dense_mmap(eng, s);
         }
         m4_log_mem("pf_end_after_rewarm");

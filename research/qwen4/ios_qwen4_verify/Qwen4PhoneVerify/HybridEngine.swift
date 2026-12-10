@@ -313,8 +313,8 @@ private final class StreamPrefillChunk: @unchecked Sendable {
 // MARK: - Reusable Interactive & Benchmark Session (Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX)
 
 actor Qwen4HybridSession {
-    static let defaultAneLayers = 4 // 1 INT8 mode-2 chunk (4/40L CoreAI ANE h19p + 36/40L Metal 4 NAX: 52.36 tok/s C11, 60.60 tok/s Tetris, 539+ tok/s 4K prefill, thermal=nominal!)
-    static let expectedBundles = defaultAneLayers / 4
+    static let defaultAneLayers = 3 // 1 INT8 mode-2 chunk (L00..L02 GDN-only ANE + ALL 10 QSA Metal 4 NAX + streaming GDN30 prefill: 700+ t/s 4K, 52+ t/s C11!)
+    static let expectedBundles = 1
     static let draftVocabSize = 73728
 
     static func interleavedChunkIndices(aneLayers: Int) -> [Int] {
@@ -529,6 +529,9 @@ actor Qwen4HybridSession {
             var cset = Set<Int>()
             for il in 0..<40 where (mask & (1 << UInt64(il))) != 0 { cset.insert(il / 4) }
             chunkIndices = cset.sorted()
+        } else if aneLayers == 3 {
+            chunkIndices = [0]
+            mask = 0x7
         } else {
             chunkIndices = Self.interleavedChunkIndices(aneLayers: aneLayers)
             for c in chunkIndices {
@@ -1316,22 +1319,8 @@ actor Qwen4HybridSession {
         var nextChunkTask: Task<StreamPrefillChunk, Error>? = nil
         let needStreamT6 = (pfGpuTailArg <= 0) && ((T % 64) != 0)
         let streamAneDir = aneDirURL
-        if useStreamGdn30 && streamPreloadAhead {
-            // Find first chunk that has a streamed (non-permanent) GDN layer
-            var firstStreamChunk: Int? = nil
-            for c in 0..<10 {
-                let il0 = c * 4
-                if layers[il0] == nil && ((activeMask & (1 << UInt64(il0))) != 0) {
-                    firstStreamChunk = c
-                    break
-                }
-            }
-            if let c0 = firstStreamChunk {
-                nextChunkTask = Task.detached(priority: .userInitiated) {
-                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: c0, needT6: needStreamT6)
-                }
-            }
-        }
+        // Defer loading chunk c+1 until entering QSA layer (il % 4 == 2 -> il+1 is QSA, where NVMe has ~75 ms idle slack!)
+        // so CoreAI cache reads NEVER contend with GDN layers' 8-lane MoE NVMe prefetcher!
         defer {
             nextChunkTask?.cancel()
             nextChunkTask = nil
@@ -1534,6 +1523,15 @@ actor Qwen4HybridSession {
                                 prevTileCommitted = nil
                             }
                         }
+                        // Entering QSA layer (il % 4 == 2 -> next is GPU QSA trunk with ~105 ms pure NVMe idle slack): preload next streamed chunk now!
+                        if useStreamGdn30 && streamPreloadAhead && (il % 4 == 2) && nextChunkTask == nil {
+                            let nextC = (il / 4) + 1
+                            if nextC < 10 && layers[nextC * 4] == nil && isAneGdnLayer(nextC * 4) {
+                                nextChunkTask = Task.detached(priority: .userInitiated) {
+                                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6)
+                                }
+                            }
+                        }
                     } else {
                         let tp0 = CFAbsoluteTimeGetCurrent()
                         q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), false, 0, nil)
@@ -1557,19 +1555,6 @@ actor Qwen4HybridSession {
                         nextChunkTask = nil
                     } else {
                         activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6)
-                    }
-                    // Preload the next streamed chunk asynchronously while current chunk runs (~25 ms << ~350 ms!)
-                    if streamPreloadAhead {
-                        var nextC: Int? = nil
-                        for c in (chunkId + 1)..<10 {
-                            let il0 = c * 4
-                            if layers[il0] == nil && isAneGdnLayer(il0) { nextC = c; break }
-                        }
-                        if let nc = nextC {
-                            nextChunkTask = Task.detached(priority: .userInitiated) {
-                                try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nc, needT6: needStreamT6)
-                            }
-                        }
                     }
                 }
                 let scChunk = activeStreamChunk!
@@ -1693,6 +1678,16 @@ actor Qwen4HybridSession {
                     gpuPostGroup.wait()
                     msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo) * 1e3
                     prevTileCommitted = nil
+                }
+                if il % 4 == 2 && streamPreloadAhead && nextChunkTask == nil {
+                    // Now that il's GPU MoE + NVMe prefetch of QSA layer (il+1) is 100% done,
+                    // preload next streamed chunk during QSA trunk's ~105 ms pure NVMe-idle window!
+                    let nextC = (il / 4) + 1
+                    if nextC < 10 && layers[nextC * 4] == nil && isAneGdnLayer(nextC * 4) {
+                        nextChunkTask = Task.detached(priority: .userInitiated) {
+                            try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6)
+                        }
+                    }
                 }
                 il += 1
                 if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
