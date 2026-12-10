@@ -2976,81 +2976,102 @@ bool q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask)
         size_t sl = gdir.find_last_of('/');
         std::string cache_path = (sl != std::string::npos ? gdir.substr(0, sl + 1) : "") + "draft_head_q4_0_73k.bin";
         struct stat dst{};
-        if (::stat(cache_path.c_str(), &dst) != 0 || (size_t)dst.st_size != expected_sz) {
+        bool need_build = (::stat(cache_path.c_str(), &dst) != 0 || (size_t)dst.st_size != expected_sz);
+        if (!need_build) {
+            // Sanity-check against all-zero corrupt files (e.g., exFAT fskit MAP_SHARED flush drop).
+            int cfd = ::open(cache_path.c_str(), O_RDONLY);
+            if (cfd >= 0) {
+                uint8_t chk[4096];
+                ssize_t nr = ::pread(cfd, chk, sizeof(chk), 0);
+                ::close(cfd);
+                bool any_nz = false;
+                for (ssize_t i = 0; i < nr; i++) { if (chk[i] != 0) { any_nz = true; break; } }
+                if (nr != (ssize_t)sizeof(chk) || !any_nz) need_build = true;
+            } else {
+                need_build = true;
+            }
+        }
+        if (need_build) {
             double tq0 = CFAbsoluteTimeGetCurrent();
             std::string tmp_path = cache_path + ".tmp";
-            int wfd = ::open(tmp_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
-            if (wfd >= 0 && ::ftruncate(wfd, (off_t)expected_sz) == 0) {
-                void *wptr = ::mmap(nullptr, expected_sz, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
-                if (wptr != MAP_FAILED) {
-                    const uint8_t *src_q5k = (const uint8_t *)s->dense_bufs[s->lm_head.buf_idx].contents + s->lm_head.off;
-                    const size_t q5k_row_b = q4_row_size(Q4_TYPE_Q5_K, Q4_D); // 8 * 176 = 1408 B
-                    uint8_t *out_base = (uint8_t *)wptr;
-                    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t wid) {
-                        const uint32_t r0 = (uint32_t)((wid * Vd) / 8);
-                        const uint32_t r1 = (uint32_t)(((wid + 1) * Vd) / 8);
-                        for (uint32_t row = r0; row < r1; row++) {
-                            const uint8_t *rp = src_q5k + (size_t)row * q5k_row_b;
-                            uint8_t *dst_row = out_base + (size_t)row * 1152ULL;
-                            __fp16  *dst_d   = (__fp16 *)dst_row;
-                            uint8_t *dst_q   = dst_row + 128;
-                            for (int ib = 0; ib < 8; ib++) {
-                                const uint8_t *blk = rp + (size_t)ib * 176;
-                                float d    = (float)(*(const __fp16 *)(blk + 0));
-                                float dmin = (float)(*(const __fp16 *)(blk + 2));
-                                const uint8_t *sc = blk + 4;
-                                const uint8_t *qh = blk + 16;
-                                const uint8_t *qs = blk + 48;
-                                for (int j = 0; j < 8; j++) {
-                                    uint8_t s_u, m_u;
-                                    if (j < 4) {
-                                        s_u = sc[j] & 63u;
-                                        m_u = sc[j + 4] & 63u;
-                                    } else {
-                                        s_u = (uint8_t)((sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4));
-                                        m_u = (uint8_t)((sc[j + 4] >> 4)   | ((sc[j]     >> 6) << 4));
-                                    }
-                                    float ds = d * (float)s_u;
-                                    float ms = dmin * (float)m_u;
-                                    const uint8_t *ql = qs + 32 * (j >> 1);
-                                    const uint8_t hm = (uint8_t)(1u << j);
-                                    const bool hi_nib = ((j & 1) != 0);
-                                    float vals[32];
-                                    float amax = 0.0f, max_v = 0.0f;
-                                    for (int l = 0; l < 32; l++) {
-                                        int qv = (hi_nib ? (ql[l] >> 4) : (ql[l] & 0xFu)) + ((qh[l] & hm) ? 16 : 0);
-                                        float v = ds * (float)qv - ms;
-                                        vals[l] = v;
-                                        float av = fabsf(v);
-                                        if (av > amax) { amax = av; max_v = v; }
-                                    }
-                                    float qd = max_v / -8.0f;
-                                    float id = (qd != 0.0f) ? (1.0f / qd) : 0.0f;
-                                    int b_idx = ib * 8 + j;
-                                    dst_d[b_idx] = (__fp16)qd;
-                                    uint8_t *qb = dst_q + b_idx * 16;
-                                    for (int k = 0; k < 16; k++) {
-                                        int q0 = (int)(vals[k]      * id + 8.5f);
-                                        int q1 = (int)(vals[k + 16] * id + 8.5f);
-                                        q0 = std::max(0, std::min(15, q0));
-                                        q1 = std::max(0, std::min(15, q1));
-                                        qb[k] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
-                                    }
+            uint8_t *out_base = (uint8_t *)::malloc(expected_sz);
+            if (out_base) {
+                const uint8_t *src_q5k = (const uint8_t *)s->dense_bufs[s->lm_head.buf_idx].contents + s->lm_head.off;
+                const size_t q5k_row_b = q4_row_size(Q4_TYPE_Q5_K, Q4_D); // 8 * 176 = 1408 B
+                dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t wid) {
+                    const uint32_t r0 = (uint32_t)((wid * Vd) / 8);
+                    const uint32_t r1 = (uint32_t)(((wid + 1) * Vd) / 8);
+                    for (uint32_t row = r0; row < r1; row++) {
+                        const uint8_t *rp = src_q5k + (size_t)row * q5k_row_b;
+                        uint8_t *dst_row = out_base + (size_t)row * 1152ULL;
+                        __fp16  *dst_d   = (__fp16 *)dst_row;
+                        uint8_t *dst_q   = dst_row + 128;
+                        for (int ib = 0; ib < 8; ib++) {
+                            const uint8_t *blk = rp + (size_t)ib * 176;
+                            float d    = (float)(*(const __fp16 *)(blk + 0));
+                            float dmin = (float)(*(const __fp16 *)(blk + 2));
+                            const uint8_t *sc = blk + 4;
+                            const uint8_t *qh = blk + 16;
+                            const uint8_t *qs = blk + 48;
+                            for (int j = 0; j < 8; j++) {
+                                uint8_t s_u, m_u;
+                                if (j < 4) {
+                                    s_u = sc[j] & 63u;
+                                    m_u = sc[j + 4] & 63u;
+                                } else {
+                                    s_u = (uint8_t)((sc[j + 4] & 0xFu) | ((sc[j - 4] >> 6) << 4));
+                                    m_u = (uint8_t)((sc[j + 4] >> 4)   | ((sc[j]     >> 6) << 4));
+                                }
+                                float ds = d * (float)s_u;
+                                float ms = dmin * (float)m_u;
+                                const uint8_t *ql = qs + 32 * (j >> 1);
+                                const uint8_t hm = (uint8_t)(1u << j);
+                                const bool hi_nib = ((j & 1) != 0);
+                                float vals[32];
+                                float amax = 0.0f, max_v = 0.0f;
+                                for (int l = 0; l < 32; l++) {
+                                    int qv = (hi_nib ? (ql[l] >> 4) : (ql[l] & 0xFu)) + ((qh[l] & hm) ? 16 : 0);
+                                    float v = ds * (float)qv - ms;
+                                    vals[l] = v;
+                                    float av = fabsf(v);
+                                    if (av > amax) { amax = av; max_v = v; }
+                                }
+                                float qd = max_v / -8.0f;
+                                float id = (qd != 0.0f) ? (1.0f / qd) : 0.0f;
+                                int b_idx = ib * 8 + j;
+                                dst_d[b_idx] = (__fp16)qd;
+                                uint8_t *qb = dst_q + b_idx * 16;
+                                for (int k = 0; k < 16; k++) {
+                                    int q0 = (int)(vals[k]      * id + 8.5f);
+                                    int q1 = (int)(vals[k + 16] * id + 8.5f);
+                                    q0 = std::max(0, std::min(15, q0));
+                                    q1 = std::max(0, std::min(15, q1));
+                                    qb[k] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
                                 }
                             }
                         }
-                    });
-                    ::munmap(wptr, expected_sz);
+                    }
+                });
+                int wfd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                bool ok = (wfd >= 0);
+                if (ok) {
+                    size_t off = 0;
+                    while (off < expected_sz) {
+                        size_t chunk = std::min<size_t>(4ULL * 1024ULL * 1024ULL, expected_sz - off);
+                        ssize_t nw = ::write(wfd, out_base + off, chunk);
+                        if (nw <= 0) { ok = false; break; }
+                        off += (size_t)nw;
+                    }
+                    if (ok) ::fsync(wfd);
                     ::close(wfd);
+                }
+                ::free(out_base);
+                if (ok) {
                     ::rename(tmp_path.c_str(), cache_path.c_str());
                     printf("[q4h_m4] Built 0-MB mmap SoA Q4_0 73K draft head (%.1f MiB) in %.2fs\n",
                            expected_sz / (1024.0 * 1024.0), CFAbsoluteTimeGetCurrent() - tq0);
                     fflush(stdout);
-                } else {
-                    ::close(wfd);
                 }
-            } else if (wfd >= 0) {
-                ::close(wfd);
             }
         }
         int rfd = ::open(cache_path.c_str(), O_RDONLY);
