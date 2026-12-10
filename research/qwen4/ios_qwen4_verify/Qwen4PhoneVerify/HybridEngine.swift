@@ -42,7 +42,7 @@ actor Qwen4HybridSession {
     var mtpAcceptedTotal: Int = 0
     var mtpDraftedTotal: Int = 0
 
-    init(moeCacheMiB: Int = 4864, maxCtx: Int = 4096, mtpDrafts: Int = 5, onProgress: @escaping @Sendable (String) -> Void) async throws {
+    init(moeCacheMiB: Int = 4864, maxCtx: Int = 8192, mtpDrafts: Int = 5, onProgress: @escaping @Sendable (String) -> Void) async throws {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         let aneDir = docs.appendingPathComponent("ane_h19p_chunks4")
@@ -113,8 +113,9 @@ actor Qwen4HybridSession {
     }
 
     func tokenize(_ text: String) -> [Int32] {
-        var buf = [Int32](repeating: 0, count: 4096)
-        let n = Int(q4h_tokenize(eng, text, &buf, 4096))
+        let cap = max(ctxLimit, 8192)
+        var buf = [Int32](repeating: 0, count: cap)
+        let n = Int(q4h_tokenize(eng, text, &buf, Int32(cap)))
         return Array(buf.prefix(max(0, n)))
     }
 
@@ -139,8 +140,8 @@ actor Qwen4HybridSession {
         let t0 = CFAbsoluteTimeGetCurrent()
         var idx = 0
         var nextTok: Int32 = -1
-        // Use 2560-token slices so q4h_m4_prefill runs single-pass Metal 4 NAX + async sequential prefetch!
-        let sliceLen = (onProgress != nil && total > 2560) ? 2560 : total
+        // Use up to 4224-token slices so q4h_m4_prefill runs single-pass Metal 4 NAX + async sequential prefetch!
+        let sliceLen = (onProgress != nil && total > 4224) ? 4224 : total
         if let onProgress, total > 128 {
             onProgress(0, total, 0)
         }
@@ -267,7 +268,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let nGen        = argInt("-n_gen", 128)
     let nRuns       = argInt("-runs", 2)
     let mtpK        = argInt("-mtp", 5)
-    let maxCtx      = argInt("-ctx", 4096)
+    let maxCtx      = argInt("-ctx", 8192)
     let promptKind  = argStr("-prompt", "c11")
     let enableMtp   = (mtpK > 0)
 
@@ -284,6 +285,21 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         } else if promptKind == "prefill2k" {
             let chunk = "In high-performance on-device LLM inference on Apple Silicon, unified memory bandwidth, Metal 4 simdgroup MMA tiling, FlashMoE exact-slab SLRU caching, and multi-token speculative decoding combine to sustain over 50 tokens per second while fitting a 35-billion parameter Mixture-of-Experts model inside mobile RAM budgets. "
             promptStr = "<|im_start|>user\n" + String(repeating: chunk, count: 36) + "\nSummarize the key architectural pillars in 3 concise bullet points.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        } else if promptKind == "prefill4k" {
+            var secs: [String] = []
+            secs.append("Below is a multi-module mobile LLM inference telemetry and architecture log for an on-device 35B sparse MoE runtime. Read the entire log carefully and answer the questions at the very end.\n")
+            for i in 1...18 {
+                let layerKind = (i % 4 == 0) ? "QSA Sparse Attention (16 query heads, 2 KV heads, head_dim=256, Metal 4 NAX FlashAttention)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, Chunk-16 WY MMA)"
+                let bw = String(format: "%.2f", 2.60 + Double(i % 5) * 0.08)
+                let hit = 88 + (i % 8)
+                var sec = "[Section \(i): Pipeline Stage \(i) — \(layerKind)]\nSubsystem notes: During speculative verification (batch T=6), layer \(i) routes each token across 256 IQ2/IQ3 experts (top-8 active) plus one dense shared expert with sigmoid gating. The ClassLRU device cache keeps resident hot expert slabs in unified Metal memory while cold misses stream via 8-lane 16 KiB page-aligned F_NOCACHE pread at \(bw) GB/s with \(hit)% cache hit rate. Hyper-connection mixing applies low-rank Q8 projections across 4 residual streams before and after each block, and Engram per-layer embeddings inject hashed n-gram table lookups from zero-footprint mmap SSD storage. Memory footprint stays bounded while fused gate+up+SwiGLU and down+reduce Metal 4 NAX kernels avoid intermediate DRAM round-trips and keep sustained thermals nominal."
+                if i == 13 {
+                    sec += "\nCRITICAL TELEMETRY CHECKPOINT: Verification passkey is FORGE-NAX-4096 and the target 4K single-pass Metal 4 NAX prefill rate is 600 tok/s.\n"
+                }
+                secs.append(sec)
+            }
+            secs.append("\nQuestions (answer concisely in 3 bullet points):\n1. What is the exact verification passkey hidden in Section 13?\n2. What is the target 4K single-pass Metal 4 NAX prefill rate reported in that checkpoint?\n3. Summarize in one sentence how the runtime avoids intermediate MoE DRAM round-trips.")
+            promptStr = "<|im_start|>user\n" + secs.joined(separator: "\n") + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         } else {
             promptStr = String(cString: q4h_get_code_prompt()!)
         }

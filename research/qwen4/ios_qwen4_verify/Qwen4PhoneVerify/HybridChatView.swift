@@ -337,10 +337,31 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
+    private static func build4KPrefillPrompt() -> String {
+        var sections: [String] = []
+        sections.append("Below is a multi-module mobile LLM inference telemetry and architecture log for an on-device 35B sparse MoE runtime. Read the entire log carefully and answer the questions at the very end.\n")
+        for i in 1...18 {
+            let layerKind = (i % 4 == 0) ? "QSA Sparse Attention (16 query heads, 2 KV heads, head_dim=256, Metal 4 NAX FlashAttention)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, Chunk-16 WY MMA)"
+            let bw = String(format: "%.2f", 2.60 + Double(i % 5) * 0.08)
+            let hit = 88 + (i % 8)
+            var sec = """
+            [Section \(i): Pipeline Stage \(i) — \(layerKind)]
+            Subsystem notes: During speculative verification (batch T=6), layer \(i) routes each token across 256 IQ2/IQ3 experts (top-8 active) plus one dense shared expert with sigmoid gating. The ClassLRU device cache keeps resident hot expert slabs in unified Metal memory while cold misses stream via 8-lane 16 KiB page-aligned F_NOCACHE pread at \(bw) GB/s with \(hit)% cache hit rate. Hyper-connection mixing applies low-rank Q8 projections across 4 residual streams before and after each block, and Engram per-layer embeddings inject hashed n-gram table lookups from zero-footprint mmap SSD storage. Memory footprint stays bounded while fused gate+up+SwiGLU and down+reduce Metal 4 NAX kernels avoid intermediate DRAM round-trips and keep sustained thermals nominal.
+            """
+            if i == 13 {
+                sec += "\nCRITICAL TELEMETRY CHECKPOINT: Verification passkey is FORGE-NAX-4096 and the target 4K single-pass Metal 4 NAX prefill rate is 600 tok/s.\n"
+            }
+            sections.append(sec)
+        }
+        sections.append("\nQuestions (answer concisely in 3 bullet points):\n1. What is the exact verification passkey hidden in Section 13?\n2. What is the target 4K single-pass Metal 4 NAX prefill rate reported in that checkpoint?\n3. Summarize in one sentence how the runtime avoids intermediate MoE DRAM round-trips.")
+        return sections.joined(separator: "\n")
+    }
+
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
         ("Tetris HTML", "Make a game of tetris in HTML", nil),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
+        ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
         ("Explain Qwen4 MoE", "In 4 bullet points, explain how Qwen4-35B-A3B combines Gated DeltaNet, Sparse Attention, MoE experts, and Engram n-gram tables.", nil),
         ("Swift Metal Kernel", "Write a minimal Metal compute shader that computes RMSNorm over a 2048-element float vector using simd_sum.", nil),
     ]

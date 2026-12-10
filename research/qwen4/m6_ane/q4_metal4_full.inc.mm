@@ -13,7 +13,7 @@
 #endif
 
 static constexpr int M4_MAX_T          = 128;
-static constexpr int M4_PREFILL_MAX_T  = 2560;
+static constexpr int M4_PREFILL_MAX_T  = 4224;
 static constexpr int M4_MAX_VERIFY_T   = 8;
 static constexpr int M4_DRAFT_VOCAB    = 73728;
 static constexpr int M4_FULL_VOCAB     = 248320;
@@ -2675,7 +2675,7 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
             return (size_t)std::max(0, cap - M4_MAX_T) * per_tok;
         };
         int max_want = std::min(M4_PREFILL_MAX_T, ((n_tokens + 63) & ~63));
-        const int cands[] = { 2560, 1280, 512, 256 };
+        const int cands[] = { 4224, 2560, 2112, 1280, 512, 256 };
         if (eng->all_experts_resident) {
             for (int c : cands) {
                 int cap = std::min(c, max_want);
