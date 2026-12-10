@@ -4218,7 +4218,20 @@ kernel void qsa_prep_q_kernel(
     const uint lid = lid2.x;
     const uint h = tgid.x;
     const uint t = tgid.y;
-    if (h >= 16 || t >= a.T) return;
+    if (h >= 16) return;
+#ifdef Q4_HAS_TENSOR
+    const bool pack_nax = (a.T >= 16u);
+    const uint T_pad8   = (a.T + 7u) & ~7u;
+    if (t >= (pack_nax ? T_pad8 : a.T)) return;
+    if (pack_nax && t >= a.T) {
+        const uint kvh = h >> 3;
+        const uint qh  = h & 7u;
+        q_out[(((size_t)kvh * T_pad8 + t) * 8 + qh) * 256 + lid] = half(0.0h);
+        return;
+    }
+#else
+    if (t >= a.T) return;
+#endif
 
     device const float *q_ptr = q_full + ((size_t)t * 16 + h) * 512;
     float qv = q_ptr[lid];
@@ -4244,7 +4257,17 @@ kernel void qsa_prep_q_kernel(
         float a0 = sh_rot[pair], a1 = sh_rot[pair + 32];
         out_v = (lid < 32) ? (a0 * c - a1 * s) : (a1 * c + a0 * s);
     }
+#ifdef Q4_HAS_TENSOR
+    if (pack_nax) {
+        const uint kvh = h >> 3;
+        const uint qh  = h & 7u;
+        q_out[(((size_t)kvh * T_pad8 + t) * 8 + qh) * 256 + lid] = half(out_v);
+    } else {
+        q_out[((size_t)t * 16 + h) * 256 + lid] = half(out_v);
+    }
+#else
     q_out[((size_t)t * 16 + h) * 256 + lid] = half(out_v);
+#endif
 }
 
 kernel void qsa_prep_kv_kernel(
@@ -4353,16 +4376,12 @@ kernel void qsa_attend_gate_kernel(
     dst[lane * 2 + 1] = (acc1 * inv_l) / (1.0f + exp(-gv1));
 }
 
-// V14 Zero-Spill 2-Token x 2-SG/Token Metal 4 NAX FlashAttention (T >= 16)!
-// Grid: (2 kvh, (T + 1) / 2, 1), TG: (32, 4, 1) = 4 SGs (128 threads), shmem = 27648 bytes
-//   - sgitg = 2*t_local + half_id (t_local in 0..1, half_id in 0..1)
-//   - Q lives in sh_q (8 KB) -> ZERO Q registers!
-//   - K & V (32 x 256) loaded ONCE into sh_kv (16 KB) for 2 tokens x 8 Q-heads = 16 Q-vectors/KV-head!
-//   - Q @ K^T split across half_id (16 keys each) -> ZERO duplicated QK work!
-//   - P @ V split across half_id (128 D-cols each) -> only 32 floats/thread -> ZERO register spill!
-//   - On Metal 4 (Q4_HAS_TENSOR): Hardware NAX mpp::tensor_ops::matmul2d for BOTH QK^T and PV!
+// V16 8-Token/TG Metal 4.0 Hardware NAX FlashAttention-2 Prefill Kernel (4x less KV DRAM traffic + 2x NAX M=16 tile!)
+//   - Q4_HAS_TENSOR: Grid (2, ceil(T/8), 1), TG (32, 8, 1) -> 8 SGs = 4 token-pairs (8 tok) x 2 D-halves, shmem = 28672 B
+//     Q is read directly from L1/L2 in packed [2, T_pad8, 8, 256] layout (zero sh_q!), sharing sh_kv across ALL 8 tokens!
+//   - Fallback (!Q4_HAS_TENSOR): Grid (2, ceil(T/2), 1), TG (32, 4, 1) -> 4 SGs (2 tok x 2 D-halves), shmem = 27648 B
 kernel void qsa_attend_prefill_kernel(
-        device const half  *q_in    [[buffer(0)]], // [T, 16, 256]
+        device       half  *q_in    [[buffer(0)]], // NAX: [2, T_pad8, 8, 256] | Fallback: [T, 16, 256]
         device const half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
         device const half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
         device const float *g_in    [[buffer(3)]], // [T, 16, 256]
@@ -4372,60 +4391,50 @@ kernel void qsa_attend_prefill_kernel(
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const int kvh     = (int)tgpig.x;
-    const int t0      = (int)tgpig.y * 2;
-    if (kvh >= 2 || t0 >= (int)a.T) return;
-
-    const int  t_local     = (int)(sgitg >> 1); // 0 or 1
-    const int  half_id     = (int)(sgitg & 1);  // 0 or 1
-    const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
-    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
-    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
-    const int  max_seq_len = (int)a.pos_start + min(t0 + 1, (int)a.T - 1) + 1;
-    const int  d_off       = half_id * 128;
-
-    threadgroup half  *sh_q    = (threadgroup half  *)(shmem);         // 2 * 8 * 256 * 2 = 8192 B
-    threadgroup half  *sh_kv   = (threadgroup half  *)(shmem + 8192);  // 32 * 256 * 2    = 16384 B
-    threadgroup float *sh_s    = (threadgroup float *)(shmem + 24576); // 2 * 8 * 32 * 4  = 2048 B
-    threadgroup half  *sh_p    = (threadgroup half  *)(shmem + 26624); // 2 * 8 * 32 * 2  = 1024 B
-    threadgroup half  *sh_q_t  = sh_q + t_local * 2048;
-    threadgroup float *sh_s_t  = sh_s + t_local * 256;
-    threadgroup half  *sh_p_t  = sh_p + t_local * 256;
-
-    // 0. Coalesced load of Q[t0..t0+1, kvh*8..kvh*8+7, 0..255] into sh_q ONCE (8 half4s/thread!)
-    #pragma unroll
-    for (int m = 0; m < 8; m++) {
-        int idx4 = (int)tid + m * 128; // 0..1023
-        int tl   = idx4 >> 9;          // 0..1
-        int rem  = idx4 & 511;
-        int qh   = rem >> 6;           // 0..7
-        int c4   = rem & 63;           // 0..63
-        int tok  = min(t0 + tl, (int)a.T - 1);
-        ((threadgroup half4 *)sh_q)[idx4] =
-            ((device const half4 *)(q_in + ((size_t)tok * 16 + (size_t)kvh * 8 + (size_t)qh) * 256))[c4];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float m_row[8], l_row[8];
-    #pragma unroll
-    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    const int kvh   = (int)tgpig.x;
     const float scale = 1.0f / 16.0f;
 
 #ifdef Q4_HAS_TENSOR
-    // Metal 4.0 Hardware NAX descriptors: QK = [8 x 256] @ [16 x 256]^T, PV = [8 x 32] @ [32 x 64] (x2)
+    const int t0 = (int)tgpig.y * 8;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+
+    const int  t_pair      = (int)(sgitg >> 1); // 0..3 (4 pairs = 8 tokens per TG!)
+    const int  half_id     = (int)(sgitg & 1);  // 0..1 (left 128 vs right 128 dims)
+    const uint tid         = (uint)sgitg * 32u + (uint)tiisg; // 0..255
+    const int  tok0        = t0 + t_pair * 2;
+    const int  tok1        = tok0 + 1;
+    const int  seq_len0    = (tok0 < (int)a.T) ? ((int)a.pos_start + tok0 + 1) : 0;
+    const int  seq_len1    = (tok1 < (int)a.T) ? ((int)a.pos_start + tok1 + 1) : 0;
+    const int  max_seq_len = (int)a.pos_start + min(t0 + 7, (int)a.T - 1) + 1;
+    const int  d_off       = half_id * 128;
+    const uint T_pad8      = (a.T + 7u) & ~7u;
+
+    // shmem = 28672 B: sh_kv (16384 B) + sh_s (8192 B) + sh_p (4096 B)
+    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem);         // 32 * 256 * 2     = 16384 B
+    threadgroup float *sh_s   = (threadgroup float *)(shmem + 16384); // 4 * 16 * 32 * 4  = 8192 B
+    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + 24576); // 4 * 16 * 32 * 2  = 4096 B
+    threadgroup float *sh_s_p = sh_s + t_pair * 512;
+    threadgroup half  *sh_p_p = sh_p + t_pair * 512;
+
+    device half *Q_pair_ptr = q_in + ((size_t)kvh * T_pad8 + (size_t)tok0) * 8 * 256;
+
+    float m_row[16], l_row[16];
+    #pragma unroll
+    for (int r = 0; r < 16; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
-        8, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_qk, execution_simdgroups<1>> mm_qk;
 
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
-        8, 64, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16, 64, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<1>> mm_pv;
 
-    auto tQ_base = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sh_q_t, dextents<int32_t, 2>(256, 8));
-    auto tK_base = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sh_kv + half_id * 16 * 256, dextents<int32_t, 2>(256, 16));
-    auto tP_base = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sh_p_t, dextents<int32_t, 2>(32, 8));
-    auto tV_base = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sh_kv, dextents<int32_t, 2>(256, 32));
-    auto tS_full = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sh_s_t, dextents<int32_t, 2>(32, 8));
+    auto tQ_base = tensor<device half,      dextents<int32_t, 2>, tensor_inline>(Q_pair_ptr, dextents<int32_t, 2>(256, 16));
+    auto tK_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_kv + half_id * 16 * 256, dextents<int32_t, 2>(256, 16));
+    auto tP_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_p_p, dextents<int32_t, 2>(32, 16));
+    auto tV_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_kv, dextents<int32_t, 2>(256, 32));
+    auto tS_full = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sh_s_p, dextents<int32_t, 2>(32, 16));
 
     auto cO0 = mm_pv.template get_destination_cooperative_tensor<decltype(tP_base), decltype(tV_base), float>();
     auto cO1 = mm_pv.template get_destination_cooperative_tensor<decltype(tP_base), decltype(tV_base), float>();
@@ -4433,19 +4442,11 @@ kernel void qsa_attend_prefill_kernel(
     for (uint i = 0; i < cO0.get_capacity(); ++i) {
         if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
     }
-#else
-    simdgroup_float8x8 mo[16];
-    #pragma unroll
-    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-    const short fm = mma_lane_fm(tiisg);
-    const short fn = mma_lane_fn(tiisg);
-#endif
 
     for (int j0 = 0; j0 < max_seq_len; j0 += 32) {
-        // 1. Coalesced load of K[j0..j0+31, 0..255] into sh_kv (16 half4s/thread)
         #pragma unroll
-        for (int m = 0; m < 16; m++) {
-            int idx4 = (int)tid + m * 128;
+        for (int m = 0; m < 8; m++) {
+            int idx4 = (int)tid + m * 256;
             int kr   = idx4 >> 6;
             int kc4  = idx4 & 63;
             int j    = j0 + kr;
@@ -4455,9 +4456,7 @@ kernel void qsa_attend_prefill_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. Q @ K^T: half_id=0 computes keys 0..15, half_id=1 computes keys 16..31 (ZERO duplication!)
-#ifdef Q4_HAS_TENSOR
-        {
+        if (tok0 < (int)a.T) {
             auto cQK = mm_qk.template get_destination_cooperative_tensor<decltype(tQ_base), decltype(tK_base), float>();
             #pragma unroll
             for (uint i = 0; i < cQK.get_capacity(); ++i) {
@@ -4472,7 +4471,136 @@ kernel void qsa_attend_prefill_kernel(
             auto sS = tS_full.slice(half_id * 16, 0);
             cQK.store(sS);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tok0 < (int)a.T) {
+            const bool v0 = (j0 + (int)tiisg < seq_len0);
+            const bool v1 = (j0 + (int)tiisg < seq_len1);
+            float exp_row[16];
+            #pragma unroll
+            for (int r = 0; r < 16; r++) {
+                const bool kv = (r < 8) ? v0 : v1;
+                float sc = kv ? (sh_s_p[r * 32 + tiisg] * scale) : -1e30f;
+                float rmax = simd_max(sc);
+                float m_new = max(m_row[r], rmax);
+                float eo = (m_new > -1e29f) ? exp(m_row[r] - m_new) : 0.0f;
+                float w  = kv ? exp(sc - m_new) : 0.0f;
+                l_row[r] = l_row[r] * eo + simd_sum(w);
+                m_row[r] = m_new;
+                exp_row[r] = eo;
+                if (half_id == 0) sh_p_p[r * 32 + tiisg] = half(w);
+            }
+            #pragma unroll
+            for (uint i = 0; i < cO0.get_capacity(); ++i) {
+                if (cO0.is_valid_element(i)) {
+                    auto idx = cO0.get_multidimensional_index(i);
+                    float eo = exp_row[idx[1]];
+                    cO0[i] *= eo;
+                    cO1[i] *= eo;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int m = 0; m < 8; m++) {
+            int idx4 = (int)tid + m * 256;
+            int vr   = idx4 >> 6;
+            int vc4  = idx4 & 63;
+            int j    = j0 + vr;
+            ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
+                ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[vc4]
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tok0 < (int)a.T) {
+            auto sV0 = tV_base.slice(d_off + 0,  0);
+            auto sV1 = tV_base.slice(d_off + 64, 0);
+            mm_pv.run(tP_base, sV0, cO0);
+            mm_pv.run(tP_base, sV1, cO1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tok0 < (int)a.T) {
+        float inv_l[16];
+        #pragma unroll
+        for (int r = 0; r < 16; r++) inv_l[r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        #pragma unroll
+        for (uint i = 0; i < cO0.get_capacity(); ++i) {
+            if (cO0.is_valid_element(i)) {
+                auto idx = cO0.get_multidimensional_index(i);
+                int r    = (int)idx[1];
+                int my_t = tok0 + (r >> 3);
+                if (my_t < (int)a.T) {
+                    int qh   = kvh * 8 + (r & 7);
+                    int col0 = d_off + (int)idx[0];
+                    int col1 = d_off + 64 + (int)idx[0];
+                    size_t base = ((size_t)my_t * 16 + (size_t)qh) * 256;
+                    float g0 = g_in[base + col0];
+                    float g1 = g_in[base + col1];
+                    o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
+                    o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
+                }
+            }
+        }
+    }
 #else
+    const int t0 = (int)tgpig.y * 2;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+
+    const int  t_local     = (int)(sgitg >> 1);
+    const int  half_id     = (int)(sgitg & 1);
+    const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
+    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
+    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
+    const int  max_seq_len = (int)a.pos_start + min(t0 + 1, (int)a.T - 1) + 1;
+    const int  d_off       = half_id * 128;
+
+    threadgroup half  *sh_q    = (threadgroup half  *)(shmem);
+    threadgroup half  *sh_kv   = (threadgroup half  *)(shmem + 8192);
+    threadgroup float *sh_s    = (threadgroup float *)(shmem + 24576);
+    threadgroup half  *sh_p    = (threadgroup half  *)(shmem + 26624);
+    threadgroup half  *sh_q_t  = sh_q + t_local * 2048;
+    threadgroup float *sh_s_t  = sh_s + t_local * 256;
+    threadgroup half  *sh_p_t  = sh_p + t_local * 256;
+
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        int idx4 = (int)tid + m * 128;
+        int tl   = idx4 >> 9;
+        int rem  = idx4 & 511;
+        int qh   = rem >> 6;
+        int c4   = rem & 63;
+        int tok  = min(t0 + tl, (int)a.T - 1);
+        ((threadgroup half4 *)sh_q)[idx4] =
+            ((device const half4 *)(q_in + ((size_t)tok * 16 + (size_t)kvh * 8 + (size_t)qh) * 256))[c4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_row[8], l_row[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    simdgroup_float8x8 mo[16];
+    #pragma unroll
+    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const short fm = mma_lane_fm(tiisg);
+    const short fn = mma_lane_fn(tiisg);
+
+    for (int j0 = 0; j0 < max_seq_len; j0 += 32) {
+        #pragma unroll
+        for (int m = 0; m < 16; m++) {
+            int idx4 = (int)tid + m * 128;
+            int kr   = idx4 >> 6;
+            int kc4  = idx4 & 63;
+            int j    = j0 + kr;
+            ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
+                ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc4]
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
         #pragma unroll
         for (int bk = 0; bk < 2; bk++) {
             simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);
@@ -4486,10 +4614,8 @@ kernel void qsa_attend_prefill_kernel(
             }
             simdgroup_store(ms, sh_s_t + k_row, 32, 0, false);
         }
-#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Online softmax over all 32 keys (both half_ids compute identical m_row/l_row/exp_row)
         const bool key_valid = (j0 + (int)tiisg < my_seq_len);
         float exp_row[8];
         #pragma unroll
@@ -4504,18 +4630,6 @@ kernel void qsa_attend_prefill_kernel(
             exp_row[r] = eo;
             if (half_id == 0) sh_p_t[r * 32 + tiisg] = half(w);
         }
-
-#ifdef Q4_HAS_TENSOR
-        #pragma unroll
-        for (uint i = 0; i < cO0.get_capacity(); ++i) {
-            if (cO0.is_valid_element(i)) {
-                auto idx = cO0.get_multidimensional_index(i);
-                float eo = exp_row[idx[1]];
-                cO0[i] *= eo;
-                cO1[i] *= eo;
-            }
-        }
-#else
         const float eo_my = exp_row[fm];
         if (eo_my != 1.0f) {
             #pragma unroll
@@ -4524,10 +4638,8 @@ kernel void qsa_attend_prefill_kernel(
                 mo[d].thread_elements()[1] *= eo_my;
             }
         }
-#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 4. Coalesced load of V[j0..j0+31, 0..255] into sh_kv (16 half4s/thread)
         #pragma unroll
         for (int m = 0; m < 16; m++) {
             int idx4 = (int)tid + m * 128;
@@ -4540,15 +4652,6 @@ kernel void qsa_attend_prefill_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 5. P @ V: half_id=0 accumulates D=0..127, half_id=1 accumulates D=128..255!
-#ifdef Q4_HAS_TENSOR
-        {
-            auto sV0 = tV_base.slice(d_off + 0,  0);
-            auto sV1 = tV_base.slice(d_off + 64, 0);
-            mm_pv.run(tP_base, sV0, cO0);
-            mm_pv.run(tP_base, sV1, cO1);
-        }
-#else
         simdgroup_half8x8 mp[4];
         #pragma unroll
         for (int bk = 0; bk < 4; bk++) {
@@ -4563,32 +4666,10 @@ kernel void qsa_attend_prefill_kernel(
                 simdgroup_multiply_accumulate(mo[d], mp[bk], mv, mo[d]);
             }
         }
-#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 6. Direct register-to-device gated output write (zero epilogue shmem!)
     if (t0 + t_local < (int)a.T) {
-#ifdef Q4_HAS_TENSOR
-        float inv_l[8];
-        #pragma unroll
-        for (int r = 0; r < 8; r++) inv_l[r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
-        #pragma unroll
-        for (uint i = 0; i < cO0.get_capacity(); ++i) {
-            if (cO0.is_valid_element(i)) {
-                auto idx = cO0.get_multidimensional_index(i);
-                int col0 = d_off + (int)idx[0];
-                int col1 = d_off + 64 + (int)idx[0];
-                int r    = (int)idx[1];
-                int qh   = kvh * 8 + r;
-                size_t base = ((size_t)my_t * 16 + (size_t)qh) * 256;
-                float g0 = g_in[base + col0];
-                float g1 = g_in[base + col1];
-                o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
-                o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
-            }
-        }
-#else
         const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
         const int qh = kvh * 8 + (int)fm;
         device const float *g_row = g_in  + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
@@ -4600,8 +4681,8 @@ kernel void qsa_attend_prefill_kernel(
             float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
             *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
         }
-#endif
     }
+#endif
 }
 
 // ============================================================================

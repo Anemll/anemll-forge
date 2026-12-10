@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <list>
 #include <string>
 #include <sys/mman.h>
@@ -2669,7 +2670,7 @@ q4h_engine_t *q4h_init(
         struct stat pst{};
         if (::fstat(eng->ple_fd, &pst) == 0 && pst.st_size > 0) {
             eng->ple_file_size = (size_t)pst.st_size;
-            void *pm = ::mmap(nullptr, eng->ple_file_size, PROT_READ, MAP_PRIVATE, eng->ple_fd, 0);
+            void *pm = ::mmap(nullptr, eng->ple_file_size, PROT_READ, MAP_SHARED, eng->ple_fd, 0);
             if (pm != MAP_FAILED) {
                 ::madvise(pm, eng->ple_file_size, MADV_RANDOM);
                 eng->ple_mmap = pm;

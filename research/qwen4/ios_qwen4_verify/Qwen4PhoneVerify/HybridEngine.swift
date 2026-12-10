@@ -434,7 +434,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = 4992, maxCtx: Int = 5120, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void) async throws {
+    init(moeCacheMiB: Int = 4736, maxCtx: Int = 5120, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void) async throws {
         // Enforce 0W nanosleep Metal SharedEvent sync defaults for interactive UI (no P-core TDP throttling!)
         setenv("Q4H_SPIN_US", "1500", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
@@ -1363,6 +1363,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     setenv("Q4H_HEAD_NT", "\(headNt)", 1)
     setenv("Q4H_Q8_NT", "\(q8Nt)", 1)
     if args.contains("-debug_layers") { setenv("Q4H_DEBUG_LAYERS", "1", 1) }
+    if args.contains("-debug_mem") { setenv("Q4H_DEBUG_MEM", "1", 1) }
     let enableMtp   = (mtpMode > 0)
 
     emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(aneLayers)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-2 + \(40 - aneLayers)/40L Metal 4 NAX + Zero llama.cpp) ===")

@@ -842,6 +842,26 @@ static size_t m4_avail_memory_bytes() {
 #endif
 }
 
+static void m4_log_mem(const char *tag, const char *extra = "") {
+    static int enabled = -1;
+    if (enabled < 0) enabled = (getenv("Q4H_DEBUG_MEM") && atoi(getenv("Q4H_DEBUG_MEM")) > 0) ? 1 : 0;
+    if (!enabled) return;
+    task_vm_info_data_t info;
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    double fp = 0, intl = 0, comp = 0, ext = 0, pur = 0;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS) {
+        fp   = (double)info.phys_footprint / (1024.0 * 1024.0);
+        intl = (double)info.internal / (1024.0 * 1024.0);
+        comp = (double)info.compressed / (1024.0 * 1024.0);
+        ext  = (double)info.external / (1024.0 * 1024.0);
+        pur  = (double)info.purgeable_volatile_pmap / (1024.0 * 1024.0);
+    }
+    double avail = (double)m4_avail_memory_bytes() / (1024.0 * 1024.0);
+    printf("[MEM %-20s] fp=%6.1f MiB | avail=%6.1f MiB | int=%6.1f comp=%5.1f ext=%6.1f pur=%5.1f %s\n",
+           tag, fp, avail, intl, comp, ext, pur, extra ? extra : "");
+    fflush(stdout);
+}
+
 static id<MTLBuffer> m4_alloc_reclaimable_buf(id<MTLDevice> dev, size_t len) {
     if (len < 65536) return [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
     size_t al_len = (len + 16383ULL) & ~16383ULL;
@@ -2149,13 +2169,14 @@ static void m4_forward_trunk(
             m4_encode_dense_mm(enc, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in,   0, T);
 
             QsaFullArgsHost qa = { (uint32_t)pos0, uT, (uint32_t)s->max_ctx };
+            uint32_t q_prep_y = (T >= 16 && eng->has_nax) ? ((uT + 7u) & ~7u) : uT;
             [enc setComputePipelineState:s->pso_qsa_prep_q];
             [enc setBuffer:s->buf_q_full                         offset:0 atIndex:0];
             [enc setBuffer:s->dense_bufs[L.attn_q_norm.buf_idx]  offset:L.attn_q_norm.off atIndex:1];
             [enc setBuffer:s->buf_q_fp16                         offset:0 atIndex:2];
             [enc setBuffer:s->buf_q_gate                         offset:0 atIndex:3];
             [enc setBytes:&qa length:sizeof(qa) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(16, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(16, q_prep_y, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:s->pso_qsa_prep_kv];
             [enc setBuffer:s->buf_k_in                           offset:0 atIndex:0];
@@ -2175,8 +2196,13 @@ static void m4_forward_trunk(
                 [enc setBuffer:s->buf_q_gate  offset:0 atIndex:3];
                 [enc setBuffer:s->buf_gdn_out offset:0 atIndex:4];
                 [enc setBytes:&qa length:sizeof(qa) atIndex:5];
-                [enc setThreadgroupMemoryLength:27648 atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                if (eng->has_nax) {
+                    [enc setThreadgroupMemoryLength:28672 atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                } else {
+                    [enc setThreadgroupMemoryLength:27648 atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                }
             } else {
                 [enc setComputePipelineState:s->pso_qsa_attend];
                 [enc setBuffer:s->buf_q_fp16  offset:0 atIndex:0];
@@ -2317,7 +2343,7 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
     const auto &s_eh = eng->small_map.at("blk.40.nextn.eh_proj.weight");
     int q = L.qsa_idx;
 
-    const float *saved_h_src = (T > M4_MAX_T) ? (const float *)s->buf_qkvz.contents : eng->saved_trunk_h.data();
+    const float *saved_h_src = (T > M4_MAX_T) ? (const float *)eng->buf_ple_key.contents : eng->saved_trunk_h.data();
     int off = 0;
     while (off < T) {
         @autoreleasepool {
@@ -2713,7 +2739,7 @@ bool q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask)
         return false;
     }
     s->gguf_mmap_size = (size_t)st_g.st_size;
-    s->gguf_mmap_ptr  = ::mmap(nullptr, s->gguf_mmap_size, PROT_READ, MAP_PRIVATE, s->gguf_mmap_fd, 0);
+    s->gguf_mmap_ptr  = ::mmap(nullptr, s->gguf_mmap_size, PROT_READ, MAP_SHARED, s->gguf_mmap_fd, 0);
     if (s->gguf_mmap_ptr == MAP_FAILED) {
         s->gguf_mmap_ptr = nullptr;
         fprintf(stderr, "[q4h_m4] FATAL: mmap main GGUF failed\n");
@@ -2727,7 +2753,7 @@ bool q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask)
         s->mtp_mmap_fd = ::open(eng->mtp_path.c_str(), O_RDONLY);
         if (s->mtp_mmap_fd >= 0 && ::fstat(s->mtp_mmap_fd, &st_m) == 0) {
             s->mtp_mmap_size = (size_t)st_m.st_size;
-            s->mtp_mmap_ptr  = ::mmap(nullptr, s->mtp_mmap_size, PROT_READ, MAP_PRIVATE, s->mtp_mmap_fd, 0);
+            s->mtp_mmap_ptr  = ::mmap(nullptr, s->mtp_mmap_size, PROT_READ, MAP_SHARED, s->mtp_mmap_fd, 0);
             if (s->mtp_mmap_ptr == MAP_FAILED) s->mtp_mmap_ptr = nullptr;
         }
     }
@@ -3030,7 +3056,7 @@ bool q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask)
         int rfd = ::open(cache_path.c_str(), O_RDONLY);
         if (rfd >= 0) {
             size_t map_len = (expected_sz + 16383ULL) & ~16383ULL;
-            void *rp = ::mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, rfd, 0);
+            void *rp = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, rfd, 0);
             if (rp != MAP_FAILED) {
                 id<MTLBuffer> db = [eng->dev newBufferWithBytesNoCopy:rp length:map_len options:MTLResourceStorageModeShared deallocator:nil];
                 if (db) {
@@ -3259,7 +3285,12 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
                 use_seq_pf = (got > 0);
             }
             if (step_cap > M4_MAX_T) {
+                char ebuf[128];
+                snprintf(ebuf, sizeof(ebuf), "(pf1=%.1fMiB scr=%.1fMiB borrow=%.1fMiB)",
+                         pf1 / 1048576.0, borrowed_scr_cap / 1048576.0, s->pf_borrow_len / 1048576.0);
+                m4_log_mem("pf_after_pf_alloc", ebuf);
                 m4_set_scratch_cap(eng, s, step_cap, borrowed_scr_ptr, borrowed_scr_cap);
+                m4_log_mem("pf_after_scratch");
             }
             double alloc_ms = (CFAbsoluteTimeGetCurrent() - t_alloc0) * 1000.0;
             printf("[q4h_m4_prefill] n_tok=%d step_cap=%d seq_pf=%d (bufs=%d, borrow=%d inv=%dL, nax=%d, layer=%.1f MiB, avail=%.0f MiB, alloc=%.1f ms)\n",
@@ -3425,6 +3456,7 @@ int q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, in
 int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || n_tokens <= 0) { if (out_use_seq_pf) *out_use_seq_pf = false; return M4_MAX_T; }
+    m4_log_mem("pf_begin_entry");
     double t_alloc0 = CFAbsoluteTimeGetCurrent();
     int step_cap = M4_MAX_T;
     bool use_seq_pf = false;
@@ -3514,7 +3546,12 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
                 use_seq_pf = (got > 0);
             }
             if (step_cap > M4_MAX_T) {
+                char ebuf[128];
+                snprintf(ebuf, sizeof(ebuf), "(pf1=%.1fMiB scr=%.1fMiB borrow=%.1fMiB)",
+                         pf1 / 1048576.0, borrowed_scr_cap / 1048576.0, s->pf_borrow_len / 1048576.0);
+                m4_log_mem("pf_after_pf_alloc", ebuf);
                 m4_set_scratch_cap(eng, s, step_cap, borrowed_scr_ptr, borrowed_scr_cap);
+                m4_log_mem("pf_after_scratch");
             }
             double alloc_ms = (CFAbsoluteTimeGetCurrent() - t_alloc0) * 1000.0;
             printf("[q4h_hybrid_pf] n_tok=%d step_cap=%d seq_pf=%d (bufs=%d, borrow=%d inv=%dL, nax=%d, avail=%.0f MiB, alloc=%.1f ms)\n",
@@ -3530,6 +3567,7 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
 void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
+    m4_log_mem("pf_end_entry");
     double t_free0 = CFAbsoluteTimeGetCurrent();
     @autoreleasepool {
         if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
@@ -3539,25 +3577,36 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
         if (s->scratch_cap_T > M4_MAX_T) m4_set_scratch_cap(eng, s, M4_MAX_T);
         s->pf_borrowed_slru = false;
     }
+    m4_log_mem("pf_end_after_rel");
     double free_ms = (CFAbsoluteTimeGetCurrent() - t_free0) * 1000.0;
     if (n_tokens >= 192) {
         double t_rw0 = CFAbsoluteTimeGetCurrent();
         if (s->pf_borrow_len > 0 && eng->slru_mem != nullptr) {
-            ::madvise((uint8_t *)eng->slru_mem + s->pf_borrow_start, s->pf_borrow_len, MADV_FREE);
+            ::madvise((uint8_t *)eng->slru_mem + s->pf_borrow_start, s->pf_borrow_len, MADV_FREE_REUSABLE);
         }
+        m4_log_mem("pf_end_after_madv");
         s->pf_borrow_start = 0;
         s->pf_borrow_len   = 0;
         if (eng->ple_mmap != nullptr && eng->ple_file_size > 0) {
             ::madvise(eng->ple_mmap, eng->ple_file_size, MADV_DONTNEED);
         }
-        size_t avail_pre_rw = m4_avail_memory_bytes();
-        if (avail_pre_rw < 2048ULL * 1024ULL * 1024ULL) {
+        size_t ext_pre_rw = 0;
+        {
+            task_vm_info_data_t vmi;
+            mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmi, &vcnt) == KERN_SUCCESS) {
+                ext_pre_rw = (size_t)vmi.external;
+            }
+        }
+        if (ext_pre_rw > 0 && ext_pre_rw < 1500ULL * 1024ULL * 1024ULL) {
             m4_warm_dense_mmap(eng, s);
         }
+        m4_log_mem("pf_end_after_rewarm");
         double rewarm_ms = (CFAbsoluteTimeGetCurrent() - t_rw0) * 1000.0;
         size_t avail_post = m4_avail_memory_bytes();
-        printf("[q4h_hybrid_pf] release=%.1f ms rewarm=%.1f ms avail_post=%.0f MiB\n",
-               free_ms, rewarm_ms, avail_post / (1024.0 * 1024.0));
+        printf("[q4h_hybrid_pf] release=%.1f ms rewarm=%.1f ms avail_post=%.0f MiB | gpu_split(trunk=%.0f moe=%.0f io=%.0f head=%.0f)\n",
+               free_ms, rewarm_ms, avail_post / (1024.0 * 1024.0),
+               s->stats.ms_trunk_gpu, s->stats.ms_moe_gpu, s->stats.ms_moe_io, s->stats.ms_head);
         fflush(stdout);
     }
 }
@@ -3638,6 +3687,7 @@ void q4h_m4_hybrid_run_gpu_layers(
     int wr_ping = 1 - rd_ping;
 
     for (int il = il_start; il < il_end; il++) {
+        if (T >= 192 && (il == 4 || il == 39)) m4_log_mem(il == 4 ? "pf_L04" : "pf_L39");
         @autoreleasepool {
         const auto &L = s->layers[il];
 
@@ -3727,13 +3777,14 @@ void q4h_m4_hybrid_run_gpu_layers(
             m4_encode_dense_mm(enc, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in,   0, T);
 
             QsaFullArgsHost qa = { (uint32_t)pos0, uT, (uint32_t)s->max_ctx };
+            uint32_t q_prep_y = (T >= 16 && eng->has_nax) ? ((uT + 7u) & ~7u) : uT;
             [enc setComputePipelineState:s->pso_qsa_prep_q];
             [enc setBuffer:s->buf_q_full                         offset:0 atIndex:0];
             [enc setBuffer:s->dense_bufs[L.attn_q_norm.buf_idx]  offset:L.attn_q_norm.off atIndex:1];
             [enc setBuffer:s->buf_q_fp16                         offset:0 atIndex:2];
             [enc setBuffer:s->buf_q_gate                         offset:0 atIndex:3];
             [enc setBytes:&qa length:sizeof(qa) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(16, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(16, q_prep_y, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             [enc setComputePipelineState:s->pso_qsa_prep_kv];
             [enc setBuffer:s->buf_k_in                           offset:0 atIndex:0];
@@ -3752,8 +3803,13 @@ void q4h_m4_hybrid_run_gpu_layers(
                 [enc setBuffer:s->buf_q_gate  offset:0 atIndex:3];
                 [enc setBuffer:s->buf_gdn_out offset:0 atIndex:4];
                 [enc setBytes:&qa length:sizeof(qa) atIndex:5];
-                [enc setThreadgroupMemoryLength:27648 atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                if (eng->has_nax) {
+                    [enc setThreadgroupMemoryLength:28672 atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                } else {
+                    [enc setThreadgroupMemoryLength:27648 atIndex:0];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1) / 2, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                }
             } else {
                 [enc setComputePipelineState:s->pso_qsa_attend];
                 [enc setBuffer:s->buf_q_fp16  offset:0 atIndex:0];
@@ -4152,7 +4208,7 @@ void q4h_m4_hybrid_trunk_finish(
     if (save_trunk_h) {
         if (T > M4_MAX_T) {
             const size_t total_b = (size_t)T * Q4_HC_DIM * sizeof(float);
-            uint8_t *dst_p = (uint8_t *)s->buf_qkvz.contents;
+            uint8_t *dst_p = (uint8_t *)eng->buf_ple_key.contents;
             const uint8_t *src_p = (const uint8_t *)eng->buf_res_hc.contents;
             dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t w) {
                 size_t b0 = (w * total_b) / 8;
@@ -4197,7 +4253,7 @@ void q4h_m4_hybrid_set_pending_h_prefill(q4h_engine_t *eng, int step) {
     if (!s || step <= 0) return;
     if (step > M4_MAX_T) {
         memcpy(eng->pending_h.data(),
-               (const float *)s->buf_qkvz.contents + (size_t)(step - 1) * Q4_HC_DIM,
+               (const float *)eng->buf_ple_key.contents + (size_t)(step - 1) * Q4_HC_DIM,
                Q4_HC_DIM * sizeof(float));
     } else {
         q4h_set_pending_h_from_trunk(eng, step - 1);

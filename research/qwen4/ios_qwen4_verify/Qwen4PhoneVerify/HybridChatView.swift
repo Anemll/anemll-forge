@@ -18,10 +18,11 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showWeightsSheet: Bool = false
     @Published var showRamSheet: Bool = false
     @Published var targetTotalRamGB: Double = {
-        let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
-        if saved >= 4.0 { return saved }
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        return physGB >= 10.0 ? 6.0 : 4.25
+        let maxCap = max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
+        let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
+        if saved >= 4.0 { return min(maxCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
+        return physGB >= 10.0 ? min(maxCap, 5.75) : 4.25
     }()
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
@@ -54,9 +55,9 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     var maxSelectableTotalRamGB: Double {
-        // Keep >= ~980 MB free so XNU never evicts lm_head from clean UBC (6.00 GB cap on 12 GB iPhones -> 4992 MiB SLRU)
+        // Keep >= ~1.6 GB free below Jetsam & avoid XNU compressor/UBC thrashing with MAP_SHARED dense weights (5.75 GB -> 4736 MiB SLRU on 12 GB iPhones)
         let cap = (devicePhysicalRamGB * 0.53 * 4.0).rounded(.down) / 4.0
-        return max(4.25, min(6.00, cap))
+        return max(4.25, min(5.75, cap))
     }
 
     var computedMoeCacheMiB: Int {
@@ -236,7 +237,7 @@ final class HybridChatViewModel: ObservableObject {
                             self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             self?.thermal = hybridThermalStrPublic()
                             if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP3...", nTok, preTps, preMs)
+                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP5...", nTok, preTps, preMs)
                             }
                         }
                     },
@@ -840,7 +841,7 @@ private struct RamBudgetSheet: View {
                         }
 
                         HStack(spacing: 8) {
-                            ForEach([4.5, 5.25, 6.0, 6.5].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
+                            ForEach([4.5, 5.0, 5.5, 5.75].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
                                 Button(String(format: "%.2g GB", preset)) {
                                     draftTotalGB = preset
                                 }
