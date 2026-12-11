@@ -625,58 +625,80 @@ struct HybridChatView: View {
                                                  : (vm.aneBundlesLoaded > 0 ? .green : .red))
                                 .cornerRadius(5)
                         }
-                        HStack(spacing: 5) {
-                            if vm.isLoading {
-                                ProgressView()
-                                    .progressViewStyle(.circular)
-                                    .tint(.yellow)
-                                    .scaleEffect(0.65)
-                                    .frame(width: 12, height: 12)
+                        Button(action: {
+                            isInputFocused = false
+                            vm.showRamSheet = true
+                        }) {
+                            HStack(spacing: 5) {
+                                if vm.isLoading {
+                                    ProgressView()
+                                        .progressViewStyle(.circular)
+                                        .tint(.yellow)
+                                        .scaleEffect(0.65)
+                                        .frame(width: 12, height: 12)
+                                }
+                                Text(vm.statusText)
+                                    .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
+                                    .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                    .lineLimit(1)
                             }
-                            Text(vm.statusText)
-                                .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
-                                .foregroundColor(vm.isLoaded ? .green : .yellow)
-                                .lineLimit(1)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isGenerating)
                     }
                     Spacer(minLength: 4)
-                    Button(action: { vm.showRamSheet = true }) {
-                        let badge = vm.thinkingLevel == .off
-                            ? "\(vm.maxContextLabel)"
-                            : "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge)"
+                    Button(action: {
+                        isInputFocused = false
+                        vm.showRamSheet = true
+                    }) {
+                        let badge = "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge) ▾"
                         Label(badge, systemImage: "slider.horizontal.3")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, isLandscape ? 7 : 8)
                             .padding(.vertical, isLandscape ? 5 : 6)
-                            .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.24) : Color.indigo.opacity(0.40))
+                            .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.24) : Color.indigo.opacity(0.42))
                             .foregroundColor(vm.thinkingLevel == .off ? .orange : .cyan)
                             .cornerRadius(8)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(vm.isGenerating)
 
                     Button(action: {
+                        isInputFocused = false
                         weightsMgr.refreshLocalStatus()
                         vm.showWeightsSheet = true
                     }) {
                         Label("Weights", systemImage: weightsMgr.allRequiredReady ? "checkmark.icloud" : "icloud.and.arrow.down")
                             .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, isLandscape ? 8 : 10)
+                            .lineLimit(1)
+                            .padding(.horizontal, isLandscape ? 8 : 9)
                             .padding(.vertical, isLandscape ? 5 : 6)
                             .background(weightsMgr.allRequiredReady ? Color.white.opacity(0.12) : Color.blue.opacity(0.65))
                             .foregroundColor(.white)
                             .cornerRadius(8)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(vm.isGenerating)
 
-                    Button(action: { vm.resetChat() }) {
+                    Button(action: {
+                        isInputFocused = false
+                        vm.resetChat()
+                    }) {
                         Label("Reset", systemImage: "arrow.counterclockwise")
                             .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, isLandscape ? 8 : 10)
+                            .lineLimit(1)
+                            .padding(.horizontal, isLandscape ? 8 : 9)
                             .padding(.vertical, isLandscape ? 5 : 6)
                             .background(Color.white.opacity(0.12))
                             .foregroundColor(.white)
                             .cornerRadius(8)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(vm.isGenerating || !vm.isLoaded)
                 }
 
@@ -743,9 +765,10 @@ struct HybridChatView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, isLandscape ? 5 : 10)
-            .background(Color(red: 0.08, green: 0.09, blue: 0.12))
-            .contentShape(Rectangle())
-            .onTapGesture { isInputFocused = false }
+            .background(
+                Color(red: 0.08, green: 0.09, blue: 0.12)
+                    .onTapGesture { isInputFocused = false }
+            )
 
             Divider().background(Color.white.opacity(0.15))
 
