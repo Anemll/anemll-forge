@@ -1,5 +1,7 @@
 # Anemll Forge (`v0.1.x-alpha`) — Qwen4-35B-A3B for iPhone (Apple A20 Pro)
 
+![Anemll Forge v0.1-alpha: 56.4B Qwen4-35B-A3B Hybrid ANE + Metal 4 NAX GPU + NVMe SSD Architecture on iPhone 18 Pro](docs/images/anemll_forge_qwen4_35b_architecture.jpg)
+
 > **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`) — Build from Source (Pre-TestFlight).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally and offline** on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** using standalone **CoreAI ANE (Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (**zero `llama.cpp` or `ggml` runtime code**).
 > *(TestFlight beta is currently in submission—until it is live, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
@@ -88,35 +90,7 @@ xcrun devicectl device install app \
 
 ## Hybrid ANE + Metal 4 GPU + NVMe SSD Architecture
 
-Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table)—nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope). Anemll Forge splits inference across all three Apple Silicon subsystems simultaneously to avoid both OOM and mobile GPU thermal throttling:
-
-```text
-+---------------------------------------------------------------------------------------------------+
-|                           APPLE A20 PRO (h19p, 12 GB UMA, iOS 27.2+)                              |
-|                Zero llama.cpp / ggml symbols  •  CoreAI ANE Mode-2 INT8 (mode0 = 0)               |
-+---------------------------------------------------------------------------------------------------+
-|                                                                                                   |
-|  [1] COREAI ANE (Mode-2 Bonded INT8)           [2] METAL 4.0 NAX GPU                              |
-|  ───────────────────────────────────           ─────────────────────                              |
-|  • Decode / MTP5 Verify (46 calls/cyc):        • Decode / MTP5 Verify (T <= 6):                   |
-|    - 40/40L Shared Expert (shexp_all40_t6)       - 40/40L Routed MoE (256 IQ2_S experts, top-8)   |
-|      runs IN PARALLEL with GPU Routed MoE        - 24/30L GDN mixers + 10/10L QSA Attention       |
-|    - 6/30L GDN Mixers (L00–02, L16–18, t6)       - blk.40 Adaptive MTP5 Drafter (T=1, 1–5 tok)    |
-|  • 4K Prefill (1,050 calls, 30/30L GDN):         - 248K Q5_K Verification LM Head (6.1 ms/cyc)    |
-|    - Streams 10× p128+p32 GDN chunks           • 4K Prefill (Wavefront):                          |
-|      concurrently with GPU MoE & QSA             - 10/10L QSA NAX FlashAttn-2 + 40/40L NAX MoE    |
-|                                                                                                   |
-|                        ▲  Zero-Copy Shared Buffers / 2-CB Async Overlap  ▲                        |
-|                        └────────────────────────┬────────────────────────┘                        |
-|                                                 ▼                                                 |
-|  [3] NVMe SSD + EXACT-SLAB MEMORY HIERARCHY (~28.4 GB on Flash → ~5.7 GB Active RAM)              |
-|  ───────────────────────────────────────────────────────────────────────────────────              |
-|  • 4,800 MiB ClassLRU/SLRU Expert Cache (95–97% warm hit rate; 216 MiB dedicated blk.40 MTP slab) |
-|  • 8-Lane F_NOCACHE pread: Decode fetches only 3–5% miss experts; Prefill streams 10 GB in        |
-|    ping-pong borrowed-SLRU buffers (0 ms I/O stall, MADV_FREE_REUSABLE reclaimed immediately)     |
-|  • 20.5B Engram PLE (11.52 GB IQ4_NL) & 248K LM Head: clean MAP_SHARED mmap (0 MB dirty RAM)      |
-+---------------------------------------------------------------------------------------------------+
-```
+Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table)—nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope). Anemll Forge splits inference across all three Apple Silicon subsystems simultaneously to avoid both OOM and mobile GPU thermal throttling.
 
 ### Decode (`T <= 6`) vs. Long-Context Prefill (`T >= 1024`) Split
 

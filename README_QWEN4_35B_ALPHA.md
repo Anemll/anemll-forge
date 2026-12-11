@@ -15,7 +15,9 @@ To sustain high throughput without thermal throttling on mobile silicon, the eng
 
 ## Hybrid ANE + Metal 4 GPU + NVMe SSD Architecture
 
-Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table) — nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44 GB` effective iOS app Jetsam envelope). Anemll Forge solves both the **memory wall** and the **mobile thermal wall** by running **CoreAI ANE**, **Metal 4.0 NAX GPU**, and **8-lane NVMe SSD** concurrently as three specialized engines:
+![Anemll Forge v0.1-alpha: 56.4B Qwen4-35B-A3B Hybrid ANE + Metal 4 NAX GPU + NVMe SSD Architecture on iPhone 18 Pro](docs/images/anemll_forge_qwen4_35b_architecture.jpg)
+
+Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table) — nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44 GB` effective iOS app Jetsam envelope). Anemll Forge solves both the **memory wall** and the **mobile thermal wall** by running **CoreAI ANE**, **Metal 4.0 NAX GPU**, and **8-lane NVMe SSD** concurrently as three specialized engines.
 
 ```text
 +---------------------------------------------------------------------------------------------------+
