@@ -2,9 +2,10 @@
 
 ![Anemll Forge v0.1-alpha: 56.4B Qwen4-35B-A3B Hybrid ANE + Metal 4 NAX GPU + NVMe SSD Architecture on iPhone 18 Pro](docs/images/anemll_forge_qwen4_35b_architecture.jpg)
 
-> **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`) — Build from Source (Pre-TestFlight).**
+> **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally and offline** on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** using standalone **CoreAI ANE (Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (**zero `llama.cpp` or `ggml` runtime code**).
-> *(TestFlight beta is currently in submission—until it is live, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+>
+> **iOS Public TestFlight:** https://testflight.apple.com/join/Z9vasyqk *(Apple Beta App Review approval is currently pending — until approved, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`753 tok/s`) |
 | :---: | :---: |
