@@ -182,8 +182,8 @@ Anemll Forge `v0.1.x-alpha` builds on prior ANEMLL research and the open-source 
 - **Unsloth — [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF):**
   - `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (`11.52 GB`, `11,520,258,240` bytes): `IQ4_NL` quantization of the 20.5B Engram (`PLE`) n-gram table, clean-`mmap` streamed on iPhone and Mac.
   - `mtp-Qwen4-35B-A3B-Q4_K.gguf` (`1.58 GB`, `1,578,429,920` bytes, Dec 7 standalone release, commit `252c8a4e`): `blk.40` Multi-Token Prediction (`MTP5`) speculative drafter — used directly for the `Q4_K` Metal 4 drafter MoE pool (`216 MiB` SLRU) and as the precision source for the matched `blk.40` dense/mHC/router/QSA/ShExp weights in `small_weights.bin` (Apache-2.0).
-- **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference Qwen4-35B-A3B model details (`ds4`) and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity verification.
 - **GGML / `llama.cpp` Community:** GGUF container specification and `IQ2_S`, `IQ4_NL`, `Q4_K`, and `Q5_K` quantization formats *(all Metal 4 and CoreAI inference code in Anemll Forge is independently implemented)*.
+- **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference Qwen4-35B-A3B model details (`ds4`) and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity verification.
 - **Apple CoreAI & Metal 4:** This is an independent ANEMLL research project; no endorsement by Apple, Qwen, Alibaba Cloud, ISTA-DASLab, Unsloth, or any upstream author is claimed.
 
 ---
