@@ -153,6 +153,15 @@ struct VerifyView: View {
 
 // MARK: - Memory & Thermal Helpers
 
+@inline(__always)
+private func syncWaitCB(_ cb: MTLCommandBuffer) {
+    cb.waitUntilCompleted()
+}
+
+private struct SendableRawPtr: @unchecked Sendable {
+    let p: UnsafeMutableRawPointer
+}
+
 private func physFootprintMB() -> Double {
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
@@ -1169,13 +1178,14 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
             let nThr = min(4, nExps)
             let perT = ((nBytes + nThr - 1) / nThr + 4095) & ~4095
             let baseOff = Int64(256 * 1024 * 1024) + Int64((layerIdx * 17) % 8000) * Int64(EXP_BYTES_275)
+            let dstBox = SendableRawPtr(p: dst)
             for w in 0..<nThr {
                 let s = w * perT
                 if s >= nBytes { continue }
                 let cnt = min(perT, nBytes - s)
                 ssdGroup.enter()
                 ssdQ.async {
-                    _ = Darwin.pread(fd, dst.advanced(by: s), cnt, off_t(baseOff + Int64(s)))
+                    _ = Darwin.pread(fd, dstBox.p.advanced(by: s), cnt, off_t(baseOff + Int64(s)))
                     ssdGroup.leave()
                 }
             }
@@ -1188,11 +1198,11 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
         let rGdn4 = try await benchSingle(fnGdn4, warmup: 5, iters: 40)
         let rSh4  = try await benchSingle(fnSh4, warmup: 5, iters: 40)
         // Warmup & time Metal decode MoE alone
-        for _ in 0..<5 { submitDecodeMetal().waitUntilCompleted() }
+        for _ in 0..<5 { syncWaitCB(submitDecodeMetal()) }
         var mtlTimes: [Double] = []
         for _ in 0..<40 {
             let t0 = CFAbsoluteTimeGetCurrent()
-            submitDecodeMetal().waitUntilCompleted()
+            syncWaitCB(submitDecodeMetal())
             mtlTimes.append((CFAbsoluteTimeGetCurrent() - t0) * 1e3)
         }
         mtlTimes.sort()
@@ -1211,7 +1221,7 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
                 try await callGdn4.runOnce()
                 try await callSh4.runOnce()
                 readSsdMisses(nExps: nMiss, layerIdx: l)
-                submitDecodeMetal().waitUntilCompleted()
+                syncWaitCB(submitDecodeMetal())
             }
             let seq40Ms = (CFAbsoluteTimeGetCurrent() - tSeq0) * 1e3
 
@@ -1229,7 +1239,7 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
 
                 let cb = submitDecodeMetal()
                 try await callSh4.runOnce()
-                cb.waitUntilCompleted()
+                syncWaitCB(cb)
             }
             let ov40Ms = (CFAbsoluteTimeGetCurrent() - tOv0) * 1e3
 
@@ -1243,7 +1253,7 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
                 }
                 try await callGdn4.runOnce()
                 try await callSh4.runOnce()
-                cb.waitUntilCompleted()
+                syncWaitCB(cb)
                 await ssdTask.value
             }
             let pipe40Ms = (CFAbsoluteTimeGetCurrent() - tPipe0) * 1e3
@@ -1316,13 +1326,14 @@ private func runHybridAneMetalBench(_ emit: @escaping @Sendable (String) -> Void
             let nThr = 8
             let perT = ((nBytes + nThr - 1) / nThr + 4095) & ~4095
             let baseOff = Int64(512 * 1024 * 1024) + Int64((chunkIdx * 16) % 9000) * Int64(EXP_BYTES_275)
+            let dstBox = SendableRawPtr(p: dst)
             for w in 0..<nThr {
                 let s = w * perT
                 if s >= nBytes { continue }
                 let cnt = min(perT, nBytes - s)
                 ssdGroup.enter()
                 ssdQ.async {
-                    _ = Darwin.pread(fd, dst.advanced(by: s), cnt, off_t(baseOff + Int64(s)))
+                    _ = Darwin.pread(fd, dstBox.p.advanced(by: s), cnt, off_t(baseOff + Int64(s)))
                     ssdGroup.leave()
                 }
             }

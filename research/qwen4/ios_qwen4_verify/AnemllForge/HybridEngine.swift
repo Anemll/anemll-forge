@@ -407,6 +407,20 @@ private let q4hAneShExpWaitTrampoline: q4h_ane_shexp_wait_fn = { ctx in
 
 // MARK: - Reusable Interactive & Benchmark Session (Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX)
 
+@inline(__always)
+private func syncWaitGroup(_ g: DispatchGroup) {
+    g.wait()
+}
+
+@inline(__always)
+private func syncWaitSem(_ s: DispatchSemaphore) {
+    s.wait()
+}
+
+private struct SendableBox<T>: @unchecked Sendable {
+    let v: T
+}
+
 actor Qwen4HybridSession {
     static let defaultAneLayers = 6 // 2 t6-only INT8 Mode-2 GDN chunks (L00..02, L16..18) + 40L ANE ShExp (46 ANE calls/cyc, 536 MB wired, 741+ t/s 4K, 43+ t/s C11!)
     static let expectedBundles = 3 // 2 t6-only INT8 GDN chunks + 1 40L INT8 ShExp bundle
@@ -1578,7 +1592,7 @@ actor Qwen4HybridSession {
         var il = 0
         while il < 40 {
             if let stop = shouldStop, await stop() {
-                gpuPostGroup.wait()
+                syncWaitGroup(gpuPostGroup)
                 return []
             }
             if !isAneLayer(il) {
@@ -1600,9 +1614,9 @@ actor Qwen4HybridSession {
                     let gpuIl = Int32(end - 1)
                     let nTiles = Int32(tiles.count)
                     let tFull = Int32(T)
-                    let engPtr = eng
+                    let engBox = SendableBox(v: eng)
                     let p64Stride = pfP64Stride
-                    let curPtrsSnap = useZC ? pfCurP64Ptrs : []
+                    let curPtrsBox = SendableBox(v: useZC ? pfCurP64Ptrs : [])
                     let nextIsStreamed = (layers[end] == nil)
                     let nextAneLimit = nextIsStreamed ? streamAneTokens : T
                     for (ti, tile) in tiles.enumerated() {
@@ -1613,17 +1627,17 @@ actor Qwen4HybridSession {
                         gpuPostGroup.enter()
                         gpuPostQueue.async {
                             if useZC && nP64 > 0 {
-                                let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
+                                let curSlice = Array(curPtrsBox.v[b0..<(b0 + Int(nP64))])
                                 curSlice.withUnsafeBufferPointer { cbp in
                                     q4h_m4_hybrid_gpu_moe_tile_zc(
-                                        engPtr, gpuIl, Int32(ti), nTiles,
+                                        engBox.v, gpuIl, Int32(ti), nTiles,
                                         Int32(tile.off), Int32(tile.len), tFull,
                                         pfEarlyPf, nP64, p64Stride, pfStep32, cbp.baseAddress
                                     )
                                 }
                             } else {
                                 q4h_m4_hybrid_gpu_moe_tile_zc(
-                                    engPtr, gpuIl, Int32(ti), nTiles,
+                                    engBox.v, gpuIl, Int32(ti), nTiles,
                                     Int32(tile.off), Int32(tile.len), tFull,
                                     pfEarlyPf, 0, p64Stride, pfStep32, nil
                                 )
@@ -1699,17 +1713,17 @@ actor Qwen4HybridSession {
                             let curIl = Int32(il)
                             let nTiles = Int32(tiles.count)
                             let tFull = Int32(T)
-                            let engPtr = eng
+                            let engBox = SendableBox(v: eng)
                             let prevSems = prevTileCommitted
                             let p64Stride = pfP64Stride
-                            let outPtrsSnap = useZC ? pfOutP64Ptrs : []
-                            let curPtrsSnap = (useZC && canFuseNextPerTile) ? pfCurP64Ptrs : []
+                            let outPtrsBox = SendableBox(v: useZC ? pfOutP64Ptrs : [])
+                            let curPtrsBox = SendableBox(v: (useZC && canFuseNextPerTile) ? pfCurP64Ptrs : [])
 
                             for (ti, tile) in tiles.enumerated() {
                                 if let ps = prevSems {
                                     let tw0 = CFAbsoluteTimeGetCurrent()
-                                    ps[ti].wait()
-                                    q4h_m4_hybrid_wait_next_tile(engPtr, curIl, Int32(ti))
+                                    syncWaitSem(ps[ti])
+                                    q4h_m4_hybrid_wait_next_tile(engBox.v, curIl, Int32(ti))
                                     msAnePreWall += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3
                                 }
                                 if useZC {
@@ -1723,13 +1737,13 @@ actor Qwen4HybridSession {
                                 gpuPostGroup.enter()
                                 gpuPostQueue.async {
                                     if useZC {
-                                        let outSlice = Array(outPtrsSnap[b0..<(b0 + Int(nP64))])
+                                        let outSlice = Array(outPtrsBox.v[b0..<(b0 + Int(nP64))])
                                         outSlice.withUnsafeBufferPointer { obp in
                                             if canFuseNextPerTile {
-                                                let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
+                                                let curSlice = Array(curPtrsBox.v[b0..<(b0 + Int(nP64))])
                                                 curSlice.withUnsafeBufferPointer { cbp in
                                                     q4h_m4_hybrid_ane_post_tile_zc(
-                                                        engPtr, curIl, Int32(ti), nTiles,
+                                                        engBox.v, curIl, Int32(ti), nTiles,
                                                         Int32(tile.off), Int32(tile.len), tFull,
                                                         pfEarlyPf, true, false, nP64, p64Stride, pfStep32,
                                                         obp.baseAddress, cbp.baseAddress
@@ -1737,7 +1751,7 @@ actor Qwen4HybridSession {
                                                 }
                                             } else {
                                                 q4h_m4_hybrid_ane_post_tile_zc(
-                                                    engPtr, curIl, Int32(ti), nTiles,
+                                                    engBox.v, curIl, Int32(ti), nTiles,
                                                     Int32(tile.off), Int32(tile.len), tFull,
                                                     pfEarlyPf, false, false, nP64, p64Stride, pfStep32,
                                                     obp.baseAddress, nil
@@ -1745,7 +1759,7 @@ actor Qwen4HybridSession {
                                             }
                                         }
                                     } else {
-                                        q4h_m4_hybrid_ane_post_tile(engPtr, curIl, Int32(ti), nTiles, Int32(tile.off), Int32(tile.len), tFull, pfEarlyPf, canFuseNextPerTile)
+                                        q4h_m4_hybrid_ane_post_tile(engBox.v, curIl, Int32(ti), nTiles, Int32(tile.off), Int32(tile.len), tFull, pfEarlyPf, canFuseNextPerTile)
                                     }
                                     semToSignal?.signal()
                                     self.gpuPostGroup.leave()
@@ -1755,7 +1769,7 @@ actor Qwen4HybridSession {
                                 prevTileCommitted = curSems
                             } else {
                                 let tpo = CFAbsoluteTimeGetCurrent()
-                                gpuPostGroup.wait()
+                                syncWaitGroup(gpuPostGroup)
                                 msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo) * 1e3
                                 prevTileCommitted = nil
                             }
@@ -1845,18 +1859,18 @@ actor Qwen4HybridSession {
                 let curIl = Int32(il)
                 let nTiles = Int32(tiles.count)
                 let tFull = Int32(T)
-                let engPtr = eng
+                let engBox = SendableBox(v: eng)
                 let prevSems = prevTileCommitted
                 let p64Stride = pfP64Stride
-                let outPtrsSnap = pfOutP64Ptrs
-                let curPtrsSnap = canFuseNextPerTile ? pfCurP64Ptrs : []
+                let outPtrsBox = SendableBox(v: pfOutP64Ptrs)
+                let curPtrsBox = SendableBox(v: canFuseNextPerTile ? pfCurP64Ptrs : [])
                 let useGpuTailSplit = (resL == nil) && (pfGpuTailArg >= 1)
 
                 for (ti, tile) in tiles.enumerated() {
                     if let ps = prevSems {
                         let tw0 = CFAbsoluteTimeGetCurrent()
-                        ps[ti].wait()
-                        q4h_m4_hybrid_wait_next_tile(engPtr, curIl, Int32(ti))
+                        syncWaitSem(ps[ti])
+                        q4h_m4_hybrid_wait_next_tile(engBox.v, curIl, Int32(ti))
                         msAnePreWall += (CFAbsoluteTimeGetCurrent() - tw0) * 1e3
                     }
                     let aneLen = useGpuTailSplit
@@ -1898,13 +1912,13 @@ actor Qwen4HybridSession {
                     gpuPostGroup.enter()
                     gpuPostQueue.async {
                         if nP64 > 0 {
-                            let outSlice = Array(outPtrsSnap[b0..<(b0 + Int(nP64))])
+                            let outSlice = Array(outPtrsBox.v[b0..<(b0 + Int(nP64))])
                             outSlice.withUnsafeBufferPointer { obp in
                                 if canFuseNextPerTile {
-                                    let curSlice = Array(curPtrsSnap[b0..<(b0 + Int(nP64))])
+                                    let curSlice = Array(curPtrsBox.v[b0..<(b0 + Int(nP64))])
                                     curSlice.withUnsafeBufferPointer { cbp in
                                         q4h_m4_hybrid_ane_post_tile_zc(
-                                            engPtr, curIl, Int32(ti), nTiles,
+                                            engBox.v, curIl, Int32(ti), nTiles,
                                             Int32(tile.off), Int32(tile.len), tFull,
                                             pfEarlyPf, true, hasGpuTail, nP64, p64Stride, pfStep32,
                                             obp.baseAddress, cbp.baseAddress
@@ -1912,7 +1926,7 @@ actor Qwen4HybridSession {
                                     }
                                 } else {
                                     q4h_m4_hybrid_ane_post_tile_zc(
-                                        engPtr, curIl, Int32(ti), nTiles,
+                                        engBox.v, curIl, Int32(ti), nTiles,
                                         Int32(tile.off), Int32(tile.len), tFull,
                                         pfEarlyPf, false, hasGpuTail, nP64, p64Stride, pfStep32,
                                         obp.baseAddress, nil
@@ -1921,7 +1935,7 @@ actor Qwen4HybridSession {
                             }
                         } else {
                             q4h_m4_hybrid_ane_post_tile_zc(
-                                engPtr, curIl, Int32(ti), nTiles,
+                                engBox.v, curIl, Int32(ti), nTiles,
                                 Int32(tile.off), Int32(tile.len), tFull,
                                 pfEarlyPf, canFuseNextPerTile, hasGpuTail, 0, p64Stride, pfStep32,
                                 nil, nil
@@ -1939,7 +1953,7 @@ actor Qwen4HybridSession {
                     prevTileCommitted = curSems
                 } else {
                     let tpo = CFAbsoluteTimeGetCurrent()
-                    gpuPostGroup.wait()
+                    syncWaitGroup(gpuPostGroup)
                     msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo) * 1e3
                     prevTileCommitted = nil
                 }
@@ -1957,7 +1971,7 @@ actor Qwen4HybridSession {
                 if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
             }
         }
-        gpuPostGroup.wait()
+        syncWaitGroup(gpuPostGroup)
 
         let wantAll = (allLogits && T > 1)
         var outIds = [Int32](repeating: 0, count: computeLogits ? (wantAll ? T : 1) : 1)
@@ -2020,7 +2034,6 @@ actor Qwen4HybridSession {
             let isLast = (idx + step == N)
             let chunkPf = useSeqPf && (step >= 192)
             let baseDone = idx
-            let callsBase = aneCallsSession
 
             let preds = try await forwardTrunkHybrid(
                 tokens: chunk,
@@ -2032,7 +2045,7 @@ actor Qwen4HybridSession {
                 useSeqPf: chunkPf,
                 shouldStop: shouldStop,
                 onLayerProgress: onProgress.map { cb in
-                    { doneLayers, liveAneCalls in
+                    { @Sendable doneLayers, liveAneCalls in
                         let dt = max(CFAbsoluteTimeGetCurrent() - tStart, 1e-6)
                         let est = min(N, baseDone + (step * doneLayers) / 40)
                         cb(est, N, Double(est) / dt, liveAneCalls)
@@ -2422,7 +2435,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             let mtpHitRate = (st.mtp_hits + st.mtp_misses > 0)
                 ? 100.0 * Double(st.mtp_hits) / Double(st.mtp_hits + st.mtp_misses) : 0.0
             let aneTel = await sess.getAneTelemetry()
-            let aneL   = await sess.aneLayerCount
+            let aneL   = sess.aneLayerCount
 
             let modeLabel = enableMtp
                 ? String(format: "MTP%d Interleaved %d/40L ANE INT8 + %d/40L Metal4 NAX", mtpMode, aneL, 40 - aneL)

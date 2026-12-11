@@ -7,6 +7,11 @@ struct ChatMessage: Identifiable {
     var statsLine: String = ""
 }
 
+private final class WeakVMBox: @unchecked Sendable {
+    weak var vm: HybridChatViewModel?
+    init(_ vm: HybridChatViewModel) { self.vm = vm }
+}
+
 @MainActor
 final class HybridChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
@@ -111,35 +116,38 @@ final class HybridChatViewModel: ObservableObject {
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
         statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let box = WeakVMBox(self)
+        Task.detached(priority: .userInitiated) {
             do {
                 let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
                     Task { @MainActor in
-                        self?.statusText = progress
-                        self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                        self?.thermal = hybridThermalStrPublic()
+                        box.vm?.statusText = progress
+                        box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                        box.vm?.thermal = hybridThermalStrPublic()
                     }
                 }
                 let tel = await sess.getAneTelemetry()
                 await MainActor.run {
-                    self?.session = sess
-                    self?.isLoaded = true
-                    self?.isLoading = false
-                    self?.aneBundlesLoaded = tel.bundles
-                    self?.aneGdnLayers = tel.gdnLayers
-                    self?.aneShExpActive = tel.shExpActive
-                    self?.aneArch = tel.arch
-                    self?.aneCalls = tel.sessionCalls
+                    guard let vm = box.vm else { return }
+                    vm.session = sess
+                    vm.isLoaded = true
+                    vm.isLoading = false
+                    vm.aneBundlesLoaded = tel.bundles
+                    vm.aneGdnLayers = tel.gdnLayers
+                    vm.aneShExpActive = tel.shExpActive
+                    vm.aneArch = tel.arch
+                    vm.aneCalls = tel.sessionCalls
                     let aneDesc = tel.shExpActive ? "\(tel.gdnLayers)L GDN+40L ShExp" : "\(tel.gdnLayers)/40L"
-                    self?.statusText = String(format: "Ready · ANE %@ %@ INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, aneDesc, Double(cacheMiB) / 1024.0)
-                    self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                    self?.thermal = hybridThermalStrPublic()
+                    vm.statusText = String(format: "Ready · ANE %@ %@ INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, aneDesc, Double(cacheMiB) / 1024.0)
+                    vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    vm.thermal = hybridThermalStrPublic()
                 }
             } catch {
                 await MainActor.run {
-                    self?.isLoading = false
-                    self?.aneBundlesLoaded = 0
-                    self?.statusText = "ANE Load failed: \(error.localizedDescription)"
+                    guard let vm = box.vm else { return }
+                    vm.isLoading = false
+                    vm.aneBundlesLoaded = 0
+                    vm.statusText = "ANE Load failed: \(error.localizedDescription)"
                 }
             }
         }
@@ -219,60 +227,63 @@ final class HybridChatViewModel: ObservableObject {
             }
         }
 
-        genTask = Task.detached(priority: .userInitiated) { [weak self] in
+        let box = WeakVMBox(self)
+        genTask = Task.detached(priority: .userInitiated) {
             let summary: String
             do {
                 summary = try await sess.generateTurn(
                     promptText: promptTurn,
                     maxNewTokens: 2048,
                     enableMtp: true,
-                    shouldStop: { [weak self] in
-                        await MainActor.run { self?.stopRequested ?? true }
+                    shouldStop: {
+                        await MainActor.run { box.vm?.stopRequested ?? true }
                     },
                     onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                         Task { @MainActor in
-                            self?.prefillTps = tpsSoFar
-                            self?.aneCalls = aneCallsSoFar
-                            self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            self?.thermal = hybridThermalStrPublic()
-                            if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s · ANE %llu calls)...", doneToks, totalToks, tpsSoFar, aneCallsSoFar)
+                            guard let vm = box.vm else { return }
+                            vm.prefillTps = tpsSoFar
+                            vm.aneCalls = aneCallsSoFar
+                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            vm.thermal = hybridThermalStrPublic()
+                            if assistantIdx < vm.messages.count {
+                                vm.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s · ANE %llu calls)...", doneToks, totalToks, tpsSoFar, aneCallsSoFar)
                             }
                         }
                     },
                     onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                         Task { @MainActor in
-                            self?.prefillTps = preTps
-                            self?.aneCalls = aneCallsNow
-                            self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            self?.thermal = hybridThermalStrPublic()
-                            if let self, assistantIdx < self.messages.count {
-                                self.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP5...", nTok, preTps, preMs)
+                            guard let vm = box.vm else { return }
+                            vm.prefillTps = preTps
+                            vm.aneCalls = aneCallsNow
+                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            vm.thermal = hybridThermalStrPublic()
+                            if assistantIdx < vm.messages.count {
+                                vm.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP5...", nTok, preTps, preMs)
                             }
                         }
                     },
                     onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
                         Task { @MainActor in
-                            guard let self, assistantIdx < self.messages.count else { return }
+                            guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
                             if !piece.isEmpty {
                                 let now = CFAbsoluteTimeGetCurrent()
-                                let dt = now - self.lastBurstTime
-                                self.lastBurstTime = now
+                                let dt = now - vm.lastBurstTime
+                                vm.lastBurstTime = now
                                 let nChars = Double(piece.count)
-                                self.emaBurstChars = 0.75 * self.emaBurstChars + 0.25 * nChars
+                                vm.emaBurstChars = 0.75 * vm.emaBurstChars + 0.25 * nChars
                                 if dt > 0.02 && dt < 2.0 {
                                     let instRate = min(650.0, max(35.0, nChars / dt))
-                                    self.emaCharsPerSec = 0.75 * self.emaCharsPerSec + 0.25 * instRate
+                                    vm.emaCharsPerSec = 0.75 * vm.emaCharsPerSec + 0.25 * instRate
                                 }
-                                self.pendingStreamText += piece
+                                vm.pendingStreamText += piece
                             }
-                            if curTps > 0 { self.decodeTps = curTps }
-                            if hitPct > 0 { self.slruHitPct = hitPct }
-                            if tokPerCyc > 0 { self.mtpTokPerCyc = tokPerCyc }
-                            self.aneCalls = aneCallsNow
-                            if aneMsCyc > 0 { self.aneMsPerCyc = aneMsCyc }
-                            self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            self.thermal = hybridThermalStrPublic()
+                            if curTps > 0 { vm.decodeTps = curTps }
+                            if hitPct > 0 { vm.slruHitPct = hitPct }
+                            if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
+                            vm.aneCalls = aneCallsNow
+                            if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
+                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            vm.thermal = hybridThermalStrPublic()
                         }
                     }
                 )
@@ -280,19 +291,19 @@ final class HybridChatViewModel: ObservableObject {
                 summary = "Error: \(error.localizedDescription)"
             }
             await MainActor.run {
-                if let self {
-                    self.streamFinished = true
-                    if !self.pendingStreamText.isEmpty, assistantIdx < self.messages.count {
-                        self.messages[assistantIdx].text.append(self.pendingStreamText)
-                        self.pendingStreamText = ""
+                if let vm = box.vm {
+                    vm.streamFinished = true
+                    if !vm.pendingStreamText.isEmpty, assistantIdx < vm.messages.count {
+                        vm.messages[assistantIdx].text.append(vm.pendingStreamText)
+                        vm.pendingStreamText = ""
                     }
-                    if assistantIdx < self.messages.count {
-                        self.messages[assistantIdx].statsLine = summary
+                    if assistantIdx < vm.messages.count {
+                        vm.messages[assistantIdx].statsLine = summary
                     }
-                    self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                    self.thermal = hybridThermalStrPublic()
-                    self.scrollTick &+= 1
-                    self.isGenerating = false
+                    vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    vm.thermal = hybridThermalStrPublic()
+                    vm.scrollTick &+= 1
+                    vm.isGenerating = false
                 }
             }
         }
@@ -329,11 +340,12 @@ final class HybridChatViewModel: ObservableObject {
         decodeTps = 0
         prefillTps = 0
         if let sess = session {
-            Task.detached { [weak self] in
+            let box = WeakVMBox(self)
+            Task.detached {
                 await sess.resetConversation()
                 await MainActor.run {
-                    self?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                    self?.thermal = hybridThermalStrPublic()
+                    box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    box.vm?.thermal = hybridThermalStrPublic()
                 }
             }
         }

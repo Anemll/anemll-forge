@@ -408,14 +408,14 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
 
 @MainActor
 final class ModelWeightsManager: ObservableObject {
-    static let aneSubdir = "ane_h19p_m2_p64_int8"
-    static let aneSubdirP128 = "ane_h19p_m2_p128_int8"
-    static let aneSubdirT6 = "ane_h19p_m2_t6_int8"
-    static let aneSubdirShExp40 = "ane_h19p_m2_shexp40_int8"
-    static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
-    static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
-    static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
-    static let aneBundles   = [
+    nonisolated static let aneSubdir = "ane_h19p_m2_p64_int8"
+    nonisolated static let aneSubdirP128 = "ane_h19p_m2_p128_int8"
+    nonisolated static let aneSubdirT6 = "ane_h19p_m2_t6_int8"
+    nonisolated static let aneSubdirShExp40 = "ane_h19p_m2_shexp40_int8"
+    nonisolated static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+    nonisolated static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+    nonisolated static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
+    nonisolated static let aneBundles   = [
         "chunk_00_03.aimodelc",
         "chunk_04_07.aimodelc",
         "chunk_08_11.aimodelc",
@@ -427,7 +427,7 @@ final class ModelWeightsManager: ObservableObject {
         "chunk_32_35.aimodelc",
         "chunk_36_39.aimodelc",
     ]
-    static let aneT6DecodeBundles = [
+    nonisolated static let aneT6DecodeBundles = [
         "chunk_00_03.aimodelc",
         "chunk_16_19.aimodelc",
     ]
