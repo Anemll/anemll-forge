@@ -43,6 +43,8 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneMsPerCyc: Double = 0.0
     @Published var stopRequested: Bool = false
     @Published var scrollTick: Int = 0
+    @Published var coreAiCacheError: String? = nil
+    @Published var isRebuildingCache: Bool = false
 
     private var session: Qwen4HybridSession? = nil
     private var genTask: Task<Void, Never>? = nil
@@ -148,7 +150,26 @@ final class HybridChatViewModel: ObservableObject {
                     vm.isLoading = false
                     vm.aneBundlesLoaded = 0
                     vm.statusText = "ANE Load failed: \(error.localizedDescription)"
+                    vm.coreAiCacheError = error.localizedDescription
                 }
+            }
+        }
+    }
+
+    func rebuildAneCacheAndReboot() {
+        guard !isGenerating && !isRebuildingCache else { return }
+        isRebuildingCache = true
+        coreAiCacheError = nil
+        unloadEngine()
+        statusText = "Clearing CoreAI ANE cache & rebuilding..."
+        let box = WeakVMBox(self)
+        Task.detached(priority: .userInitiated) {
+            let msg = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+            print("[UI_CACHE_REBUILD] \(msg)")
+            await MainActor.run {
+                guard let vm = box.vm else { return }
+                vm.isRebuildingCache = false
+                vm.boot()
             }
         }
     }
@@ -230,6 +251,7 @@ final class HybridChatViewModel: ObservableObject {
         let box = WeakVMBox(self)
         genTask = Task.detached(priority: .userInitiated) {
             let summary: String
+            var caughtCoreAiErr: String? = nil
             do {
                 summary = try await sess.generateTurn(
                     promptText: promptTurn,
@@ -288,8 +310,14 @@ final class HybridChatViewModel: ObservableObject {
                     }
                 )
             } catch {
-                summary = "Error: \(error.localizedDescription)"
+                let desc = error.localizedDescription
+                summary = "Error: \(desc)"
+                let nsErr = error as NSError
+                if nsErr.domain == "Qwen4Hybrid" || desc.localizedCaseInsensitiveContains("CoreAI") || desc.localizedCaseInsensitiveContains("loadFunction") || desc.localizedCaseInsensitiveContains("nilError") {
+                    caughtCoreAiErr = desc
+                }
             }
+            let finalCoreAiErr = caughtCoreAiErr
             await MainActor.run {
                 if let vm = box.vm {
                     vm.streamFinished = true
@@ -299,6 +327,9 @@ final class HybridChatViewModel: ObservableObject {
                     }
                     if assistantIdx < vm.messages.count {
                         vm.messages[assistantIdx].statsLine = summary
+                    }
+                    if let errStr = finalCoreAiErr {
+                        vm.coreAiCacheError = errStr
                     }
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
@@ -580,6 +611,42 @@ struct HybridChatView: View {
             .onTapGesture { isInputFocused = false }
 
             Divider().background(Color.white.opacity(0.15))
+
+            if let cacheErr = vm.coreAiCacheError {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CoreAI ANE cache needs rebuild")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.orange)
+                        Text(cacheErr)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.8))
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: { vm.rebuildAneCacheAndReboot() }) {
+                        Text(vm.isRebuildingCache ? "Rebuilding..." : "Clear & Rebuild")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.orange)
+                            .foregroundColor(.black)
+                            .cornerRadius(7)
+                    }
+                    .disabled(vm.isGenerating || vm.isRebuildingCache)
+                    Button(action: { vm.coreAiCacheError = nil }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.gray)
+                            .padding(4)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.16))
+            }
 
             // Preset Demo Chips (2x bigger tap targets in portrait; compact in landscape)
             ScrollView(.horizontal, showsIndicators: false) {

@@ -314,15 +314,51 @@ private final class StreamPrefillChunk: @unchecked Sendable {
         for off in 0..<3 {
             let il = chunkId * 4 + off
             let p = String(format: "L%02d", il)
-            if pfStep == 128, let f128 = try? model.loadFunction(named: "\(p)_p128") {
-                p64Map[il] = f128
-                if let f32 = try? model.loadFunction(named: "\(p)_p32") { p32Map[il] = f32 }
+            if pfStep == 128 {
+                var err128: Error? = nil
+                var loaded128: InferenceFunction? = nil
+                do {
+                    loaded128 = try model.loadFunction(named: "\(p)_p128")
+                } catch {
+                    err128 = error
+                }
+                if let f128 = loaded128 {
+                    p64Map[il] = f128
+                    if let f32 = try? model.loadFunction(named: "\(p)_p32") { p32Map[il] = f32 }
+                } else if let f64 = try? model.loadFunction(named: "\(p)_p64") {
+                    p64Map[il] = f64
+                    actualStep = 64
+                } else {
+                    let detail = err128.map { "\($0)" } ?? "loadFunction returned nil"
+                    var p32Ok = false
+                    var t6Ok = false
+                    var p32Err = "ok"
+                    var t6Err = "ok"
+                    do { p32Ok = (try model.loadFunction(named: "\(p)_p32") != nil) } catch { p32Err = "\(error)" }
+                    do { t6Ok  = (try model.loadFunction(named: "\(p)_t6")  != nil) } catch { t6Err  = "\(error)" }
+                    print(String(format: "[ANE_STREAM_ERR] chunk=%d %@_p128 failed (%@) | probe p32=%@(%@) t6=%@(%@) | fp=%.1f MB avail=%.1f MB",
+                                 chunkId, p, detail, p32Ok ? "OK" : "FAIL", p32Err, t6Ok ? "OK" : "FAIL", t6Err,
+                                 hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
+                    fflush(stdout)
+                    throw NSError(domain: "Qwen4Hybrid", code: 301, userInfo: [
+                        NSLocalizedDescriptionKey: "CoreAI loadFunction(\(p)_p128) failed: \(detail) [p32=\(p32Ok) t6=\(t6Ok)]"
+                    ])
+                }
             } else {
-                p64Map[il] = try model.loadFunction(named: "\(p)_p64")!
+                guard let f64 = try model.loadFunction(named: "\(p)_p64") else {
+                    throw NSError(domain: "Qwen4Hybrid", code: 302, userInfo: [
+                        NSLocalizedDescriptionKey: "CoreAI loadFunction(\(p)_p64) returned nil"
+                    ])
+                }
+                p64Map[il] = f64
                 actualStep = 64
             }
             if needT6 {
-                let f6 = try model.loadFunction(named: "\(p)_t6")!
+                guard let f6 = try model.loadFunction(named: "\(p)_t6") else {
+                    throw NSError(domain: "Qwen4Hybrid", code: 303, userInfo: [
+                        NSLocalizedDescriptionKey: "CoreAI loadFunction(\(p)_t6) returned nil"
+                    ])
+                }
                 t6Map[il] = f6
                 if off == 0 {
                     recNext = (f6.descriptor.outputDescriptor(of: "new_rec") != nil)
@@ -1039,9 +1075,39 @@ actor Qwen4HybridSession {
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int) async throws -> StreamPrefillChunk {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
-        let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3))
-        let m = try await AIModel(contentsOf: u, options: opts)
-        return try StreamPrefillChunk(chunkId: chunkId, model: m, needT6: needT6, pfStep: pfStep)
+        let bundleName = String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3)
+        let u = aneDir.appendingPathComponent(bundleName)
+        let arch = AIModel.deviceArchitectureName
+
+        var m1: AIModel? = try await AIModel(contentsOf: u, options: opts)
+        do {
+            let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m1!, needT6: needT6, pfStep: pfStep)
+            await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m1!.bookmarkData, deviceArch: arch)
+            return chunk
+        } catch let firstErr {
+            let bm1 = m1!.bookmarkData
+            m1 = nil // Release open model handles before purging CoreAI cache
+            print("[ANE_STREAM_RETRY] chunk=\(chunkId) failed from CoreAI cache (\(firstErr)); purging entry & retrying...")
+            fflush(stdout)
+            try? AIModelCache.deleteEntry(referencedBy: bm1)
+            try? AIModelCache.default.deleteEntries(for: u)
+
+            var m2: AIModel? = try await AIModel(contentsOf: u, options: opts)
+            do {
+                let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m2!, needT6: needT6, pfStep: pfStep)
+                await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m2!.bookmarkData, deviceArch: arch)
+                return chunk
+            } catch let secondErr {
+                m2 = nil
+                print("[ANE_STREAM_RETRY] chunk=\(chunkId) per-entry purge still failed (\(secondErr)); purging full CoreAI cache (deleteAll) & recompiling...")
+                fflush(stdout)
+                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                let m3 = try await AIModel(contentsOf: u, options: opts)
+                let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m3, needT6: needT6, pfStep: pfStep)
+                await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m3.bookmarkData, deviceArch: arch)
+                return chunk
+            }
+        }
     }
 
     // Zero-Copy Batched Tile ANE GDN Prefill (shared by permanent LayerSlots and streamed GDN30 prefill chunks):
