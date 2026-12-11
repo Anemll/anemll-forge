@@ -41,12 +41,13 @@ See [`research/qwen4/ANE_GPU_SPLIT_ARCHITECTURE.md`](research/qwen4/ANE_GPU_SPLI
 
 ## Acknowledgements & Upstream Work
 
-Anemll Forge `v0.1.x-alpha` builds directly on the open-source research and weights of the following teams and contributors:
+Anemll Forge `v0.1.x-alpha` builds on prior ANEMLL research and the open-source models, quantizations, and specifications of the following teams and contributors:
 
+- **Prior ANEMLL Projects — [`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp), [`Anemll/anemll`](https://github.com/Anemll/anemll), & [`Anemll/anemll-forge`](https://github.com/Anemll/anemll-forge):** Prior ANEMLL Flash-MoE NVMe SSD streaming, ClassLRU/SLRU expert caching, CoreAI/ANE conversion workflows, and hybrid ANE + GPU execution research that directly informed this standalone runtime.
 - **Qwen Team (Alibaba Cloud) — [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B):** Base 56.4B hybrid Gated DeltaNet + QSA Sparse Attention + MoE + Engram PLE + Multi-Token Prediction (MTP) architecture and weights (Apache-2.0).
 - **ISTA-DASLab — [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):** High-accuracy 2.75 bpw GSQ-RCO mixed-precision `IQ2_S` quantization (`Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf`, commit `5ad37d06`), enabling strong coding and reasoning fidelity at sub-3-bit size (Apache-2.0).
 - **Unsloth — [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF):** `IQ4_NL` 20.5B Engram PLE table (`Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`) and Dec 7 standalone `Q4_K` MTP speculative drafter (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, commit `252c8a4e`) (Apache-2.0).
-- **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference `ds4` Qwen4 architecture, SSD MoE streaming design, and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity validation.
+- **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference Qwen4-35B-A3B model details (`ds4`) and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity verification.
 - **GGML / `llama.cpp` Community:** GGUF container specification and `IQ2_S`, `IQ4_NL`, `Q4_K`, and `Q5_K` quantization formats *(note: Anemll Forge itself contains zero `llama.cpp` or `ggml` runtime code or symbols — all Metal 4 and CoreAI inference code is independently implemented)*.
 - **Apple CoreAI & Metal 4:** This is an independent ANEMLL research project; no endorsement by Apple, Qwen, Alibaba Cloud, ISTA-DASLab, Unsloth, or any upstream author is claimed.
 
