@@ -553,7 +553,8 @@ final class ModelWeightsManager: ObservableObject {
 
         let gguf = docs.appendingPathComponent(ggufFileName)
         let ple  = docs.appendingPathComponent(pleFileName)
-        guard fileSize(gguf) > 10_000_000_000, fileSize(ple) > 10_000_000_000 else { return false }
+        let mtp  = docs.appendingPathComponent(mtpFileName)
+        guard fileSize(gguf) > 10_000_000_000, fileSize(ple) > 10_000_000_000, fileSize(mtp) > 1_000_000_000 else { return false }
         return true
     }
 
@@ -674,7 +675,7 @@ final class ModelWeightsManager: ObservableObject {
                 title: "MTP5 Drafter MoE (Q4_K)",
                 subtitle: Self.mtpFileName,
                 approxGB: 1.58,
-                isOptional: true,
+                isOptional: false,
                 isInstalled: mtpOK,
                 localBytes: mtpBytes
             ),
@@ -713,7 +714,7 @@ final class ModelWeightsManager: ObservableObject {
         let ggufURL = ggufURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let pleURL  = pleURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let mtpURL  = mtpURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wantMtp = includeMtpWeights
+        let wantMtp = true
 
         downloadTask = Task {
             let downloader = ResumableFileDownloader()
@@ -1143,7 +1144,6 @@ struct ModelDownloaderSheet: View {
                     }
 
                     Toggle("All weights hosted in same HF repo", isOn: $mgr.useSingleRepo)
-                    Toggle("Download MTP5 Q4_K MoE (1.58 GB)", isOn: $mgr.includeMtpWeights)
 
                     if !mgr.useSingleRepo {
                         VStack(alignment: .leading, spacing: 4) {
