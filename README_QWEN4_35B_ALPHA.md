@@ -92,7 +92,8 @@ See [`research/qwen4/ANE_GPU_SPLIT_ARCHITECTURE.md`](research/qwen4/ANE_GPU_SPLI
 
 1. **Requirements:** iPhone with **Apple A20 / A20 Pro (`h19p`)** running iOS 27.3+, Xcode 27 beta (CoreAI SDK), and ~30 GB free device storage.
 2. **Build & Run:** Open [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj) in Xcode, select scheme **`AnemllForge`**, configure your Apple Developer Team under **Signing & Capabilities** (high-memory entitlements `increased-memory-limit` and `extended-virtual-addressing` are pre-configured in `AnemllForge.entitlements`), and run on device.
-3. **Download & First-Run Compile:** Launch **Anemll Forge**, tap **Download Weights** to fetch the model bundle from [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (~28.4 GB, resumable 6× parallel), and keep the app open for ~15–30 seconds during first-time CoreAI ANE compilation (subsequent launches take `< 0.5 s`).
+3. **Download & First-Run Compile:** Launch **Anemll Forge**, tap **Download Weights** to fetch the model bundle from [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (~28.4 GB, resumable 6× parallel), and keep the app open for ~15–30 seconds during first-time CoreAI ANE compilation (subsequent launches take `< 3 s`).
+4. **Before Uninstalling:** Open **Weights** inside the app and tap **`Wipe All Weights & CoreAI Cache (Before Uninstall)`** so CoreAI's compiled `AIModelCache` (~1–2 GB) and weights (~28.4 GB) are immediately reclaimed by iOS before deleting the app.
 
 ## Known Alpha (`v0.1.x`) Limitations
 

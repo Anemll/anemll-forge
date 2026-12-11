@@ -57,6 +57,9 @@ open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
 4. Wait for the green **`ANE h19p 6L+40Sh`** badge and **`Ready`** status, then tap **C Ring**, **Tetris HTML**, **2K Prefill**, or **4K Prefill**—or type any prompt (**100% offline**, even in Airplane Mode).
    - *Note:* Your very first **2K** or **4K Prefill** compiles the 10 streamed `p128` ANE prefill chunks once (~30–60s); every 2K/4K prefill after that runs at full speed (`575–753 tok/s`).
 
+> **Important — Clean Uninstall (Remove CoreAI Cache Before Deleting the App):**
+> Before uninstalling **Anemll Forge** from your iPhone, open **Weights** in the app and tap **`Wipe All Weights & CoreAI Cache (Before Uninstall)`** (or **`Purge CoreAI Cache Only`** if you only want to clear compiled ANE binaries). CoreAI caches ~1–2 GB of compiled ANE binaries in `AIModelCache` keyed to the app's source bookmarks; wiping inside the app first deletes those entries cleanly while the bookmarks are still resolvable so iOS immediately reclaims 100% of storage.
+
 <details>
 <summary><strong>Optional: Build & Install via Terminal (xcodebuild + devicectl) & Troubleshooting</strong></summary>
 
