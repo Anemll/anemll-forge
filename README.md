@@ -6,6 +6,10 @@
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally and offline** on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** using standalone **CoreAI ANE (Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (**zero `llama.cpp` or `ggml` runtime code**).
 > *(TestFlight beta is currently in submission—until it is live, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
+| Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`753 tok/s`) |
+| :---: | :---: |
+| ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
+
 ---
 
 ## Quick Start: Build & Run the iOS App (Before TestFlight Is Live)
@@ -91,12 +95,6 @@ xcrun devicectl device install app \
 ## Hybrid ANE + Metal 4 GPU + NVMe SSD Architecture
 
 Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table)—nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope). Anemll Forge splits inference across all three Apple Silicon subsystems simultaneously to avoid both OOM and mobile GPU thermal throttling.
-
-### At-a-Glance: Decode vs. 4K Prefill
-
-| On-Device Decode & MTP5 Verify (`50–65 tok/s`) | 4K Long-Context Prefill (`753 tok/s`) |
-| :---: | :---: |
-| ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
 
 ### Block-by-Block Decode & MTP5 Verifier Workflow (ANE vs. Metal 4 GPU)
 
