@@ -17,3 +17,7 @@ models/
 data/
 work/
 coreai-cache/
+.cursor/
+AGENTS.md
+**/xcshareddata/xcodecloud/
+LocalSigning.xcconfig
