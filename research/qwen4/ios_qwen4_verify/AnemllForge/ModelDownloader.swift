@@ -404,6 +404,443 @@ private final class ResumableFileDownloader: NSObject, URLSessionDataDelegate {
     }
 }
 
+// MARK: - Parallel Multi-Range Resumable Downloader (6x concurrent HTTP Range + pwrite)
+
+private struct RangeChunkState: Codable, Sendable {
+    var start: Int64
+    var cur: Int64
+    var end: Int64
+}
+
+private struct ParallelChunksManifest: Codable, Sendable {
+    let totalBytes: Int64
+    var chunks: [RangeChunkState]
+}
+
+private final class ParallelByteTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed: Int64
+    private let initialCompleted: Int64
+    private let startTime: CFAbsoluteTime
+    private var lastEmit: CFAbsoluteTime = 0
+
+    init(initialBytes: Int64) {
+        self.completed = initialBytes
+        self.initialCompleted = initialBytes
+        self.startTime = CFAbsoluteTimeGetCurrent()
+    }
+
+    func add(_ delta: Int64, forceEmit: Bool = false) -> (completed: Int64, mbps: Double)? {
+        lock.lock()
+        completed += delta
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldEmit = forceEmit || (now - lastEmit >= 0.12)
+        if shouldEmit {
+            lastEmit = now
+            let tot = completed
+            let elapsed = max(now - startTime, 0.15)
+            let net = max(Int64(0), tot - initialCompleted)
+            let mbps = Double(net) / (1024.0 * 1024.0) / elapsed
+            lock.unlock()
+            return (tot, mbps)
+        }
+        lock.unlock()
+        return nil
+    }
+
+    func snapshot() -> Int64 {
+        lock.lock()
+        let v = completed
+        lock.unlock()
+        return v
+    }
+}
+
+private final class RangeSliceDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 60 * 60 * 6
+        cfg.waitsForConnectivity = true
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }()
+
+    private let fd: Int32
+    private var curOffset: Int64
+    private let endOffset: Int64
+    private var onBytes: ((Int64, Int64) -> Void)?
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var task: URLSessionDataTask?
+    private var finished = false
+    private let stateLock = NSLock()
+
+    init(fd: Int32, startOffset: Int64, endOffset: Int64) {
+        self.fd = fd
+        self.curOffset = startOffset
+        self.endOffset = endOffset
+        super.init()
+    }
+
+    func cancel() {
+        stateLock.lock()
+        let t = task
+        stateLock.unlock()
+        t?.cancel()
+    }
+
+    func invalidate() {
+        cancel()
+        session.invalidateAndCancel()
+    }
+
+    func run(url: URL, hfToken: String, onBytes: @escaping (Int64, Int64) -> Void) async throws {
+        guard curOffset <= endOffset else { return }
+        self.onBytes = onBytes
+        self.finished = false
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("bytes=\(curOffset)-\(endOffset)", forHTTPHeaderField: "Range")
+        let tok = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.stateLock.lock()
+                self.continuation = cont
+                let t = self.session.dataTask(with: req)
+                self.task = t
+                self.stateLock.unlock()
+                t.resume()
+            }
+        } onCancel: {
+            self.cancel()
+        }
+    }
+
+    private func completeOnce(_ result: Result<Void, Error>) {
+        stateLock.lock()
+        guard !finished else {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        task = nil
+        stateLock.unlock()
+        switch result {
+        case .success: cont?.resume()
+        case .failure(let err): cont?.resume(throwing: err)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var nextReq = request
+        let oldHost = task.originalRequest?.url?.host?.lowercased() ?? ""
+        let newHost = request.url?.host?.lowercased() ?? ""
+        if !newHost.isEmpty && newHost != oldHost && !newHost.hasSuffix("huggingface.co") {
+            nextReq.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(nextReq)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            completeOnce(.failure(NSError(domain: "HFDownloader", code: -10, userInfo: [NSLocalizedDescriptionKey: "Invalid HTTP response"])))
+            return
+        }
+        if http.statusCode == 206 {
+            completionHandler(.allow)
+            return
+        }
+        completionHandler(.cancel)
+        let code = http.statusCode == 200 ? -206 : http.statusCode
+        let msg = http.statusCode == 200
+            ? "Server returned 200 instead of 206 Partial Content"
+            : "HTTP \(http.statusCode) while fetching \(dataTask.originalRequest?.url?.lastPathComponent ?? "chunk")"
+        completeOnce(.failure(NSError(domain: "HFDownloader", code: code, userInfo: [NSLocalizedDescriptionKey: msg])))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if data.isEmpty { return }
+        let expectedRem = endOffset - curOffset + 1
+        let take = Int(min(Int64(data.count), max(Int64(0), expectedRem)))
+        guard take > 0 else { return }
+
+        var writeErr: Int32 = 0
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < take {
+                let n = Darwin.pwrite(fd, base.advanced(by: written), take - written, off_t(curOffset + Int64(written)))
+                if n <= 0 {
+                    writeErr = errno
+                    break
+                }
+                written += n
+            }
+        }
+        if writeErr != 0 {
+            dataTask.cancel()
+            completeOnce(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(writeErr), userInfo: [NSLocalizedDescriptionKey: "Disk write error (\(writeErr))"])))
+            return
+        }
+        curOffset += Int64(take)
+        onBytes?(Int64(take), curOffset)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            completeOnce(.failure(error))
+            return
+        }
+        if curOffset <= endOffset {
+            completeOnce(.failure(NSError(domain: "HFDownloader", code: -11, userInfo: [NSLocalizedDescriptionKey: "Range chunk ended early (\(curOffset)/\(endOffset + 1))"])))
+            return
+        }
+        completeOnce(.success(()))
+    }
+}
+
+private final class ParallelManifestStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var manifest: ParallelChunksManifest
+    private var bytesSinceSave: Int64 = 0
+    private let stateURL: URL
+
+    init(manifest: ParallelChunksManifest, stateURL: URL) {
+        self.manifest = manifest
+        self.stateURL = stateURL
+    }
+
+    func chunk(at idx: Int) -> RangeChunkState {
+        lock.withLock { manifest.chunks[idx] }
+    }
+
+    func recordProgress(idx: Int, newCur: Int64, delta: Int64, endOffset: Int64) {
+        lock.withLock {
+            manifest.chunks[idx].cur = newCur
+            bytesSinceSave += delta
+            if bytesSinceSave >= 4_194_304 || newCur > endOffset {
+                bytesSinceSave = 0
+                if let enc = try? JSONEncoder().encode(manifest) {
+                    try? enc.write(to: stateURL, options: .atomic)
+                }
+            }
+        }
+    }
+
+    func flush() {
+        lock.withLock {
+            if let enc = try? JSONEncoder().encode(manifest) {
+                try? enc.write(to: stateURL, options: .atomic)
+            }
+        }
+    }
+}
+
+private final class AtomicSmallQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextIdx = 0
+    private var finished = 0
+    let total: Int
+
+    init(total: Int) { self.total = total }
+
+    func claimNext() -> Int? {
+        lock.withLock {
+            guard nextIdx < total else { return nil }
+            let i = nextIdx
+            nextIdx += 1
+            return i
+        }
+    }
+
+    func markDone() -> Int {
+        lock.withLock {
+            finished += 1
+            return finished
+        }
+    }
+}
+
+private final class ParallelRangeFileDownloader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeSlices: [RangeSliceDownloader] = []
+    private var cancelled = false
+
+    func cancel() {
+        let slices: [RangeSliceDownloader] = lock.withLock {
+            cancelled = true
+            return activeSlices
+        }
+        for s in slices { s.cancel() }
+    }
+
+    private func registerSlice(_ slice: RangeSliceDownloader) -> Bool {
+        lock.withLock {
+            if cancelled { return false }
+            activeSlices.append(slice)
+            return true
+        }
+    }
+
+    func download(
+        from url: URL,
+        to destination: URL,
+        expectedBytes: Int64,
+        streams: Int = 6,
+        hfToken: String,
+        onDelta: @escaping @Sendable (Int64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partURL = destination.appendingPathExtension("part")
+        let stateURL = destination.appendingPathExtension("part.chunks.json")
+
+        // If an older single-stream .part exists without a chunk manifest, preserve it via single-stream resume!
+        if fm.fileExists(atPath: partURL.path) && !fm.fileExists(atPath: stateURL.path) {
+            let legacySize = (try? fm.attributesOfItem(atPath: partURL.path)[.size] as? Int64) ?? 0
+            if legacySize > 0 && legacySize < expectedBytes {
+                let single = ResumableFileDownloader()
+                defer { single.invalidate() }
+                var prev = legacySize
+                try await single.download(from: url, to: destination, expectedBytes: expectedBytes, hfToken: hfToken) { written, _ in
+                    let d = written - prev
+                    if d > 0 { prev = written; onDelta(d) }
+                }
+                return
+            }
+        }
+
+        // Load or initialize N disjoint chunk ranges
+        var manifest: ParallelChunksManifest
+        if fm.fileExists(atPath: partURL.path),
+           let data = try? Data(contentsOf: stateURL),
+           let loaded = try? JSONDecoder().decode(ParallelChunksManifest.self, from: data),
+           loaded.totalBytes == expectedBytes, !loaded.chunks.isEmpty {
+            manifest = loaded
+        } else {
+            let n = max(2, min(streams, 8))
+            let chunkSz = (expectedBytes + Int64(n) - 1) / Int64(n)
+            var chunks: [RangeChunkState] = []
+            var off: Int64 = 0
+            while off < expectedBytes {
+                let end = min(expectedBytes - 1, off + chunkSz - 1)
+                chunks.append(RangeChunkState(start: off, cur: off, end: end))
+                off = end + 1
+            }
+            manifest = ParallelChunksManifest(totalBytes: expectedBytes, chunks: chunks)
+            if fm.fileExists(atPath: partURL.path) { try? fm.removeItem(at: partURL) }
+            if let enc = try? JSONEncoder().encode(manifest) { try? enc.write(to: stateURL, options: .atomic) }
+        }
+
+        let fd = Darwin.open(partURL.path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to open \(partURL.lastPathComponent)"])
+        }
+        defer { Darwin.close(fd) }
+        if Darwin.ftruncate(fd, off_t(expectedBytes)) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to pre-size \(partURL.lastPathComponent)"])
+        }
+
+        let store = ParallelManifestStore(manifest: manifest, stateURL: stateURL)
+        let chunkCount = manifest.chunks.count
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for idx in 0..<chunkCount {
+                    group.addTask {
+                        var attempts = 0
+                        while true {
+                            try Task.checkCancellation()
+                            let c = store.chunk(at: idx)
+                            if c.cur > c.end { break }
+
+                            let slice = RangeSliceDownloader(fd: fd, startOffset: c.cur, endOffset: c.end)
+                            if !self.registerSlice(slice) {
+                                slice.invalidate()
+                                throw CancellationError()
+                            }
+
+                            do {
+                                try await slice.run(url: url, hfToken: hfToken) { delta, newCur in
+                                    onDelta(delta)
+                                    store.recordProgress(idx: idx, newCur: newCur, delta: delta, endOffset: c.end)
+                                }
+                                slice.invalidate()
+                                break
+                            } catch {
+                                slice.invalidate()
+                                store.flush()
+                                let nsErr = error as NSError
+                                if error is CancellationError || (error as? URLError)?.code == .cancelled || nsErr.code == -206 {
+                                    throw error
+                                }
+                                attempts += 1
+                                if attempts >= 3 { throw error }
+                                try await Task.sleep(nanoseconds: 1_500_000_000)
+                            }
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+        } catch {
+            store.flush()
+            let nsErr = error as NSError
+            if nsErr.code == -206 {
+                // Fallback cleanly to single-stream download if CDN rejected Range
+                try? fm.removeItem(at: stateURL)
+                try? fm.removeItem(at: partURL)
+                let single = ResumableFileDownloader()
+                defer { single.invalidate() }
+                var prev: Int64 = 0
+                try await single.download(from: url, to: destination, expectedBytes: expectedBytes, hfToken: hfToken) { written, _ in
+                    let d = written - prev
+                    if d > 0 { prev = written; onDelta(d) }
+                }
+                return
+            }
+            throw error
+        }
+
+        Darwin.fsync(fd)
+        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        try fm.moveItem(at: partURL, to: destination)
+        try? fm.removeItem(at: stateURL)
+    }
+
+    static func resumedBytes(for destination: URL, expectedBytes: Int64) -> Int64 {
+        let fm = FileManager.default
+        let partURL = destination.appendingPathExtension("part")
+        let stateURL = destination.appendingPathExtension("part.chunks.json")
+        guard fm.fileExists(atPath: partURL.path) else { return 0 }
+        if let data = try? Data(contentsOf: stateURL),
+           let loaded = try? JSONDecoder().decode(ParallelChunksManifest.self, from: data),
+           loaded.totalBytes == expectedBytes {
+            return loaded.chunks.reduce(Int64(0)) { $0 + max(Int64(0), min($1.cur, $1.end + 1) - $1.start) }
+        }
+        return (try? fm.attributesOfItem(atPath: partURL.path)[.size] as? Int64) ?? 0
+    }
+}
+
 // MARK: - Model Weights Manager & HF Downloader ViewModel
 
 @MainActor
@@ -508,6 +945,7 @@ final class ModelWeightsManager: ObservableObject {
 
     private var downloadTask: Task<Void, Never>?
     private var activeDownloader: ResumableFileDownloader?
+    private var activeParallelDownloader: ParallelRangeFileDownloader?
 
     static var documentsDir: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -718,10 +1156,14 @@ final class ModelWeightsManager: ObservableObject {
 
         downloadTask = Task {
             let downloader = ResumableFileDownloader()
+            let parallelDl = ParallelRangeFileDownloader()
             self.activeDownloader = downloader
+            self.activeParallelDownloader = parallelDl
             defer {
                 downloader.invalidate()
+                parallelDl.cancel()
                 self.activeDownloader = nil
+                self.activeParallelDownloader = nil
                 self.isDownloading = false
                 self.speedMBps = 0
                 self.refreshLocalStatus()
@@ -834,54 +1276,104 @@ final class ModelWeightsManager: ObservableObject {
 
                 let totalBytes = plan.reduce(Int64(0)) { $0 + max($1.expectedBytes, 0) }
                 self.totalExpectedBytes = totalBytes
-                var doneBeforeCurrent: Int64 = 0
-                let tStart = CFAbsoluteTimeGetCurrent()
-                var initialAlreadyDone: Int64 = 0
 
-                for (idx, item) in plan.enumerated() {
-                    try Task.checkCancellation()
+                // Account for already-completed files and partially-resumed large files before starting workers
+                var initialAlreadyDone: Int64 = 0
+                var pendingSmall: [PlannedDownload] = []
+                var pendingLarge: [PlannedDownload] = []
+                for item in plan {
                     let existing = Self.fileSize(item.destination)
                     if existing > 0 && (item.expectedBytes <= 0 || existing == item.expectedBytes) {
-                        doneBeforeCurrent += existing
                         initialAlreadyDone += existing
-                        self.totalCompletedBytes = doneBeforeCurrent
-                        continue
+                    } else if item.expectedBytes >= 64_000_000 {
+                        initialAlreadyDone += ParallelRangeFileDownloader.resumedBytes(for: item.destination, expectedBytes: item.expectedBytes)
+                        pendingLarge.append(item)
+                    } else {
+                        pendingSmall.append(item)
                     }
+                }
+                self.totalCompletedBytes = initialAlreadyDone
+                let tracker = ParallelByteTracker(initialBytes: initialAlreadyDone)
 
-                    self.currentFileName = "[\(idx + 1)/\(plan.count)] \(item.displayName)"
-                    self.statusLine = "Downloading \(item.destination.lastPathComponent)..."
-                    self.fileCompletedBytes = 0
+                // Phase 1: Download all small/medium CoreAI ANE files with 6 concurrent workers
+                if !pendingSmall.isEmpty {
+                    let smallTotal = pendingSmall.count
+                    self.statusLine = "Downloading \(smallTotal) CoreAI ANE files (6× parallel)..."
+                    let maxSmallWorkers = min(6, smallTotal)
+                    let smallQ = AtomicSmallQueue(total: smallTotal)
+
+                    try await withThrowingTaskGroup(of: Void.self) { group in
+                        for _ in 0..<maxSmallWorkers {
+                            group.addTask {
+                                let worker = ResumableFileDownloader()
+                                defer { worker.invalidate() }
+                                while let myIdx = smallQ.claimNext() {
+                                    try Task.checkCancellation()
+                                    let item = pendingSmall[myIdx]
+                                    var prevW: Int64 = 0
+                                    try await worker.download(
+                                        from: item.url,
+                                        to: item.destination,
+                                        expectedBytes: item.expectedBytes,
+                                        hfToken: token
+                                    ) { written, _ in
+                                        let d = written - prevW
+                                        if d > 0 {
+                                            prevW = written
+                                            if let upd = tracker.add(d) {
+                                                Task { @MainActor in
+                                                    self.totalCompletedBytes = upd.completed
+                                                    self.speedMBps = upd.mbps
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let doneCnt = smallQ.markDone()
+                                    let snap = tracker.snapshot()
+                                    Task { @MainActor in
+                                        self.currentFileName = "ANE [\(doneCnt)/\(smallTotal)] \(item.destination.lastPathComponent)"
+                                        self.totalCompletedBytes = snap
+                                        if doneCnt % 25 == 0 || doneCnt == smallTotal {
+                                            self.refreshLocalStatus()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        try await group.waitForAll()
+                    }
+                    self.refreshLocalStatus()
+                }
+
+                // Phase 2: Download each large file (small_weights, GGUF, PLE, MTP) with 6x parallel HTTP Range + pwrite!
+                for (lIdx, item) in pendingLarge.enumerated() {
+                    try Task.checkCancellation()
+                    let fname = item.destination.lastPathComponent
+                    self.currentFileName = "[\(lIdx + 1)/\(pendingLarge.count)] \(fname) (6× parallel)"
+                    self.statusLine = "Downloading \(fname) (6× parallel streams)..."
+                    self.fileCompletedBytes = ParallelRangeFileDownloader.resumedBytes(for: item.destination, expectedBytes: item.expectedBytes)
                     self.fileTotalBytes = item.expectedBytes
 
-                    var lastUIUpdate = CFAbsoluteTimeGetCurrent()
-                    try await downloader.download(
+                    try await parallelDl.download(
                         from: item.url,
                         to: item.destination,
                         expectedBytes: item.expectedBytes,
+                        streams: 6,
                         hfToken: token
-                    ) { written, expected in
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - lastUIUpdate >= 0.12 || written == expected {
-                            lastUIUpdate = now
-                            let curTotal = doneBeforeCurrent + written
-                            let elapsed = max(now - tStart, 0.1)
-                            let netBytes = max(Int64(0), curTotal - initialAlreadyDone)
-                            let mbps = Double(netBytes) / (1024.0 * 1024.0) / elapsed
+                    ) { delta in
+                        if let upd = tracker.add(delta) {
                             Task { @MainActor in
-                                self.fileCompletedBytes = written
-                                self.fileTotalBytes = max(expected, written)
-                                self.totalCompletedBytes = curTotal
-                                self.speedMBps = mbps
+                                self.totalCompletedBytes = upd.completed
+                                self.speedMBps = upd.mbps
                             }
                         }
                     }
 
-                    let finalSize = Self.fileSize(item.destination)
-                    doneBeforeCurrent += finalSize
-                    self.totalCompletedBytes = doneBeforeCurrent
-                    if idx % 20 == 0 || finalSize > 10_000_000 {
-                        self.refreshLocalStatus()
+                    if let upd = tracker.add(0, forceEmit: true) {
+                        self.totalCompletedBytes = upd.completed
+                        self.speedMBps = upd.mbps
                     }
+                    self.refreshLocalStatus()
                 }
 
                 self.refreshLocalStatus()
@@ -905,6 +1397,7 @@ final class ModelWeightsManager: ObservableObject {
 
     func pauseDownload() {
         activeDownloader?.cancel()
+        activeParallelDownloader?.cancel()
         downloadTask?.cancel()
     }
 
@@ -942,10 +1435,13 @@ final class ModelWeightsManager: ObservableObject {
                 docs.appendingPathComponent("draft_head_q4_0_73k.bin"),
                 docs.appendingPathComponent(Self.ggufFileName),
                 docs.appendingPathComponent(Self.ggufFileName + ".part"),
+                docs.appendingPathComponent(Self.ggufFileName + ".part.chunks.json"),
                 docs.appendingPathComponent(Self.pleFileName),
                 docs.appendingPathComponent(Self.pleFileName + ".part"),
+                docs.appendingPathComponent(Self.pleFileName + ".part.chunks.json"),
                 docs.appendingPathComponent(Self.mtpFileName),
                 docs.appendingPathComponent(Self.mtpFileName + ".part"),
+                docs.appendingPathComponent(Self.mtpFileName + ".part.chunks.json"),
                 docs.appendingPathComponent("coreai_cache_log.json"),
             ]
             for u in targets { try? fm.removeItem(at: u) }
