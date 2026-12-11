@@ -71,6 +71,12 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 
 ### NVMe SSD Streaming & ANEMLL Dedup-MoE Algorithm
 
+| 4K Prefill: ANEMLL Dedup-MoE (`0 ms` SSD Stall) | Decode: Exact-Slab Cache (`95–97%` Hit) |
+| :---: | :---: |
+| ![Prefill Load Once Reuse Across Tokens ANEMLL Dedup-MoE](docs/images/qwen4_ssd_prefill_simple.jpg) | ![Decode Keep Experts Hot Exact-Slab Cache Batch-Pinned Dedup](docs/images/qwen4_ssd_decode_simple.jpg) |
+
+![NVMe SSD Streaming and ANEMLL Dedup-MoE Algorithm Detailed Architecture](docs/images/qwen4_ssd_dedup_moe_detailed.jpg)
+
 - **ANEMLL Dedup-MoE** (first introduced in [`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp) — see [*Flash-MoE Layer-Major Dedup (SSD-streamed)*](https://github.com/Anemll/anemll-flash-llama.cpp/blob/master/docs/flashmoe-layer-major-dedup-single-sidecar.md) and commits [`c7fcbb3`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/c7fcbb3) / [`eee53e2`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/eee53e2)): runs prefill layer-major in a single pass across the full 2K/4K prompt, bucket-sorting all `T × 8` token-expert assignments so each unique routed expert is streamed from NVMe **at most once per layer** (`~250 MB/layer`, `10.0 GB` total) and reused across batched 32-token Metal 4 NAX GEMMs; during `T <= 6` MTP5 decode, deduplicates and pins all batch experts (`pinned[e] = pin_gen`) to prevent redundant reads or self-eviction.
 - **NVMe SSD Streaming Hierarchy:** Combines an exact-slab `4,800 MiB` 8-class ClassLRU/SLRU cache (`95–97%` warm hit rate, `8`-lane `F_NOCACHE` miss `pread`), a dedicated `216 MiB` `blk.40` MTP5 `Q4_K` pool, zero-spike **borrowed-SLRU** ping-pong prefill staging (`2 × 660 MiB`, `0 ms` I/O stall, reclaimed via `MADV_FREE_REUSABLE`), and clean `MAP_SHARED` `mmap` (`0 MB` dirty RAM) for the `11.52 GB` Engram PLE table and `248K` LM head.
 

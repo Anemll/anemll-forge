@@ -126,6 +126,12 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 
 Running a **56.4B-parameter** MoE + Engram model inside an iPhone's `~6.44–6.98 GB` app memory limit requires eliminating redundant NVMe reads without starving iOS's memory subsystem. Anemll Forge combines two core techniques developed across our prior Flash-MoE work:
 
+| 4K Prefill: ANEMLL Dedup-MoE (`0 ms` SSD Stall) | Decode: Exact-Slab Cache (`95–97%` Hit) |
+| :---: | :---: |
+| ![Prefill Load Once Reuse Across Tokens ANEMLL Dedup-MoE](docs/images/qwen4_ssd_prefill_simple.jpg) | ![Decode Keep Experts Hot Exact-Slab Cache Batch-Pinned Dedup](docs/images/qwen4_ssd_decode_simple.jpg) |
+
+![NVMe SSD Streaming and ANEMLL Dedup-MoE Algorithm Detailed Architecture](docs/images/qwen4_ssd_dedup_moe_detailed.jpg)
+
 ### 1. ANEMLL Dedup-MoE Algorithm
 First introduced and documented in our Flash-MoE fork **[`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp)** ([*Flash-MoE Layer-Major Dedup (SSD-streamed)*](https://github.com/Anemll/anemll-flash-llama.cpp/blob/master/docs/flashmoe-layer-major-dedup-single-sidecar.md), `--moe-prefill-layer-major`, plus resident Dedup-MoE & multi-bank micro-batch work in commits [`c7fcbb3`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/c7fcbb3) and [`eee53e2`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/eee53e2)):
 
