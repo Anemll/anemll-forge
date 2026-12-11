@@ -15,13 +15,20 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "E10000010000000000000001"
-               BuildableName = "Qwen4PhoneVerify.app"
-               BlueprintName = "Qwen4PhoneVerify"
-               ReferencedContainer = "container:Qwen4PhoneVerify.xcodeproj">
+               BuildableName = "AnemllForge.app"
+               BlueprintName = "AnemllForge"
+               ReferencedContainer = "container:AnemllForge.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
    </BuildAction>
+   <TestAction
+      buildConfiguration = "Release"
+      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
+      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
+      shouldUseLaunchSchemeArgsEnv = "YES"
+      shouldAutocreateTestPlan = "YES">
+   </TestAction>
    <LaunchAction
       buildConfiguration = "Release"
       selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
@@ -37,10 +44,24 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "E10000010000000000000001"
-            BuildableName = "Qwen4PhoneVerify.app"
-            BlueprintName = "Qwen4PhoneVerify"
-            ReferencedContainer = "container:Qwen4PhoneVerify.xcodeproj">
+            BuildableName = "AnemllForge.app"
+            BlueprintName = "AnemllForge"
+            ReferencedContainer = "container:AnemllForge.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
+   <ProfileAction
+      buildConfiguration = "Release"
+      shouldUseLaunchSchemeArgsEnv = "YES"
+      savedToolIdentifier = ""
+      useCustomWorkingDirectory = "NO"
+      debugDocumentVersioning = "YES">
+   </ProfileAction>
+   <AnalyzeAction
+      buildConfiguration = "Release">
+   </AnalyzeAction>
+   <ArchiveAction
+      buildConfiguration = "Release"
+      revealArchiveInOrganizer = "YES">
+   </ArchiveAction>
 </Scheme>
