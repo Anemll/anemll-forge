@@ -11,7 +11,7 @@
 | :---: | :---: |
 | ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
 
-**Anemll Forge (`v0.1.x-alpha`)** runs **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — a 56.4B total-parameter hybrid architecture combining 35.9B sparse Mixture-of-Experts weights (40 layers × 256 routed experts, 30 Gated DeltaNet linear-recurrent mixers, 10 QSA sparse attention layers, and a Multi-Token Prediction drafter) with a 20.5B Engram n-gram (`PLE`) embedding table — completely locally on an iPhone with 12 GB unified memory and on Apple M6 Macs. The inference engine is a standalone **CoreAI ANE + Metal 4 NAX** implementation written in Swift, Objective-C++, and Metal, with **zero `llama.cpp` or `ggml` runtime code or symbols**.
+**Anemll Forge (`v0.1.x-alpha`)** runs **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — a 56.4B total-parameter hybrid architecture combining 35.9B sparse Mixture-of-Experts weights (40 layers × 256 routed experts, 30 Gated DeltaNet linear-recurrent mixers, 10 QSA sparse attention layers, and a Multi-Token Prediction drafter) with a 20.5B Engram n-gram (`PLE`) embedding table — completely locally on an iPhone with 12 GB unified memory and on Apple M6 Macs. The inference engine is a standalone **CoreAI ANE + Metal 4 NAX** implementation written in Swift, Objective-C++, and Metal.
 
 To sustain high throughput without thermal throttling on mobile silicon, the engine splits work across all three hardware subsystems in parallel:
 
@@ -32,7 +32,7 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 ```text
 +---------------------------------------------------------------------------------------------------+
 |                           APPLE A20 PRO (h19p, 12 GB UMA, iOS 27.3)                               |
-|                Zero llama.cpp / ggml symbols  •  CoreAI ANE Mode-2 INT8 (mode0 = 0)               |
+|             Standalone CoreAI ANE Mode-2 INT8 (mode0 = 0)  •  Metal 4.0 NAX + NVMe SSD              |
 +---------------------------------------------------------------------------------------------------+
 |                                                                                                   |
 |  [1] COREAI ANE (Mode-2 Bonded INT8)           [2] METAL 4.0 NAX GPU                              |
@@ -71,7 +71,7 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 
 ## Verified Performance (iPhone 18 Pro / A20 Pro `h19p`, iOS 27.3)
 
-Measured on physical **iPhone-A20-Pro** (`iPhone19,4`, A20 Pro `h19p`, `4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `LLAMA_GGML_SYMS=0`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):
+Measured on physical **iPhone-A20-Pro** (`iPhone19,4`, A20 Pro `h19p`, `4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):
 
 | Workload | Cold / Warm Speed | Cycle / Telemetry Notes |
 | --- | ---: | --- |
@@ -104,7 +104,7 @@ Anemll Forge `v0.1.x-alpha` builds on prior ANEMLL research and the open-source 
 - **ISTA-DASLab — [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):** High-accuracy 2.75 bpw GSQ-RCO mixed-precision `IQ2_S` quantization (`Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf`, commit `5ad37d06`), enabling strong coding and reasoning fidelity at sub-3-bit size (Apache-2.0).
 - **Unsloth — [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF):** `IQ4_NL` 20.5B Engram PLE table (`Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`) and Dec 7 standalone `Q4_K` MTP speculative drafter (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, commit `252c8a4e`) (Apache-2.0).
 - **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference Qwen4-35B-A3B model details (`ds4`) and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity verification.
-- **GGML / `llama.cpp` Community:** GGUF container specification and `IQ2_S`, `IQ4_NL`, `Q4_K`, and `Q5_K` quantization formats *(note: Anemll Forge itself contains zero `llama.cpp` or `ggml` runtime code or symbols — all Metal 4 and CoreAI inference code is independently implemented)*.
+- **GGML / `llama.cpp` Community:** GGUF container specification and `IQ2_S`, `IQ4_NL`, `Q4_K`, and `Q5_K` quantization formats *(all Metal 4 and CoreAI inference code in Anemll Forge is independently implemented)*.
 - **Apple CoreAI & Metal 4:** This is an independent ANEMLL research project; no endorsement by Apple, Qwen, Alibaba Cloud, ISTA-DASLab, Unsloth, or any upstream author is claimed.
 
 ## License & Third-Party License Separation

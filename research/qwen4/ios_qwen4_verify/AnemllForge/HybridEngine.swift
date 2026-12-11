@@ -4,7 +4,7 @@ import Foundation
 import IOSurface
 import Metal
 
-// MARK: - Standalone Zero-llama.cpp Hybrid CoreAI ANE (LUT4/LUT6 h19p, T=6 MTP5, p64) + Metal 4 MoE + F_NOCACHE SSD Engine
+// MARK: - Standalone Hybrid CoreAI ANE (Mode-2 INT8 h19p, T=6 MTP5, p128) + Metal 4 NAX MoE + F_NOCACHE SSD Engine
 // 10x4L Trunk ANE chunks (LUT4) + Dec 7 MTP40 ANE chunk (LUT4) + 16-split LUT6 LM Head (w/ zero-RAM 77.6K draft_t1)
 // + Zero-Rollback LayerGDNVerify6 (rec_all) + 5K Metal QSA Block-4 Sparse Attn + 3-way Overlapped MoE(HITs) || SSD || ANE ShExp!
 
@@ -2389,7 +2389,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let enableMtp   = (mtpMode > 0)
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
-    emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-2 + \(40 - effAneL)/40L Metal 4 NAX + Zero llama.cpp) ===")
+    emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-2 + \(40 - effAneL)/40L Metal 4 NAX) ===")
     emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
                 ProcessInfo.processInfo.operatingSystemVersionString, AIModel.deviceArchitectureName,
                 hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic(),

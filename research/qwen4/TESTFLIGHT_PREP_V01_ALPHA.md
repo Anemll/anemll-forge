@@ -12,7 +12,7 @@
 - **Minimum iOS:** iOS 27.0+ (tested on iOS 27.2 & iOS 27.3)
 - **Supported Hardware (v0.1.x-alpha):** **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** with at least **~32 GB free storage** (~28.4 GB model bundle + ~1.5 GB CoreAI compile cache). Non-A20 iPhones are explicitly gated in the UI with a clear hardware notice.
 - **Model:** **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE backbone + 20.5B Engram PLE table), downloaded on-demand from public Hugging Face repo [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (no account or API key required).
-- **Engine Architecture:** Standalone **Apple CoreAI (ANE Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (zero `llama.cpp` / `ggml` runtime code).
+- **Engine Architecture:** Standalone **Apple CoreAI (ANE Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming**.
   - **Decode (`T <= 6`):** 40/40 layers Shared Expert on ANE (parallel with GPU Routed MoE) + 6/30 GDN mixers on ANE (`46 ANE calls/cycle`) + Metal 4 NAX Routed MoE (`4,800 MiB` exact-slab SLRU cache) + `blk.40` adaptive MTP5 speculative drafter + 248K `Q5_K` verification head.
   - **Long-Context Prefill (`2K / 4K`):** 30/30 GDN layers streamed through Mode-2 INT8 `p128+p32` CoreAI ANE bundles (`1,050 ANE calls` at 4K) concurrently with Metal 4 NAX MoE/QSA and 8-lane async NVMe prefetch.
 - **Privacy & Networking:**
@@ -95,7 +95,7 @@ Welcome to the **Anemll Forge `v0.1.0-alpha` Research Preview** (Qwen4-35B-A3B o
    - Currently `UISupportedInterfaceOrientations = [UIInterfaceOrientationPortrait]` (add Landscape Left/Right if you want landscape chat enabled on TestFlight—the UI already has `isLandscape` layout support!).
    - Confirm `TARGETED_DEVICE_FAMILY` is iPhone-only (`1`) if you only want iPhone 18 Pro / Pro Max on TestFlight right now.
 4. **Verify Clean Release Archive:**
-   - `0` compiler warnings, `LLAMA_GGML_SYMS = 0`, `COREAI_SYMS > 0`.
+   - `0` compiler warnings, `COREAI_SYMS > 0`.
    - Opaque `1024×1024` `AppIcon` (`hasAlpha: no`) — already verified.
    - `ITSAppUsesNonExemptEncryption = NO` — already set in `Info.plist`.
    - Archive with `-derivedDataPath /Volumes/SSD4TB/...` (or Xcode Organizer) using Team `<YOUR_APPLE_DEV_TEAM_ID>` (`com.anemll.forge`).
