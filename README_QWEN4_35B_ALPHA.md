@@ -69,6 +69,11 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 | **Speculative Drafter (`blk.40` MTP5)** | — | **`100%`** `T=1` adaptive 1–5 tok draft + `73K Q4_0` SoA head (`~0.8 ms`) | Dedicated `216 MiB` (`128`-slot `Q4_K`) SLRU + HIT-expert overlap behind `pread` |
 | **Verification LM Head (`248K` vocab)** | — | **`100%`** `Q5_K` (`q4_mma_q5_K`, `6.1 ms/cyc`) + 2-stage argmax | Clean `MAP_SHARED` `mmap` (zero dirty RAM) |
 
+### NVMe SSD Streaming & ANEMLL Dedup-MoE Algorithm
+
+- **ANEMLL Dedup-MoE** (first introduced in [`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp) — see [*Flash-MoE Layer-Major Dedup (SSD-streamed)*](https://github.com/Anemll/anemll-flash-llama.cpp/blob/master/docs/flashmoe-layer-major-dedup-single-sidecar.md) and commits [`c7fcbb3`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/c7fcbb3) / [`eee53e2`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/eee53e2)): runs prefill layer-major in a single pass across the full 2K/4K prompt, bucket-sorting all `T × 8` token-expert assignments so each unique routed expert is streamed from NVMe **at most once per layer** (`~250 MB/layer`, `10.0 GB` total) and reused across batched 32-token Metal 4 NAX GEMMs; during `T <= 6` MTP5 decode, deduplicates and pins all batch experts (`pinned[e] = pin_gen`) to prevent redundant reads or self-eviction.
+- **NVMe SSD Streaming Hierarchy:** Combines an exact-slab `4,800 MiB` 8-class ClassLRU/SLRU cache (`95–97%` warm hit rate, `8`-lane `F_NOCACHE` miss `pread`), a dedicated `216 MiB` `blk.40` MTP5 `Q4_K` pool, zero-spike **borrowed-SLRU** ping-pong prefill staging (`2 × 660 MiB`, `0 ms` I/O stall, reclaimed via `MADV_FREE_REUSABLE`), and clean `MAP_SHARED` `mmap` (`0 MB` dirty RAM) for the `11.52 GB` Engram PLE table and `248K` LM head.
+
 ## Verified Performance (iPhone 18 Pro / A20 Pro `h19p`, iOS 27.3)
 
 Measured on physical **iPhone-A20-Pro** (`iPhone19,4`, A20 Pro `h19p`, `4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):

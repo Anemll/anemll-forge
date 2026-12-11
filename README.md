@@ -119,6 +119,25 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 
 ---
 
+## NVMe SSD Streaming Architecture & ANEMLL Dedup-MoE Algorithm
+
+Running a **56.4B-parameter** MoE + Engram model inside an iPhone's `~6.44–6.98 GB` app memory limit requires eliminating redundant NVMe reads without starving iOS's memory subsystem. Anemll Forge combines two core techniques developed across our prior Flash-MoE work:
+
+### 1. ANEMLL Dedup-MoE Algorithm
+First introduced and documented in our Flash-MoE fork **[`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp)** ([*Flash-MoE Layer-Major Dedup (SSD-streamed)*](https://github.com/Anemll/anemll-flash-llama.cpp/blob/master/docs/flashmoe-layer-major-dedup-single-sidecar.md), `--moe-prefill-layer-major`, plus resident Dedup-MoE & multi-bank micro-batch work in commits [`c7fcbb3`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/c7fcbb3) and [`eee53e2`](https://github.com/Anemll/anemll-flash-llama.cpp/commit/eee53e2)):
+
+- **Why naive MoE streaming collapses on mobile SSDs:** Processing a 4K prompt in small micro-batches or token-by-token triggers repeated random reads of the same routed experts (`4,067 tokens × 8 experts = 32,536` lookups per layer), multiplying SSD traffic by `5–16×` and stalling GPU compute.
+- **Layer-Major Single-Pass Expert Deduplication (Prefill):** Anemll Forge runs long-context prefill (`T >= 1024`, up to `4,224` tokens) **one layer at a time across the entire prompt in a single pass**. For each layer, the Metal 4 router bucket-sorts all `T × 8` token-expert assignments by expert ID, reads each unique routed expert from NVMe **at most once per layer**, and executes grouped 32-token Metal 4 NAX GEMMs (`pso_moe_gu_nax` + `pso_moe_down_nax`) across every token routed to that expert. This collapses `32,536` random lookups/layer into a single sequential `~250 MB/layer` pass (`10.0 GB` total across all 40 layers, matching the `~3.1 s` NVMe sequential floor).
+- **Batch-Pinned Deduplication (Decode / MTP5 Verifier, `T <= 6`):** During speculative verification of up to 6 tokens (`48` expert slots/layer), all unique expert IDs in the batch are deduplicated and pinned (`pinned[e] = pin_gen`) before cache lookup, guaranteeing each miss expert is fetched **once** per cycle and can never self-evict another expert needed by the same batch.
+
+### 2. NVMe SSD Streaming & Exact-Slab Memory Architecture (`28.4 GB` Flash → `~5.7 GB` Active RAM)
+- **Exact-Slab `4,800 MiB` ClassLRU/SLRU Expert Cache (Decode):** An `O(1)` 8-class frequency-weighted LRU cache (`CRF`, half-life `128` tokens, water-filled `86–159` slots/layer = `5,133` exact 256-byte-aligned slabs with zero padding waste) achieves **`95–97%` warm hit rates** on A20 Pro. Only the `3–5%` cache misses touch NVMe via 8-lane **`F_NOCACHE` `pread`**—bypassing iOS's unified buffer cache to prevent file-cache thrashing and Jetsam kills.
+- **Dedicated `blk.40` MTP5 Pool (`216 MiB`):** A separate `128`-slot `Q4_K` ClassLRU pool serves the speculative drafter, overlapping GPU compute for cached HIT experts directly behind NVMe `pread` for rare misses.
+- **Zero-Spike Borrowed-SLRU Ping-Pong Staging (Prefill):** Instead of allocating `~1.4 GB` of extra staging RAM for prefill, the engine temporarily borrows two `660 MiB` ping-pong expert banks (`pf_slots[0/1]`) + scratch from the cold tail of the SLRU slab. An 8-lane `F_NOCACHE` thread pool streams layer `il + 1`'s experts into the background bank while CoreAI ANE + Metal 4 NAX compute layer `il` (**`0 ms` SSD I/O stall**), and releases borrowed pages back to iOS immediately via **`MADV_FREE_REUSABLE`** at `prefill_end`.
+- **Zero-Dirty-RAM Clean `MAP_SHARED` `mmap`:** The `11.52 GB` `IQ4_NL` 20.5B Engram PLE n-gram table, `410 MB` `248K Q5_K` verification LM head, and `81 MB` `73K Q4_0` MTP draft head are demand-paged via clean `MAP_SHARED` `mmap`, adding **`0 MB` of dirty app footprint**.
+
+---
+
 ## Verified Performance (iPhone 18 Pro / Apple A20 Pro `h19p`)
 
 Measured on physical **iPhone 18 Pro (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3)** (`4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):
