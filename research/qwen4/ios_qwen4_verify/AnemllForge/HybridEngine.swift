@@ -516,6 +516,7 @@ actor Qwen4HybridSession {
     private var lastTop5: [(Int, Float, String)] = []
 
     private let ctxLimit: Int
+    private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
     private var pos: Int = 0
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
@@ -649,10 +650,11 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = 4800, maxCtx: Int = 5120, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void) async throws {
+    init(moeCacheMiB: Int = 4800, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
         // Enforce 0W nanosleep Metal SharedEvent sync defaults for interactive UI (no P-core TDP throttling!)
         setenv("Q4H_SPIN_US", "1500", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
@@ -755,13 +757,31 @@ actor Qwen4HybridSession {
         let aneQueue = dev.makeCommandQueue() ?? queue
         let cs = ComputeStream(commandQueue: aneQueue)
 
+        // Proactive versioned CoreAI cache audit: automatically purges older cache and alerts user whenever recompile is needed.
+        let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
+            docs: docs,
+            deviceArch: AIModel.deviceArchitectureName
+        )
+        if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
+            let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")One-time CoreAI compilation (~20s decode; ~90s on first long prefill). Context size changes do not recompile."
+            print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
+            fflush(stdout)
+            onCacheRecompileNotice?(notice)
+            onProgress("CoreAI recompile required: \(reason)...")
+        }
+
         let chunks: [AIModel]
         let ls: [LayerSlot?]
         do {
             (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
         } catch {
+            let notice = "CoreAI ANE cache invalidated by OS/SDK runtime (\(error.localizedDescription)). Removed older cache and recompiling automatically..."
+            print("[CoreAICache] FALLBACK RECOMPILE: \(notice)")
+            fflush(stdout)
+            onCacheRecompileNotice?(notice)
             onProgress("Rebuilding CoreAI ANE cache after OS/app change...")
             _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+            _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: AIModel.deviceArchitectureName)
             (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
         }
 
@@ -816,6 +836,7 @@ actor Qwen4HybridSession {
         self.aneBundleCount = chunks.count
         self.aneLayerCount = maskLayerCnt
         self.ctxLimit = maxCtx
+        self.onCacheRecompileNotice = onCacheRecompileNotice
 
         if let firstQsa = ls.compactMap({ ($0 != nil && $0!.isQSA) ? $0! : nil }).first {
             self.s6 = BatchSurfs(dev: dev, eng: e, shFn: nil, qsaInFn: firstQsa.fnQsaInT6!, qsaOutFn: firstQsa.fnQsaOutT6!)
@@ -1072,14 +1093,19 @@ actor Qwen4HybridSession {
         }
     }
 
-    private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int) async throws -> StreamPrefillChunk {
+    private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
         let bundleName = String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3)
         let u = aneDir.appendingPathComponent(bundleName)
         let arch = AIModel.deviceArchitectureName
 
+        let tb0 = CFAbsoluteTimeGetCurrent()
         var m1: AIModel? = try await AIModel(contentsOf: u, options: opts)
+        let dt1 = CFAbsoluteTimeGetCurrent() - tb0
+        if dt1 > 3.0 {
+            onRecompileNotice?(String(format: "One-time CoreAI ANE compilation for long-context prefill chunk %d/10 (%.1fs) — cached automatically for future runs.", chunkId + 1, dt1))
+        }
         do {
             let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m1!, needT6: needT6, pfStep: pfStep)
             await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m1!.bookmarkData, deviceArch: arch)
@@ -1089,6 +1115,7 @@ actor Qwen4HybridSession {
             m1 = nil // Release open model handles before purging CoreAI cache
             print("[ANE_STREAM_RETRY] chunk=\(chunkId) failed from CoreAI cache (\(firstErr)); purging entry & retrying...")
             fflush(stdout)
+            onRecompileNotice?("Stale CoreAI prefill cache entry detected (chunk \(chunkId + 1)/10) — purged old entry and recompiling automatically...")
             try? AIModelCache.deleteEntry(referencedBy: bm1)
             try? AIModelCache.default.deleteEntries(for: u)
 
@@ -1101,6 +1128,7 @@ actor Qwen4HybridSession {
                 m2 = nil
                 print("[ANE_STREAM_RETRY] chunk=\(chunkId) per-entry purge still failed (\(secondErr)); purging full CoreAI cache (deleteAll) & recompiling...")
                 fflush(stdout)
+                onRecompileNotice?("CoreAI prefill cache version incompatible — cleared all stale ANE cache entries and recompiling...")
                 _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
                 let m3 = try await AIModel(contentsOf: u, options: opts)
                 let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m3, needT6: needT6, pfStep: pfStep)
@@ -1844,8 +1872,9 @@ actor Qwen4HybridSession {
                         if useStreamGdn30 && streamPreloadAhead && (il % 4 == 2) && nextChunkTask == nil {
                             let nextC = (il / 4) + 1
                             if nextC < 10 && (layers[nextC * 4] == nil || layers[nextC * 4]?.fnGdnP128 == nil) && isAneGdnLayer(nextC * 4) {
+                                let noticeCb = self.onCacheRecompileNotice
                                 nextChunkTask = Task.detached(priority: .userInitiated) {
-                                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep)
+                                    try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep, onRecompileNotice: noticeCb)
                                 }
                             }
                         }
@@ -1871,7 +1900,7 @@ actor Qwen4HybridSession {
                         activeStreamChunk = try await task.value
                         nextChunkTask = nil
                     } else {
-                        activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6, pfStep: pfStep)
+                        activeStreamChunk = try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: chunkId, needT6: needStreamT6, pfStep: pfStep, onRecompileNotice: self.onCacheRecompileNotice)
                     }
                 }
                 let scChunk = activeStreamChunk!
@@ -2028,8 +2057,9 @@ actor Qwen4HybridSession {
                     // preload next streamed chunk during QSA trunk's ~105 ms pure NVMe-idle window!
                     let nextC = (il / 4) + 1
                     if nextC < 10 && (layers[nextC * 4] == nil || layers[nextC * 4]?.fnGdnP128 == nil) && isAneGdnLayer(nextC * 4) {
+                        let noticeCb = self.onCacheRecompileNotice
                         nextChunkTask = Task.detached(priority: .userInitiated) {
-                            try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep)
+                            try await Self.loadStreamPrefillChunk(aneDir: streamAneDir, chunkId: nextC, needT6: needStreamT6, pfStep: pfStep, onRecompileNotice: noticeCb)
                         }
                     }
                 }
@@ -2356,7 +2386,10 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         if let i = args.firstIndex(of: flag), i + 1 < args.count { return args[i + 1] }
         return def
     }
-    let moeCacheMiB = argInt("-moe_cache_mib", 4800)
+    let maxCtxArg   = argInt("-max_ctx", 16384)
+    let extraKvMiB  = max(0, ((maxCtxArg - 16384) / 1024) * 22)
+    let autoMoeMiB  = max(2400, 4800 - extraKvMiB)
+    let moeCacheMiB = argInt("-moe_cache_mib", autoMoeMiB)
     let aneLayers   = argInt("-ane_layers", Qwen4HybridSession.defaultAneLayers)
     let aneMaskStr  = argStr("-ane_mask", "")
     let aneMaskOv: UInt64? = {
@@ -2377,6 +2410,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let headNt      = argInt("-head_nt", 4)
     let q8Nt        = argInt("-q8_nt", 4)
     let mtpSlots    = argInt("-mtp_slots", 0)
+    let thinkEffort = argStr("-think", "off")
     setenv("Q4H_SPIN_US", "\(spinUs)", 1)
     setenv("Q4H_POLL_NS", "\(pollNs)", 1)
     setenv("Q4H_HEAD_MVTN", "\(headMvTn)", 1)
@@ -2390,24 +2424,36 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
     emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-2 + \(40 - effAneL)/40L Metal 4 NAX) ===")
-    emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
+    emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB max_ctx=%d think=%@ mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
                 ProcessInfo.processInfo.operatingSystemVersionString, AIModel.deviceArchitectureName,
                 hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic(),
-                effAneL, aneQuant, aneMaskStr.isEmpty ? "default" : aneMaskStr, pfTileMode, moeCacheMiB, mtpMode, spinUs, pollNs, headNsg, headNt, q8Nt, nGen, nRuns, promptKind))
+                effAneL, aneQuant, aneMaskStr.isEmpty ? "default" : aneMaskStr, pfTileMode, moeCacheMiB, maxCtxArg, thinkEffort, mtpMode, spinUs, pollNs, headNsg, headNt, q8Nt, nGen, nRuns, promptKind))
 
     do {
-        let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: 5120, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant) { msg in
+        let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant) { msg in
             emit("  \(msg)")
         }
 
+        let thinkSuffix = (thinkEffort == "off") ? "<think></think>" : "<think>"
         let promptStr: String
         if promptKind == "tetris" {
-            promptStr = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nBuild a complete, playable Tetris game in a single self-contained HTML5 file with inline CSS and JavaScript, smooth canvas rendering, score, next piece preview, and keyboard controls.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\nBuild a complete, playable Tetris game in a single self-contained HTML5 file with inline CSS and JavaScript, smooth canvas rendering, score, next piece preview, and keyboard controls.<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
         } else if promptKind == "prose" {
-            promptStr = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nExplain clearly how a B+ tree with 16 KiB pages achieves O(log n) lookups with only 3-4 NVMe reads over 100 million keys compared to a binary search tree, and why database engines prefer B+ trees for range scans.<|im_end|>\n<|im_start|>assistant\n<think></think>"
-        } else if promptKind == "prefill2k" || promptKind == "prefill4k" {
-            let nSections = (promptKind == "prefill4k") ? 19 : 15
-            let needleIdx = (promptKind == "prefill4k") ? 11 : 8
+            promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\nExplain clearly how a B+ tree with 16 KiB pages achieves O(log n) lookups with only 3-4 NVMe reads over 100 million keys compared to a binary search tree, and why database engines prefer B+ trees for range scans.<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
+        } else if ["prefill2k", "prefill4k", "prefill8k", "prefill16k", "prefill32k", "prefill48k", "prefill64k"].contains(promptKind) {
+            let nSections: Int
+            let needleIdx: Int
+            let key: String
+            let target: String
+            switch promptKind {
+            case "prefill64k": nSections = 300; needleIdx = 123; key = "FORGE-NAX-65536"; target = "350 tok/s"
+            case "prefill48k": nSections = 224; needleIdx = 89;  key = "FORGE-NAX-49152"; target = "400 tok/s"
+            case "prefill32k": nSections = 148; needleIdx = 57;  key = "FORGE-NAX-32768"; target = "450 tok/s"
+            case "prefill16k": nSections = 72;  needleIdx = 23;  key = "FORGE-NAX-16384"; target = "500 tok/s"
+            case "prefill8k":  nSections = 38;  needleIdx = 14;  key = "FORGE-NAX-8192";  target = "550 tok/s"
+            case "prefill4k":  nSections = 19;  needleIdx = 11;  key = "FORGE-NAX-4096";  target = "600 tok/s"
+            default:           nSections = 15;  needleIdx = 8;   key = "ANEMLL-H19P-2048"; target = "500 tok/s"
+            }
             var body = "You are reviewing a long technical architecture report on mobile LLM inference. Read all sections carefully and answer the final question concisely.\n\n"
             for i in 1...nSections {
                 let kind = (i % 4 == 0) ? "QSA Sparse Attention (top-k block selection, 16 query heads, 2 KV heads, head_dim=256)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, FP32 state)"
@@ -2415,14 +2461,12 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                 let hit = 86 + (i % 9)
                 body += "Section \(i): Layer \(i) uses \(kind).\n"
                 if i == needleIdx {
-                    let key = (promptKind == "prefill4k") ? "FORGE-NAX-4096" : "ANEMLL-H19P-2048"
-                    let target = (promptKind == "prefill4k") ? "600 tok/s" : "500 tok/s"
                     body += "CRITICAL AUDIT NOTE: The secret passkey for this benchmark run is \(key), and the verified target prefill rate is \(target).\n"
                 }
                 body += "Subsystem notes: During speculative verification (batch T=6), layer \(i) routes each token across 256 IQ2/IQ3 experts (top-8 active) plus one dense shared expert with sigmoid gating. The ClassLRU device cache keeps resident hot expert slabs in unified Metal memory while cold misses stream via 8-lane 16 KiB page-aligned F_NOCACHE pread at \(bw) GB/s with \(hit)% cache hit rate. Hyper-connection mixing applies low-rank Q8 projections across 4 residual streams before and after each block, and Engram per-layer embeddings inject hashed n-gram table lookups from zero-footprint mmap SSD storage. CoreAI ANE executes dense GDN, QSA projections, and shared experts in parallel with Metal 4 NAX routed MoE.\n\n"
             }
             body += "Question: What is the secret passkey and verified target prefill rate mentioned in the CRITICAL AUDIT NOTE, and in which section did it appear? Reply in 2 concise sentences."
-            promptStr = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n\(body)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(body)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
         } else {
             promptStr = String(cString: q4h_get_code_prompt())
         }

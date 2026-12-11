@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - CoreAI Cache Ledger (Tracks every specialized .aimodelc bookmark + auto-purge & clean uninstall)
+// MARK: - CoreAI Cache Ledger (Versioned tracking of every specialized .aimodelc bookmark + auto-purge & clean uninstall)
 
 struct CoreAICacheEntryRecord: Codable, Identifiable, Equatable {
     var id: String { modelPath }
@@ -14,20 +14,59 @@ struct CoreAICacheEntryRecord: Codable, Identifiable, Equatable {
     let sourceBytes: Int64
     let cachedAtISO: String
     let purgePolicy: String
+    let schemaVersion: String?
+    let osVersion: String?
+    let bondedCompileMode: String?
+}
+
+struct CoreAICacheStamp: Codable, Equatable, Sendable {
+    let schemaVersion: String
+    let osVersion: String
+    let bondedCompileMode: String
+    let deviceArch: String
+    let bundleFingerprint: String
+    let updatedAtISO: String
+
+    func matchesCompatibility(with other: CoreAICacheStamp) -> Bool {
+        return schemaVersion == other.schemaVersion
+            && osVersion == other.osVersion
+            && bondedCompileMode == other.bondedCompileMode
+            && deviceArch == other.deviceArch
+            && bundleFingerprint == other.bundleFingerprint
+    }
+}
+
+struct CoreAICacheAuditResult: Sendable {
+    let requiresRecompile: Bool
+    let reason: String?
+    let purgedOldCache: Bool
+    let purgedSummary: String?
+    let stamp: CoreAICacheStamp
 }
 
 actor CoreAICacheLedger {
     static let shared = CoreAICacheLedger()
+
+    /// Bump ONLY when ANE bundle graph format or CoreAI compile flags change.
+    /// Metal 4 GPU context window (5K/8K/16K/32K), Max Output, and Thinking Level changes do NOT require ANE recompile.
+    static let currentSchemaVersion = "qwen4-35b-ane-m2-v1"
 
     private static var ledgerURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             .appendingPathComponent("coreai_cache_log.json")
     }
 
+    private static var stampURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("coreai_cache_stamp.json")
+    }
+
     private var entries: [CoreAICacheEntryRecord] = []
+    private var stamp: CoreAICacheStamp?
 
     init() {
         self.entries = Self.loadFromDisk()
+        self.stamp = Self.loadStampFromDisk()
     }
 
     private static func loadFromDisk() -> [CoreAICacheEntryRecord] {
@@ -38,12 +77,70 @@ actor CoreAICacheLedger {
         return decoded
     }
 
+    private static func loadStampFromDisk() -> CoreAICacheStamp? {
+        guard let data = try? Data(contentsOf: stampURL),
+              let decoded = try? JSONDecoder().decode(CoreAICacheStamp.self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
     private func saveToDisk() {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(entries) {
             try? data.write(to: Self.ledgerURL, options: .atomic)
         }
+    }
+
+    private func saveStampToDisk() {
+        guard let stamp else { return }
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(stamp) {
+            try? data.write(to: Self.stampURL, options: .atomic)
+        }
+    }
+
+    private static func currentBondedModeString() -> String {
+        if let raw = getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE") {
+            return String(cString: raw)
+        }
+        return "2"
+    }
+
+    /// Lightweight deterministic fingerprint of on-disk CoreAI .aimodelc bundles (manifest + metadata size/mtime).
+    private static func computeBundleFingerprint(docs: URL) -> String {
+        let fm = FileManager.default
+        let roots = [
+            "ane_h19p_m2_t6_int8",
+            "ane_h19p_m2_shexp40_int8",
+            "ane_h19p_m2_p128_int8",
+        ]
+        var parts: [String] = []
+        for sub in roots {
+            let dir = docs.appendingPathComponent(sub)
+            guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+            for name in items.sorted() where name.hasSuffix(".aimodelc") {
+                let bundle = dir.appendingPathComponent(name)
+                for leaf in ["manifest.plist", "metadata.json"] {
+                    let f = bundle.appendingPathComponent(leaf)
+                    if let attrs = try? fm.attributesOfItem(atPath: f.path) {
+                        let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                        let mt = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
+                        parts.append("\(sub)/\(name)/\(leaf):\(sz):\(mt)")
+                    }
+                }
+            }
+        }
+        // Simple FNV-1a 64-bit hash for compact, stable fingerprint string
+        var h: UInt64 = 14695981039346656037
+        let joined = parts.joined(separator: "|")
+        for b in joined.utf8 {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return String(format: "%016llx-%d", h, parts.count)
     }
 
     private static func directorySize(_ url: URL) -> Int64 {
@@ -62,22 +159,136 @@ actor CoreAICacheLedger {
         entries
     }
 
+    func currentStatus() -> (schema: String, osVersion: String, mode: String, entryCount: Int) {
+        (
+            schema: stamp?.schemaVersion ?? Self.currentSchemaVersion,
+            osVersion: stamp?.osVersion ?? ProcessInfo.processInfo.operatingSystemVersionString,
+            mode: stamp?.bondedCompileMode ?? Self.currentBondedModeString(),
+            entryCount: entries.count
+        )
+    }
+
+    /// Proactive version/OS/bundle audit before loading any CoreAI model.
+    /// Automatically purges stale older AIModelCache entries whenever a version/OS/mode/bundle change requires recompilation.
+    func auditAndPurgeIfVersionChanged(docs: URL, deviceArch: String) -> CoreAICacheAuditResult {
+        let nowISO = ISO8601DateFormatter().string(from: Date())
+        let current = CoreAICacheStamp(
+            schemaVersion: Self.currentSchemaVersion,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            bondedCompileMode: Self.currentBondedModeString(),
+            deviceArch: deviceArch,
+            bundleFingerprint: Self.computeBundleFingerprint(docs: docs),
+            updatedAtISO: nowISO
+        )
+
+        if let prev = stamp {
+            if prev.matchesCompatibility(with: current) {
+                if entries.isEmpty {
+                    return CoreAICacheAuditResult(
+                        requiresRecompile: true,
+                        reason: "First-time CoreAI ANE compilation for this device (Mode-2 INT8)",
+                        purgedOldCache: false,
+                        purgedSummary: nil,
+                        stamp: current
+                    )
+                }
+                return CoreAICacheAuditResult(
+                    requiresRecompile: false,
+                    reason: nil,
+                    purgedOldCache: false,
+                    purgedSummary: nil,
+                    stamp: current
+                )
+            }
+
+            var diffs: [String] = []
+            if prev.osVersion != current.osVersion {
+                diffs.append("iOS updated (\(prev.osVersion) → \(current.osVersion))")
+            }
+            if prev.schemaVersion != current.schemaVersion {
+                diffs.append("ANE cache schema upgraded (\(prev.schemaVersion) → \(current.schemaVersion))")
+            }
+            if prev.bondedCompileMode != current.bondedCompileMode {
+                diffs.append("ANE compile mode changed (mode \(prev.bondedCompileMode) → \(current.bondedCompileMode))")
+            }
+            if prev.deviceArch != current.deviceArch {
+                diffs.append("Device arch changed (\(prev.deviceArch) → \(current.deviceArch))")
+            }
+            if prev.bundleFingerprint != current.bundleFingerprint {
+                diffs.append("CoreAI ANE model bundles on disk were updated")
+            }
+            let reason = diffs.isEmpty ? "CoreAI cache version mismatch" : diffs.joined(separator: "; ")
+            let summary = purgeAllLoggedAndDefault()
+            self.stamp = current
+            saveStampToDisk()
+            print("[CoreAICache] Version mismatch detected (\(reason)) — purged old cache & stamped \(current.schemaVersion)")
+            return CoreAICacheAuditResult(
+                requiresRecompile: true,
+                reason: reason,
+                purgedOldCache: true,
+                purgedSummary: summary,
+                stamp: current
+            )
+        } else {
+            // No stamp yet: either fresh install or upgrading from pre-versioned cache
+            if !entries.isEmpty {
+                let summary = purgeAllLoggedAndDefault()
+                self.stamp = current
+                saveStampToDisk()
+                let reason = "Upgraded CoreAI cache version tracking (\(current.schemaVersion)) — removed legacy ANE cache"
+                print("[CoreAICache] \(reason)")
+                return CoreAICacheAuditResult(
+                    requiresRecompile: true,
+                    reason: reason,
+                    purgedOldCache: true,
+                    purgedSummary: summary,
+                    stamp: current
+                )
+            } else {
+                self.stamp = current
+                saveStampToDisk()
+                return CoreAICacheAuditResult(
+                    requiresRecompile: true,
+                    reason: "First-time CoreAI ANE compilation for this device (Mode-2 INT8)",
+                    purgedOldCache: false,
+                    purgedSummary: nil,
+                    stamp: current
+                )
+            }
+        }
+    }
+
     func record(bundleName: String, modelURL: URL, bookmarkData: Data, deviceArch: String) {
+        let bmB64 = bookmarkData.base64EncodedString()
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let modeStr = Self.currentBondedModeString()
+        let schemaVer = Self.currentSchemaVersion
+        if let existing = entries.first(where: { $0.modelPath == modelURL.path }),
+           existing.bookmarkBase64 == bmB64,
+           existing.deviceArch == deviceArch,
+           existing.schemaVersion == schemaVer,
+           existing.osVersion == osVer,
+           existing.bondedCompileMode == modeStr {
+            return // Already logged identically — avoid redundant disk enumeration/write on warm prefill chunks
+        }
         let nowISO = ISO8601DateFormatter().string(from: Date())
         let rec = CoreAICacheEntryRecord(
             bundleName: bundleName,
             modelPath: modelURL.path,
-            bookmarkBase64: bookmarkData.base64EncodedString(),
+            bookmarkBase64: bmB64,
             deviceArch: deviceArch,
             sourceBytes: Self.directorySize(modelURL),
             cachedAtISO: nowISO,
-            purgePolicy: "storagePressure+sourceAssetChangedOrDeleted"
+            purgePolicy: "storagePressure+sourceAssetChangedOrDeleted",
+            schemaVersion: schemaVer,
+            osVersion: osVer,
+            bondedCompileMode: modeStr
         )
         entries.removeAll { $0.modelPath == rec.modelPath }
         entries.append(rec)
         entries.sort { $0.bundleName < $1.bundleName }
         saveToDisk()
-        print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), policy=\(rec.purgePolicy))")
+        print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), schema=\(schemaVer), mode=\(modeStr))")
     }
 
     /// Immediately purge any previously logged CoreAI cache entries whose source path is NOT inside `keepingSubdir`
@@ -145,7 +356,9 @@ actor CoreAICacheLedger {
 
         let prevCount = entries.count
         entries.removeAll()
+        stamp = nil
         try? FileManager.default.removeItem(at: Self.ledgerURL)
+        try? FileManager.default.removeItem(at: Self.stampURL)
 
         let msg = errs.isEmpty
             ? "Purged CoreAI cache (\(prevCount) logged entries, \(bookmarkDeleted) bookmarks, \(urlDeleted) URLs + deleteAll OK)"

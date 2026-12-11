@@ -1,10 +1,43 @@
 import SwiftUI
 
+enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
+    case off   = "off"
+    case low   = "low"
+    case high  = "high"
+    case xhigh = "xhigh"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off:   return "Off"
+        case .low:   return "Low"
+        case .high:  return "High"
+        case .xhigh: return "XHigh"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .off:   return "Off"
+        case .low:   return "Low"
+        case .high:  return "High"
+        case .xhigh: return "XHi"
+        }
+    }
+
+    /// Qwen4 native tokenizer.chat_template assistant prefix
+    var assistantThinkPrefix: String {
+        self == .off ? "<think></think>" : "<think>"
+    }
+}
+
 struct ChatMessage: Identifiable {
     let id = UUID()
     let isUser: Bool
     var text: String
     var statsLine: String = ""
+    var expectsThinking: Bool = false
 }
 
 private final class WeakVMBox: @unchecked Sendable {
@@ -29,6 +62,23 @@ final class HybridChatViewModel: ObservableObject {
         if saved >= 4.0 { return min(maxCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
         return physGB >= 10.0 ? min(maxCap, 5.75) : 4.25
     }()
+    @Published var maxContextTokens: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
+        if [5120, 8192, 16384, 32768, 49152, 65536].contains(saved) { return saved }
+        return 16384 // Lazy mmap QSA KV (22 MiB/1K only when filled; 0 MB extra on short chats!)
+    }()
+    @Published var maxOutputTokens: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_out_tokens")
+        if saved >= 128 && saved <= 16384 { return saved }
+        return 2048
+    }()
+    @Published var thinkingLevel: Qwen4ThinkingLevel = {
+        if let raw = UserDefaults.standard.string(forKey: "q4_ane_thinking_level"),
+           let lvl = Qwen4ThinkingLevel(rawValue: raw) {
+            return lvl
+        }
+        return .off
+    }()
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
     @Published var ramGB: Double = 0.0
@@ -44,7 +94,11 @@ final class HybridChatViewModel: ObservableObject {
     @Published var stopRequested: Bool = false
     @Published var scrollTick: Int = 0
     @Published var coreAiCacheError: String? = nil
+    @Published var coreAiRecompileNotice: String? = nil
     @Published var isRebuildingCache: Bool = false
+    @Published var cacheSchemaVersion: String = CoreAICacheLedger.currentSchemaVersion
+    @Published var cacheOsVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
+    @Published var cacheEntryCount: Int = 0
 
     private var session: Qwen4HybridSession? = nil
     private var genTask: Task<Void, Never>? = nil
@@ -69,10 +123,16 @@ final class HybridChatViewModel: ObservableObject {
         return max(4.25, min(5.75, cap))
     }
 
-    var computedMoeCacheMiB: Int {
-        let cacheGB = max(1.25, targetTotalRamGB - Self.baseEngineRamGB)
-        let mib = Int((cacheGB * (1000.0 / 1.048576) / 64.0).rounded() * 64.0)
+    static func moeCacheMiB(forTotalRamGB totalGB: Double, maxCtx: Int) -> Int {
+        let baseCacheGB = max(1.25, totalGB - Self.baseEngineRamGB)
+        let extraKvMiB = max(0, ((maxCtx - 16384) / 1024) * 22)
+        let rawMiB = Int(baseCacheGB * (1000.0 / 1.048576)) - extraKvMiB
+        let mib = Int((Double(rawMiB) / 64.0).rounded() * 64.0)
         return max(1280, min(9600, mib))
+    }
+
+    var computedMoeCacheMiB: Int {
+        Self.moeCacheMiB(forTotalRamGB: targetTotalRamGB, maxCtx: maxContextTokens)
     }
 
     var estimatedExpertsPerLayer: Int {
@@ -80,14 +140,51 @@ final class HybridChatViewModel: ObservableObject {
         return max(32, min(256, Int(Double(computedMoeCacheMiB) / 37.55)))
     }
 
-    func applyTotalRamBudget(_ newTargetGB: Double, reloadNow: Bool) {
-        let clamped = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
-        targetTotalRamGB = clamped
-        UserDefaults.standard.set(clamped, forKey: "q4_ane_target_total_ram_gb")
-        if reloadNow {
+    var maxContextLabel: String {
+        maxContextTokens >= 1024 ? "\(maxContextTokens / 1024)K" : "\(maxContextTokens)"
+    }
+
+    func applyEngineSettings(
+        ramGB newTargetGB: Double,
+        maxCtx newMaxCtx: Int,
+        maxOut newMaxOut: Int,
+        thinking newThinking: Qwen4ThinkingLevel,
+        reloadIfNeeded: Bool
+    ) {
+        let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
+        let validCtx = [5120, 8192, 16384, 32768, 49152, 65536].contains(newMaxCtx) ? newMaxCtx : 16384
+        let clampedOut = max(128, min(validCtx, newMaxOut))
+
+        let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
+        let thinkingChanged = (newThinking != thinkingLevel)
+
+        targetTotalRamGB = clampedRam
+        maxContextTokens = validCtx
+        maxOutputTokens = clampedOut
+        thinkingLevel = newThinking
+
+        UserDefaults.standard.set(clampedRam, forKey: "q4_ane_target_total_ram_gb")
+        UserDefaults.standard.set(validCtx, forKey: "q4_ane_max_ctx")
+        UserDefaults.standard.set(clampedOut, forKey: "q4_ane_max_out_tokens")
+        UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
+
+        if needsEngineReload && reloadIfNeeded {
             unloadEngine()
             boot()
+        } else if thinkingChanged && !messages.isEmpty {
+            // System prompt bakes `Reasoning effort is set to <level>.` at token 0
+            resetChat()
         }
+    }
+
+    func applyTotalRamBudget(_ newTargetGB: Double, reloadNow: Bool) {
+        applyEngineSettings(
+            ramGB: newTargetGB,
+            maxCtx: maxContextTokens,
+            maxOut: maxOutputTokens,
+            thinking: thinkingLevel,
+            reloadIfNeeded: reloadNow
+        )
     }
 
     func boot() {
@@ -114,21 +211,33 @@ final class HybridChatViewModel: ObservableObject {
             return
         }
         isLoading = true
+        coreAiRecompileNotice = nil
         UIApplication.shared.isIdleTimerDisabled = true
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
-        statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (Target %.2f GB · Cache %d MiB)...", targetTotalRamGB, cacheMiB)
+        let ctxToks = maxContextTokens
+        statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
             do {
-                let sess = try await Qwen4HybridSession(moeCacheMiB: cacheMiB) { progress in
-                    Task { @MainActor in
-                        box.vm?.statusText = progress
-                        box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                        box.vm?.thermal = hybridThermalStrPublic()
+                let sess = try await Qwen4HybridSession(
+                    moeCacheMiB: cacheMiB,
+                    maxCtx: ctxToks,
+                    onProgress: { progress in
+                        Task { @MainActor in
+                            box.vm?.statusText = progress
+                            box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            box.vm?.thermal = hybridThermalStrPublic()
+                        }
+                    },
+                    onCacheRecompileNotice: { notice in
+                        Task { @MainActor in
+                            box.vm?.coreAiRecompileNotice = notice
+                        }
                     }
-                }
+                )
                 let tel = await sess.getAneTelemetry()
+                let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
                 await MainActor.run {
                     guard let vm = box.vm else { return }
                     vm.session = sess
@@ -139,8 +248,11 @@ final class HybridChatViewModel: ObservableObject {
                     vm.aneShExpActive = tel.shExpActive
                     vm.aneArch = tel.arch
                     vm.aneCalls = tel.sessionCalls
+                    vm.cacheSchemaVersion = cacheInfo.schema
+                    vm.cacheOsVersion = cacheInfo.osVersion
+                    vm.cacheEntryCount = cacheInfo.entryCount
                     let aneDesc = tel.shExpActive ? "\(tel.gdnLayers)L GDN+40L ShExp" : "\(tel.gdnLayers)/40L"
-                    vm.statusText = String(format: "Ready · ANE %@ %@ INT8 + NAX · Cache %.2f GiB · MTP5", tel.arch, aneDesc, Double(cacheMiB) / 1024.0)
+                    vm.statusText = String(format: "Ready · ANE %@ %@ · %dK ctx · MTP5", tel.arch, aneDesc, tel.ctxLimit / 1024)
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
                 }
@@ -181,15 +293,17 @@ final class HybridChatViewModel: ObservableObject {
         isGenerating = true
         stopRequested = false
 
+        let activeThinking = thinkingLevel
+        let maxOut = maxOutputTokens
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
-        messages.append(ChatMessage(isUser: false, text: "", statsLine: "Prefilling..."))
+        messages.append(ChatMessage(isUser: false, text: "", statsLine: "Prefilling...", expectsThinking: activeThinking != .off))
 
-        // Build Qwen4 chat turn (single-turn or multi-turn cleanly)
+        // Build Qwen4 chat turn matching native tokenizer.chat_template (`off`, `low`, `high`, `xhigh`)
         let isFirstTurn = (messages.count == 2)
         let promptTurn = isFirstTurn
-            ? "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n<think></think>"
-            : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+            ? "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+            : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
 
         self.pendingStreamText = ""
         self.activeAssistantIdx = assistantIdx
@@ -255,7 +369,7 @@ final class HybridChatViewModel: ObservableObject {
             do {
                 summary = try await sess.generateTurn(
                     promptText: promptTurn,
-                    maxNewTokens: 2048,
+                    maxNewTokens: maxOut,
                     enableMtp: true,
                     shouldStop: {
                         await MainActor.run { box.vm?.stopRequested ?? true }
@@ -432,11 +546,32 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
+    private static func build8KPrefillPrompt() -> String {
+        var sections: [String] = []
+        sections.append("Below is an extended multi-module mobile LLM inference telemetry and architecture log for an on-device 56.4B sparse MoE runtime. Read all sections carefully and answer the questions at the very end.\n")
+        for i in 1...38 {
+            let layerKind = (i % 4 == 0) ? "QSA Sparse Attention (16 query heads, 2 KV heads, head_dim=256, Metal 4 NAX FlashAttention)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, Chunk-16 WY MMA)"
+            let bw = String(format: "%.2f", 2.60 + Double(i % 5) * 0.08)
+            let hit = 88 + (i % 8)
+            var sec = """
+            [Section \(i): Pipeline Stage \(i) — \(layerKind)]
+            Subsystem notes: During speculative verification (batch T=6), layer \(i) routes each token across 256 IQ2/IQ3 experts (top-8 active) plus one dense shared expert with sigmoid gating. The ClassLRU device cache keeps resident hot expert slabs in unified Metal memory while cold misses stream via 8-lane 16 KiB page-aligned F_NOCACHE pread at \(bw) GB/s with \(hit)% cache hit rate. Hyper-connection mixing applies low-rank Q8 projections across 4 residual streams before and after each block, and Engram per-layer embeddings inject hashed n-gram table lookups from zero-footprint mmap SSD storage. Memory footprint stays bounded while fused gate+up+SwiGLU and down+reduce Metal 4 NAX kernels avoid intermediate DRAM round-trips and keep sustained thermals nominal.
+            """
+            if i == 14 {
+                sec += "\nCRITICAL TELEMETRY CHECKPOINT: Verification passkey is FORGE-NAX-8192 and the target 8K multi-chunk Metal 4 NAX prefill rate is 550 tok/s.\n"
+            }
+            sections.append(sec)
+        }
+        sections.append("\nQuestions (answer concisely in 3 bullet points):\n1. What is the exact verification passkey hidden in Section 14?\n2. What is the target 8K multi-chunk Metal 4 NAX prefill rate reported in that checkpoint?\n3. Summarize in one sentence how the runtime avoids intermediate MoE DRAM round-trips.")
+        return sections.joined(separator: "\n")
+    }
+
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
         ("Tetris HTML", "Make a game of tetris in HTML", nil),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
         ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
+        ("8K Prefill", HybridChatView.build8KPrefillPrompt(), "[8K Prefill Test (~8,100 tokens)] Recall hidden passkey FORGE-NAX-8192 from Section 14 across 2×4K chunks."),
         ("Explain Qwen4 MoE", "In 4 bullet points, explain how Qwen4-35B-A3B combines Gated DeltaNet, Sparse Attention, MoE experts, and Engram n-gram tables.", nil),
         ("Swift Metal Kernel", "Write a minimal Metal compute shader that computes RMSNorm over a 2048-element float vector using simd_sum.", nil),
     ]
@@ -507,12 +642,15 @@ struct HybridChatView: View {
                     }
                     Spacer(minLength: 4)
                     Button(action: { vm.showRamSheet = true }) {
-                        Label(String(format: "%.2gG", vm.targetTotalRamGB), systemImage: "memorychip")
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, isLandscape ? 8 : 9)
+                        let badge = vm.thinkingLevel == .off
+                            ? "\(vm.maxContextLabel)"
+                            : "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge)"
+                        Label(badge, systemImage: "slider.horizontal.3")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, isLandscape ? 7 : 8)
                             .padding(.vertical, isLandscape ? 5 : 6)
-                            .background(Color.orange.opacity(0.24))
-                            .foregroundColor(.orange)
+                            .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.24) : Color.indigo.opacity(0.40))
+                            .foregroundColor(vm.thinkingLevel == .off ? .orange : .cyan)
                             .cornerRadius(8)
                     }
                     .disabled(vm.isGenerating)
@@ -612,6 +750,32 @@ struct HybridChatView: View {
 
             Divider().background(Color.white.opacity(0.15))
 
+            if let recompileMsg = vm.coreAiRecompileNotice {
+                HStack(spacing: 10) {
+                    Image(systemName: "cpu.fill")
+                        .foregroundColor(.cyan)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CoreAI ANE Cache Recompile")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Text(recompileMsg)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: { vm.coreAiRecompileNotice = nil }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.gray)
+                            .padding(4)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.cyan.opacity(0.15))
+            }
+
             if let cacheErr = vm.coreAiCacheError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -679,7 +843,7 @@ struct HybridChatView: View {
                                     Text("Anemll Forge · Qwen4-35B-A3B")
                                         .font(.system(size: 17, weight: .bold, design: .rounded))
                                         .foregroundColor(.white)
-                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE + 5K QSA + SSD Engram")
+                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE + \(vm.maxContextLabel) QSA + SSD Engram")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)
@@ -744,13 +908,17 @@ struct HybridChatView: View {
 
                             ForEach(vm.messages) { msg in
                                 VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 4) {
-                                    Text(msg.text.isEmpty && !msg.isUser ? "▌" : msg.text)
-                                        .font(.system(size: msg.isUser ? 19 : 13, weight: msg.isUser ? .medium : .regular, design: msg.isUser ? .default : .monospaced))
-                                        .foregroundColor(.white)
-                                        .textSelection(.enabled)
-                                        .padding(msg.isUser ? 14 : 10)
-                                        .background(msg.isUser ? Color.blue.opacity(0.45) : Color.white.opacity(0.08))
-                                        .cornerRadius(14)
+                                    if msg.isUser {
+                                        Text(msg.text)
+                                            .font(.system(size: 19, weight: .medium))
+                                            .foregroundColor(.white)
+                                            .textSelection(.enabled)
+                                            .padding(14)
+                                            .background(Color.blue.opacity(0.45))
+                                            .cornerRadius(14)
+                                    } else {
+                                        AssistantBubbleView(msg: msg)
+                                    }
                                     if !msg.statsLine.isEmpty {
                                         Text(msg.statsLine)
                                             .font(.system(size: 10, design: .monospaced))
@@ -911,46 +1079,201 @@ struct HybridChatView: View {
     }
 }
 
-// MARK: - Total RAM / MoE Cache Budget Sheet (Tap "RAM ▾" Pill or Top Bar RAM Chip)
+// MARK: - Assistant Bubble (Renders Optional Qwen4 <think>...</think> Reasoning Cleanly)
+
+private struct AssistantBubbleView: View {
+    let msg: ChatMessage
+    @State private var showThought: Bool = true
+
+    private var parsed: (thinking: String?, answer: String, thinkingOpen: Bool) {
+        let raw = msg.text
+        if raw.isEmpty { return (nil, "", false) }
+        if let endRange = raw.range(of: "</think>") {
+            var thought = String(raw[..<endRange.lowerBound])
+            if thought.hasPrefix("<think>") { thought.removeFirst("<think>".count) }
+            thought = thought.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ans = String(raw[endRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (thought.isEmpty ? nil : thought, ans, false)
+        }
+        if msg.expectsThinking || raw.hasPrefix("<think>") {
+            var thought = raw
+            if thought.hasPrefix("<think>") { thought.removeFirst("<think>".count) }
+            return (thought, "", true)
+        }
+        return (nil, raw, false)
+    }
+
+    var body: some View {
+        let p = parsed
+        VStack(alignment: .leading, spacing: 8) {
+            if let thought = p.thinking {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button(action: { showThought.toggle() }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: p.thinkingOpen ? "brain.head.profile" : "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(p.thinkingOpen ? "Thinking..." : "Reasoning")
+                                .font(.system(size: 11, weight: .semibold))
+                            Spacer()
+                            Image(systemName: showThought ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundColor(.cyan.opacity(0.9))
+                    }
+                    .buttonStyle(.plain)
+
+                    if showThought {
+                        Text(thought.isEmpty ? "▌" : thought)
+                            .font(.system(size: 12, design: .monospaced))
+                            .italic()
+                            .foregroundColor(.white.opacity(0.72))
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(8)
+                .background(Color.indigo.opacity(0.22))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.25), lineWidth: 1))
+                .cornerRadius(10)
+            }
+
+            if !p.answer.isEmpty || p.thinking == nil {
+                Text(p.answer.isEmpty ? "▌" : p.answer)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(.white)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.08))
+        .cornerRadius(14)
+    }
+}
+
+// MARK: - Engine Settings Sheet (Thinking, Context, Max Output, RAM & MoE Cache)
 
 private struct RamBudgetSheet: View {
     @ObservedObject var vm: HybridChatViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var draftTotalGB: Double = 4.25
+    @State private var draftTotalGB: Double = 5.75
+    @State private var draftMaxCtx: Int = 16384
+    @State private var draftMaxOut: Int = 2048
+    @State private var draftThinking: Qwen4ThinkingLevel = .off
 
     private var previewCacheMiB: Int {
-        let cacheGB = max(1.25, draftTotalGB - HybridChatViewModel.baseEngineRamGB)
-        let mib = Int((cacheGB * 1024.0 / 64.0).rounded() * 64.0)
-        return max(1280, min(9600, mib))
+        HybridChatViewModel.moeCacheMiB(forTotalRamGB: draftTotalGB, maxCtx: draftMaxCtx)
     }
 
     private var previewSlots: Int {
         max(32, min(256, Int(Double(previewCacheMiB) / 37.55)))
     }
 
+    private var previewKvMiB: Int {
+        // 11 QSA layers × 2 (K+V) × 2 KV heads × 256 dim × 2B FP16 = 22 MiB per 1,024 tokens (lazy mmap!)
+        (draftMaxCtx / 1024) * 22
+    }
+
     private var availGB: Double {
         hybridAvailMemMBPublic() / 1000.0
     }
 
+    private var needsEngineReload: Bool {
+        (abs(draftTotalGB - vm.targetTotalRamGB) > 0.01) || (draftMaxCtx != vm.maxContextTokens)
+    }
+
     private func applyAndDismiss() {
-        vm.applyTotalRamBudget(draftTotalGB, reloadNow: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights())
+        vm.applyEngineSettings(
+            ramGB: draftTotalGB,
+            maxCtx: draftMaxCtx,
+            maxOut: draftMaxOut,
+            thinking: draftThinking,
+            reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
+        )
         dismiss()
     }
 
     var body: some View {
         NavigationStack {
             List {
-                // Primary controls & Apply pinned at the TOP so they are always visible in landscape!
+                // Primary Apply button pinned at the TOP so it's always visible in landscape!
                 Section {
                     Button(action: applyAndDismiss) {
-                        Label(vm.isLoaded ? "Apply \(String(format: "%.2f", draftTotalGB)) GB & Reload Engine" : "Apply \(String(format: "%.2f", draftTotalGB)) GB RAM Budget", systemImage: "memorychip")
+                        let labelText = (needsEngineReload && vm.isLoaded)
+                            ? String(format: "Apply & Reload (%.2f GB · %dK ctx)", draftTotalGB, draftMaxCtx / 1024)
+                            : "Apply Settings"
+                        Label(labelText, systemImage: needsEngineReload ? "arrow.clockwise.circle.fill" : "checkmark.circle.fill")
                             .frame(maxWidth: .infinity)
                             .font(.headline)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                    .tint(needsEngineReload ? .orange : .blue)
                     .disabled(vm.isGenerating || vm.isLoading)
+                }
 
+                Section {
+                    Picker("Thinking Level", selection: $draftThinking) {
+                        ForEach(Qwen4ThinkingLevel.allCases) { level in
+                            Text(level.label).tag(level)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("Qwen4 Thinking Level (Reasoning Effort)")
+                } footer: {
+                    Text("Uses Qwen4's native reasoning_effort modes (off / low / high / xhigh). Off skips <think> for fastest answers; Low/High/XHigh streams reasoning before the final response. Changing level resets an active chat.")
+                }
+
+                Section {
+                    HStack(spacing: 6) {
+                        ForEach([8192, 16384, 32768, 49152, 65536], id: \.self) { ctx in
+                            Button("\(ctx / 1024)K") {
+                                draftMaxCtx = ctx
+                                if draftMaxOut > ctx { draftMaxOut = ctx }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(draftMaxCtx == ctx ? .cyan : .gray)
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    HStack {
+                        Text("Max QSA KV Cache (Lazy mmap)")
+                            .font(.subheadline).foregroundColor(.secondary)
+                        Spacer()
+                        Text("\(previewKvMiB) MiB @ \(draftMaxCtx / 1024)K")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(draftMaxCtx >= 49152 ? .orange : .cyan)
+                    }
+                } header: {
+                    Text("Context Window (No ANE Recompile Needed)")
+                } footer: {
+                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, MoE SLRU cache auto-reserves KV headroom to stay safely under iOS jetsam limits.")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        ForEach([512, 1024, 2048, 4096, 8192].filter { $0 <= draftMaxCtx }, id: \.self) { nOut in
+                            Button(nOut >= 1024 ? "\(nOut / 1024)K" : "\(nOut)") {
+                                draftMaxOut = nOut
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(draftMaxOut == nOut ? .mint : .gray)
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    HStack {
+                        Text("Max Tokens Per Turn")
+                            .font(.subheadline).foregroundColor(.secondary)
+                        Spacer()
+                        Text("\(draftMaxOut) tokens")
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.mint)
+                    }
+                } header: {
+                    Text("Max Output Tokens")
+                } footer: {
+                    Text("Applies immediately without reloading the engine. Use 4K–8K when Thinking Level is High/XHigh so reasoning + final answer aren't cut short.")
+                }
+
+                Section {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Target Total RAM")
@@ -998,7 +1321,7 @@ private struct RamBudgetSheet: View {
                                 .foregroundColor(.cyan)
                         }
                         HStack {
-                            Text("CoreAI ANE + MTP + 5K KV Base")
+                            Text("CoreAI ANE + MTP + Lazy KV Base")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
                             Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
@@ -1010,7 +1333,7 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Total RAM & MoE Cache Allocation")
                 } footer: {
-                    Text("Higher RAM keeps more routed experts resident in Metal SLRU cache for faster decode and fewer SSD reads. Lower RAM reduces iOS jetsam risk on 8–12 GB devices.")
+                    Text("Higher RAM keeps more routed experts resident in Metal SLRU cache for faster decode and fewer SSD reads. Lower RAM reduces iOS jetsam risk on 12 GB devices.")
                 }
 
                 Section("Live Device Memory") {
@@ -1036,8 +1359,45 @@ private struct RamBudgetSheet: View {
                             .foregroundColor(availGB < 1.0 ? .red : .green)
                     }
                 }
+
+                Section {
+                    HStack {
+                        Text("Cache Schema")
+                        Spacer()
+                        Text(vm.cacheSchemaVersion)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.cyan)
+                    }
+                    HStack {
+                        Text("Tracked OS Build")
+                        Spacer()
+                        Text(vm.cacheOsVersion)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    HStack {
+                        Text("Cached ANE Bundles")
+                        Spacer()
+                        Text("\(vm.cacheEntryCount) entries (Mode-2)")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    Button(role: .destructive) {
+                        dismiss()
+                        vm.rebuildAneCacheAndReboot()
+                    } label: {
+                        Label(vm.isRebuildingCache ? "Rebuilding CoreAI Cache..." : "Clear & Rebuild CoreAI ANE Cache", systemImage: "arrow.triangle.2.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(vm.isGenerating || vm.isLoading || vm.isRebuildingCache)
+                } header: {
+                    Text("CoreAI ANE Cache (Version Tracked)")
+                } footer: {
+                    Text("Automatically detects iOS updates, ANE schema upgrades, or updated bundles, purges stale cache, and alerts you when one-time recompilation is needed. Context Window, Max Output, and Thinking Level changes run on Metal 4 GPU and never recompile ANE.")
+                }
             }
-            .navigationTitle("RAM & Cache Budget")
+            .navigationTitle("Engine Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -1051,7 +1411,10 @@ private struct RamBudgetSheet: View {
                 }
             }
             .onAppear {
-                draftTotalGB = min(vm.maxSelectableTotalRamGB, max(3.75, vm.targetTotalRamGB))
+                draftTotalGB = min(vm.maxSelectableTotalRamGB, max(4.25, vm.targetTotalRamGB))
+                draftMaxCtx = vm.maxContextTokens
+                draftMaxOut = vm.maxOutputTokens
+                draftThinking = vm.thinkingLevel
             }
         }
         .preferredColorScheme(.dark)
