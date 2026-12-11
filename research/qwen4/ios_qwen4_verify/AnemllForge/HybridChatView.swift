@@ -99,6 +99,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var cacheSchemaVersion: String = CoreAICacheLedger.currentSchemaVersion
     @Published var cacheOsVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     @Published var cacheEntryCount: Int = 0
+    @Published var showAboutSheet: Bool = false
 
     private var session: Qwen4HybridSession? = nil
     private var genTask: Task<Void, Never>? = nil
@@ -603,10 +604,22 @@ struct HybridChatView: View {
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text("Anemll Forge")
-                                .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
+                            Button(action: {
+                                isInputFocused = false
+                                vm.showAboutSheet = true
+                            }) {
+                                HStack(spacing: 4) {
+                                    Text("Anemll Forge")
+                                        .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                    Image(systemName: "info.circle")
+                                        .font(.system(size: isLandscape ? 10 : 11, weight: .semibold))
+                                        .foregroundColor(.cyan.opacity(0.85))
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                             Text(vm.isLoading
                                  ? "ANE COMPILE"
                                  : (vm.aneBundlesLoaded > 0
@@ -1077,6 +1090,9 @@ struct HybridChatView: View {
         .sheet(isPresented: $vm.showRamSheet) {
             RamBudgetSheet(vm: vm)
         }
+        .sheet(isPresented: $vm.showAboutSheet) {
+            AboutAnemllForgeSheet(vm: vm)
+        }
         }
     }
 
@@ -1437,6 +1453,201 @@ private struct RamBudgetSheet: View {
                 draftMaxCtx = vm.maxContextTokens
                 draftMaxOut = vm.maxOutputTokens
                 draftThinking = vm.thinkingLevel
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - About Anemll Forge Sheet (Tap "Anemll Forge" Header Title)
+
+private struct AboutAnemllForgeSheet: View {
+    @ObservedObject var vm: HybridChatViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    private var appVersion: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "v\(short) (\(build))"
+    }
+
+    private func ackRow(_ title: String, _ detail: String, url: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let u = URL(string: url) {
+                Link(destination: u) {
+                    HStack(spacing: 4) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.cyan)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption2)
+                            .foregroundColor(.cyan.opacity(0.8))
+                    }
+                }
+            } else {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+            }
+            Text(detail)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func linkRow(_ label: String, subtitle: String, icon: String, url: String) -> some View {
+        Group {
+            if let u = URL(string: url) {
+                Link(destination: u) {
+                    HStack(spacing: 10) {
+                        Image(systemName: icon)
+                            .foregroundColor(.cyan)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(label)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundColor(.white)
+                            Text(subtitle)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
+                }
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Anemll Forge")
+                                .font(.title2.bold())
+                                .foregroundColor(.white)
+                            Spacer()
+                            Text(appVersion)
+                                .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.2))
+                                .foregroundColor(.cyan)
+                                .cornerRadius(6)
+                        }
+                        Text("Qwen4-35B-A3B (56.4B total params w/ Engram) · Alpha Research Preview")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                        Text("On-device CoreAI ANE (Mode-2 INT8) + Metal 4.0 NAX GPU + 8-Lane NVMe SSD Streaming + ANEMLL Dedup-MoE + Adaptive MTP5 Drafter on Apple A20 Pro.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 4)
+
+                    HStack {
+                        Text("Silicon / Arch")
+                        Spacer()
+                        Text("Apple A20 (\(ModelWeightsManager.detectedDeviceArch))")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.green)
+                    }
+                    HStack {
+                        Text("CoreAI Cache Schema")
+                        Spacer()
+                        Text("\(vm.cacheSchemaVersion) (Mode-2)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.cyan)
+                    }
+                    HStack {
+                        Text("OS Version")
+                        Spacer()
+                        Text(vm.cacheOsVersion)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+
+                Section("Repositories & Links") {
+                    linkRow("Anemll Forge (qwen4-35B)", subtitle: "github.com/Anemll/anemll-forge/tree/qwen4-35B", icon: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Anemll/anemll-forge/tree/qwen4-35B")
+                    linkRow("Hugging Face Weights", subtitle: "huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE", icon: "cube.box.fill", url: "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE")
+                    linkRow("ANEMLL Flash-MoE (llama.cpp)", subtitle: "github.com/Anemll/anemll-flash-llama.cpp", icon: "bolt.fill", url: "https://github.com/Anemll/anemll-flash-llama.cpp")
+                    linkRow("Public TestFlight Beta", subtitle: "testflight.apple.com/join/Z9vasyqk", icon: "airplane.circle.fill", url: "https://testflight.apple.com/join/Z9vasyqk")
+                    linkRow("ANEMLL Project", subtitle: "anemll.com", icon: "globe", url: "https://anemll.com")
+                }
+
+                Section("Acknowledgments") {
+                    ackRow(
+                        "ggml-org / llama.cpp",
+                        "GGUF format, K-quant & IQ2_S/IQ4_NL block layouts, and foundational Metal & MoE kernel designs. ANEMLL's original SSD-streamed MoE & Dedup-MoE algorithm was first built and validated in our anemll-flash-llama.cpp fork.",
+                        url: "https://github.com/ggml-org/llama.cpp"
+                    )
+                    ackRow(
+                        "Qwen Team (Alibaba Cloud)",
+                        "Qwen4-35B-A3B hybrid Gated DeltaNet + QSA Sparse Attention + 256-expert MoE + Engram + MTP5 architecture and Apache-2.0 weights.",
+                        url: "https://huggingface.co/Qwen"
+                    )
+                    ackRow(
+                        "ISTA-DASLab",
+                        "GSQ / RCO extreme low-bit IQ2_S routed expert and IQ4_NL Engram PLE quantization research.",
+                        url: "https://huggingface.co/ISTA-DASLab"
+                    )
+                    ackRow(
+                        "Unsloth AI",
+                        "Qwen4 GGUF packaging, Engram PLE table extraction, and MTP5 community tooling.",
+                        url: "https://huggingface.co/unsloth"
+                    )
+                    ackRow(
+                        "Apple CoreAI & Metal 4 NAX",
+                        "CoreAI Apple Neural Engine runtime (Mode-2 bonded compilation) and Metal 4.0 Hardware NAX tensor pipelines on A20 Pro.",
+                        url: "https://developer.apple.com"
+                    )
+                    ackRow(
+                        "Salvatore Sanfilippo (antirez/ds4)",
+                        "Early Qwen4 standalone reference exploration.",
+                        url: "https://github.com/antirez/ds4"
+                    )
+                }
+
+                Section("Licenses") {
+                    HStack {
+                        Text("Anemll Forge App & Engine")
+                        Spacer()
+                        Text("MIT License")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.green)
+                    }
+                    HStack {
+                        Text("Qwen4-35B-A3B Model Weights")
+                        Spacer()
+                        Text("Apache-2.0")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("GGUF / Quant Format Heritage")
+                        Spacer()
+                        Text("MIT (ggml / llama.cpp)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("About")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
             }
         }
         .preferredColorScheme(.dark)
