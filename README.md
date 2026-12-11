@@ -1,63 +1,59 @@
-# Anemll Forge (`v0.1.x-alpha`) — Qwen4-35B-A3B on iPhone (Apple A20 Pro)
+# Anemll Forge (`v0.1.x-alpha`) — Qwen4-35B-A3B for iPhone (Apple A20 Pro)
 
-> **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`).**
-> This branch is dedicated to **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) running completely on-device on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** using **CoreAI Apple Neural Engine (Mode-2 INT8)** + standalone **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (**zero `llama.cpp` or `ggml` runtime code or symbols**).
-> *(For the earlier Qwen3.8-27B macOS / M6 dense work, see the [`main`](https://github.com/Anemll/anemll-forge/tree/main) branch.)*
-
----
-
-## Overview
-
-**Anemll Forge (`v0.1.x-alpha`)** is an open-source research preview demonstrating how a 56.4B-parameter hybrid language model — **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (40 layers × 256 routed experts, 30 Gated DeltaNet linear-recurrent mixers, 10 QSA sparse attention layers, a `blk.40` Multi-Token Prediction drafter, and a 20.5B Engram n-gram `PLE` table) — can run locally at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** inside an iPhone's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope).
-
-Instead of overloading the mobile GPU alone (which hits thermal throttling) or trying to fit 28 GB of weights into RAM, Anemll Forge coordinates all three Apple Silicon subsystems simultaneously:
-
-- **Apple Neural Engine (CoreAI Mode-2 INT8):** Executes **40/40 layers' Shared Experts** (`shexp_all40_t6.aimodelc`, `127 MB` wired) in parallel with Metal 4 GPU Routed MoE during decode (`+ 6/30` resident `t6` GDN mixers = **46 ANE calls/cycle**), and streams **30/30 GDN layers** (`10× p128+p32` chunks, **1,050 ANE calls** at 4K) during long-context prefill.
-- **Metal 4.0 NAX GPU:** Executes Routed MoE (`IQ2_S`, top-8 experts), 24/30 decode GDN mixers, 10/10 QSA sparse attention layers (`M=16` NAX FlashAttention-2), the adaptive `blk.40` MTP5 speculative drafter (`1–5` draft tokens/cycle + `73K Q4_0` SoA head), and the `248K` `Q5_K` verification LM head (`6.1 ms/cycle`).
-- **8-Lane NVMe SSD + Exact-Slab Memory Hierarchy:** Holds hot routed experts in a `4,800 MiB` ClassLRU/SLRU cache (`95–97%` warm hit rate), streams decode misses and 10 GB prefill experts via 8-lane `F_NOCACHE` `pread` (0 ms I/O stall in prefill via borrowed-SLRU ping-pong buffers), and demand-pages the 20.5B `IQ4_NL` Engram PLE table via clean `MAP_SHARED` `mmap` (0 MB dirty RAM).
+> **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`) — Build from Source (Pre-TestFlight).**
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally and offline** on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** using standalone **CoreAI ANE (Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming** (**zero `llama.cpp` or `ggml` runtime code**).
+> *(TestFlight beta is currently in submission—until it is live, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 ---
 
-## How to Build & Run the iOS App (`Anemll Forge`)
+## Quick Start: Build & Run the iOS App (Before TestFlight Is Live)
 
-### 1. Requirements
-- **iPhone:** **iPhone 18 Pro** or **iPhone 18 Pro Max** (**Apple A20 / A20 Pro, `h19p`**) running **iOS 27.2+** (non-A20 iPhones are intentionally gated in the UI).
-- **Storage on iPhone:** At least **~32 GB free** (~28.4 GB Hugging Face weights bundle + ~1.5 GB on-device CoreAI compile cache).
-- **Mac & Xcode:** Apple Silicon Mac with **Xcode 27.2+ (`27B52` or `Xcode 27.3`)** and the iOS 27 CoreAI SDK.
-- **Apple Developer Account:** Required to sign high-memory iOS entitlements (`increased-memory-limit` and `extended-virtual-addressing`) onto a physical device.
+### What You Need
+- **iPhone:** **iPhone 18 Pro** or **iPhone 18 Pro Max** (**Apple A20 Pro, `h19p`**) on **iOS 27.2+** *(earlier iPhones are intentionally gated in the UI)*.
+- **Free Storage on iPhone:** At least **~32 GB free** (~28.4 GB open-source model download + ~1.5 GB on-device CoreAI compile cache).
+- **Mac:** Apple Silicon Mac with **Xcode 27.2 (`27B52`) or Xcode 27.3+** (iOS 27 CoreAI SDK).
+- **Apple Developer Program Account:** Required to sign the iOS high-memory entitlements (`increased-memory-limit` and `extended-virtual-addressing`) onto your iPhone.
 
-### 2. Clone the `qwen4-35B` Branch
+### Step 1 — Clone This Branch
 ```bash
 git clone -b qwen4-35B --single-branch https://github.com/Anemll/anemll-forge.git anemll-forge-qwen4-35B
 cd anemll-forge-qwen4-35B
 ```
 
-### 3. Open & Sign in Xcode
-1. Open the Xcode project:
-   ```bash
-   open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
-   ```
-2. Select the **`AnemllForge`** target → **Signing & Capabilities**:
-   - Ensure **Automatically manage signing** is checked.
-   - Select your **Team** in the dropdown (`DEVELOPMENT_TEAM` is intentionally blank in git).
-   - If needed for personal device testing, change the **Bundle Identifier** (default `com.anemll.forge`) to a unique reverse-DNS ID (e.g. `com.<yourname>.anemllforge`).
-   - Confirm **`AnemllForge.entitlements`** has both high-memory capabilities enabled:
+### Step 2 — Open the Xcode Project
+```bash
+open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
+```
+
+### Step 3 — Configure Signing & Release Mode in Xcode
+1. In the left navigator, click **`AnemllForge`** (blue project icon) → select the **`AnemllForge`** target → **Signing & Capabilities**:
+   - Keep **Automatically manage signing** checked.
+   - Pick your **Team** from the dropdown (`DEVELOPMENT_TEAM` is left blank in git).
+   - Change **Bundle Identifier** from `com.anemll.forge` to your own unique ID (for example `com.<yourname>.anemllforge`) so Xcode can auto-provision it to your team.
+   - Verify both high-memory entitlements are present (pre-configured in [`AnemllForge.entitlements`](research/qwen4/ios_qwen4_verify/AnemllForge/AnemllForge.entitlements)):
      - `com.apple.developer.kernel.increased-memory-limit` (`YES`)
      - `com.apple.developer.kernel.extended-virtual-addressing` (`YES`)
-3. Select your connected **A20 Pro iPhone** as the run destination, switch Build Configuration to **Release** (*Product → Scheme → Edit Scheme → Run → Info → Build Configuration = Release* — strongly recommended for full Metal 4 / Swift speed), and press **⌘R (Run)**.
-4. *(First-time install only)* If iOS prompts **"Untrusted Developer"**, ensure Wi-Fi is on and trust your profile in **Settings → General → VPN & Device Management → Apple Development → Trust**.
+2. **Switch Build Configuration to Release** *(important—Debug builds run much slower)*:
+   - Menu bar: **Product → Scheme → Edit Scheme… → Run → Info → Build Configuration → `Release`**.
+3. Plug in your **iPhone 18 Pro / Pro Max** via USB, select it in Xcode's top device picker, and press **⌘R (Run)**.
 
-### 4. Download Weights & First-Run CoreAI Compile (On Device)
-1. Launch **Anemll Forge** on your A20 Pro iPhone.
-2. On first launch, the **Weights** screen opens automatically and checks free disk space. Tap **Download Weights** to fetch the ~28.4 GB bundle from [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE):
-   - Uses **6× parallel workers** for CoreAI ANE bundle files and **6× parallel resumable HTTP `Range` streams** for large GGUF files (safe to pause/relaunch—downloads resume from `.part.chunks.json`).
-   - No Hugging Face login or API token is required (the repository is public).
-3. Once download completes, keep the app in the foreground for **~15–30 seconds** while Apple CoreAI compiles the Mode-2 INT8 ANE binaries (`chunk_00_03`, `chunk_16_19`, and `shexp_all40_t6`) into the on-device cache.
-   - Subsequent launches load in **`< 3 seconds`**.
-   - On your very first **2K / 4K Prefill**, CoreAI compiles the 10 streamed `p128` GDN chunks once; subsequent 2K/4K prefills run immediately at full speed.
-4. Once the green **`ANE h19p 6L+40Sh`** badge and **`Ready`** status appear, try the preset buttons (**C Ring**, **Tetris HTML**, **2K Prefill**, **4K Prefill**) or chat normally — **100% offline**.
+### Step 4 — Trust Developer Certificate on iPhone (First Install Only)
+- Ensure your iPhone is connected to **Wi-Fi** (iOS requires a quick online check to verify a developer profile).
+- Open **Settings → General → VPN & Device Management → Apple Development → Trust**.
 
-### 5. Optional — Build & Install from the Command Line
+### Step 5 — Download Model Weights & First-Run Compile (On Device)
+1. Open **Anemll Forge** on your iPhone.
+2. Tap **Download Weights** to fetch the ~28.4 GB bundle directly from public Hugging Face repo **[`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)** (no HF account or token needed):
+   - Runs **6× parallel workers** for CoreAI ANE bundle files and **6× parallel resumable HTTP `Range` streams** for large GGUFs.
+   - Safe to pause or relaunch—downloads automatically resume where they left off.
+3. Keep the app open for **~15–30 seconds** after download finishes while CoreAI compiles the Mode-2 INT8 ANE binaries (`chunk_00_03`, `chunk_16_19`, `shexp_all40_t6`). Subsequent app launches load in **`< 3 seconds`**.
+4. Wait for the green **`ANE h19p 6L+40Sh`** badge and **`Ready`** status, then tap **C Ring**, **Tetris HTML**, **2K Prefill**, or **4K Prefill**—or type any prompt (**100% offline**, even in Airplane Mode).
+   - *Note:* Your very first **2K** or **4K Prefill** compiles the 10 streamed `p128` ANE prefill chunks once (~30–60s); every 2K/4K prefill after that runs at full speed (`575–753 tok/s`).
+
+<details>
+<summary><strong>Optional: Build & Install via Terminal (xcodebuild + devicectl) & Troubleshooting</strong></summary>
+
+#### Build & Install via CLI
 ```bash
 cd research/qwen4/ios_qwen4_verify
 
@@ -67,22 +63,32 @@ xcodebuild \
   -configuration Release \
   -sdk iphoneos \
   DEVELOPMENT_TEAM=<YOUR_APPLE_DEV_TEAM_ID> \
+  PRODUCT_BUNDLE_IDENTIFIER=com.<yourname>.anemllforge \
   -derivedDataPath ./build_ios \
   build
 
-# Install to your connected A20 Pro iPhone:
+# Find your connected iPhone UDID:
+xcrun devicectl list devices
+
+# Install onto iPhone:
 xcrun devicectl device install app \
   --device <YOUR_IPHONE_UDID> \
   ./build_ios/Build/Products/Release-iphoneos/AnemllForge.app
 ```
 
-> **Troubleshooting CoreAI Cache After OS/App Updates:** If an iOS or app update invalidates cached CoreAI binaries, Anemll Forge automatically purges and recompiles stale prefill chunks, and also displays an amber **"CoreAI ANE cache needs rebuild → Clear & Rebuild"** banner so you can recover in one tap without re-downloading the 28.4 GB weights.
+#### Common Issues & Fixes
+- **"Untrusted Developer" / cert cannot be verified:** Turn **Wi-Fi ON** on the iPhone, then trust the profile in **Settings → General → VPN & Device Management**.
+- **2K/4K prefill error after reinstalling or updating iOS:** Anemll Forge automatically purges and rebuilds stale CoreAI cache entries (`AIModelCache`). If an amber **"CoreAI ANE cache needs rebuild"** banner appears, tap **Clear & Rebuild** (takes ~20s, does **not** re-download the 28.4 GB weights).
+- **Low decode speed:** Make sure your Xcode Run scheme is set to **Release** (not Debug) and disconnect Xcode's debugger when benchmarking.
+- **High-memory entitlement signing error:** Free Personal Teams cannot sign `increased-memory-limit`; use a paid Apple Developer Program team.
+
+</details>
 
 ---
 
 ## Hybrid ANE + Metal 4 GPU + NVMe SSD Architecture
 
-Qwen4-35B-A3B has **56.4B total parameters** — nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory. Anemll Forge runs all three hardware subsystems in parallel:
+Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table)—nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope). Anemll Forge splits inference across all three Apple Silicon subsystems simultaneously to avoid both OOM and mobile GPU thermal throttling:
 
 ```text
 +---------------------------------------------------------------------------------------------------+
@@ -141,7 +147,7 @@ Measured on physical **iPhone 18 Pro (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3)** 
 *(Also verified on iPhone 18 Pro Max `iPhone19,3` running iOS 27.2: `575.2` cold / `589.1 tok/s` warm 4K prefill, `1,050` ANE calls, `thermal=nominal`, exact `FORGE-NAX-4096`.)*
 
 ### Key Project & Research Files
-- **iOS App & Xcode Project:** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
+- **Xcode Project:** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
 - **SwiftUI App, CoreAI ANE Runner & 6× Parallel Downloader:** [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
 - **Standalone Metal 4 NAX + ClassLRU + NVMe Engine:** [`research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
