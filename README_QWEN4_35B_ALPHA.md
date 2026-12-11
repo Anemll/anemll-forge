@@ -1,0 +1,59 @@
+# Anemll Forge `v0.1.x-alpha` — Qwen4-35B-A3B (Research Preview)
+
+> **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`).**
+> This release is an early engineering and research preview demonstrating on-device hybrid **Apple Neural Engine (CoreAI)** + **Metal 4 NAX** + **NVMe SSD streaming** inference for the 56.4B-parameter **Qwen4-35B-A3B** model on **Apple A20 Pro (`h19p`, iPhone 18 Pro / Pro Max)** and **Apple M6 (`h18g`)**. Interfaces, bundle layouts, and download sizes are under active iteration and may change between alpha builds.
+
+## Overview
+
+**Anemll Forge (`v0.1.x-alpha`)** runs **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** — a 56.4B total-parameter hybrid architecture combining 35.9B sparse Mixture-of-Experts weights (40 layers × 256 routed experts, 30 Gated DeltaNet linear-recurrent mixers, 10 QSA sparse attention layers, and a Multi-Token Prediction drafter) with a 20.5B Engram n-gram (`PLE`) embedding table — completely locally on an iPhone with 12 GB unified memory and on Apple M6 Macs. The inference engine is a standalone **CoreAI ANE + Metal 4 NAX** implementation written in Swift, Objective-C++, and Metal, with **zero `llama.cpp` or `ggml` runtime code or symbols**.
+
+To sustain high throughput without thermal throttling on mobile silicon, the engine splits work across all three hardware subsystems in parallel:
+
+- **Decode & MTP5 Verifier (`T <= 6`, 40/40 layers on ANE — 46 ANE calls/cycle):** All 40 layers' Shared Experts (`shexp_all40_t6.aimodelc`, Mode-2 bonded INT8, `127 MB` wired) execute asynchronously on the Apple Neural Engine in parallel with Metal 4 GPU Routed MoE (`ShExp || GPU MoE`), alongside 6 resident `t6`-only INT8 GDN mixer layers (`L00–02`, `L16–18`). The remaining 24 GDN layers, 10 QSA attention layers, `blk.40` adaptive MTP5 drafter, and `248K` `Q5_K` verification head run on Metal 4 NAX with an exact-slab `4,800 MiB` ClassLRU expert cache backed by `F_NOCACHE` NVMe `pread`.
+- **Long-Context Prefill (`T >= 1024`, 30/30 GDN layers on ANE):** A 3-engine zero-copy wavefront streams all 30 GDN layers through Mode-2 INT8 `p128+p32` CoreAI ANE bundles (`ane_h19p_m2_p128_int8`) concurrently with Metal 4 NAX MoE/QSA and 8-lane NVMe layer prefetch, handing post-prefill recurrent state directly into the decode slots with zero Jetsam memory pressure.
+- **On-Device iOS Experience (`Anemll Forge`):** Targets Apple A20 (`h19p`) iPhones (non-A20 iPhones are gated with a clear hardware notice), downloads weights directly from Hugging Face ([`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)) using 6× parallel ANE file workers and 6× parallel resumable HTTP `Range` + `pwrite` streams, compiles and caches CoreAI ANE binaries on first launch, and displays live unfakeable ANE call telemetry.
+
+## Verified Performance (iPhone 18 Pro / A20 Pro `h19p`, iOS 27.3)
+
+Measured on physical **iPhone-A20-Pro** (`iPhone19,4`, A20 Pro `h19p`, `4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `LLAMA_GGML_SYMS=0`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):
+
+| Workload | Cold / Warm Speed | Cycle / Telemetry Notes |
+| --- | ---: | --- |
+| **C11 Code (`n=128`)** | **43.08 / 54.06 tok/s** | `70.6 ms` median cycle, `SLRU=96.5%`, `avail=1,036 MB`, exact tokens |
+| **C11 Code (`n=256`)** | **42.96 / 49.52 tok/s** | `76.5 ms` median cycle, `SLRU=95.0%`, `3.84 tok/cyc` MTP5 |
+| **Tetris HTML5 (`n=256`)** | **54.52 / 64.64 tok/s** | `77.4 ms/cyc`, `87.7%` MTP5 accept (`5.06 tok/cyc`), exact HTML5 |
+| **Technical Prose (`n=128`)** | **34.17 / 42.57 tok/s** | `71.0 ms/cyc`, `SLRU=96.9%`, `HeadWall=6.1 ms` |
+| **4K Prefill (`4,067 tok`)** | **752.93 / 683.28 tok/s** | `5.40 s`, `1,050` ANE calls, exact `FORGE-NAX-4096` passkey recall |
+
+See [`research/qwen4/ANE_GPU_SPLIT_ARCHITECTURE.md`](research/qwen4/ANE_GPU_SPLIT_ARCHITECTURE.md) and [`research/qwen4/PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md) for architecture diagrams, memory audits, and full benchmark logs.
+
+## Quick Start (iOS — `Anemll Forge`)
+
+1. **Requirements:** iPhone with **Apple A20 / A20 Pro (`h19p`)** running iOS 27.3+, Xcode 27 beta (CoreAI SDK), and ~30 GB free device storage.
+2. **Build & Run:** Open [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj) in Xcode, select scheme **`AnemllForge`**, configure your Apple Developer Team under **Signing & Capabilities** (high-memory entitlements `increased-memory-limit` and `extended-virtual-addressing` are pre-configured in `AnemllForge.entitlements`), and run on device.
+3. **Download & First-Run Compile:** Launch **Anemll Forge**, tap **Download Weights** to fetch the model bundle from [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (~28.4 GB, resumable 6× parallel), and keep the app open for ~15–30 seconds during first-time CoreAI ANE compilation (subsequent launches take `< 0.5 s`).
+
+## Known Alpha (`v0.1.x`) Limitations
+
+- **iPhone Hardware Scope:** Currently gated to Apple A20 (`h19p`) iPhones because the shipped CoreAI ANE bundles are compiled for `h19p` Mode-2 bonded execution.
+- **Download Footprint (~28.4 GB):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, and `1.89 GB` CoreAI ANE + meta weights. Future `0.2.x` work will slim this toward ~20–21 GB by extracting `small_weights` directly from the GGUF and testing `IQ2_S` Engram / MTP5 quantizations.
+- **Research Preview Stability:** Thermal throttling under prolonged back-to-back 4K prefills and occasional iOS background memory pressure remain active areas of tuning.
+
+## Acknowledgements & Upstream Work
+
+Anemll Forge `v0.1.x-alpha` builds directly on the open-source research and weights of the following teams and contributors:
+
+- **Qwen Team (Alibaba Cloud) — [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B):** Base 56.4B hybrid Gated DeltaNet + QSA Sparse Attention + MoE + Engram PLE + Multi-Token Prediction (MTP) architecture and weights (Apache-2.0).
+- **ISTA-DASLab — [`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF):** High-accuracy 2.75 bpw GSQ-RCO mixed-precision `IQ2_S` quantization (`Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf`, commit `5ad37d06`), enabling strong coding and reasoning fidelity at sub-3-bit size (Apache-2.0).
+- **Unsloth — [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF):** `IQ4_NL` 20.5B Engram PLE table (`Qwen4-35B-A3B-engram-IQ4_NL.gguf_file`) and Dec 7 standalone `Q4_K` MTP speculative drafter (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, commit `252c8a4e`) (Apache-2.0).
+- **Salvatore Sanfilippo (`antirez`) — [`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf):** Reference `ds4` Qwen4 architecture, SSD MoE streaming design, and BF16/Q4_K reference checkpoint (`8afcea34`) used for numerical parity validation.
+- **GGML / `llama.cpp` Community:** GGUF container specification and `IQ2_S`, `IQ4_NL`, `Q4_K`, and `Q5_K` quantization formats *(note: Anemll Forge itself contains zero `llama.cpp` or `ggml` runtime code or symbols — all Metal 4 and CoreAI inference code is independently implemented)*.
+- **Apple CoreAI & Metal 4:** This is an independent ANEMLL research project; no endorsement by Apple, Qwen, Alibaba Cloud, ISTA-DASLab, Unsloth, or any upstream author is claimed.
+
+## License & Third-Party License Separation
+
+| Component | License | Notes |
+| --- | --- | --- |
+| **Anemll Forge source code & documentation** (SwiftUI app, CoreAI ANE bridge/exporters, standalone Metal 4 NAX kernels, C++/ObjC++ hybrid runtime, scripts, and docs in this repository) | **[MIT License](LICENSE)** | Independently authored by ANEMLL contributors. |
+| **Qwen4-35B-A3B base model & derived quantized weights** (`Qwen/Qwen4-35B-A3B`, ISTA-DASLab GSQ-RCO `IQ2_S` GGUF, Unsloth `IQ4_NL` Engram PLE & `Q4_K` MTP GGUFs, and CoreAI ANE `.aimodelc` exports derived from Qwen4 weights) | **Apache License 2.0** | Retain upstream Apache-2.0 licenses, notices, and redistribution terms; **not** relicensed under MIT. |
+| **GGUF container & quantization format references** (`ggml` / `antirez/ds4`) | **MIT License** | Retain respective upstream copyright notices. |

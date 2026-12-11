@@ -1,6 +1,8 @@
 # ANEMLL Forge
 
-**A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
+> **Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`):** For **Qwen4-35B-A3B** (56.4B MoE + Engram PLE) on **iPhone 18 Pro / A20 Pro (`h19p`)** and **M6 (`h18g`)** — CoreAI ANE Mode-2 INT8 (`46 ANE calls/cyc`, `54–64 tok/s` decode, `753 tok/s` 4K prefill) + standalone Metal 4 NAX + NVMe streaming — see **[`README_QWEN4_35B_ALPHA.md`](README_QWEN4_35B_ALPHA.md)** and the Hugging Face weights bundle [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE).
+
+**A research project for inference of large language models on the Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
 
 The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)**, developed by the **Qwen Team / Alibaba Cloud**. The release runs a **Core AI target with a Swift bridge and the matching Core AI DFlash2 speculative drafter**. Both target and drafter are included in the model bundle. Core ML conversion code and research findings remain available for reproduction and learning.
 
@@ -475,6 +477,13 @@ Bug reports, documentation improvements, reproducible experiments, and focused p
 
 ## License and attribution
 
-Independently authored ANEMLL Forge code and documentation are licensed under **[MIT](LICENSE)**. Third-party code and assets retain their applicable upstream licenses and notices.
+Independently authored ANEMLL Forge code and documentation are licensed under **[MIT](LICENSE)**. Third-party code, model weights, and quantization assets retain their applicable upstream licenses and notices and are **not** relicensed under MIT:
 
-The **Qwen-derived model artifacts follow Alibaba Cloud / Qwen's upstream Apache 2.0 license and redistribution requirements**; they are not relicensed under MIT. The bundle preserves the [Qwen license](release/huggingface/LICENSE), [attribution notice](release/huggingface/NOTICE), and [modification record](release/huggingface/MODIFICATIONS.md). The DFlash2 drafter carries its own upstream license and notices. Read [model attribution and redistribution requirements](docs/ATTRIBUTION.md). This is an independent ANEMLL project; no endorsement by Qwen, Alibaba Cloud, the drafter authors, or Apple is claimed.
+- **Qwen / Alibaba Cloud (`Qwen3.8-27B` & `Qwen4-35B-A3B`, Apache License 2.0):** All Qwen-derived model weights and CoreAI `.aimodelc` exports follow Alibaba Cloud / Qwen's upstream Apache 2.0 license and redistribution requirements. The Qwen3.8 bundle preserves the [Qwen license](release/huggingface/LICENSE), [attribution notice](release/huggingface/NOTICE), and [modification record](release/huggingface/MODIFICATIONS.md). The DFlash2 drafter carries its own upstream license and notices. Read [model attribution and redistribution requirements](docs/ATTRIBUTION.md).
+- **Qwen4-35B-A3B `v0.1.x-alpha` upstream work** (full details in [`README_QWEN4_35B_ALPHA.md`](README_QWEN4_35B_ALPHA.md)):
+  - **[`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)** (Apache-2.0): 2.75 bpw GSQ-RCO `IQ2_S` routed MoE backbone quantization (`5ad37d06`).
+  - **[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)** (Apache-2.0): `IQ4_NL` 20.5B Engram PLE n-gram table and Dec 7 standalone `Q4_K` MTP drafter (`252c8a4e`).
+  - **[`antirez/ds4`](https://github.com/antirez/ds4) & [`antirez/qwen4-35b-a3b-gguf`](https://huggingface.co/antirez/qwen4-35b-a3b-gguf)** (Salvatore Sanfilippo, MIT / Apache-2.0): reference `ds4` Qwen4 architecture, SSD streaming design, and parity reference checkpoint (`8afcea34`).
+  - **GGML / `llama.cpp` community** (MIT): GGUF file format specification and `IQ2_S`/`IQ4_NL`/`Q4_K`/`Q5_K` quantization schemes *(the Anemll Forge Qwen4 runtime itself contains zero `llama.cpp`/`ggml` code or symbols)*.
+
+This is an independent ANEMLL project; no endorsement by Qwen, Alibaba Cloud, ISTA-DASLab, Unsloth, the drafter authors, or Apple is claimed.
