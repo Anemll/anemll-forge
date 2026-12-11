@@ -19,6 +19,14 @@ To sustain high throughput without thermal throttling on mobile silicon, the eng
 
 Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table) — nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44 GB` effective iOS app Jetsam envelope). Anemll Forge solves both the **memory wall** and the **mobile thermal wall** by running **CoreAI ANE**, **Metal 4.0 NAX GPU**, and **8-lane NVMe SSD** concurrently as three specialized engines.
 
+| On-Device Decode & MTP5 Verify (`50–65 tok/s`) | 4K Long-Context Prefill (`753 tok/s`) |
+| :---: | :---: |
+| ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
+
+![Qwen4-35B-A3B Decode and MTP5 Verifier Workflow: Block-by-Block ANE vs Metal 4 GPU Split](docs/images/qwen4_verifier_block_by_block.jpg)
+
+![4K Long-Context Prefill: 3-Engine Zero-Copy Wavefront ANE + Metal 4 GPU + NVMe](docs/images/qwen4_prefill_wavefront_detailed.jpg)
+
 ```text
 +---------------------------------------------------------------------------------------------------+
 |                           APPLE A20 PRO (h19p, 12 GB UMA, iOS 27.3)                               |
