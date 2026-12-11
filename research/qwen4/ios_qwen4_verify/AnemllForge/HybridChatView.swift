@@ -297,7 +297,9 @@ final class HybridChatViewModel: ObservableObject {
         let maxOut = maxOutputTokens
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
-        messages.append(ChatMessage(isUser: false, text: "", statsLine: "Prefilling...", expectsThinking: activeThinking != .off))
+        messages.append(ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off))
+        let idleStatusText = statusText
+        statusText = "Prefilling..."
 
         // Build Qwen4 chat turn matching native tokenizer.chat_template (`off`, `low`, `high`, `xhigh`)
         let isFirstTurn = (messages.count == 2)
@@ -381,9 +383,7 @@ final class HybridChatViewModel: ObservableObject {
                             vm.aneCalls = aneCallsSoFar
                             vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             vm.thermal = hybridThermalStrPublic()
-                            if assistantIdx < vm.messages.count {
-                                vm.messages[assistantIdx].statsLine = String(format: "Prefilling %d / %d tok (%.0f t/s · ANE %llu calls)...", doneToks, totalToks, tpsSoFar, aneCallsSoFar)
-                            }
+                            vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
                         }
                     },
                     onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
@@ -393,9 +393,7 @@ final class HybridChatViewModel: ObservableObject {
                             vm.aneCalls = aneCallsNow
                             vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                             vm.thermal = hybridThermalStrPublic()
-                            if assistantIdx < vm.messages.count {
-                                vm.messages[assistantIdx].statsLine = String(format: "Prefill %d tok @ %.1f t/s (%.0f ms) · Decoding CoreAI ANE + MTP5...", nTok, preTps, preMs)
-                            }
+                            vm.statusText = String(format: "Decoding · Prefill %d tok @ %.0f t/s (%.0f ms)", nTok, preTps, preMs)
                         }
                     },
                     onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
@@ -442,6 +440,7 @@ final class HybridChatViewModel: ObservableObject {
                     if assistantIdx < vm.messages.count {
                         vm.messages[assistantIdx].statsLine = summary
                     }
+                    vm.statusText = idleStatusText
                     if let errStr = finalCoreAiErr {
                         vm.coreAiCacheError = errStr
                     }

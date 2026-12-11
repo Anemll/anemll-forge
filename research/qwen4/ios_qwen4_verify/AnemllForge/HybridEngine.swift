@@ -2368,8 +2368,9 @@ actor Qwen4HybridSession {
         let aneMsPerCyc = mtpCycles > 0 ? tel.ms / Double(mtpCycles) : tel.ms
         let shTag = aneShExpRunner != nil ? "+40L ShExp" : ""
         let truncNote = rawToks.count > nPtoks ? " (capped at \(ctxLimit))" : ""
-        return String(format: "Prefill %d tok%@ @ %.1f t/s | Decode %d tok @ %.2f t/s (MTP5 %.2f t/c) | ANE(%@ %dL%@) %llu calls (%.1f ms/c) | SLRU=%.0f%% | RAM=%.2f GB",
-                      nPtoks, truncNote, preTps, genCount, Double(nDec) / decSec, tokPerCyc,
+        let ctxCapStr = ctxLimit >= 1024 ? "\(ctxLimit / 1024)K" : "\(ctxLimit)"
+        return String(format: "Ctx %d/%@ | Prefill %d tok%@ @ %.1f t/s | Decode %d tok @ %.2f t/s (MTP5 %.2f t/c) | ANE(%@ %dL%@) %llu calls (%.1f ms/c) | SLRU=%.0f%% | RAM=%.2f GB",
+                      pos, ctxCapStr, nPtoks, truncNote, preTps, genCount, Double(nDec) / decSec, tokPerCyc,
                       aneDeviceArch, aneLayerCount, shTag, preAneCalls + tel.calls, aneMsPerCyc, hitPct, hybridPhysFootprintMBPublic() / 1000.0)
     }
 }
