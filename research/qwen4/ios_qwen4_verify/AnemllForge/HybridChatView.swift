@@ -2400,10 +2400,13 @@ private struct RamBudgetSheet: View {
                             Text("ANE + NAX").tag(HybridLongPrefill.duo)
                             Text("ANE + NAX with Accelerate tail").tag(HybridLongPrefill.duoTail)
                             Text("Accelerate tail + compact drafts").tag(HybridLongPrefill.duoCompact)
+                            Text("Accelerate tail + retrieval drafts").tag(HybridLongPrefill.duoRetrieval)
                         }
                         .pickerStyle(.menu)
                     } footer: {
-                        if draftLongPrefill == .duoCompact {
+                        if draftLongPrefill == .duoRetrieval {
+                            Text("For questions about long documents. Uses matching passages to choose which experts to keep in memory. Recent terms and repeated phrases help draft replies. The full model checks every proposal. Choose the decode shared experts setting separately.")
+                        } else if draftLongPrefill == .duoCompact {
                             Text("Uses ANE + NAX with the Accelerate tail. On long prompts, a smaller draft vocabulary can speed up replies. The full model checks every proposal. Speed varies by language and prompt.")
                         } else {
                             Text("ANE + NAX uses shared experts when the p3072 model is installed. Accelerate handles the final partial block of key and value projections.")

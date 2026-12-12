@@ -231,6 +231,31 @@ struct Q4HVerifyTiming {
     double gpu_ms = 0, max_gpu = 0;
     int timed_waits = 0;
     double before_gpu = 0, inside_gpu = 0, after_gpu = 0;
+    double prior_gpu_ms = 0, kernel_ms = 0, overlap_ms = 0;
+    int prior_valid = 0, prior_total = 0, kernel_valid = 0;
+
+    // Measure the union of the two preceding GPU intervals and its
+    // intersection with this buffer's kernel interval. All inputs are
+    // uptime seconds. No interval may extend past the blocking prefix.
+    struct Interval {
+        double left = 0, right = 0;
+        bool valid() const { return left > 0 && left < right && std::isfinite(right); }
+        Interval clipped(Interval range) const {
+            if (!valid() || !range.valid()) return {};
+            return {std::max(left, range.left), std::min(right, range.right)};
+        }
+        double ms() const { return valid() ? (right - left) * 1000 : 0; }
+    };
+    void prefix(Interval range, Interval first, Interval second, Interval kernel) {
+        auto prior = [&](Interval part) {
+            const auto a = first.clipped(part), b = second.clipped(part);
+            return a.ms() + b.ms() - a.clipped(b).ms();
+        };
+        const auto k = kernel.clipped(range);
+        prior_gpu_ms += prior(range);
+        kernel_ms += k.ms();
+        overlap_ms += prior(k);
+    }
 
     // Intersect the blocking wait with this command buffer's host-time
     // interval. Earlier buffers may still be executing during before_gpu.
@@ -2231,6 +2256,8 @@ static inline void q4h_submit(q4h_engine *eng, id<MTLCommandBuffer> cb) {
     }
 }
 
+static void m4_profile_wait_prefix(q4h_engine *eng, id<MTLCommandBuffer> cb, double start, double end);
+
 static inline void q4h_wait_impl(q4h_engine *eng, id<MTLCommandBuffer> cb, uint64_t target, int sleep_hint_us) {
     auto timeout = [&]() {
         auto &trace = eng->verify_timing;
@@ -2249,7 +2276,10 @@ static inline void q4h_wait_impl(q4h_engine *eng, id<MTLCommandBuffer> cb, uint6
                 const double ms = (end - begin) * 1000;
                 ++trace.gpu_samples;
                 trace.gpu_ms += ms;
+                const int prior_samples = trace.timed_waits;
                 trace.split_wait(start, resume, begin, end);
+                if (begin > start && trace.timed_waits != prior_samples)
+                    m4_profile_wait_prefix(eng, cb, start, std::min(resume, begin));
                 if (ms >= trace.max_gpu) {
                     trace.max_gpu = ms;
                     trace.max_gpu_layer = trace.layer;

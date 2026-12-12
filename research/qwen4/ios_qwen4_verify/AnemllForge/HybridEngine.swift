@@ -627,6 +627,7 @@ enum HybridLongPrefill: String, Sendable {
     case duo
     case duoTail
     case duoCompact
+    case duoRetrieval
 
     var profile: q4h_long_profile_t {
         switch self {
@@ -634,6 +635,7 @@ enum HybridLongPrefill: String, Sendable {
         case .duo: return Q4H_LONG_DUO
         case .duoTail: return Q4H_LONG_DUO_TAIL
         case .duoCompact: return Q4H_LONG_DUO_COMPACT
+        case .duoRetrieval: return Q4H_LONG_DUO_RETRIEVAL
         }
     }
 }
@@ -739,12 +741,15 @@ actor Qwen4HybridSession {
     var finishStats: (tried: Int, accepted: Int)? {
         allowFinish ? (finishTried, finishAccepted) : nil
     }
-    private let lookupMin: Int32 = {
-        guard let value = ProcessInfo.processInfo.environment["Q4H_LOOKUP_MIN"],
-              let n = Int32(value), (3...16).contains(n) else { return 0 }
+    private var useRetrievalDrafts = false
+    private let lookupOverride: Int32? = {
+        guard let value = ProcessInfo.processInfo.environment["Q4H_LOOKUP_MIN"] else { return nil }
+        guard let n = Int32(value), (3...16).contains(n) else { return 0 }
         return n
     }()
-    private let lookupConsensus = ProcessInfo.processInfo.environment["Q4H_LOOKUP_CONSENSUS"] == "1"
+    private let consensusOverride = ProcessInfo.processInfo.environment["Q4H_LOOKUP_CONSENSUS"].map { $0 == "1" }
+    private var lookupMin: Int32 { lookupOverride ?? (useRetrievalDrafts ? 3 : 0) }
+    private var lookupConsensus: Bool { consensusOverride ?? useRetrievalDrafts }
     var lookupMode: (minimum: Int32, consensus: Bool) { (lookupMin, lookupConsensus) }
     var lookupDrafted = 0
     var lookupAccepted = 0
@@ -1131,6 +1136,7 @@ actor Qwen4HybridSession {
         q4h_m4_reset(eng)
         q4h_qsa_reset(eng)
         for L in layers { L?.resetState() }
+        useRetrievalDrafts = false
         resetTimersAndStats()
     }
 
@@ -2509,6 +2515,7 @@ actor Qwen4HybridSession {
         shouldStop: (@Sendable () async -> Bool)? = nil,
         onProgress: (@Sendable (Int, Int, Double, UInt64) -> Void)? = nil
     ) async throws -> Int32 {
+        useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
         guard maxAvail > 0 else { return -1 }
         let effToks = ptoks.count > maxAvail ? Array(ptoks.prefix(maxAvail)) : ptoks
@@ -2537,7 +2544,10 @@ actor Qwen4HybridSession {
         let balanced = ((N + passes - 1) / passes + 127) & ~127
         let stepCap = maxPfStepArg.map { min(rawStepCap, max(1, $0)) }
             ?? (useSeqPf ? min(balanced, rawStepCap) : rawStepCap)
-        defer { q4h_m4_hybrid_prefill_end(eng, Int32(N)) }
+        defer {
+            q4h_m4_hybrid_prefill_end(eng, Int32(N))
+            useRetrievalDrafts = q4h_m4_hybrid_retrieval_drafts(eng)
+        }
 
         var idx = 0
         var nextTok: Int32 = -1
@@ -2771,6 +2781,7 @@ actor Qwen4HybridSession {
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> (text: String, summary: String, hitEog: Bool, stoppedByTag: Bool) {
         let rawToks = tokenize(promptText)
+        useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
         if maxAvail <= 0 {
             return ("", String(format: "Context limit (%d tok) reached — tap Reset to start a new turn.", ctxLimit), false, false)

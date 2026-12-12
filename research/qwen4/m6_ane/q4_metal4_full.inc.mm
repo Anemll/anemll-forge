@@ -290,12 +290,169 @@ struct M4PassageSeed {
     }
 };
 
+// Predict next-layer work without changing the verified top eight.
+struct M4NextRoute {
+    static constexpr int max_rows = M4_MAX_VERIFY_T, max_count = 24;
+    struct Candidate { int id; float margin; };
+    Candidate choices[max_count];
+    int count = 0, limit = 0, layer = -1, queued = -1;
+    id<MTLBuffer> logits = nil;
+    uint64_t passes = 0, batches = 0, requested = 0, used = 0, bytes = 0, failures = 0;
+    double ms = 0;
+
+    void observe(int il, const int32_t *routes, int rows) {
+        if (queued == il && routes && rows > 0 && rows <= max_rows) {
+            bool active[Q4_N_EXP] = {};
+            for (int j = 0; j < rows * Q4_TOP_K; ++j) {
+                if (unsigned(routes[j]) < Q4_N_EXP) active[routes[j]] = true;
+            }
+            for (int j = 0; j < count; ++j) used += active[choices[j].id];
+        }
+        queued = -1;
+        count = 0;
+    }
+
+    // One score per distinct eligible expert. A large positive gap above the
+    // eighth logit leaves room for the residual to change before verification.
+    void select(const float *logits, int rows, const layer_class_lru &cache, int seeded, float cutoff, bool cold = false) {
+        count = 0;
+        if (!logits || (!cold && seeded < 1) || rows < 1 || rows > max_rows || limit < 1 || limit > max_count ||
+            !std::isfinite(cutoff) || cutoff < 0.f) return;
+        float best[Q4_N_EXP];
+        std::fill_n(best, Q4_N_EXP, -1.f);
+        for (int t = 0; t < rows; ++t) {
+            const float *x = logits + size_t(t)*Q4_N_EXP;
+            int ids[Q4_TOP_K];
+            int n = 0;
+            for (int e = 0; e < Q4_N_EXP; ++e) {
+                const float y = x[e];
+                if (!std::isfinite(y)) return;
+                if (n == Q4_TOP_K && y <= x[ids[n-1]]) continue;
+                int k = std::min(n, Q4_TOP_K-1);
+                while (k && x[ids[k-1]] < y) { ids[k] = ids[k-1]; --k; }
+                ids[k] = e;
+                if (n < Q4_TOP_K) ++n;
+            }
+            const float boundary = x[ids[Q4_TOP_K-1]];
+            for (int e : ids) best[e] = std::max(best[e], x[e] - boundary);
+        }
+        for (int e = 0; e < Q4_N_EXP; ++e) {
+            const float margin = best[e];
+            const int slot = cache.slot_of[e];
+            if (margin < cutoff || !std::isfinite(margin)) continue;
+            const bool fresh = slot >= 0 && slot < seeded && slot < cache.n_filled && cache.last_use[e] == 0;
+            if (cold ? slot >= 0 : !fresh) continue;
+            if (count == limit && margin <= choices[count-1].margin) continue;
+            int k = std::min(count, limit-1);
+            while (k && choices[k-1].margin < margin) { choices[k] = choices[k-1]; --k; }
+            choices[k] = {e,margin};
+            if (count < limit) ++count;
+        }
+    }
+};
+
+// Stage speculative reads separately from the LRU. An unused prediction
+// cannot evict a weight, alter a route or overwrite a verified slot.
+struct M4NextReads {
+    static constexpr int capacity = 3;
+    static constexpr size_t stride = 2 << 20;
+    std::unique_ptr<uint8_t, decltype(&free)> storage{nullptr, free};
+    dispatch_group_t reads = nil;
+    int layer = -1, count = 0, ids[capacity] = {};
+    bool complete[capacity * 3] = {};
+    uint64_t projected = 0, copied = 0, read_bytes = 0, saved_bytes = 0, failures = 0;
+    double waited = 0;
+
+    ~M4NextReads() { join(); }
+
+    bool allocate() {
+        void *ptr = nullptr;
+        if (storage || posix_memalign(&ptr, 16384, capacity * stride)) return false;
+        storage.reset(static_cast<uint8_t *>(ptr));
+        reads = dispatch_group_create();
+        return reads != nil;
+    }
+
+    void join() {
+        if (!count) return;
+        const double start = CFAbsoluteTimeGetCurrent();
+        dispatch_group_wait(reads, DISPATCH_TIME_FOREVER);
+        waited += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+    }
+
+    uint64_t submit(int fd, int il, const layer_exp_info &l, const M4NextRoute &plan) {
+        if (count || !storage || !reads || plan.count <= 0 || plan.count > capacity ||
+            unsigned(il) >= 40 || fd < 0 || !l.slot_bytes || l.slot_bytes > stride) return 0;
+        const size_t len[3] = {l.gate_exp_bytes, l.up_exp_bytes, l.down_exp_bytes};
+        const size_t off[3] = {l.slot_off_gate, l.slot_off_up, l.slot_off_down};
+        const uint64_t src[3] = {l.gate_off, l.up_off, l.down_off};
+        for (int p = 0; p < 3; ++p)
+            if (!len[p] || len[p] > l.slot_bytes || off[p] > l.slot_bytes - len[p]) return 0;
+        for (int i = 0; i < plan.count; ++i)
+            if (unsigned(plan.choices[i].id) >= Q4_N_EXP) return 0;
+        layer = il;
+        count = plan.count;
+        auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        for (int i = 0; i < count; ++i) {
+            ids[i] = plan.choices[i].id;
+            for (int p = 0; p < 3; ++p) {
+                auto *dst = storage.get() + i * stride + off[p];
+                const size_t size = len[p];
+                const off_t pos = off_t(src[p] + uint64_t(ids[i]) * size);
+                bool *ok = complete + i * 3 + p;
+                dispatch_group_async(reads, queue, ^{
+                    *ok = ::pread(fd, dst, size, pos) == ssize_t(size);
+                });
+            }
+        }
+        projected += count;
+        const uint64_t bytes = count * (len[0] + len[1] + len[2]);
+        read_bytes += bytes;
+        return bytes;
+    }
+
+    // Join before inspecting status, even on an all-hit layer or error.
+    // Short reads invalidate the whole expert so the regular loader retries.
+    template<class Job>
+    uint64_t consume(int il, const layer_exp_info &l, Job *misses, int n) {
+        if (!count) return 0;
+        join();
+        int matched = 0;
+        for (int i = 0; i < count; ++i) {
+            if (!complete[3*i] || !complete[3*i+1] || !complete[3*i+2]) { ++failures; continue; }
+            if (il != layer) continue;
+            for (int j = 0; j < n; ++j) {
+                if (misses[j].exp_id != ids[i]) continue;
+                misses[j].prefetched = storage.get() + i * stride;
+                ++matched;
+                break;
+            }
+        }
+        count = 0;
+        layer = -1;
+        copied += matched;
+        const uint64_t bytes = matched * (l.gate_exp_bytes + l.up_exp_bytes + l.down_exp_bytes);
+        saved_bytes += bytes;
+        return bytes;
+    }
+};
+
 // Use experts just below the router cutoff as cache candidates only.
 // The top eight executed by the model and their weights stay untouched.
 struct M4RouterSeed {
     int extra_limit = 0, layer = -1, rows = 0, layers = 0, extra_slots = 0;
+    int fill_percent = 0;
     uint16_t near_count[Q4_N_EXP] = {};
     double ms = 0;
+
+    // The cache assigns different capacities to layers according to
+    // expert diversity. Preserve that distribution for the initial fill
+    // while leaving space for misses. Never enlarge the caller's budget.
+    int initial_limit(int slots, int budget) const {
+        if (fill_percent <= 0 || fill_percent > 100 || slots <= 0 || slots > Q4_N_EXP)
+            return budget;
+        return std::min(budget, (slots * fill_percent + 50) / 100);
+    }
 
     // Bound speculative admissions per layer. The layer's slot capacity,
     // configured seed ceiling and available-memory check still apply.
@@ -333,6 +490,24 @@ struct M4RouterSeed {
         layer = il;
         rows = window;
         return true;
+    }
+};
+
+// Decode only. Allow the shared ANE call to overlap an already known
+// batch of reads. Keep hot layers on the existing Metal shared path.
+struct M4SharedSchedule {
+    int threshold = 0;
+    uint64_t ane = 0, gpu = 0, ane_misses = 0, gpu_misses = 0;
+
+    bool choose(int misses) {
+        if (misses >= threshold) {
+            ++ane;
+            ane_misses += misses;
+            return true;
+        }
+        ++gpu;
+        gpu_misses += misses;
+        return false;
     }
 };
 
@@ -618,6 +793,7 @@ struct q4_m4_state {
     const void             *ane_sh_out_ptr    = nullptr;
     int                     ane_sh_out_stride = 0;
     bool                    ane_shexp_pending = false;
+    M4SharedSchedule        shared_schedule;
 
     // Dedicated prefill buffers. Decode and the GDN stream can run on
     // their own queues without replacing the activation buffer bindings.
@@ -718,6 +894,7 @@ struct q4_m4_state {
     bool           duo_long = false;
     bool           duo_tail = false;
     bool           compact_drafts = false;
+    bool           retrieval_drafts = false;
     M4DraftIndex   draft_index;
     bool           profile_vm = false;
     bool           first_head_probe = false;
@@ -732,9 +909,8 @@ struct q4_m4_state {
     int prepared_windows = 0;
     dispatch_group_t decode_reads = nil;
     M4ExpertIO expert_io;
-    id<MTLBuffer> forecast = nil;
-    int forecast_layer = -1;
-    std::vector<float> profile_forecast;
+    M4NextRoute next_route;
+    std::unique_ptr<M4NextReads> next_reads;
     M4DecodeStaging staging;
     M4EvictedPages evicted;
     uint64_t decode_read_batches = 0;
@@ -1178,15 +1354,17 @@ static inline void m4_encode_router(
     [enc dispatchThreadgroups:MTLSizeMake(uT, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
-static inline void m4_encode_next_probe(q4h_engine_t *eng, q4_m4_state *s,
+static inline void m4_encode_next_route(q4h_engine_t *eng, q4_m4_state *s,
                                        id<MTLComputeCommandEncoder> enc, int il, int T) {
-    if (!s->forecast || il < 0 || il >= 39 || T <= 0 || T > M4_MAX_VERIFY_T) return;
+    auto &next = s->next_route;
+    if (!next.logits || unsigned(il) >= 39 || T < 1 || T > M4_MAX_VERIFY_T) return;
     // Project the current post-attention residual through the next layer's
     // FFN normalization, mHC and router. The actual FFN immediately replaces
     // the scratch and injection coefficients before anything consumes them.
     m4_encode_hc_mix(eng, s, enc, il + 1, true, T);
-    m4_encode_router(eng, enc, il + 1, T, 0, s->forecast);
-    s->forecast_layer = il + 1;
+    m4_encode_router(eng, enc, il + 1, T, 0, next.logits);
+    next.layer = il + 1;
+    ++next.passes;
 }
 
 static inline void m4_encode_shexp(
@@ -1242,6 +1420,38 @@ static id<MTLBuffer> m4_expert_window(q4h_engine_t *eng, q4_m4_state *s, int il,
                               length:end - begin options:MTLResourceStorageModeShared deallocator:nil];
     }
     return views[w];
+}
+
+// The regular router still supplies all IDs, weights and addresses. The
+// early declarations only ask Metal for read access to selected cache views.
+// These views do not pin LRU slots or influence eviction and admission.
+static void m4_declare_next_hits(q4h_engine_t *eng, q4_m4_state *s,
+                                 id<MTLComputeCommandEncoder> enc, int il, int rows) {
+    auto &next = s->next_route;
+    if (!next.logits || s->next_reads || unsigned(il) >= 39 || next.layer != il + 1) return;
+    const auto begin = CFAbsoluteTimeGetCurrent();
+    const int target = next.layer;
+    next.layer = -1;
+    const auto &cache = eng->layer_lru[target];
+    next.select((const float *)next.logits.contents, rows, cache, s->pf_seeded_slots[target], .125f);
+    __unsafe_unretained id<MTLResource> views[M4NextRoute::max_count];
+    int n = 0;
+    for (int j = 0; j < next.count; ++j) {
+        const auto c = next.choices[j];
+        auto view = m4_expert_window(eng, s, target, cache.slot_of[c.id]);
+        if (!view) { ++next.failures; continue; }
+        next.bytes += view.length;
+        next.choices[n] = c;
+        views[n++] = view;
+    }
+    next.count = n;
+    if (n) {
+        [enc useResources:views count:n usage:MTLResourceUsageRead];
+        next.queued = target;
+        next.requested += n;
+        ++next.batches;
+    }
+    next.ms += (CFAbsoluteTimeGetCurrent() - begin) * 1000;
 }
 
 // Build the slot table only after ClassLRU has pinned its hits and assigned
@@ -1387,6 +1597,26 @@ static inline void m4_encode_moe(
         [enc dispatchThreadgroups:MTLSizeMake(Q4_D / 4, (NSUInteger)T, 1)
             threadsPerThreadgroup:MTLSizeMake(32, Q4_TOP_K, 1)];
     }
+}
+
+// The engine retains these buffers until the layer boundary. Read only
+// available timestamps after the regular wait, without another fence.
+static void m4_profile_wait_prefix(q4h_engine *eng, id<MTLCommandBuffer> cb, double start, double end) {
+    auto *s = static_cast<q4_m4_state *>(eng->m4_state);
+    if (!s) return;
+    auto &trace = eng->verify_timing;
+    using Interval = Q4HVerifyTiming::Interval;
+    auto prior = [&](id<MTLCommandBuffer> earlier) -> Interval {
+        if (!earlier || earlier == cb) return {};
+        ++trace.prior_total;
+        if (earlier.status != MTLCommandBufferStatusCompleted) return {};
+        Interval gpu{earlier.GPUStartTime, earlier.GPUEndTime};
+        trace.prior_valid += gpu.valid();
+        return gpu;
+    };
+    Interval kernel{cb.kernelStartTime, cb.kernelEndTime};
+    trace.kernel_valid += kernel.valid();
+    trace.prefix({start, end}, prior(s->pending_shexp_cb), prior(s->pending_moe_cb), kernel);
 }
 
 static void m4_collect_pending_gpu_times(q4_m4_state *s) {
@@ -1841,14 +2071,24 @@ void q4h_m4_hybrid_end_decode(q4h_engine_t *eng) {
     auto *s = eng ? (q4_m4_state *)eng->m4_state : nullptr;
     if (!s) return;
     m4_profile_head_pages(s, "end_decode");
-    if (s->forecast) {
-        auto n = s->profile_forecast.size();
-        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"q4h_forecast27.bin"];
-        BOOL ok = [[NSData dataWithBytesNoCopy:s->profile_forecast.data() length:n*sizeof(float) freeWhenDone:NO]
-            writeToFile:path atomically:YES];
-        printf("[q4h_m4] forecast27 n=%zu ok=%d\n", n, (int)ok);
-        s->forecast = nil;
-        s->profile_forecast.clear();
+    if (s->shared_schedule.threshold) {
+        const auto &sh = s->shared_schedule;
+        printf("[q4h_m4] shared schedule min_misses=%d ane=%llu gpu=%llu ane_misses=%llu gpu_misses=%llu\n",
+               sh.threshold, sh.ane, sh.gpu, sh.ane_misses, sh.gpu_misses);
+        s->shared_schedule = {};
+    }
+    if (s->next_reads) {
+        const auto &n = s->next_route;
+        const auto &r = *s->next_reads;
+        printf("[q4h_m4] next reads cap=%d passes=%llu used=%llu/%llu requested=%llu reused=%llu failures=%llu join_ms=%.3f plan_ms=%.3f\n",
+               n.limit, n.passes, r.copied, r.projected, r.read_bytes, r.saved_bytes, r.failures, r.waited, n.ms);
+        s->next_reads.reset();
+        s->next_route = {};
+    } else if (s->next_route.logits) {
+        const auto &n = s->next_route;
+        printf("[q4h_m4] next hits cap=%d passes=%llu batches=%llu used=%llu/%llu bytes=%llu failures=%llu plan_ms=%.3f\n",
+               n.limit, n.passes, n.batches, n.used, n.requested, n.bytes, n.failures, n.ms);
+        s->next_route = {};
     }
     if (s->expert_io.queue) {
         const auto &io = s->expert_io;
@@ -2274,6 +2514,7 @@ static void m4_seed_decode_cache(q4h_engine_t *eng, q4_m4_state *s, int il,
     auto &plan = s->pf_router_seed;
     const bool extended = plan.extra_limit && plan.layer == il && plan.rows == s->pf_seed_window &&
                           T >= plan.rows;
+    if (extended) n = plan.initial_limit(lru.n_slots, n);
     const int now = m4_seed_room(s, L, n);
     const bool defer = now < n && il >= 38 && extended && plan.extra_limit > 4 &&
                        s->pf_duo_two_pass && s->pf_warm_decode && !s->pf_borrowed_slru &&
@@ -2492,7 +2733,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     const int32_t *r_ids = (const int32_t *)eng->buf_r_ids.contents;
     id<MTLBuffer> ids_buf = eng->buf_r_ids;
 
-    struct miss_job { int exp_id; int slot; };
+    struct miss_job { int exp_id; int slot; const uint8_t *prefetched = nullptr; };
     int n_misses = 0;
     miss_job misses[Q4_N_EXP];
     bool slot_is_miss[Q4_N_EXP] = {};
@@ -2843,22 +3084,15 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
 
     // The packed inputs are ready when the router completes. Overlap the
     // shared expert with CPU cache lookup and grouping as well as GPU work.
-    if (s->forecast && !is_mtp && T > 0 && T <= M4_MAX_VERIFY_T) {
-        auto &v = s->profile_forecast;
-        v.push_back(il); v.push_back(T); v.push_back(s->forecast_layer);
-        for (int e = 0; e < Q4_N_EXP; ++e) v.push_back(lru.slot_of[e]);
-        for (int j = 0; j < T * Q4_TOP_K; ++j) v.push_back(r_ids[j]);
-        if (il < 39) {
-            const auto *p = (const float *)s->forecast.contents;
-            v.insert(v.end(), p, p + size_t(T) * Q4_N_EXP);
-        }
-        s->forecast_layer = -1;
-    }
-    const bool use_ane_shexp = (!is_mtp && T <= 6 && s->ane_shexp_launch != nullptr && s->ane_sh_out_ptr != nullptr);
-    if (use_ane_shexp) {
+    if (s->next_route.logits && !is_mtp) s->next_route.observe(il, r_ids, T);
+    const bool can_use_ane = !is_mtp && T <= 6 && s->ane_shexp_launch && s->ane_sh_out_ptr;
+    const bool scheduled = can_use_ane && s->shared_schedule.threshold && !use_seq_pf;
+    auto launch_shared = [&]() {
         s->ane_shexp_launch(s->ane_shexp_ctx, il, T);
         s->ane_shexp_pending = true;
-    }
+    };
+    bool use_ane_shexp = can_use_ane && !scheduled;
+    if (use_ane_shexp) launch_shared();
 
     if (eng->all_experts_resident) {
         eng->layer_hits[il] += (uint64_t)T * Q4_TOP_K;
@@ -2911,6 +3145,13 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         }
     }
 
+    // Count each missing routed expert once, even if several tokens
+    // selected it. The normal fixed backend still launches before lookup.
+    if (scheduled) {
+        use_ane_shexp = s->shared_schedule.choose(n_misses);
+        if (use_ane_shexp) launch_shared();
+    }
+
     // After pinning, no hit can alias a destination in this read plan.
     // Kick off immutable misses before encoding either slice. The worker
     // joins before the first command buffer that consumes any of them.
@@ -2918,6 +3159,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     const int fetch_fd = (is_mtp && eng->mtp_fd >= 0) ? eng->mtp_fd : eng->gguf_fd;
     const layer_exp_info Li = L;
     const miss_job *mp = misses;
+    // This mode uses the synchronous demand reader. Finish outstanding
+    // speculation before scheduling copies and reusing the staging area.
+    auto *ahead = is_mtp ? nullptr : s->next_reads.get();
+    uint64_t reused = 0;
     const auto fetch = [=]() {
         if (s->evicted.enabled && !is_mtp && T <= 6 && previous_filled > 0) {
             const double begin = CFAbsoluteTimeGetCurrent();
@@ -2943,6 +3188,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
                 const size_t plane = j % 3, len = sizes[plane];
                 uint8_t *dst = slab_mem + size_t(job.slot) * Li.slot_bytes + targets[plane];
                 const uint64_t src = sources[plane] + uint64_t(job.exp_id) * len;
+                if (job.prefetched) {
+                    memcpy(dst, job.prefetched + targets[plane], len);
+                    continue;
+                }
                 if (staged) {
                     auto *tmp = staging.data.get() + worker * M4DecodeStaging::stride;
                     const size_t read = m4_stage_projection(fetch_fd, s->gguf_mmap_size, src, len, dst, tmp);
@@ -3097,12 +3346,14 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
                 if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_act_hit, false);
                 else          m4_encode_moe_grouped_slice(eng, enc, il, T, slab_buf, args, 0, n_act_hit, use_grp8, false);
             }
+            if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
             [enc endEncoding];
             q4h_submit(eng, sh_cb);
         }
 
         if (!early_reads) {
             const double t0 = CFAbsoluteTimeGetCurrent();
+            if (ahead) reused = ahead->consume(il, L, misses, n_misses);
             fetch();
             io_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
         }
@@ -3144,7 +3395,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             s->decode_read_elapsed_ms += io_ms;
             ++s->decode_read_batches;
         }
-        const uint64_t read_bytes = uint64_t(n_misses) * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes);
+        const uint64_t read_bytes = uint64_t(n_misses) * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes) - reused;
         eng->stats.ssd_bytes_read += read_bytes;
         eng->stats.ms_ssd_io += io_ms;
         if (is_mtp) {
@@ -3164,6 +3415,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         id<MTLComputeCommandEncoder> enc = [moe_cb computeCommandEncoder];
         if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8);
+        if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
         [enc endEncoding];
         q4h_submit(eng, moe_cb);
 
@@ -3190,6 +3442,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         if (!use_ane_shexp) m4_encode_shexp(eng, s, enc, il, T);
         if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8);
+        if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
         encode_fused_next_ane(enc);
         [enc endEncoding];
         if (fuse_next_ane && eng->spin_ev) {
@@ -3203,6 +3456,25 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         q4h_submit(eng, moe_cb);
         s->pending_shexp_cb = nil;
         s->pending_moe_cb   = moe_cb;
+    }
+    if (ahead) {
+        if (!n_misses && ahead->count) {
+            const auto start = CFAbsoluteTimeGetCurrent();
+            ahead->consume(il, L, misses, 0);
+            const double elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000;
+            eng->stats.ms_ssd_io += elapsed;
+            s->stats.ms_moe_io += elapsed;
+        }
+        auto &next = s->next_route;
+        if (il < 39 && next.layer == il + 1) {
+            const auto start = CFAbsoluteTimeGetCurrent();
+            next.select((const float *)next.logits.contents, T, eng->layer_lru[il+1], 0, .3125f, true);
+            next.layer = -1;
+            const auto bytes = ahead->submit(fetch_fd, il+1, eng->layers[il+1], next);
+            eng->stats.ssd_bytes_read += bytes;
+            s->stats.trunk_read_bytes += bytes;
+            next.ms += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+        }
     }
 }
 
@@ -4341,7 +4613,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // Opt in per session. A context change can recreate the engine in the
     // same app process, so never expand this preset into global setenv calls.
     const char *preset = getenv("Q4H_DUO_LONG");
-    const bool accelerate_tail = profile == Q4H_LONG_DUO_TAIL || profile == Q4H_LONG_DUO_COMPACT;
+    const bool compact = profile == Q4H_LONG_DUO_COMPACT || profile == Q4H_LONG_DUO_RETRIEVAL;
+    const bool accelerate_tail = profile == Q4H_LONG_DUO_TAIL || compact;
     const bool long_preset = accelerate_tail || profile == Q4H_LONG_DUO;
     s->duo_long = s->duo_defaults && max_ctx > 16384 && (preset ? !strcmp(preset, "1") : long_preset);
     auto option = [s](const char *name, int long_default) {
@@ -4371,7 +4644,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // Scope the tuned ordering and larger cold cache fill to the selected
     // tail profile. Keep ordinary sessions and short contexts unchanged.
     s->duo_tail = s->duo_long && accelerate_tail && s->kv_tail;
-    s->compact_drafts = s->duo_tail && profile == Q4H_LONG_DUO_COMPACT;
+    s->compact_drafts = s->duo_tail && compact;
+    s->retrieval_drafts = s->duo_tail && profile == Q4H_LONG_DUO_RETRIEVAL;
     if (s->duo_tail) printf("[q4h_m4] Duo Accelerate tail profile active\n");
     const char *blas = getenv("Q4H_ACCELERATE_PLE");
     int ple_mode = blas ? atoi(blas) : (s->duo_defaults ? 2 : 0);
@@ -5094,7 +5368,10 @@ void q4h_m4_reset(q4h_engine_t *eng) {
     m4_end_decode_residency(s);
     s->draft_vocab = {};
     s->pf_router_seed = {};
+    s->shared_schedule = {};
     s->expert_io = {};
+    s->next_reads.reset();
+    s->next_route = {};
     s->pos = 0;
     s->gdn_ping = 0;
     for (int g = 0; g < M4_N_GDN; g++) {
@@ -5755,11 +6032,17 @@ static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start
     fflush(stdout);
 }
 
+bool q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng) {
+    auto *s = eng ? (const q4_m4_state *)eng->m4_state : nullptr;
+    return s && s->retrieval_drafts && s->draft_vocab.weights != nil;
+}
+
 void q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int n) {
     auto *s = eng ? (q4_m4_state *)eng->m4_state : nullptr;
     if (!s || !s->duo_long || !s->pf_duo_two_pass || !s->pf_seed_limit ||
         s->pf_borrowed_slru || s->pf_n_bufs != 2 || s->pf_remaining != n) return;
     const char *mode = getenv("Q4H_PREFILL_PASSAGE");
+    if (!mode && s->retrieval_drafts) mode = "2";
     if (!mode || (strcmp(mode, "1") && strcmp(mode, "2"))) return;
     auto plan = std::make_unique<M4PassageSeed>();
     plan->rerank_only = mode[0] == '2';
@@ -5778,8 +6061,11 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
     m4_log_mem("pf_begin_entry");
     s->pf_passage.reset();
     s->pf_router_seed = {};
+    s->shared_schedule = {};
     s->pf_remaining = n_tokens;
     s->expert_io = {};
+    s->next_reads.reset();
+    s->next_route = {};
     s->pf_duo_two_pass = false;
     s->pf_ple_trimmed = false;
     s->pf_seeded_bytes = 0;
@@ -5892,8 +6178,12 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
                         s->pf_duo_two_pass = use_duo;
                         if (use_duo && !seed_limit) s->pf_seed_limit = s->duo_tail ? 96 : (s->duo_long ? 80 : 64);
                         if (use_duo) printf("[q4h_hybrid_pf] cold seed limit=%d\n", s->pf_seed_limit);
-                        if (use_duo && s->duo_long)
-                            s->pf_router_seed.extra_limit = M4RouterSeed::parse_limit(getenv("Q4H_PREFILL_NEAR"));
+                        if (use_duo && s->duo_long) {
+                            const char *near = getenv("Q4H_PREFILL_NEAR");
+                            s->pf_router_seed.extra_limit = near ? M4RouterSeed::parse_limit(near) :
+                                                                   (s->retrieval_drafts ? 4 : 0);
+                            s->pf_router_seed.fill_percent = M4RouterSeed::parse_limit(getenv("Q4H_PREFILL_FILL_PCT"), 100);
+                        }
                         s->pf_borrow_start = eng->slru_bytes;
                         break;
                     }
@@ -5998,6 +6288,17 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
     }
     const auto &near = s->pf_router_seed;
     if (near.extra_limit) {
+        if (near.fill_percent) {
+            int filled = 0, capped = 0, overflow = 0;
+            for (int il = 0; il < 40; ++il) {
+                const int limit = near.initial_limit(eng->layer_lru[il].n_slots, s->pf_seed_limit);
+                filled += s->pf_seeded_slots[il];
+                capped += limit;
+                overflow += std::max(0, s->pf_seeded_slots[il] - limit);
+            }
+            printf("[q4h_hybrid_pf] proportional seed percent=%d filled=%d cap=%d overflow=%d\n",
+                   near.fill_percent, filled, capped, overflow);
+        }
         printf("[q4h_hybrid_pf] router seed limit=%d layers=%d extra_slots=%d rank_ms=%.2f\n",
                near.extra_limit, near.layers, near.extra_slots, near.ms);
         s->pf_router_seed = {};
@@ -6442,7 +6743,7 @@ static void m4_hybrid_run_gpu_layers_impl(
         [enc setBytes:&uT length:4 atIndex:3];
         [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-        m4_encode_next_probe(eng, s, enc, il, T);
+        m4_encode_next_route(eng, s, enc, il, T);
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
         if (!(skip_last_moe && il == il_end - 1)) {
@@ -6713,7 +7014,7 @@ void q4h_m4_hybrid_ane_post(
             [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
 
-        m4_encode_next_probe(eng, s, enc, il, T);
+        m4_encode_next_route(eng, s, enc, il, T);
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
         m4_encode_pack_shexp_ane(eng, s, enc, T);
@@ -7111,6 +7412,10 @@ void q4h_m4_hybrid_trunk_finish(
                    trace.gpu_samples, trace.fallbacks, trace.gpu_ms, trace.max_gpu_layer, trace.max_gpu);
             printf("[q4h_m4] timeout wait samples=%d before=%.3f inside=%.3f after=%.3f ms\n",
                    trace.timed_waits, trace.before_gpu, trace.inside_gpu, trace.after_gpu);
+            const double other = trace.before_gpu - trace.prior_gpu_ms - trace.kernel_ms + trace.overlap_ms;
+            printf("[q4h_m4] wait prefix prior=%d/%d kernel=%d prior_ms=%.3f kernel_ms=%.3f both_ms=%.3f other_ms=%.3f\n",
+                   trace.prior_valid, trace.prior_total, trace.kernel_valid, trace.prior_gpu_ms, trace.kernel_ms,
+                   trace.overlap_ms, std::max(0.0, other));
         }
     }
 }
@@ -7151,7 +7456,7 @@ static void m4_prepare_draft_vocab(q4h_engine_t *eng, q4_m4_state *s, const char
     M4DraftVocabulary v;
     v.select(eng->tok, eng->token_history, prefix);
     if (v.ids.empty()) return;
-    if (const char *recent = getenv("Q4H_DRAFT_RECENT"); recent && !strcmp(recent, "1"))
+    if (const char *recent = getenv("Q4H_DRAFT_RECENT"); recent ? !strcmp(recent, "1") : s->retrieval_drafts)
         v.prepare_recent(eng->tok, eng->token_history);
     v.weights = [eng->dev newBufferWithLength:v.ids.size() * stride options:MTLResourceStorageModeShared];
     if (!v.weights.contents) return;
@@ -7187,10 +7492,26 @@ void q4h_m4_hybrid_mtp_catchup(
             m4_pf_release(s);
         }
         m4_log_mem("before_decode_warm");
-        if (s->duo_long && s->pf_duo_two_pass && getenv("Q4H_NEXT_PROFILE")) {
-            s->forecast = [eng->dev newBufferWithLength:Q4_N_EXP * M4_MAX_VERIFY_T * sizeof(float)
-                                                options:MTLResourceStorageModeShared];
-            s->profile_forecast.reserve(1024 * 1024);
+        if (s->duo_long && s->pf_duo_two_pass && s->ane_shexp_launch && s->ane_shexp_wait &&
+            s->ane_sh_in_ptr && s->ane_sh_out_ptr && s->pso_comb_moe_sh_ane_f16) {
+            s->shared_schedule.threshold =
+                M4RouterSeed::parse_limit(getenv("Q4H_ANE_SHARED_MIN_MISSES"), 6 * Q4_TOP_K);
+        }
+        if (s->duo_long && s->pf_duo_two_pass && s->decode_window_slots == 1) {
+            auto &next = s->next_route;
+            next.limit = M4RouterSeed::parse_limit(getenv("Q4H_NEXT_HITS"), M4NextRoute::max_count);
+            if (!next.limit && !s->decode_reads && !s->evicted.enabled && !s->staging.data) {
+                next.limit = M4RouterSeed::parse_limit(getenv("Q4H_NEXT_MISSES"), M4NextReads::capacity);
+                if (next.limit) {
+                    auto reads = std::make_unique<M4NextReads>();
+                    if (reads->allocate()) s->next_reads = std::move(reads);
+                    else next.limit = 0;
+                }
+            }
+            if (next.limit)
+                next.logits = [eng->dev newBufferWithLength:Q4_N_EXP * M4_MAX_VERIFY_T * sizeof(float)
+                                                    options:MTLResourceStorageModeShared];
+            if (!next.logits) s->next_reads.reset();
         }
         if (s->decode_reads && s->duo_long && s->pf_duo_two_pass &&
             s->pf_seeded_bytes && !s->pf_borrowed_slru && s->decode_window_slots == 1) {

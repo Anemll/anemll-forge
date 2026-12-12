@@ -304,7 +304,8 @@ void q4h_commit_gdn_rec_gpu(
 bool    q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask);
 // Select the h19p T6 + p128 defaults per session without changing process-wide overrides.
 typedef enum {
-    Q4H_LONG_AUTO, Q4H_LONG_DUO, Q4H_LONG_DUO_TAIL, Q4H_LONG_DUO_COMPACT
+    Q4H_LONG_AUTO, Q4H_LONG_DUO, Q4H_LONG_DUO_TAIL, Q4H_LONG_DUO_COMPACT,
+    Q4H_LONG_DUO_RETRIEVAL
 } q4h_long_profile_t;
 bool    q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask, bool duo,
                                       q4h_long_profile_t profile);
@@ -313,6 +314,8 @@ bool    q4h_m4_duo_long_active(const q4h_engine_t *eng);
 int     q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf);
 void    q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int n);
 void    q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens);
+// True only when the retrieval preset prepared a compact draft head for this turn.
+bool    q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng);
 void    q4h_m4_hybrid_end_decode(q4h_engine_t *eng);
 void    q4h_m4_profile_decode_boundary(bool begin);
 void    q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf);
