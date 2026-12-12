@@ -1239,9 +1239,11 @@ struct HybridChatView: View {
                     )
                     .foregroundColor(vm.agentModeEnabled ? .cyan : .gray)
                     .cornerRadius(isLandscape ? 10 : 12)
+                    .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
                 .disabled(vm.isGenerating)
 
                 TextField(vm.agentModeEnabled ? "Ask Qwen4 Agent (web, iOS, notes)..." : "Ask Qwen4-35B-A3B...", text: $vm.inputText, axis: .vertical)
@@ -1484,15 +1486,285 @@ private struct AssistantBubbleView: View {
             }
 
             if !p.answer.isEmpty || (p.thinking == nil && msg.toolEvents.isEmpty) {
-                Text(p.answer.isEmpty ? "▌" : p.answer)
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundColor(.white)
-                    .textSelection(.enabled)
+                if p.answer.isEmpty {
+                    Text("▌")
+                        .font(.system(size: 15))
+                        .foregroundColor(.white)
+                } else {
+                    MarkdownAnswerView(text: p.answer)
+                }
             }
         }
-        .padding(10)
+        .padding(11)
         .background(Color.white.opacity(0.08))
         .cornerRadius(14)
+    }
+}
+
+// MARK: - Lightweight Native SwiftUI Markdown Renderer (Zero Dependencies, Streaming-Safe)
+
+private enum MarkdownBlock: Identifiable {
+    case heading(id: Int, level: Int, text: String)
+    case paragraph(id: Int, text: String)
+    case bullet(id: Int, marker: String, text: String)
+    case quote(id: Int, text: String)
+    case code(id: Int, lang: String, content: String)
+    case table(id: Int, lines: [String])
+    case divider(id: Int)
+
+    var id: Int {
+        switch self {
+        case .heading(let id, _, _),
+             .paragraph(let id, _),
+             .bullet(let id, _, _),
+             .quote(let id, _),
+             .code(let id, _, _),
+             .table(let id, _),
+             .divider(let id):
+            return id
+        }
+    }
+}
+
+private struct MarkdownAnswerView: View {
+    let text: String
+    @State private var copiedBlockId: Int? = nil
+
+    private var blocks: [MarkdownBlock] {
+        var result: [MarkdownBlock] = []
+        let rawLines = text.components(separatedBy: "\n")
+        var idx = 0
+        var nextId = 0
+
+        func flushParagraph(_ buf: inout [String]) {
+            if !buf.isEmpty {
+                result.append(.paragraph(id: nextId, text: buf.joined(separator: "\n")))
+                nextId += 1
+                buf.removeAll()
+            }
+        }
+
+        var paraBuf: [String] = []
+        while idx < rawLines.count {
+            let line = rawLines[idx]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // Fenced code block (```lang ... ```)
+            if trimmed.hasPrefix("```") {
+                flushParagraph(&paraBuf)
+                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                idx += 1
+                var codeLines: [String] = []
+                while idx < rawLines.count {
+                    if rawLines[idx].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                        idx += 1
+                        break
+                    }
+                    codeLines.append(rawLines[idx])
+                    idx += 1
+                }
+                result.append(.code(id: nextId, lang: lang, content: codeLines.joined(separator: "\n")))
+                nextId += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph(&paraBuf)
+                idx += 1
+                continue
+            }
+
+            // Horizontal rule
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph(&paraBuf)
+                result.append(.divider(id: nextId))
+                nextId += 1
+                idx += 1
+                continue
+            }
+
+            // Headings (# / ## / ### / ####)
+            if let hMatch = parseHeading(trimmed) {
+                flushParagraph(&paraBuf)
+                result.append(.heading(id: nextId, level: hMatch.level, text: hMatch.text))
+                nextId += 1
+                idx += 1
+                continue
+            }
+
+            // Pipe table block
+            if trimmed.hasPrefix("|") && trimmed.contains("|") && trimmed.count > 2 {
+                flushParagraph(&paraBuf)
+                var tLines: [String] = []
+                while idx < rawLines.count {
+                    let t = rawLines[idx].trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("|") { tLines.append(t); idx += 1 } else { break }
+                }
+                result.append(.table(id: nextId, lines: tLines))
+                nextId += 1
+                continue
+            }
+
+            // Blockquote (> ...)
+            if trimmed.hasPrefix("> ") || trimmed == ">" {
+                flushParagraph(&paraBuf)
+                let qText = trimmed.hasPrefix("> ") ? String(trimmed.dropFirst(2)) : ""
+                result.append(.quote(id: nextId, text: qText))
+                nextId += 1
+                idx += 1
+                continue
+            }
+
+            // Unordered / ordered list item
+            if let listMatch = parseListItem(trimmed) {
+                flushParagraph(&paraBuf)
+                result.append(.bullet(id: nextId, marker: listMatch.marker, text: listMatch.text))
+                nextId += 1
+                idx += 1
+                continue
+            }
+
+            paraBuf.append(line)
+            idx += 1
+        }
+        flushParagraph(&paraBuf)
+        return result
+    }
+
+    private func parseHeading(_ s: String) -> (level: Int, text: String)? {
+        var lvl = 0
+        for ch in s {
+            if ch == "#" { lvl += 1 } else { break }
+        }
+        guard lvl >= 1 && lvl <= 4 else { return nil }
+        let rest = s.dropFirst(lvl)
+        guard rest.first == " " else { return nil }
+        return (lvl, String(rest.dropFirst()).trimmingCharacters(in: .whitespaces))
+    }
+
+    private func parseListItem(_ s: String) -> (marker: String, text: String)? {
+        if s.hasPrefix("- ") || s.hasPrefix("* ") || s.hasPrefix("• ") {
+            return ("•", String(s.dropFirst(2)))
+        }
+        // Ordered list: "1. text" or "12. text"
+        if let dot = s.firstIndex(of: ".") {
+            let prefix = s[..<dot]
+            if !prefix.isEmpty && prefix.count <= 3 && prefix.allSatisfy({ $0.isNumber }) {
+                let after = s.index(after: dot)
+                if after < s.endIndex && s[after] == " " {
+                    return ("\(prefix).", String(s[s.index(after: after)...]))
+                }
+            }
+        }
+        return nil
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let attr = try? AttributedString(markdown: raw, options: opts) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let content):
+                    inlineMarkdownText(content)
+                        .font(.system(size: level == 1 ? 18 : (level == 2 ? 16 : 15), weight: .bold, design: .rounded))
+                        .foregroundColor(level <= 2 ? .white : .cyan.opacity(0.95))
+                        .padding(.top, level == 1 ? 4 : 2)
+                        .textSelection(.enabled)
+
+                case .paragraph(_, let content):
+                    inlineMarkdownText(content)
+                        .font(.system(size: 15))
+                        .foregroundColor(.white.opacity(0.95))
+                        .tint(.cyan)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                case .bullet(_, let marker, let content):
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(marker)
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundColor(.cyan)
+                            .frame(minWidth: marker == "•" ? 10 : 20, alignment: .trailing)
+                        inlineMarkdownText(content)
+                            .font(.system(size: 15))
+                            .foregroundColor(.white.opacity(0.95))
+                            .tint(.cyan)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+
+                case .quote(_, let content):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.cyan.opacity(0.7))
+                            .frame(width: 3)
+                        inlineMarkdownText(content)
+                            .font(.system(size: 14))
+                            .italic()
+                            .foregroundColor(.white.opacity(0.8))
+                            .tint(.cyan)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+
+                case .divider:
+                    Divider().background(Color.white.opacity(0.22))
+
+                case .table(_, let lines):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(lines.joined(separator: "\n"))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.9))
+                            .textSelection(.enabled)
+                            .padding(8)
+                    }
+                    .background(Color.black.opacity(0.35))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                    .cornerRadius(8)
+
+                case .code(let bid, let lang, let content):
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack {
+                            Text(lang.isEmpty ? "code" : lang)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.cyan.opacity(0.9))
+                            Spacer()
+                            Button(action: {
+                                UIPasteboard.general.string = content
+                                copiedBlockId = bid
+                            }) {
+                                Label(copiedBlockId == bid ? "Copied" : "Copy", systemImage: copiedBlockId == bid ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(copiedBlockId == bid ? .green : .gray)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.06))
+
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            Text(content)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
+                                .textSelection(.enabled)
+                                .padding(9)
+                        }
+                    }
+                    .background(Color.black.opacity(0.45))
+                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.16), lineWidth: 1))
+                    .cornerRadius(9)
+                }
+            }
+        }
     }
 }
 
