@@ -1041,10 +1041,22 @@ actor Qwen4HybridSession {
         return Array(buf.prefix(max(0, n)))
     }
 
-    func detokenize(_ tok: Int32) -> String {
+    func detokenizeBytes(_ tok: Int32) -> [UInt8] {
         var piece = [CChar](repeating: 0, count: 64)
-        _ = q4h_detokenize_token(eng, tok, &piece, 64)
-        return String(cString: piece)
+        let n = Int(q4h_detokenize_token(eng, tok, &piece, 64))
+        guard n > 0 else { return [] }
+        let count = min(n, 63)
+        var out = [UInt8]()
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            out.append(UInt8(bitPattern: piece[i]))
+        }
+        return out
+    }
+
+    func detokenize(_ tok: Int32) -> String {
+        let bytes = detokenizeBytes(tok)
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     func isEog(_ tok: Int32) -> Bool {
@@ -2471,11 +2483,51 @@ actor Qwen4HybridSession {
         var genCount = 0
         var fullText = ""
         var stoppedByTag = false
+        var utf8Pending: [UInt8] = []
+
+        func decodeUtf8Chunk(_ newBytes: [UInt8], flush: Bool = false) -> String {
+            utf8Pending.append(contentsOf: newBytes)
+            guard !utf8Pending.isEmpty else { return "" }
+            if flush {
+                let s = String(decoding: utf8Pending, as: UTF8.self)
+                utf8Pending.removeAll()
+                return s
+            }
+            // Find longest prefix of complete UTF-8 sequences; retain trailing incomplete 1..3 bytes for next token
+            let n = utf8Pending.count
+            var safeLen = n
+            var back = 1
+            while back <= min(3, n) {
+                let b = utf8Pending[n - back]
+                if (b & 0x80) == 0 {
+                    break // ASCII byte -> everything up to n is complete
+                } else if (b & 0xC0) == 0xC0 {
+                    // Found UTF-8 leading byte at (n - back)
+                    let expectedLen: Int
+                    if (b & 0xE0) == 0xC0 { expectedLen = 2 }
+                    else if (b & 0xF0) == 0xE0 { expectedLen = 3 }
+                    else if (b & 0xF8) == 0xF0 { expectedLen = 4 }
+                    else { expectedLen = 1 }
+                    if back < expectedLen {
+                        safeLen = n - back // Incomplete multi-byte char at tail -> hold for next token!
+                    }
+                    break
+                }
+                back += 1
+            }
+            guard safeLen > 0 else { return "" }
+            let s = String(decoding: utf8Pending[0..<safeLen], as: UTF8.self)
+            utf8Pending.removeFirst(safeLen)
+            return s
+        }
+
         if !q4h_is_eog(eng, nextTok) {
             genCount = 1
-            let p0 = detokenize(nextTok)
-            fullText += p0
-            onToken(p0, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
+            let p0 = decodeUtf8Chunk(detokenizeBytes(nextTok))
+            if !p0.isEmpty {
+                fullText += p0
+                onToken(p0, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
+            }
         }
         var hitEog = q4h_is_eog(eng, nextTok)
         while genCount < maxNewTokens && !hitEog && !stoppedByTag && pos < ctxLimit {
@@ -2494,7 +2546,7 @@ actor Qwen4HybridSession {
                     hitEog = true
                     break
                 }
-                let s = detokenize(tok)
+                let s = decodeUtf8Chunk(detokenizeBytes(tok))
                 piece += s
                 fullText += s
                 genCount += 1
@@ -2515,6 +2567,11 @@ actor Qwen4HybridSession {
                 let aneMsPerCyc = mtpCycles > 0 ? tel.ms / Double(mtpCycles) : tel.ms
                 onToken(piece, Double(max(1, genCount - 1)) / elSec, hitPct, tokPerCyc, tel.sessionCalls, aneMsPerCyc)
             }
+        }
+        let tailFlush = decodeUtf8Chunk([], flush: true)
+        if !tailFlush.isEmpty {
+            fullText += tailFlush
+            onToken(tailFlush, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
         }
         let decSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
         let nDec = max(1, genCount - 1)

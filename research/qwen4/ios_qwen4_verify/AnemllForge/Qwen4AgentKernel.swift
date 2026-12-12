@@ -80,8 +80,9 @@ enum Qwen4AgentPromptBuilder {
         return """
         <|im_start|>system
         Reasoning effort is set to \(thinkingEffort).
-        You are Anemll Forge, a concise local iOS assistant running Qwen4-35B-A3B on-device.
-        Use tools only when needed for live web info, current time/device info, iOS actions, local notes, or skill docs. Never fabricate tool results.
+        You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
+        Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
+        Use tools only when needed for live news/web info, current iPhone time/status, iOS actions, local notes, or skill docs. Never fabricate tool results.
 
         # Tools
 
@@ -406,13 +407,33 @@ enum Qwen4AgentToolExecutor {
     }
 
     private static func decodeHTMLEntities(_ s: String) -> String {
-        s.replacingOccurrences(of: "&amp;", with: "&")
-         .replacingOccurrences(of: "&lt;", with: "<")
-         .replacingOccurrences(of: "&gt;", with: ">")
-         .replacingOccurrences(of: "&quot;", with: "\"")
-         .replacingOccurrences(of: "&#39;", with: "'")
-         .replacingOccurrences(of: "&apos;", with: "'")
-         .replacingOccurrences(of: "&nbsp;", with: " ")
+        var out = s
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&rsquo;", with: "’")
+            .replacingOccurrences(of: "&lsquo;", with: "‘")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+        // Decode decimal numeric entities like &#8217; or &#8212;
+        if let re = try? NSRegularExpression(pattern: #"&#(\d+);"#, options: []) {
+            let matches = re.matches(in: out, range: NSRange(location: 0, length: (out as NSString).length)).reversed()
+            for m in matches {
+                let ns = out as NSString
+                if let code = UInt32(ns.substring(with: m.range(at: 1))), let scalar = UnicodeScalar(code) {
+                    out = ns.replacingCharacters(in: m.range, with: String(scalar))
+                }
+            }
+        }
+        return out
     }
 
     // MARK: Local iOS Actions (Zero extra entitlements; Shortcuts & URL schemes gated by UI confirmation)

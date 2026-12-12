@@ -61,7 +61,7 @@ final class HybridChatViewModel: ObservableObject {
         let maxCap = max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
         let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
         if saved >= 4.0 { return min(maxCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        return physGB >= 10.0 ? min(maxCap, 5.75) : 4.25
+        return physGB >= 10.0 ? min(maxCap, 5.50) : 4.25
     }()
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
@@ -728,8 +728,8 @@ struct HybridChatView: View {
     }
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
+        ("🌐 AI News", "Search the web for the latest AI news today and give me a crisp 3-bullet summary with clickable source links.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
-        ("🌐 Web Search", "Search the web for the latest news about Apple Silicon and give me a 3-bullet summary with source links.", nil),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
 
@@ -1134,7 +1134,8 @@ struct HybridChatView: View {
                                             .background(Color.blue.opacity(0.45))
                                             .cornerRadius(14)
                                     } else {
-                                        AssistantBubbleView(msg: msg, onApproveTool: { approved in
+                                        let isMsgStreaming = vm.isGenerating && (msg.id == vm.messages.last?.id)
+                                        AssistantBubbleView(msg: msg, isStreaming: isMsgStreaming, onApproveTool: { approved in
                                             vm.resolveToolApproval(approved)
                                         })
                                     }
@@ -1332,6 +1333,7 @@ struct HybridChatView: View {
 
 private struct AssistantBubbleView: View {
     let msg: ChatMessage
+    let isStreaming: Bool
     let onApproveTool: (Bool) -> Void
     @State private var showThought: Bool = true
     @State private var expandedToolIds: Set<UUID> = []
@@ -1490,6 +1492,12 @@ private struct AssistantBubbleView: View {
                     Text("▌")
                         .font(.system(size: 15))
                         .foregroundColor(.white)
+                } else if isStreaming {
+                    // Lightweight streaming text view (avoids 60Hz AttributedString/TextSelection rebuild stalls & crashes)
+                    Text(p.answer)
+                        .font(.system(size: 15))
+                        .foregroundColor(.white.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     MarkdownAnswerView(text: p.answer)
                 }
