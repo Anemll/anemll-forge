@@ -172,7 +172,7 @@ enum Qwen4ToolCallParser {
 
 enum Qwen4AgentToolExecutor {
     private static let maxFetchChars = 3200
-    private static let maxSearchChars = 3600
+    private static let maxSearchChars = 4200
     private static let maxNoteBytes = 32 * 1024
 
     static func writeTurnLog(_ lines: [String]) {
@@ -223,6 +223,10 @@ enum Qwen4AgentToolExecutor {
             } else if mode == "papers" || mode == "arxiv" {
                 return await webPapers(query: target)
             } else if mode == "news" {
+                if looksLikeTechAINewsQuery(target) {
+                    let tech = await webTechAINews(query: target)
+                    if tech.1 { return tech }
+                }
                 if looksLikePaperQuery(target) {
                     let p = await webPapers(query: target)
                     if p.1 { return p }
@@ -293,6 +297,215 @@ enum Qwen4AgentToolExecutor {
             links.append(AgentSourceLink(title: r.title, url: r.url))
         }
         return (String(lines.joined(separator: "\n").prefix(maxSearchChars)), true, links)
+    }
+
+    private static func looksLikeTechAINewsQuery(_ query: String) -> Bool {
+        let q = query.lowercased()
+        if q.contains("hacker news") || q.contains("hackernews")
+            || q.contains("hugging face") || q.contains("huggingface") {
+            return true
+        }
+        let hasNewsWord = q.contains("news") || q.contains("today") || q.contains("trending")
+            || q.contains("top 10") || q.contains("headlines")
+        let hasAIWord = q.contains(" ai") || q.hasPrefix("ai ") || q == "ai"
+            || q.contains("llm") || q.contains("machine learning") || q.contains("technical ai")
+            || q.contains("open weight") || q.contains(" hn") || q.contains(" hf")
+        return hasNewsWord && hasAIWord && !q.contains("arxiv")
+    }
+
+    private static func formatCompactCount(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(n)"
+    }
+
+    /// Technical AI News aggregator: Hacker News (front-page AI/ML stories) + Hugging Face (Trending Models + Daily Papers),
+    /// with Bing News RSS fallback to fill up to 10 high-signal technical stories in ~0.6s (zero API key, zero captcha).
+    private static func webTechAINews(query: String) async -> (String, Bool, [AgentSourceLink]) {
+        async let hnTask = fetchHackerNewsAITech(limit: 4)
+        async let hfModelsTask = fetchHuggingFaceTrendingModels(limit: 3)
+        async let hfPapersTask = fetchHuggingFaceDailyPapers(limit: 3)
+        let (hnHits, hfModelHits, hfPaperHits) = await (hnTask, hfModelsTask, hfPapersTask)
+
+        var merged: [SearchHit] = []
+        var seen = Set<String>()
+        for item in hnHits + hfModelHits + hfPaperHits {
+            let key = item.url.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                merged.append(item)
+            }
+            if merged.count >= 10 { break }
+        }
+        if merged.count < 10 {
+            let bingFallback = await fetchBingNewsRSS(query: "AI LLM machine learning")
+            for item in bingFallback {
+                let key = item.url.lowercased()
+                if !seen.contains(key) {
+                    seen.insert(key)
+                    merged.append(item)
+                }
+                if merged.count >= 10 { break }
+            }
+        }
+        guard !merged.isEmpty else {
+            return ("Could not fetch live Hacker News / Hugging Face AI news right now (check network connection).", false, [])
+        }
+        var lines: [String] = ["Live technical AI news (Hacker News + Hugging Face Trending Models & Daily Papers, \(merged.count) items):"]
+        var links: [AgentSourceLink] = []
+        for (idx, r) in merged.enumerated() {
+            let metaPart = r.pubDate.isEmpty ? "" : " [\(r.pubDate)]"
+            let snipPart = r.snippet.isEmpty ? "" : "\n   \(r.snippet)"
+            lines.append("\(idx + 1). \(r.title)\(metaPart)\n   URL: \(r.url)\(snipPart)")
+            links.append(AgentSourceLink(title: r.title, url: r.url))
+        }
+        return (String(lines.joined(separator: "\n").prefix(maxSearchChars)), true, links)
+    }
+
+    private static func makeJSONRequest(_ url: URL, timeout: TimeInterval = 6) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue("AnemllForge/0.1.3 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        return req
+    }
+
+    private static func fetchHackerNewsAITech(limit: Int) async -> [SearchHit] {
+        let nowSec = Int(Date().timeIntervalSince1970)
+        let since72h = nowSec - 72 * 3600
+        let fpURL = "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>\(since72h),points>30&hitsPerPage=50"
+        let aiKeywords = [
+            "ai", "llm", "llms", "gpt", "claude", "qwen", "gemini", "deepseek", "llama", "mistral",
+            "neural", "gpu", "cuda", "metal", "ane", "npu", "tpu", "quant", "gguf", "mlx", "pytorch",
+            "vllm", "transformer", "agent", "agents", "inference", "diffusion", "arxiv", "huggingface",
+            "hugging face", "openai", "anthropic", "nvidia", "apple silicon", "moe", "benchmark",
+            "model", "models", "open-weight", "open weight", "reasoning", "vision", "robot", "token",
+            "compiler", "kernel", "embedding", "fine-tun", "rlhf", "multimodal", "codex", "cursor"
+        ]
+        func matchesAITech(_ title: String, _ urlStr: String) -> Bool {
+            let hay = " \(title.lowercased()) \(urlStr.lowercased()) "
+            for kw in aiKeywords {
+                if kw.count <= 3 {
+                    // Word-boundary match for short tokens like "ai", "ml", "gpu", "moe", "ane", "tpu", "npu", "llm"
+                    let pat = "(?:^|[^a-z0-9])\(kw)(?:[^a-z0-9]|$)"
+                    if hay.range(of: pat, options: .regularExpression) != nil { return true }
+                } else if hay.contains(kw) {
+                    return true
+                }
+            }
+            return false
+        }
+        func parseHNHits(_ data: Data, filterAI: Bool) -> [SearchHit] {
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let hits = json["hits"] as? [[String: Any]] else { return [] }
+            var out: [SearchHit] = []
+            for h in hits {
+                let title = (h["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let oid = (h["objectID"] as? String) ?? ""
+                let rawUrl = (h["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let urlStr = rawUrl.hasPrefix("http") ? rawUrl : (oid.isEmpty ? "" : "https://news.ycombinator.com/item?id=\(oid)")
+                let pts = h["points"] as? Int ?? 0
+                let cmts = h["num_comments"] as? Int ?? 0
+                guard !title.isEmpty, !urlStr.isEmpty else { continue }
+                if filterAI && !matchesAITech(title, urlStr) { continue }
+                let hnLink = oid.isEmpty ? "" : "HN discussion: https://news.ycombinator.com/item?id=\(oid)"
+                out.append(SearchHit(
+                    title: "[HN] \(title)",
+                    url: urlStr,
+                    snippet: hnLink,
+                    pubDate: "HN · \(pts)pts · \(cmts)c"
+                ))
+            }
+            return out
+        }
+
+        var results: [SearchHit] = []
+        if let u = URL(string: fpURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
+           let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            results = Array(parseHNHits(data, filterAI: true).prefix(limit))
+        }
+        if results.count < limit {
+            let since7d = nowSec - 7 * 86400
+            let fallbackURL = "https://hn.algolia.com/api/v1/search?tags=story&query=AI+LLM&numericFilters=created_at_i>\(since7d),points>20&hitsPerPage=15"
+            if let u = URL(string: fallbackURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                let seen = Set(results.map { $0.url.lowercased() })
+                for item in parseHNHits(data, filterAI: false) where !seen.contains(item.url.lowercased()) {
+                    results.append(item)
+                    if results.count >= limit { break }
+                }
+            }
+        }
+        return results
+    }
+
+    private static func fetchHuggingFaceTrendingModels(limit: Int) async -> [SearchHit] {
+        guard let u = URL(string: "https://huggingface.co/api/trending?type=model&limit=\(max(limit + 3, 6))") else { return [] }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6))
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = root["recentlyTrending"] as? [[String: Any]] else { return [] }
+            var out: [SearchHit] = []
+            for item in items {
+                guard let rd = item["repoData"] as? [String: Any],
+                      let repoId = rd["id"] as? String, !repoId.isEmpty else { continue }
+                let likes = rd["likes"] as? Int ?? 0
+                let downloads = rd["downloads"] as? Int ?? 0
+                let task = (rd["pipeline_tag"] as? String ?? "").replacingOccurrences(of: "-", with: " ")
+                let meta = "HF Model · \(formatCompactCount(likes)) likes · \(formatCompactCount(downloads)) dl"
+                let snip = task.isEmpty ? "Trending open model on Hugging Face Hub." : "Task: \(task) · Trending on Hugging Face Hub."
+                out.append(SearchHit(
+                    title: "[HF Model] \(repoId)",
+                    url: "https://huggingface.co/\(repoId)",
+                    snippet: snip,
+                    pubDate: meta
+                ))
+                if out.count >= limit { break }
+            }
+            return out
+        } catch {
+            return []
+        }
+    }
+
+    private static func fetchHuggingFaceDailyPapers(limit: Int) async -> [SearchHit] {
+        guard let u = URL(string: "https://huggingface.co/api/daily_papers?limit=\(max(limit + 5, 8))") else { return [] }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6))
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let items = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+            // Sort by upvotes desc while keeping original order for ties
+            let ranked: [[String: Any]] = items.enumerated().sorted { a, b in
+                let ua = (a.element["paper"] as? [String: Any])?["upvotes"] as? Int ?? 0
+                let ub = (b.element["paper"] as? [String: Any])?["upvotes"] as? Int ?? 0
+                return ua != ub ? ua > ub : a.offset < b.offset
+            }.map { $0.element }
+            var out: [SearchHit] = []
+            for item in ranked {
+                let paper = item["paper"] as? [String: Any] ?? [:]
+                let title = ((item["title"] as? String) ?? (paper["title"] as? String) ?? "")
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let pid = (paper["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !title.isEmpty, !pid.isEmpty else { continue }
+                let upvotes = paper["upvotes"] as? Int ?? 0
+                let rawSum = ((paper["ai_summary"] as? String) ?? (item["summary"] as? String) ?? (paper["summary"] as? String) ?? "")
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let shortSum = rawSum.count > 140 ? String(rawSum.prefix(140)) + "…" : rawSum
+                out.append(SearchHit(
+                    title: "[HF Paper] \(title)",
+                    url: "https://huggingface.co/papers/\(pid)",
+                    snippet: shortSum,
+                    pubDate: "HF Paper · \(upvotes) upvotes"
+                ))
+                if out.count >= limit { break }
+            }
+            return out
+        } catch {
+            return []
+        }
     }
 
     private static func looksLikePaperQuery(_ query: String) -> Bool {
@@ -387,7 +600,12 @@ enum Qwen4AgentToolExecutor {
 
     private static func webSearch(query: String) async -> (String, Bool, [AgentSourceLink]) {
         let qLower = query.lowercased()
-        // Auto-route academic / arXiv paper queries FIRST (before "top 10" / "latest" news routing!)
+        // Auto-route technical AI / Hacker News / Hugging Face news FIRST
+        if looksLikeTechAINewsQuery(query) {
+            let tech = await webTechAINews(query: query)
+            if tech.1 { return tech }
+        }
+        // Auto-route academic / arXiv paper queries (before generic "top 10" / "latest" news routing!)
         if looksLikePaperQuery(query) {
             let p = await webPapers(query: query)
             if p.1 { return p }
