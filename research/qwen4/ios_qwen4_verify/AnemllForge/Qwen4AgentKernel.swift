@@ -280,11 +280,11 @@ enum Qwen4AgentToolExecutor {
                 return await wikipediaFallbackSearch(query: query)
             }
             var lines: [String] = ["Web search results for \"\(query)\":"]
-            for (idx, r) in results.prefix(5).enumerated() {
+            for (idx, r) in results.prefix(10).enumerated() {
                 lines.append("\(idx + 1). \(r.title)\n   URL: \(r.url)\n   \(r.snippet)")
             }
             let out = lines.joined(separator: "\n")
-            return (String(out.prefix(3200)), true)
+            return (String(out.prefix(4800)), true)
         } catch {
             return ("Web search failed: \(error.localizedDescription)", false)
         }
@@ -325,7 +325,7 @@ enum Qwen4AgentToolExecutor {
         let matchesA = reA.matches(in: html, range: fullRange)
         let matchesS = reS.matches(in: html, range: fullRange)
 
-        for (i, m) in matchesA.prefix(6).enumerated() {
+        for (i, m) in matchesA.prefix(12).enumerated() {
             var rawHref = ns.substring(with: m.range(at: 1))
             if let uddgRange = rawHref.range(of: "uddg=") {
                 let tail = String(rawHref[uddgRange.upperBound...])

@@ -728,7 +728,7 @@ struct HybridChatView: View {
     }
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
-        ("🌐 AI News", "Search the web for the latest AI news today and give me a crisp 3-bullet summary with clickable source links.", nil),
+        ("🌐 AI News", "Search the web for the top 10 latest AI news stories today and present a numbered Top 10 list with a concise 1-sentence summary and clickable source link for each.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
