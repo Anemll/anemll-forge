@@ -95,6 +95,8 @@ def format_qwen4_prompt(messages: list[dict], tools: list[dict] | None, enable_t
                     args_obj = args
                 tc_str += "\n<tool_call>\n" + json.dumps({"name": fn.get("name", ""), "arguments": args_obj}, ensure_ascii=False) + "\n</tool_call>"
             body = content + tc_str
+            if not enable_thinking and not body.startswith("<think>"):
+                body = "<think></think>" + body
             out.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
         else:
             out.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
