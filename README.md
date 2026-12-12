@@ -1,6 +1,6 @@
 # Anemll Forge (`v0.1.3-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A20 Pro)
 
-![Anemll Forge v0.1-alpha: 56.4B Qwen4-35B-A3B Hybrid ANE + Metal 4 NAX GPU + NVMe SSD Architecture on iPhone 18 Pro](docs/images/anemll_forge_qwen4_35b_architecture.jpg)
+![Anemll Forge v0.1.3-alpha: 56.4B Qwen4-35B-A3B on Apple A20 Pro (iOS 27.2+) — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
 > **Status: Research Preview (`v0.1.3`, branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 18 Pro / iPhone 18 Pro Max / Duo (Apple A20 Pro, `h19p`, iOS 27.2+)** across **CoreAI ANE (Mode-2 INT8)**, **Metal 4 NAX GPU**, **CPU Accelerate**, and **8-lane NVMe SSD streaming** — now with an opt-in **on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, inline-approved iOS actions, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
@@ -176,6 +176,8 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 ---
 
 ## Local Agentic Mode Architecture (`v0.1.3`)
+
+![Anemll Forge v0.1.3-alpha Local Agent Mode: On-Device Qwen4-35B-A3B with 7.6 ms .q4state Prefix Restore, Live Web (HN + HF, arXiv, Weather, GitHub), Inline-Approved iOS Actions, and Auto-Compact](docs/images/anemll_forge_v013_local_agent.jpg)
 
 Anemll Forge's optional **Agent Mode** runs a minimal, 100% on-device tool-calling loop directly on the Qwen4-35B-A3B hybrid engine — designed around **strictly static system prompts** and **`.q4state` prefix snapshots** so multi-step tool calls stay fast within a mobile context and memory budget.
 
