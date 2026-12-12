@@ -3326,6 +3326,217 @@ int q4h_m4_pos(const q4h_engine_t *eng) {
     return ((const q4_m4_state *)eng->m4_state)->pos;
 }
 
+namespace {
+struct Q4PrefixStateHeader {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  pos;
+    int32_t  gdn_ping;
+    uint64_t ane_layer_mask;
+    uint64_t prefix_hash;
+    uint32_t n_tok_hist;
+    uint32_t n_gpu_gdn;
+    uint32_t n_gpu_qsa;
+    uint32_t ple_hist_bytes;
+    uint32_t ple_conv_floats;
+    uint32_t saved_trunk_floats;
+    uint32_t saved_mtp_floats;
+    uint32_t pending_h_floats;
+    uint64_t ane_blob_bytes;
+};
+
+static bool q4_write_all(int fd, const void *ptr, size_t n) {
+    const uint8_t *p = (const uint8_t *)ptr;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = ::write(fd, p + done, n - done);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += (size_t)w;
+    }
+    return true;
+}
+
+static bool q4_read_all(int fd, void *ptr, size_t n) {
+    uint8_t *p = (uint8_t *)ptr;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = ::read(fd, p + done, n - done);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += (size_t)r;
+    }
+    return true;
+}
+} // namespace
+
+bool q4h_m4_save_prefix_state(
+    q4h_engine_t *eng, const char *path,
+    int pos, uint64_t prefix_hash,
+    const void *ane_blob, size_t ane_blob_bytes)
+{
+    if (!eng || !eng->m4_state || !path || pos <= 0) return false;
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (pos > s->max_ctx) return false;
+
+    uint32_t n_gpu_gdn = 0, n_gpu_qsa = 0;
+    for (int g = 0; g < M4_N_GDN; g++) if (s->gdn_rec_state[0][g]) n_gpu_gdn++;
+    for (int q = 0; q < M4_N_QSA; q++) if (s->qsa_k[q] && s->qsa_v[q]) n_gpu_qsa++;
+
+    Q4PrefixStateHeader hdr{};
+    hdr.magic              = 0x54533451U; // "Q4ST"
+    hdr.version            = 1U;
+    hdr.pos                = (int32_t)pos;
+    hdr.gdn_ping           = (int32_t)(s->gdn_ping & 1);
+    hdr.ane_layer_mask     = s->ane_layer_mask;
+    hdr.prefix_hash        = prefix_hash;
+    hdr.n_tok_hist         = (uint32_t)eng->token_history.size();
+    hdr.n_gpu_gdn          = n_gpu_gdn;
+    hdr.n_gpu_qsa          = n_gpu_qsa;
+    hdr.ple_hist_bytes     = s->buf_ple_hist ? (uint32_t)s->buf_ple_hist.length : 0U;
+    hdr.ple_conv_floats    = (uint32_t)eng->ple_conv_hist.size();
+    hdr.saved_trunk_floats = (uint32_t)eng->saved_trunk_h.size();
+    hdr.saved_mtp_floats   = (uint32_t)eng->saved_mtp_h.size();
+    hdr.pending_h_floats   = (uint32_t)eng->pending_h.size();
+    hdr.ane_blob_bytes     = (uint64_t)ane_blob_bytes;
+
+    std::string tmp_path = std::string(path) + ".tmp";
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+
+    bool ok = q4_write_all(fd, &hdr, sizeof(hdr));
+    if (ok && hdr.n_tok_hist > 0)
+        ok = q4_write_all(fd, eng->token_history.data(), (size_t)hdr.n_tok_hist * sizeof(int32_t));
+    if (ok && hdr.ple_conv_floats > 0)
+        ok = q4_write_all(fd, eng->ple_conv_hist.data(), (size_t)hdr.ple_conv_floats * sizeof(float));
+    if (ok && hdr.saved_trunk_floats > 0)
+        ok = q4_write_all(fd, eng->saved_trunk_h.data(), (size_t)hdr.saved_trunk_floats * sizeof(float));
+    if (ok && hdr.saved_mtp_floats > 0)
+        ok = q4_write_all(fd, eng->saved_mtp_h.data(), (size_t)hdr.saved_mtp_floats * sizeof(float));
+    if (ok && hdr.pending_h_floats > 0)
+        ok = q4_write_all(fd, eng->pending_h.data(), (size_t)hdr.pending_h_floats * sizeof(float));
+    if (ok && hdr.ple_hist_bytes > 0)
+        ok = q4_write_all(fd, s->buf_ple_hist.contents, (size_t)hdr.ple_hist_bytes);
+
+    const int active_ping = s->gdn_ping & 1;
+    for (int g = 0; ok && g < M4_N_GDN; g++) {
+        if (!s->gdn_rec_state[0][g]) continue;
+        ok = q4_write_all(fd, s->gdn_conv_state[g].contents, s->gdn_conv_state[g].length)
+          && q4_write_all(fd, s->gdn_rec_state[active_ping][g].contents, s->gdn_rec_state[active_ping][g].length);
+    }
+
+    const size_t kv_bytes = (size_t)pos * 2ULL * 256ULL * sizeof(uint16_t);
+    for (int q = 0; ok && q < M4_N_QSA; q++) {
+        if (!s->qsa_k[q] || !s->qsa_v[q]) continue;
+        ok = q4_write_all(fd, s->qsa_k[q].contents, kv_bytes)
+          && q4_write_all(fd, s->qsa_v[q].contents, kv_bytes);
+    }
+
+    if (ok && ane_blob_bytes > 0 && ane_blob) {
+        ok = q4_write_all(fd, ane_blob, ane_blob_bytes);
+    }
+
+    ::close(fd);
+    if (!ok) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), path) != 0) {
+        ::unlink(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool q4h_m4_load_prefix_state(
+    q4h_engine_t *eng, const char *path,
+    uint64_t expected_hash,
+    void *ane_blob_out, size_t expected_ane_blob_bytes,
+    int *out_pos)
+{
+    if (!eng || !eng->m4_state || !path) return false;
+    auto *s = (q4_m4_state *)eng->m4_state;
+
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return false;
+
+    Q4PrefixStateHeader hdr{};
+    if (!q4_read_all(fd, &hdr, sizeof(hdr))) { ::close(fd); return false; }
+
+    uint32_t n_gpu_gdn = 0, n_gpu_qsa = 0;
+    for (int g = 0; g < M4_N_GDN; g++) if (s->gdn_rec_state[0][g]) n_gpu_gdn++;
+    for (int q = 0; q < M4_N_QSA; q++) if (s->qsa_k[q] && s->qsa_v[q]) n_gpu_qsa++;
+
+    if (hdr.magic != 0x54533451U || hdr.version != 1U ||
+        hdr.ane_layer_mask != s->ane_layer_mask ||
+        hdr.prefix_hash != expected_hash ||
+        hdr.pos <= 0 || hdr.pos >= s->max_ctx - 64 ||
+        hdr.n_gpu_gdn != n_gpu_gdn || hdr.n_gpu_qsa != n_gpu_qsa ||
+        hdr.ane_blob_bytes != (uint64_t)expected_ane_blob_bytes ||
+        hdr.ple_hist_bytes != (s->buf_ple_hist ? (uint32_t)s->buf_ple_hist.length : 0U) ||
+        hdr.ple_conv_floats != (uint32_t)eng->ple_conv_hist.size() ||
+        hdr.saved_trunk_floats != (uint32_t)eng->saved_trunk_h.size() ||
+        hdr.saved_mtp_floats != (uint32_t)eng->saved_mtp_h.size() ||
+        hdr.pending_h_floats != (uint32_t)eng->pending_h.size()) {
+        ::close(fd);
+        return false;
+    }
+
+    q4h_m4_reset(eng);
+    eng->token_history.resize(hdr.n_tok_hist);
+
+    bool ok = true;
+    if (ok && hdr.n_tok_hist > 0)
+        ok = q4_read_all(fd, eng->token_history.data(), (size_t)hdr.n_tok_hist * sizeof(int32_t));
+    if (ok && hdr.ple_conv_floats > 0)
+        ok = q4_read_all(fd, eng->ple_conv_hist.data(), (size_t)hdr.ple_conv_floats * sizeof(float));
+    if (ok && hdr.saved_trunk_floats > 0)
+        ok = q4_read_all(fd, eng->saved_trunk_h.data(), (size_t)hdr.saved_trunk_floats * sizeof(float));
+    if (ok && hdr.saved_mtp_floats > 0)
+        ok = q4_read_all(fd, eng->saved_mtp_h.data(), (size_t)hdr.saved_mtp_floats * sizeof(float));
+    if (ok && hdr.pending_h_floats > 0)
+        ok = q4_read_all(fd, eng->pending_h.data(), (size_t)hdr.pending_h_floats * sizeof(float));
+    if (ok && hdr.ple_hist_bytes > 0)
+        ok = q4_read_all(fd, s->buf_ple_hist.contents, (size_t)hdr.ple_hist_bytes);
+
+    for (int g = 0; ok && g < M4_N_GDN; g++) {
+        if (!s->gdn_rec_state[0][g]) continue;
+        ok = q4_read_all(fd, s->gdn_conv_state[g].contents, s->gdn_conv_state[g].length)
+          && q4_read_all(fd, s->gdn_rec_state[0][g].contents, s->gdn_rec_state[0][g].length);
+        if (ok) {
+            memcpy(s->gdn_conv_bak[g].contents, s->gdn_conv_state[g].contents, s->gdn_conv_state[g].length);
+            memset(s->gdn_rec_state[1][g].contents, 0, s->gdn_rec_state[1][g].length);
+        }
+    }
+
+    const size_t kv_bytes = (size_t)hdr.pos * 2ULL * 256ULL * sizeof(uint16_t);
+    for (int q = 0; ok && q < M4_N_QSA; q++) {
+        if (!s->qsa_k[q] || !s->qsa_v[q]) continue;
+        ok = q4_read_all(fd, s->qsa_k[q].contents, kv_bytes)
+          && q4_read_all(fd, s->qsa_v[q].contents, kv_bytes);
+    }
+
+    if (ok && expected_ane_blob_bytes > 0 && ane_blob_out) {
+        ok = q4_read_all(fd, ane_blob_out, expected_ane_blob_bytes);
+    }
+    ::close(fd);
+
+    if (!ok) {
+        q4h_m4_reset(eng);
+        return false;
+    }
+
+    s->pos = hdr.pos;
+    s->gdn_ping = 0;
+    eng->snap_tok_hist_len = eng->token_history.size();
+    if (out_pos) *out_pos = hdr.pos;
+    return true;
+}
+
 static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes);
 
 int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, bool enable_mtp) {

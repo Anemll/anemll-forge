@@ -38,6 +38,7 @@ struct ChatMessage: Identifiable {
     var text: String
     var statsLine: String = ""
     var expectsThinking: Bool = false
+    var toolEvents: [AgentToolEvent] = []
 }
 
 private final class WeakVMBox: @unchecked Sendable {
@@ -79,6 +80,14 @@ final class HybridChatViewModel: ObservableObject {
         }
         return .off
     }()
+    @Published var agentModeEnabled: Bool = {
+        UserDefaults.standard.bool(forKey: "q4_ane_agent_mode")
+    }()
+    @Published var agentAllowWeb: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_ane_agent_allow_web") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "q4_ane_agent_allow_web")
+    }()
+    @Published var pendingToolApprovalId: UUID? = nil
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
     @Published var ramGB: Double = 0.0
@@ -111,6 +120,7 @@ final class HybridChatViewModel: ObservableObject {
     private var lastBurstTime: CFAbsoluteTime = 0
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
+    private var pendingToolApprovalCont: CheckedContinuation<Bool, Never>? = nil
 
     static let baseEngineRamGB: Double = 0.74 // Verified 6L t6 INT8 GDN + 40L ANE ShExp + 128 MTP + lazy QSA KV/FP16 GDN (5.75 GB -> 4800 MiB SLRU, avail ~1.04 GB!)
 
@@ -287,6 +297,40 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func toggleAgentMode() {
+        guard !isGenerating else { return }
+        agentModeEnabled.toggle()
+        UserDefaults.standard.set(agentModeEnabled, forKey: "q4_ane_agent_mode")
+        if !messages.isEmpty {
+            resetChat()
+        }
+    }
+
+    func setAgentAllowWeb(_ allow: Bool) {
+        guard allow != agentAllowWeb else { return }
+        agentAllowWeb = allow
+        UserDefaults.standard.set(allow, forKey: "q4_ane_agent_allow_web")
+        if agentModeEnabled && !messages.isEmpty {
+            resetChat()
+        }
+    }
+
+    func resolveToolApproval(_ approved: Bool) {
+        pendingToolApprovalId = nil
+        if let cont = pendingToolApprovalCont {
+            pendingToolApprovalCont = nil
+            cont.resume(returning: approved)
+        }
+    }
+
+    private func requestToolApproval(eventId: UUID) async -> Bool {
+        if stopRequested { return false }
+        return await withCheckedContinuation { cont in
+            self.pendingToolApprovalId = eventId
+            self.pendingToolApprovalCont = cont
+        }
+    }
+
     func send(_ overridePrompt: String? = nil, displayText: String? = nil) {
         let userText = (overridePrompt ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !userText.isEmpty, let sess = session, !isGenerating else { return }
@@ -296,15 +340,16 @@ final class HybridChatViewModel: ObservableObject {
 
         let activeThinking = thinkingLevel
         let maxOut = maxOutputTokens
+        let isAgent = agentModeEnabled
+        let allowWeb = agentAllowWeb
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
         messages.append(ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off))
         let idleStatusText = statusText
-        statusText = "Prefilling..."
+        statusText = isAgent ? "Preparing Qwen4 Agent prefix..." : "Prefilling..."
 
-        // Build Qwen4 chat turn matching native tokenizer.chat_template (`off`, `low`, `high`, `xhigh`)
         let isFirstTurn = (messages.count == 2)
-        let promptTurn = isFirstTurn
+        let normalPromptTurn = isFirstTurn
             ? "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
             : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
 
@@ -332,10 +377,8 @@ final class HybridChatViewModel: ObservableObject {
                     if self.streamFinished {
                         take = qLen
                     } else {
-                        // Target ~1.25 bursts buffered (~130-160 ms cushion) so queue never drains dry between MTP cycles
                         let targetBuf = max(18.0, self.emaBurstChars * 1.25)
                         let ratio = Double(qLen) / targetBuf
-                        // Smooth proportional rate control around true EMA velocity (no exponential burst-freeze!)
                         let gain = min(2.4, max(0.55, 0.55 + 0.45 * ratio))
                         charBudget += self.emaCharsPerSec * gain * dt
                         let want = Int(charBudget.rounded(.down))
@@ -367,61 +410,177 @@ final class HybridChatViewModel: ObservableObject {
 
         let box = WeakVMBox(self)
         genTask = Task.detached(priority: .userInitiated) {
-            let summary: String
+            var summary = ""
+            var prefixNote = ""
             var caughtCoreAiErr: String? = nil
             do {
-                summary = try await sess.generateTurn(
-                    promptText: promptTurn,
-                    maxNewTokens: maxOut,
-                    enableMtp: true,
-                    shouldStop: {
-                        await MainActor.run { box.vm?.stopRequested ?? true }
-                    },
-                    onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
-                        Task { @MainActor in
-                            guard let vm = box.vm else { return }
-                            vm.prefillTps = tpsSoFar
-                            vm.aneCalls = aneCallsSoFar
-                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            vm.thermal = hybridThermalStrPublic()
-                            vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
+                var currentTurnPrompt: String
+                if isAgent {
+                    if isFirstTurn {
+                        let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
+                            thinkingEffort: activeThinking.rawValue,
+                            allowWeb: allowWeb
+                        )
+                        let cKey = Qwen4AgentPromptBuilder.cacheKey(
+                            thinkingEffort: activeThinking.rawValue,
+                            allowWeb: allowWeb
+                        )
+                        let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+                        prefixNote = prep.cached
+                            ? String(format: "Prefix HIT %dt/%.0fms | ", prep.tokens, prep.ms)
+                            : String(format: "Prefix SAVED %dt/%.1fs | ", prep.tokens, prep.ms / 1000.0)
+                        await MainActor.run {
+                            box.vm?.statusText = prep.cached
+                                ? String(format: "Agent prefix restored (%d tok in %.0f ms)...", prep.tokens, prep.ms)
+                                : String(format: "Cached Agent prefix (%d tok) · Prefilling prompt...", prep.tokens)
                         }
-                    },
-                    onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
-                        Task { @MainActor in
-                            guard let vm = box.vm else { return }
-                            vm.prefillTps = preTps
-                            vm.aneCalls = aneCallsNow
-                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            vm.thermal = hybridThermalStrPublic()
-                            vm.statusText = String(format: "Decoding · Prefill %d tok @ %.0f t/s (%.0f ms)", nTok, preTps, preMs)
-                        }
-                    },
-                    onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
-                        Task { @MainActor in
+                        currentTurnPrompt = "\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    } else {
+                        currentTurnPrompt = "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    }
+                } else {
+                    currentTurnPrompt = normalPromptTurn
+                }
+
+                let maxRounds = isAgent ? 5 : 1
+                for round in 0..<maxRounds {
+                    let stoppedNow = await MainActor.run { box.vm?.stopRequested ?? true }
+                    if stoppedNow { break }
+
+                    if round > 0 {
+                        await MainActor.run {
                             guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
-                            if !piece.isEmpty {
-                                let now = CFAbsoluteTimeGetCurrent()
-                                let dt = now - vm.lastBurstTime
-                                vm.lastBurstTime = now
-                                let nChars = Double(piece.count)
-                                vm.emaBurstChars = 0.75 * vm.emaBurstChars + 0.25 * nChars
-                                if dt > 0.02 && dt < 2.0 {
-                                    let instRate = min(650.0, max(35.0, nChars / dt))
-                                    vm.emaCharsPerSec = 0.75 * vm.emaCharsPerSec + 0.25 * instRate
-                                }
-                                vm.pendingStreamText += piece
-                            }
-                            if curTps > 0 { vm.decodeTps = curTps }
-                            if hitPct > 0 { vm.slruHitPct = hitPct }
-                            if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
-                            vm.aneCalls = aneCallsNow
-                            if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
-                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            vm.thermal = hybridThermalStrPublic()
+                            vm.pendingStreamText = ""
+                            vm.messages[assistantIdx].text = ""
+                            vm.messages[assistantIdx].expectsThinking = (activeThinking != .off)
                         }
                     }
-                )
+
+                    let res = try await sess.generateTurnWithResult(
+                        promptText: currentTurnPrompt,
+                        maxNewTokens: maxOut,
+                        enableMtp: true,
+                        stopOnSubstrings: isAgent ? ["</tool_call>"] : [],
+                        shouldStop: {
+                            await MainActor.run { box.vm?.stopRequested ?? true }
+                        },
+                        onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
+                            Task { @MainActor in
+                                guard let vm = box.vm else { return }
+                                vm.prefillTps = tpsSoFar
+                                vm.aneCalls = aneCallsSoFar
+                                vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                                vm.thermal = hybridThermalStrPublic()
+                                vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
+                            }
+                        },
+                        onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
+                            Task { @MainActor in
+                                guard let vm = box.vm else { return }
+                                vm.prefillTps = preTps
+                                vm.aneCalls = aneCallsNow
+                                vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                                vm.thermal = hybridThermalStrPublic()
+                                vm.statusText = String(format: "Decoding · Prefill %d tok @ %.0f t/s (%.0f ms)", nTok, preTps, preMs)
+                            }
+                        },
+                        onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
+                            Task { @MainActor in
+                                guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                                if !piece.isEmpty {
+                                    let now = CFAbsoluteTimeGetCurrent()
+                                    let dt = now - vm.lastBurstTime
+                                    vm.lastBurstTime = now
+                                    let nChars = Double(piece.count)
+                                    vm.emaBurstChars = 0.75 * vm.emaBurstChars + 0.25 * nChars
+                                    if dt > 0.02 && dt < 2.0 {
+                                        let instRate = min(650.0, max(35.0, nChars / dt))
+                                        vm.emaCharsPerSec = 0.75 * vm.emaCharsPerSec + 0.25 * instRate
+                                    }
+                                    vm.pendingStreamText += piece
+                                }
+                                if curTps > 0 { vm.decodeTps = curTps }
+                                if hitPct > 0 { vm.slruHitPct = hitPct }
+                                if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
+                                vm.aneCalls = aneCallsNow
+                                if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
+                                vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                                vm.thermal = hybridThermalStrPublic()
+                            }
+                        }
+                    )
+                    summary = prefixNote + res.summary
+
+                    guard isAgent else { break }
+                    let calls = Qwen4ToolCallParser.parse(res.text)
+                    guard !calls.isEmpty, round + 1 < maxRounds else { break }
+
+                    // Flush stream buffer cleanly and strip raw <tool_call> XML before showing tool cards
+                    await MainActor.run {
+                        guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                        if !vm.pendingStreamText.isEmpty {
+                            vm.messages[assistantIdx].text.append(vm.pendingStreamText)
+                            vm.pendingStreamText = ""
+                        }
+                        vm.messages[assistantIdx].text = Qwen4ToolCallParser.stripToolCalls(from: vm.messages[assistantIdx].text)
+                    }
+
+                    var toolResults: [String] = []
+                    for call in calls {
+                        let initialStatus: AgentToolEventStatus = call.requiresUserConfirmation ? .awaitingApproval : .running
+                        let event = AgentToolEvent(call: call, status: initialStatus)
+                        let eventId = event.id
+                        await MainActor.run {
+                            guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                            vm.messages[assistantIdx].toolEvents.append(event)
+                            vm.statusText = call.requiresUserConfirmation
+                                ? "Awaiting approval: \(call.shortSummary)"
+                                : "Running \(call.shortSummary)..."
+                            vm.scrollTick &+= 1
+                        }
+
+                        var approved = true
+                        if call.requiresUserConfirmation {
+                            approved = await Task { @MainActor in
+                                guard let vm = box.vm else { return false }
+                                return await vm.requestToolApproval(eventId: eventId)
+                            }.value
+                        }
+
+                        let tTool0 = CFAbsoluteTimeGetCurrent()
+                        let toolOut: String
+                        let finalStatus: AgentToolEventStatus
+                        if !approved {
+                            toolOut = "User denied permission for \(call.shortSummary)."
+                            finalStatus = .denied
+                        } else {
+                            await MainActor.run {
+                                guard let vm = box.vm, assistantIdx < vm.messages.count,
+                                      let eIdx = vm.messages[assistantIdx].toolEvents.firstIndex(where: { $0.id == eventId }) else { return }
+                                vm.messages[assistantIdx].toolEvents[eIdx].status = .running
+                                vm.statusText = "Running \(call.shortSummary)..."
+                            }
+                            let execRes = await Qwen4AgentToolExecutor.execute(call, allowWeb: allowWeb)
+                            toolOut = execRes.output
+                            finalStatus = execRes.ok ? .done : .failed
+                        }
+                        let toolMs = (CFAbsoluteTimeGetCurrent() - tTool0) * 1e3
+                        toolResults.append(toolOut)
+
+                        await MainActor.run {
+                            guard let vm = box.vm, assistantIdx < vm.messages.count,
+                                  let eIdx = vm.messages[assistantIdx].toolEvents.firstIndex(where: { $0.id == eventId }) else { return }
+                            vm.messages[assistantIdx].toolEvents[eIdx].status = finalStatus
+                            vm.messages[assistantIdx].toolEvents[eIdx].outputPreview = String(toolOut.prefix(600))
+                            vm.messages[assistantIdx].toolEvents[eIdx].durationMs = toolMs
+                            vm.scrollTick &+= 1
+                        }
+                    }
+
+                    let combinedToolOut = toolResults.joined(separator: "\n\n")
+                    let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
+                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\n<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                }
             } catch {
                 let desc = error.localizedDescription
                 summary = "Error: \(desc)"
@@ -430,6 +589,7 @@ final class HybridChatViewModel: ObservableObject {
                     caughtCoreAiErr = desc
                 }
             }
+            let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
             await MainActor.run {
                 if let vm = box.vm {
@@ -439,7 +599,7 @@ final class HybridChatViewModel: ObservableObject {
                         vm.pendingStreamText = ""
                     }
                     if assistantIdx < vm.messages.count {
-                        vm.messages[assistantIdx].statsLine = summary
+                        vm.messages[assistantIdx].statsLine = finalSummary
                     }
                     vm.statusText = idleStatusText
                     if let errStr = finalCoreAiErr {
@@ -456,6 +616,7 @@ final class HybridChatViewModel: ObservableObject {
 
     func stop() {
         stopRequested = true
+        resolveToolApproval(false)
     }
 
     func unloadEngine() {
@@ -565,6 +726,12 @@ struct HybridChatView: View {
         sections.append("\nQuestions (answer concisely in 3 bullet points):\n1. What is the exact verification passkey hidden in Section 14?\n2. What is the target 8K multi-chunk Metal 4 NAX prefill rate reported in that checkpoint?\n3. Summarize in one sentence how the runtime avoids intermediate MoE DRAM round-trips.")
         return sections.joined(separator: "\n")
     }
+
+    private let agentPresets: [(title: String, prompt: String, display: String?)] = [
+        ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
+        ("🌐 Web Search", "Search the web for the latest news about Apple Silicon and give me a 3-bullet summary with source links.", nil),
+        ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
+    ]
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
@@ -847,9 +1014,24 @@ struct HybridChatView: View {
                 .background(Color.orange.opacity(0.16))
             }
 
-            // Preset Demo Chips (2x bigger tap targets in portrait; compact in landscape)
+            // Preset Demo Chips (Agent quick chips appear first when Agent Mode is active)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: isLandscape ? 8 : 10) {
+                    if vm.agentModeEnabled {
+                        ForEach(agentPresets, id: \.title) { preset in
+                            Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
+                                Text(preset.title)
+                                    .font(.system(size: isLandscape ? 14 : 18, weight: .semibold))
+                                    .padding(.horizontal, isLandscape ? 12 : 16)
+                                    .padding(.vertical, isLandscape ? 6 : 11)
+                                    .background(Color.purple.opacity(0.36))
+                                    .overlay(RoundedRectangle(cornerRadius: isLandscape ? 14 : 20).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(isLandscape ? 14 : 20)
+                            }
+                            .disabled(!vm.isLoaded || vm.isGenerating)
+                        }
+                    }
                     ForEach(presets, id: \.title) { preset in
                         Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
                             Text(preset.title)
@@ -952,7 +1134,9 @@ struct HybridChatView: View {
                                             .background(Color.blue.opacity(0.45))
                                             .cornerRadius(14)
                                     } else {
-                                        AssistantBubbleView(msg: msg)
+                                        AssistantBubbleView(msg: msg, onApproveTool: { approved in
+                                            vm.resolveToolApproval(approved)
+                                        })
                                     }
                                     if !msg.statsLine.isEmpty {
                                         Text(msg.statsLine)
@@ -1035,7 +1219,32 @@ struct HybridChatView: View {
                     }
                 }
 
-                TextField("Ask Qwen4-35B-A3B...", text: $vm.inputText, axis: .vertical)
+                Button(action: {
+                    isInputFocused = false
+                    vm.toggleAgentMode()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.agentModeEnabled ? "sparkles" : "sparkles")
+                            .font(.system(size: isLandscape ? 13 : 16, weight: .bold))
+                        Text("Agent")
+                            .font(.system(size: isLandscape ? 12 : 14, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, isLandscape ? 9 : 11)
+                    .padding(.vertical, isLandscape ? 8 : 12)
+                    .background(vm.agentModeEnabled ? Color.purple.opacity(0.55) : Color.white.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: isLandscape ? 10 : 12)
+                            .stroke(vm.agentModeEnabled ? Color.cyan.opacity(0.8) : Color.white.opacity(0.15), lineWidth: 1)
+                    )
+                    .foregroundColor(vm.agentModeEnabled ? .cyan : .gray)
+                    .cornerRadius(isLandscape ? 10 : 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isGenerating)
+
+                TextField(vm.agentModeEnabled ? "Ask Qwen4 Agent (web, iOS, notes)..." : "Ask Qwen4-35B-A3B...", text: $vm.inputText, axis: .vertical)
                     .focused($isInputFocused)
                     .lineLimit(1...(isLandscape ? 2 : 4))
                     .font(.system(size: isLandscape ? 16 : 22))
@@ -1121,10 +1330,12 @@ struct HybridChatView: View {
 
 private struct AssistantBubbleView: View {
     let msg: ChatMessage
+    let onApproveTool: (Bool) -> Void
     @State private var showThought: Bool = true
+    @State private var expandedToolIds: Set<UUID> = []
 
     private var parsed: (thinking: String?, answer: String, thinkingOpen: Bool) {
-        let raw = msg.text
+        let raw = Qwen4ToolCallParser.stripToolCalls(from: msg.text)
         if raw.isEmpty { return (nil, "", false) }
         if let endRange = raw.range(of: "</think>") {
             var thought = String(raw[..<endRange.lowerBound])
@@ -1141,9 +1352,107 @@ private struct AssistantBubbleView: View {
         return (nil, raw, false)
     }
 
+    private func toolIcon(_ name: String) -> String {
+        switch name {
+        case "web": return "globe"
+        case "ios": return "iphone"
+        case "note": return "doc.text"
+        case "skill": return "book"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+
     var body: some View {
         let p = parsed
         VStack(alignment: .leading, spacing: 8) {
+            if !msg.toolEvents.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(msg.toolEvents) { ev in
+                        let isExp = expandedToolIds.contains(ev.id)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Button(action: {
+                                if isExp { expandedToolIds.remove(ev.id) } else { expandedToolIds.insert(ev.id) }
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: toolIcon(ev.call.name))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundColor(.cyan)
+                                    Text(ev.call.shortSummary)
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    switch ev.status {
+                                    case .running:
+                                        ProgressView().scaleEffect(0.6).tint(.cyan)
+                                    case .awaitingApproval:
+                                        Text("CONFIRM")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .foregroundColor(.orange)
+                                    case .done:
+                                        Text(String(format: "%.0fms ✓", ev.durationMs))
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.green)
+                                    case .denied:
+                                        Text("Denied")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.orange)
+                                    case .failed:
+                                        Text("Err")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundColor(.red)
+                                    }
+                                    Image(systemName: isExp ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            if ev.status == .awaitingApproval {
+                                HStack(spacing: 10) {
+                                    Button(action: { onApproveTool(true) }) {
+                                        Label("Allow", systemImage: "checkmark.circle.fill")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Color.green.opacity(0.85))
+                                            .foregroundColor(.black)
+                                            .cornerRadius(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button(action: { onApproveTool(false) }) {
+                                        Label("Deny", systemImage: "xmark.circle.fill")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(Color.red.opacity(0.80))
+                                            .foregroundColor(.white)
+                                            .cornerRadius(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.top, 2)
+                            }
+
+                            if isExp && !ev.outputPreview.isEmpty {
+                                Text(ev.outputPreview)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.75))
+                                    .textSelection(.enabled)
+                                    .padding(6)
+                                    .background(Color.black.opacity(0.35))
+                                    .cornerRadius(6)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.purple.opacity(0.20))
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.purple.opacity(0.45), lineWidth: 1))
+                        .cornerRadius(9)
+                    }
+                }
+            }
+
             if let thought = p.thinking {
                 VStack(alignment: .leading, spacing: 4) {
                     Button(action: { showThought.toggle() }) {
@@ -1174,7 +1483,7 @@ private struct AssistantBubbleView: View {
                 .cornerRadius(10)
             }
 
-            if !p.answer.isEmpty || p.thinking == nil {
+            if !p.answer.isEmpty || (p.thinking == nil && msg.toolEvents.isEmpty) {
                 Text(p.answer.isEmpty ? "▌" : p.answer)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(.white)
@@ -1245,6 +1554,27 @@ private struct RamBudgetSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(needsEngineReload ? .orange : .blue)
                     .disabled(vm.isGenerating || vm.isLoading)
+                }
+
+                Section {
+                    Toggle("Enable Agent Mode", isOn: Binding(
+                        get: { vm.agentModeEnabled },
+                        set: { newVal in
+                            if newVal != vm.agentModeEnabled { vm.toggleAgentMode() }
+                        }
+                    ))
+                    .tint(.purple)
+                    if vm.agentModeEnabled {
+                        Toggle("Allow Web Search & Fetch", isOn: Binding(
+                            get: { vm.agentAllowWeb },
+                            set: { vm.setAgentAllowWeb($0) }
+                        ))
+                        .tint(.cyan)
+                    }
+                } header: {
+                    Text("Local Qwen4 Agent Mode")
+                } footer: {
+                    Text("100% local on Qwen4-35B-A3B with Pi-style 4-tool kernel (web, ios, note, skill) and ~15 ms .q4state prefix cache. Turn off Web for strict offline mode. Shortcuts & URLs always require 1-tap Allow confirmation.")
                 }
 
                 Section {

@@ -400,6 +400,17 @@ void    q4h_m4_wf_tile_finish(
     q4h_engine_t *eng, int slot, int T_tile,
     bool need_logits, bool save_for_mtp, int32_t *out_tok);
 
+// Prefix state snapshot (.q4state): saves/restores full recurrent GDN + QSA KV + PLE + token_history + ANE GDN blob (~44 MiB @ 512 tok, ~15 ms restore).
+bool    q4h_m4_save_prefix_state(
+    q4h_engine_t *eng, const char *path,
+    int pos, uint64_t prefix_hash,
+    const void *ane_blob, size_t ane_blob_bytes);
+bool    q4h_m4_load_prefix_state(
+    q4h_engine_t *eng, const char *path,
+    uint64_t expected_hash,
+    void *ane_blob_out, size_t expected_ane_blob_bytes,
+    int *out_pos);
+
 #ifdef __cplusplus
 }
 #endif

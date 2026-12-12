@@ -879,6 +879,131 @@ actor Qwen4HybridSession {
         resetTimersAndStats()
     }
 
+    var currentPos: Int { pos }
+
+    private func expectedAneGdnBlobBytes() -> Int {
+        var total = 0
+        for L in layers {
+            guard let L, !L.isQSA else { continue }
+            total += L.convState[0].allocationSize + L.recState[0].allocationSize
+        }
+        return total
+    }
+
+    private func packAneGdnStateBlob() -> Data {
+        let total = expectedAneGdnBlobBytes()
+        var blob = Data(count: total)
+        blob.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            for L in layers {
+                guard let L, !L.isQSA else { continue }
+                let cur = L.stateCur
+                let cBuf = L.convState[cur]
+                let rBuf = L.recState[cur]
+                memcpy(base.advanced(by: off), cBuf.baseAddress, cBuf.allocationSize)
+                off += cBuf.allocationSize
+                memcpy(base.advanced(by: off), rBuf.baseAddress, rBuf.allocationSize)
+                off += rBuf.allocationSize
+            }
+        }
+        return blob
+    }
+
+    private func unpackAneGdnStateBlob(_ blob: Data) {
+        blob.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var off = 0
+            for L in layers {
+                guard let L, !L.isQSA else { continue }
+                L.resetState()
+                let cBuf = L.convState[0]
+                let rBuf = L.recState[0]
+                memcpy(cBuf.baseAddress, base.advanced(by: off), cBuf.allocationSize)
+                off += cBuf.allocationSize
+                memcpy(rBuf.baseAddress, base.advanced(by: off), rBuf.allocationSize)
+                off += rBuf.allocationSize
+                L.stateCur = 0
+            }
+        }
+    }
+
+    private static func fnv1a64(_ s: String) -> UInt64 {
+        var h: UInt64 = 14695981039346656037
+        for b in s.utf8 {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return h
+    }
+
+    func savePrefixState(to path: String, prefixHash: UInt64) -> Bool {
+        guard pos > 0 else { return false }
+        let aneBlob = packAneGdnStateBlob()
+        return aneBlob.withUnsafeBytes { raw in
+            q4h_m4_save_prefix_state(eng, path, Int32(pos), prefixHash, raw.baseAddress, raw.count)
+        }
+    }
+
+    func loadPrefixState(from path: String, expectedHash: UInt64) -> (ok: Bool, restoredPos: Int, loadMs: Double) {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let blobBytes = expectedAneGdnBlobBytes()
+        var aneBlob = Data(count: blobBytes)
+        var outPos: Int32 = 0
+        let ok = aneBlob.withUnsafeMutableBytes { raw in
+            q4h_m4_load_prefix_state(eng, path, expectedHash, raw.baseAddress, raw.count, &outPos)
+        }
+        guard ok, outPos > 0 else { return (false, 0, 0) }
+        q4h_qsa_reset(eng)
+        unpackAneGdnStateBlob(aneBlob)
+        pos = Int(outPos)
+        resetTimersAndStats()
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
+        return (true, pos, ms)
+    }
+
+    /// Ensures an invariant prefix string (e.g. Qwen4 Agent system prompt + 4 core tools + skill index)
+    /// is loaded into live GDN+QSA+PLE state — restoring from NVMe `.q4state` in ~15 ms on cache hit,
+    /// or prefilling once and atomically saving `.q4state` on cache miss.
+    func prepareStaticPrefix(_ prefixText: String, cacheKey: String) async throws -> (cached: Bool, tokens: Int, ms: Double) {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("q4_prefix_cache")
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let hash = Self.fnv1a64("v1|\(aneLayerMask)|\(cacheKey)|\(prefixText)")
+        let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
+
+        let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
+        if loaded.ok {
+            print(String(format: "[Q4PrefixCache] HIT %@ (pos=%d tok in %.1f ms)", fileURL.lastPathComponent, loaded.restoredPos, loaded.loadMs))
+            return (true, loaded.restoredPos, loaded.loadMs)
+        }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        resetConversation()
+        let ptoks = tokenize(prefixText)
+        guard !ptoks.isEmpty else { return (false, 0, 0) }
+        _ = try await prefillTokens(ptoks, enableMtp: true)
+        let saved = savePrefixState(to: fileURL.path, prefixHash: hash)
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
+        print(String(format: "[Q4PrefixCache] MISS %@ (prefilled %d tok in %.1f ms, saved=%d)", fileURL.lastPathComponent, pos, ms, saved ? 1 : 0))
+
+        // Keep at most 4 recent prefix snapshots on disk (~180 MB max) so old skill/thinking variants don't pile up.
+        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+            let states = files.filter { $0.pathExtension == "q4state" }
+            if states.count > 4 {
+                let sorted = states.sorted {
+                    let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    return d0 > d1
+                }
+                for stale in sorted.dropFirst(4) { try? fm.removeItem(at: stale) }
+            }
+        }
+        return (false, pos, ms)
+    }
+
     func resetTimersAndStats() {
         q4h_m4_reset_stats(eng)
         msAneGdn = 0; msAneQsa = 0; msAneSh = 0; msAneHead = 0; msQsaMetal = 0; msArgmax = 0
@@ -2295,14 +2420,37 @@ actor Qwen4HybridSession {
         onPrefillDone: @escaping @Sendable (Double, Double, Int, UInt64) -> Void,
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> String {
+        let res = try await generateTurnWithResult(
+            promptText: promptText,
+            maxNewTokens: maxNewTokens,
+            enableMtp: enableMtp,
+            stopOnSubstrings: [],
+            shouldStop: shouldStop,
+            onPrefillProgress: onPrefillProgress,
+            onPrefillDone: onPrefillDone,
+            onToken: onToken
+        )
+        return res.summary
+    }
+
+    func generateTurnWithResult(
+        promptText: String,
+        maxNewTokens: Int,
+        enableMtp: Bool = true,
+        stopOnSubstrings: [String] = [],
+        shouldStop: @escaping @Sendable () async -> Bool,
+        onPrefillProgress: (@Sendable (Int, Int, Double, UInt64) -> Void)? = nil,
+        onPrefillDone: @escaping @Sendable (Double, Double, Int, UInt64) -> Void,
+        onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
+    ) async throws -> (text: String, summary: String, hitEog: Bool, stoppedByTag: Bool) {
         let rawToks = tokenize(promptText)
         let maxAvail = max(0, ctxLimit - pos - 32)
         if maxAvail <= 0 {
-            return String(format: "Context limit (%d tok) reached — tap Reset to start a new turn.", ctxLimit)
+            return ("", String(format: "Context limit (%d tok) reached — tap Reset to start a new turn.", ctxLimit), false, false)
         }
         let ptoks = rawToks.count > maxAvail ? Array(rawToks.prefix(maxAvail)) : rawToks
         let nPtoks = ptoks.count
-        guard nPtoks > 0 else { return "Empty prompt" }
+        guard nPtoks > 0 else { return ("", "Empty prompt", false, false) }
 
         let aneCallsBeforePrefill = getAneTelemetry().sessionCalls
         let tPre0 = CFAbsoluteTimeGetCurrent()
@@ -2312,7 +2460,7 @@ actor Qwen4HybridSession {
             shouldStop: shouldStop,
             onProgress: onPrefillProgress
         )
-        if nextTok < 0 { return "Stopped" }
+        if nextTok < 0 { return ("", "Stopped", false, false) }
         let preMs = (CFAbsoluteTimeGetCurrent() - tPre0) * 1e3
         let preTps = Double(nPtoks) / max(preMs / 1000.0, 1e-6)
         let preAneCalls = getAneTelemetry().sessionCalls - aneCallsBeforePrefill
@@ -2321,12 +2469,16 @@ actor Qwen4HybridSession {
         resetTimersAndStats()
         let tDec0 = CFAbsoluteTimeGetCurrent()
         var genCount = 0
+        var fullText = ""
+        var stoppedByTag = false
         if !q4h_is_eog(eng, nextTok) {
             genCount = 1
-            onToken(detokenize(nextTok), 0.0, 0.0, 1.0, aneCallsSession, 0.0)
+            let p0 = detokenize(nextTok)
+            fullText += p0
+            onToken(p0, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
         }
         var hitEog = q4h_is_eog(eng, nextTok)
-        while genCount < maxNewTokens && !hitEog && pos < ctxLimit {
+        while genCount < maxNewTokens && !hitEog && !stoppedByTag && pos < ctxLimit {
             if await shouldStop() { break }
             let newToks: [Int32]
             if enableMtp {
@@ -2342,9 +2494,15 @@ actor Qwen4HybridSession {
                     hitEog = true
                     break
                 }
-                piece += detokenize(tok)
+                let s = detokenize(tok)
+                piece += s
+                fullText += s
                 genCount += 1
                 nextTok = tok
+                if !stopOnSubstrings.isEmpty && stopOnSubstrings.contains(where: { fullText.contains($0) }) {
+                    stoppedByTag = true
+                    break
+                }
                 if genCount >= maxNewTokens { break }
             }
             if !piece.isEmpty {
@@ -2369,9 +2527,10 @@ actor Qwen4HybridSession {
         let shTag = aneShExpRunner != nil ? "+40L ShExp" : ""
         let truncNote = rawToks.count > nPtoks ? " (capped at \(ctxLimit))" : ""
         let ctxCapStr = ctxLimit >= 1024 ? "\(ctxLimit / 1024)K" : "\(ctxLimit)"
-        return String(format: "Ctx %d/%@ | Prefill %d tok%@ @ %.1f t/s | Decode %d tok @ %.2f t/s (MTP5 %.2f t/c) | ANE(%@ %dL%@) %llu calls (%.1f ms/c) | SLRU=%.0f%% | RAM=%.2f GB",
+        let summary = String(format: "Ctx %d/%@ | Prefill %d tok%@ @ %.1f t/s | Decode %d tok @ %.2f t/s (MTP5 %.2f t/c) | ANE(%@ %dL%@) %llu calls (%.1f ms/c) | SLRU=%.0f%% | RAM=%.2f GB",
                       pos, ctxCapStr, nPtoks, truncNote, preTps, genCount, Double(nDec) / decSec, tokPerCyc,
                       aneDeviceArch, aneLayerCount, shTag, preAneCalls + tel.calls, aneMsPerCyc, hitPct, hybridPhysFootprintMBPublic() / 1000.0)
+        return (fullText, summary, hitEog, stoppedByTag)
     }
 }
 
@@ -2433,6 +2592,75 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     do {
         let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant) { msg in
             emit("  \(msg)")
+        }
+
+        if args.contains("-test_agent") {
+            let effort = args.contains("-think") ? thinkEffort : "low"
+            let allowWeb = !args.contains("-offline")
+            let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: effort, allowWeb: allowWeb)
+            let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: effort, allowWeb: allowWeb)
+            let thinkTag = (effort == "off") ? "<think></think>" : "<think>"
+            let userPrompt = args.contains("-agent_web")
+                ? "Search the web for Apple Silicon M5 release year and reply in 1 concise sentence."
+                : "Check my iPhone's current local time, battery level, and available memory using the ios tool, then reply in 1 concise sentence."
+            let userTurn = "\n<|im_start|>user\n\(userPrompt)<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
+
+            emit("=== [AGENT_TEST 1] Cold full prefill (prefix + user turn) ===")
+            await sess.resetConversation()
+            let rCold = try await sess.generateTurnWithResult(
+                promptText: prefixStr + userTurn,
+                maxNewTokens: 256,
+                enableMtp: enableMtp,
+                stopOnSubstrings: ["</tool_call>"],
+                shouldStop: { false },
+                onPrefillDone: { tps, ms, n, _ in emit(String(format: "  [COLD] prefill %d tok in %.1f ms (%.1f t/s)", n, ms, tps)) },
+                onToken: { _, _, _, _, _, _ in }
+            )
+            emit("  [COLD] text: \(rCold.text.prefix(320))")
+
+            emit("=== [AGENT_TEST 2] Build .q4state prefix snapshot + restore + verify bit-exact match ===")
+            let p1 = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+            emit(String(format: "  [PREFIX_PREP 1] cached=%d tokens=%d ms=%.1f", p1.cached ? 1 : 0, p1.tokens, p1.ms))
+            let p2 = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+            emit(String(format: "  [PREFIX_PREP 2] cached=%d tokens=%d ms=%.1f", p2.cached ? 1 : 0, p2.tokens, p2.ms))
+
+            let rWarm = try await sess.generateTurnWithResult(
+                promptText: userTurn,
+                maxNewTokens: 256,
+                enableMtp: enableMtp,
+                stopOnSubstrings: ["</tool_call>"],
+                shouldStop: { false },
+                onPrefillDone: { tps, ms, n, _ in emit(String(format: "  [RESTORED] user-only prefill %d tok in %.1f ms (%.1f t/s)", n, ms, tps)) },
+                onToken: { _, _, _, _, _, _ in }
+            )
+            emit("  [RESTORED] text: \(rWarm.text.prefix(320))")
+            emit("  [PREFIX_EXACT_MATCH] \(rCold.text == rWarm.text ? "PASS (100% IDENTICAL)" : "DIFF (cold=\(rCold.text.count)ch vs warm=\(rWarm.text.count)ch)")")
+
+            let calls = Qwen4ToolCallParser.parse(rWarm.text)
+            emit("  [PARSED_CALLS] count=\(calls.count) \(calls.map(\.shortSummary))")
+            if let firstCall = calls.first {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                let execRes = await Qwen4AgentToolExecutor.execute(firstCall, allowWeb: allowWeb)
+                let ems = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
+                emit(String(format: "  [TOOL_EXEC] ok=%d ms=%.1f out=%@", execRes.ok ? 1 : 0, ems, String(execRes.output.prefix(240))))
+                let toolClose = rWarm.hitEog ? "\n" : "<|im_end|>\n"
+                let toolTurn = "\(toolClose)<|im_start|>tool\n\(execRes.output)\n<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
+                let rFinal = try await sess.generateTurnWithResult(
+                    promptText: toolTurn,
+                    maxNewTokens: 256,
+                    enableMtp: enableMtp,
+                    stopOnSubstrings: ["</tool_call>"],
+                    shouldStop: { false },
+                    onPrefillDone: { tps, ms, n, _ in emit(String(format: "  [TOOL_RESULT_PF] %d tok in %.1f ms (%.1f t/s)", n, ms, tps)) },
+                    onToken: { _, _, _, _, _, _ in }
+                )
+                emit("  [FINAL_ANSWER] \(rFinal.text.prefix(400))")
+                emit("  [FINAL_STATS] \(rFinal.summary)")
+            }
+            emit(String(format: "=== AGENT_TEST DONE | fp=%.1f MB | avail=%.1f MB | thermal=%@ ===",
+                        hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic()))
+            fflush(stdout)
+            Darwin.exit(0)
         }
 
         let thinkSuffix = (thinkEffort == "off") ? "<think></think>" : "<think>"

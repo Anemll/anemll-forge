@@ -13,6 +13,7 @@
 		A10000950000000000000001 /* HybridChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000970000000000000001 /* HybridChatView.swift */; };
 		A10000960000000000000001 /* ModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000980000000000000001 /* ModelDownloader.swift */; };
 		A10000970000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000990000000000000001 /* Assets.xcassets */; };
+		A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100009A0000000000000001 /* Qwen4AgentKernel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -26,6 +27,7 @@
 		B10000970000000000000001 /* HybridChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HybridChatView.swift; sourceTree = "<group>"; };
 		B10000980000000000000001 /* ModelDownloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloader.swift; sourceTree = "<group>"; };
 		B10000990000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B100009A0000000000000001 /* Qwen4AgentKernel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4AgentKernel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -56,6 +58,7 @@
 				B10000960000000000000001 /* qwen4_m6_hybrid_engine.h */,
 				B10000970000000000000001 /* HybridChatView.swift */,
 				B10000980000000000000001 /* ModelDownloader.swift */,
+				B100009A0000000000000001 /* Qwen4AgentKernel.swift */,
 				B10000040000000000000001 /* Info.plist */,
 				B10000050000000000000001 /* AnemllForge.entitlements */,
 				B10000990000000000000001 /* Assets.xcassets */,
@@ -138,6 +141,7 @@
 				A10000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */,
 				A10000950000000000000001 /* HybridChatView.swift in Sources */,
 				A10000960000000000000001 /* ModelDownloader.swift in Sources */,
+				A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
