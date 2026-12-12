@@ -3,6 +3,8 @@ import Darwin
 import Foundation
 import IOSurface
 import Metal
+import UIKit
+import os
 
 // MARK: - Standalone Hybrid CoreAI ANE (Mode-2 INT8 h19p, T=6 MTP5, p128) + Metal 4 NAX MoE + F_NOCACHE SSD Engine
 // 10x4L Trunk ANE chunks (LUT4) + Dec 7 MTP40 ANE chunk (LUT4) + 16-split LUT6 LM Head (w/ zero-RAM 77.6K draft_t1)
@@ -651,6 +653,82 @@ private let q4hAneShExpWaitTrampoline: q4h_ane_shexp_wait_fn = { ctx in
     r.wait()
 }
 
+/// Zero-overhead iOS memory pressure monitor (`DISPATCH_MEMORYPRESSURE_WARN/CRITICAL` + `didReceiveMemoryWarning`).
+/// Never shrinks SLRU capacity — only triggers reactive cold-tail `MADV_FREE_REUSABLE` trims right before Jetsam would kill the app.
+final class HybridMemoryPressureMonitor: @unchecked Sendable {
+    static let shared = HybridMemoryPressureMonitor()
+
+    private struct State {
+        var pendingLevel: Int = 0 // 0 = none, 1 = warning, 2 = critical
+        var lastTrimTime: CFAbsoluteTime = 0
+        var onPressure: (@Sendable (Int) -> Void)? = nil
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let source: DispatchSourceMemoryPressure
+    private var notifToken: NSObjectProtocol?
+
+    private init() {
+        let q = DispatchQueue(label: "com.anemll.forge.mempressure", qos: .userInitiated)
+        source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: q)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let ev = self.source.data
+            let lvl = ev.contains(.critical) ? 2 : (ev.contains(.warning) ? 1 : 0)
+            if lvl > 0 { self.signal(level: lvl) }
+        }
+        source.resume()
+        notifToken = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.signal(level: 2)
+        }
+    }
+
+    func setHandler(_ handler: (@Sendable (Int) -> Void)?) {
+        state.withLock { $0.onPressure = handler }
+    }
+
+    func signal(level: Int) {
+        let cb: (@Sendable (Int) -> Void)? = state.withLock { s in
+            if level > s.pendingLevel { s.pendingLevel = level }
+            return s.onPressure
+        }
+        cb?(level)
+    }
+
+    /// Consumes pending pressure level if cooldown has elapsed (0.00001 ms when idle/healthy).
+    func consumePendingLevel(minCooldownSec: Double = 2.0) -> Int {
+        let now = CFAbsoluteTimeGetCurrent()
+        return state.withLock { s in
+            guard s.pendingLevel > 0 else { return 0 }
+            if now - s.lastTrimTime < minCooldownSec {
+                s.pendingLevel = 0
+                return 0
+            }
+            let lvl = s.pendingLevel
+            s.pendingLevel = 0
+            s.lastTrimTime = now
+            return lvl
+        }
+    }
+
+    func markTrimmed() {
+        let now = CFAbsoluteTimeGetCurrent()
+        state.withLock { s in
+            s.pendingLevel = 0
+            s.lastTrimTime = now
+        }
+    }
+
+    func canAutoTrim(minCooldownSec: Double = 3.0) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        return state.withLock { now - $0.lastTrimTime >= minCooldownSec }
+    }
+}
+
 // Session-scoped choices for the settings sheet and device benchmark.
 enum HybridLongPrefill: String, Sendable {
     case automatic
@@ -1171,6 +1249,13 @@ actor Qwen4HybridSession {
         q4h_qsa_reset(eng)
         for L in layers { L?.resetState() }
         resetTimersAndStats()
+    }
+
+    /// Trims only the coldest CRF SLRU tail via `MADV_FREE_REUSABLE` while keeping full SLRU capacity untouched.
+    func trimColdSlru(targetAvailMB: Double, minKeepFrac: Double) -> Double {
+        let rec = q4h_m4_trim_cold_slru(eng, targetAvailMB, minKeepFrac)
+        if rec > 0 { HybridMemoryPressureMonitor.shared.markTrimmed() }
+        return rec
     }
 
     var currentPos: Int { pos }
@@ -2930,8 +3015,22 @@ actor Qwen4HybridSession {
             }
         }
         var hitEog = q4h_is_eog(eng, nextTok)
+        var decodeLoopIdx = 0
         while genCount < maxNewTokens && !hitEog && !stoppedByTag && pos < ctxLimit {
             if await shouldStop() { break }
+            // Zero-overhead reactive memory-pressure defense: keeps full SLRU cap untouched,
+            // only trims coldest CRF tail (~12 ms) right before iOS would Jetsam-kill the app.
+            let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
+            if pLvl >= 2 {
+                _ = trimColdSlru(targetAvailMB: 1700.0, minKeepFrac: 0.55)
+            } else if pLvl == 1 && hybridAvailMemMBPublic() < 1100.0 {
+                _ = trimColdSlru(targetAvailMB: 1500.0, minKeepFrac: 0.78)
+            } else if (decodeLoopIdx & 7) == 7 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 4.0) {
+                if hybridAvailMemMBPublic() < 750.0 {
+                    _ = trimColdSlru(targetAvailMB: 1550.0, minKeepFrac: 0.72)
+                }
+            }
+            decodeLoopIdx += 1
             let newToks: [Int32]
             if enableMtp {
                 newToks = try await decodeCycleMtp5(lastTok: nextTok, remaining: maxNewTokens - genCount)

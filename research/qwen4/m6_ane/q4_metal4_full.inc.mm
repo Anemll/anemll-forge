@@ -6477,12 +6477,15 @@ int q4h_m4_decode_cycle_mtp(q4h_engine_t *eng, int32_t last_tok, int n_draft, in
 // Interleaved Hybrid K CoreAI ANE (INT8 Mode-2) + (40 - K) Metal 4 NAX API
 // ============================================================================
 
-// Compact hot (highest-CRF) SLRU experts to [0..keep_n) per layer and MADV_FREE_REUSABLE the cold/low-frequency tail
-// before a large prefill so iOS XNU keeps >= ~3.6 GiB free (prevents UBC dense eviction & VM compressor storms on 2nd+ 4K prefills!).
-static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes) {
-    if (!eng || eng->all_experts_resident || !eng->slru_mem) return;
+// Compact hot (highest-CRF) SLRU experts to [0..keep_n) per layer and MADV_FREE_REUSABLE the cold/low-frequency tail.
+// Keeps full SLRU capacity (n_slots) untouched; returns reclaimed MiB.
+static double m4_slru_trim_cold_core(
+    q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes,
+    double min_keep_frac, const char *tag)
+{
+    if (!eng || eng->all_experts_resident || !eng->slru_mem) return 0.0;
     size_t avail_now = m4_avail_memory_bytes();
-    if (avail_now >= target_avail_bytes) return;
+    if (avail_now >= target_avail_bytes) return 0.0;
 
     size_t filled_bytes = 0;
     for (int il = 0; il < 40; il++) {
@@ -6491,13 +6494,12 @@ static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start
         if (end_off > borrow_start) continue; // borrowed tail is invalidated separately
         filled_bytes += (size_t)eng->layer_lru[il].n_filled * eng->layers[il].slot_bytes;
     }
-    if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return;
+    if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return 0.0;
 
     size_t deficit = target_avail_bytes - avail_now;
-    // Keep at least 35% of filled slots (hot decode core), at most what leaves target_avail_bytes free
     double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
-    if (keep_frac < 0.35) keep_frac = 0.35;
-    if (keep_frac > 0.90) return;
+    if (keep_frac < min_keep_frac) keep_frac = min_keep_frac;
+    if (keep_frac > 0.92) return 0.0;
 
     double t0 = CFAbsoluteTimeGetCurrent();
     std::atomic<size_t> reclaimed_bytes{0};
@@ -6596,11 +6598,28 @@ static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start
 
     double dt_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     size_t avail_post = m4_avail_memory_bytes();
-    printf("[q4h_slru_trim] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB\n",
-           kept_slots_total.load(), evicted_slots_total.load(),
-           copied_bytes.load() / 1048576.0, reclaimed_bytes.load() / 1048576.0,
+    double rec_mb = reclaimed_bytes.load() / 1048576.0;
+    printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB\n",
+           tag, kept_slots_total.load(), evicted_slots_total.load(),
+           copied_bytes.load() / 1048576.0, rec_mb,
            dt_ms, avail_now / 1048576.0, avail_post / 1048576.0);
     fflush(stdout);
+    return rec_mb;
+}
+
+static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes) {
+    (void)m4_slru_trim_cold_core(eng, borrow_start, target_avail_bytes, 0.35, "q4h_slru_trim");
+}
+
+double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac) {
+    if (!eng || !eng->m4_state || eng->all_experts_resident || !eng->slru_mem) return 0.0;
+    auto *s = (q4_m4_state *)eng->m4_state;
+    m4_join_ple(s);
+    if (s->decode_reads) dispatch_group_wait(s->decode_reads, DISPATCH_TIME_FOREVER);
+    if (s->mtp_load)     dispatch_group_wait(s->mtp_load, DISPATCH_TIME_FOREVER);
+    double clamped_keep = std::max(0.35, std::min(0.90, min_keep_frac));
+    size_t target_bytes = (size_t)(std::max(512.0, target_avail_mb) * 1048576.0);
+    return m4_slru_trim_cold_core(eng, eng->slru_bytes, target_bytes, clamped_keep, "q4h_slru_trim_pressure");
 }
 
 bool q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng) {

@@ -126,6 +126,35 @@ final class HybridChatViewModel: ObservableObject {
 
     init() {
         loadPersistedChat()
+        let box = WeakVMBox(self)
+        HybridMemoryPressureMonitor.shared.setHandler { level in
+            Task { @MainActor in
+                guard let vm = box.vm, !vm.isGenerating, let sess = vm.session else { return }
+                let targetMB = level >= 2 ? 1800.0 : 1400.0
+                let minKeep = level >= 2 ? 0.55 : 0.75
+                Task.detached(priority: .userInitiated) {
+                    let rec = await sess.trimColdSlru(targetAvailMB: targetMB, minKeepFrac: minKeep)
+                    if rec > 0 {
+                        await MainActor.run {
+                            box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func trimColdCacheForBackground() {
+        guard !isGenerating, let sess = session else { return }
+        let box = WeakVMBox(self)
+        Task.detached(priority: .userInitiated) {
+            let rec = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45)
+            if rec > 0 {
+                await MainActor.run {
+                    box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                }
+            }
+        }
     }
 
     func savePersistedChat() {
@@ -1616,7 +1645,10 @@ struct HybridChatView: View {
             return .systemAction
         })
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background || newPhase == .inactive {
+            if newPhase == .background {
+                vm.savePersistedChat()
+                vm.trimColdCacheForBackground()
+            } else if newPhase == .inactive {
                 vm.savePersistedChat()
             }
         }

@@ -443,6 +443,10 @@ bool    q4h_m4_load_prefix_state(
     void *ane_blob_out, size_t expected_ane_blob_bytes,
     int *out_pos);
 
+// Reactive emergency cold-tail SLRU trim (keeps full SLRU capacity untouched; MADV_FREE_REUSABLE only on coldest CRF tail).
+// Returns reclaimed MiB (0.0 if available memory already >= target_avail_mb or nothing to trim).
+double  q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac);
+
 #ifdef __cplusplus
 }
 #endif
