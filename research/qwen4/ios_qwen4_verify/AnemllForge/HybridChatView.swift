@@ -87,6 +87,11 @@ final class HybridChatViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "q4_ane_agent_allow_web") == nil { return true }
         return UserDefaults.standard.bool(forKey: "q4_ane_agent_allow_web")
     }()
+    @Published var autoCompactEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_ane_auto_compact") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "q4_ane_auto_compact")
+    }()
+    @Published var currentCtxPos: Int = 0
     @Published var pendingToolApprovalId: UUID? = nil
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
@@ -331,6 +336,94 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func setAutoCompact(_ enabled: Bool) {
+        autoCompactEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "q4_ane_auto_compact")
+    }
+
+    private nonisolated static func stripThinkAndTools(_ raw: String) -> String {
+        var s = Qwen4ToolCallParser.stripToolCalls(from: raw)
+        if let endRange = s.range(of: "</think>") {
+            s = String(s[endRange.upperBound...])
+        } else if s.hasPrefix("<think>") {
+            s = ""
+        }
+        return s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Sub-millisecond extractive conversation digest (~350-450 tokens max) for instant auto-compact
+    /// without waiting 10-15s for an LLM summarization pass.
+    private nonisolated static func buildFastCompactDigest(from prior: [(isUser: Bool, text: String)]) -> String {
+        let cleaned: [(isUser: Bool, text: String)] = prior.compactMap { item in
+            let t = item.isUser ? item.text.trimmingCharacters(in: .whitespacesAndNewlines) : stripThinkAndTools(item.text)
+            return t.isEmpty ? nil : (item.isUser, t)
+        }
+        guard !cleaned.isEmpty else { return "" }
+        let recentCut = max(0, cleaned.count - 4) // Keep last 2 exchanges (4 msgs) richer; older msgs 1-line
+        var lines: [String] = []
+        var totalChars = 0
+        for (idx, item) in cleaned.enumerated() {
+            let role = item.isUser ? "User" : "Assistant"
+            let limit = idx >= recentCut ? 360 : 120
+            let body = item.text.count > limit ? String(item.text.prefix(limit)) + "…" : item.text
+            let line = "- \(role): \(body)"
+            if totalChars + line.count > 1800 { break }
+            lines.append(line)
+            totalChars += line.count + 1
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func compactContextNow() {
+        guard let sess = session, !isGenerating, !messages.isEmpty else { return }
+        isGenerating = true
+        let prior = messages.map { (isUser: $0.isUser, text: $0.text) }
+        let isAgent = agentModeEnabled
+        let allowWeb = agentAllowWeb
+        let activeThinking = thinkingLevel
+        let idleStatusText = statusText
+        statusText = "⚡ Compacting context..."
+        let box = WeakVMBox(self)
+        Task.detached(priority: .userInitiated) {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let beforePos = await sess.currentPos
+            let digest = Self.buildFastCompactDigest(from: prior)
+            do {
+                if isAgent {
+                    let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb)
+                    let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb)
+                    _ = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+                    if !digest.isEmpty {
+                        let dToks = await sess.tokenize("\n<|im_start|>user\n[Compacted earlier conversation]\n\(digest)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)Understood. Continuing with compact context.<|im_end|>")
+                        _ = try await sess.prefillTokens(dToks, enableMtp: true)
+                    }
+                } else {
+                    await sess.resetConversation()
+                    if !digest.isEmpty {
+                        let dToks = await sess.tokenize("<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n[Compacted earlier conversation]\n\(digest)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)Understood.<|im_end|>")
+                        _ = try await sess.prefillTokens(dToks, enableMtp: true)
+                    }
+                }
+                let afterPos = await sess.currentPos
+                let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
+                await MainActor.run {
+                    guard let vm = box.vm else { return }
+                    vm.currentCtxPos = afterPos
+                    vm.statusText = String(format: "⚡ Compacted %d → %d tok in %.0f ms", beforePos, afterPos, ms)
+                    vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                    vm.isGenerating = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard let vm = box.vm else { return }
+                    vm.statusText = idleStatusText
+                    vm.isGenerating = false
+                }
+            }
+        }
+    }
+
     func send(_ overridePrompt: String? = nil, displayText: String? = nil) {
         let userText = (overridePrompt ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !userText.isEmpty, let sess = session, !isGenerating else { return }
@@ -340,8 +433,11 @@ final class HybridChatViewModel: ObservableObject {
 
         let activeThinking = thinkingLevel
         let maxOut = maxOutputTokens
+        let maxCtx = maxContextTokens
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
+        let autoCompact = autoCompactEnabled
+        let priorSnapshot = messages.map { (isUser: $0.isUser, text: $0.text) }
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
         messages.append(ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off))
@@ -415,7 +511,38 @@ final class HybridChatViewModel: ObservableObject {
             var caughtCoreAiErr: String? = nil
             do {
                 var currentTurnPrompt: String
-                if isAgent {
+                let curPos = await sess.currentPos
+                let compactThreshold = max(2048, Int(Double(maxCtx) * 0.80))
+                let needAutoCompact = autoCompact && !isFirstTurn && (curPos >= compactThreshold || (maxCtx - curPos) < min(1536, maxOut + 512))
+
+                if needAutoCompact {
+                    let tCmp0 = CFAbsoluteTimeGetCurrent()
+                    let digest = Self.buildFastCompactDigest(from: priorSnapshot)
+                    await MainActor.run {
+                        box.vm?.statusText = String(format: "⚡ Auto-compacting %d/%dK context...", curPos, maxCtx / 1024)
+                    }
+                    if isAgent {
+                        let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
+                            thinkingEffort: activeThinking.rawValue,
+                            allowWeb: allowWeb
+                        )
+                        let cKey = Qwen4AgentPromptBuilder.cacheKey(
+                            thinkingEffort: activeThinking.rawValue,
+                            allowWeb: allowWeb
+                        )
+                        let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+                        let cmpMs = (CFAbsoluteTimeGetCurrent() - tCmp0) * 1e3
+                        prefixNote = String(format: "⚡ AutoCompact %d→%dt/%.0fms | ", curPos, prep.tokens, cmpMs)
+                        let ctxBlock = digest.isEmpty ? userText : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(userText)"
+                        currentTurnPrompt = "\n<|im_start|>user\n\(ctxBlock)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    } else {
+                        await sess.resetConversation()
+                        let cmpMs = (CFAbsoluteTimeGetCurrent() - tCmp0) * 1e3
+                        prefixNote = String(format: "⚡ AutoCompact %d→0t/%.0fms | ", curPos, cmpMs)
+                        let ctxBlock = digest.isEmpty ? userText : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(userText)"
+                        currentTurnPrompt = "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(ctxBlock)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    }
+                } else if isAgent {
                     if isFirstTurn {
                         let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
                             thinkingEffort: activeThinking.rawValue,
@@ -598,9 +725,11 @@ final class HybridChatViewModel: ObservableObject {
             }
             let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
+            let finalPos = await sess.currentPos
             await MainActor.run {
                 if let vm = box.vm {
                     vm.streamFinished = true
+                    vm.currentCtxPos = finalPos
                     if !vm.pendingStreamText.isEmpty, assistantIdx < vm.messages.count {
                         vm.messages[assistantIdx].text.append(vm.pendingStreamText)
                         vm.pendingStreamText = ""
@@ -650,6 +779,7 @@ final class HybridChatViewModel: ObservableObject {
         activeAssistantIdx = -1
         streamFinished = true
         messages.removeAll()
+        currentCtxPos = 0
         decodeTps = 0
         prefillTps = 0
         if let sess = session {
@@ -1977,6 +2107,26 @@ private struct RamBudgetSheet: View {
                             set: { vm.setAgentAllowWeb($0) }
                         ))
                         .tint(.cyan)
+                    }
+                    Toggle("Fast Auto-Compact at 80% Context", isOn: Binding(
+                        get: { vm.autoCompactEnabled },
+                        set: { vm.setAutoCompact($0) }
+                    ))
+                    .tint(.mint)
+                    if vm.currentCtxPos > 0 && !vm.messages.isEmpty {
+                        Button {
+                            dismiss()
+                            vm.compactContextNow()
+                        } label: {
+                            HStack {
+                                Label("Compact Context Now", systemImage: "arrow.down.right.and.arrow.up.left")
+                                Spacer()
+                                Text("\(vm.currentCtxPos) / \(vm.maxContextLabel)")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.mint)
+                            }
+                        }
+                        .disabled(vm.isGenerating)
                     }
                 } header: {
                     Text("Local Qwen4 Agent Mode")
