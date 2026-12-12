@@ -65,9 +65,9 @@ enum Qwen4AgentPromptBuilder {
 
         if allowWeb {
             tools.append("""
-            {"type": "function", "function": {"name": "web", "description": "Get live news, web search results, live weather for any city, or fetch a webpage as plain text.", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["search", "news", "weather", "fetch"]}, "target": {"type": "string", "description": "Search query, news topic, city name (for weather), or https URL (for fetch)"}}, "required": ["mode", "target"]}}}
+            {"type": "function", "function": {"name": "web", "description": "Get live news, recent arXiv research papers, web search results, live weather for any city, or fetch a webpage as plain text.", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["search", "news", "papers", "weather", "fetch"]}, "target": {"type": "string", "description": "Search query, news topic, paper topic (for papers), city name (for weather), or https URL (for fetch)"}}, "required": ["mode", "target"]}}}
             """)
-            skills.append("- web_research: search query refinement, live news/weather lookups, and clickable [title](url) citations")
+            skills.append("- web_research: search query refinement, arXiv paper lookups, live news/weather, and clickable [title](url) citations")
         }
 
         tools.append("""
@@ -96,7 +96,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/web info, current iPhone time/status, iOS actions, local notes, or skill docs. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local notes, or skill docs. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
 
         # Tools
 
@@ -123,7 +123,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v1|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v2|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 
@@ -160,6 +160,19 @@ enum Qwen4ToolCallParser {
             }
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Extracts visible user-facing answer text after stripping `<think>...</think>` and `<tool_call>...</tool_call>`.
+    static func extractVisibleAnswer(from text: String, expectsThinking: Bool) -> String {
+        let noTools = stripToolCalls(from: text)
+        if noTools.isEmpty { return "" }
+        if let endThink = noTools.range(of: "</think>") {
+            return String(noTools[endThink.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if expectsThinking || noTools.hasPrefix("<think>") {
+            return ""
+        }
+        return noTools
     }
 
     private static func parseSingleBody(_ body: String) -> Qwen4ToolCall? {
@@ -209,8 +222,15 @@ enum Qwen4ToolCallParser {
 // MARK: - Zero-Bloat Local Tool Executor (URLSession + Pure Swift + Local iOS APIs; Zero WKWebView)
 
 enum Qwen4AgentToolExecutor {
-    private static let maxFetchChars = 4800
+    private static let maxFetchChars = 3200
+    private static let maxSearchChars = 3600
     private static let maxNoteBytes = 32 * 1024
+
+    static func writeTurnLog(_ lines: [String]) {
+        let url = workspaceDir.appendingPathComponent("last_turn.log")
+        let body = String(lines.joined(separator: "\n").prefix(16 * 1024))
+        try? body.write(to: url, atomically: true, encoding: .utf8)
+    }
 
     static var workspaceDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -251,7 +271,13 @@ enum Qwen4AgentToolExecutor {
             } else if mode == "weather" {
                 let r = await webWeather(city: target)
                 return (r.0, r.1, [])
+            } else if mode == "papers" || mode == "arxiv" {
+                return await webPapers(query: target)
             } else if mode == "news" {
+                if looksLikePaperQuery(target) {
+                    let p = await webPapers(query: target)
+                    if p.1 { return p }
+                }
                 return await webNews(query: target)
             } else {
                 return await webSearch(query: target)
@@ -317,11 +343,106 @@ enum Qwen4AgentToolExecutor {
             lines.append("\(idx + 1). \(r.title)\(datePart)\n   URL: \(r.url)\(snipPart)")
             links.append(AgentSourceLink(title: r.title, url: r.url))
         }
-        return (String(lines.joined(separator: "\n").prefix(5200)), true, links)
+        return (String(lines.joined(separator: "\n").prefix(maxSearchChars)), true, links)
+    }
+
+    private static func looksLikePaperQuery(_ query: String) -> Bool {
+        let q = query.lowercased()
+        return q.contains("paper") || q.contains("arxiv") || q.contains("preprint")
+            || q.contains("scholar") || q.contains("publication") || q.contains("research papers")
+    }
+
+    private static func webPapers(query: String) async -> (String, Bool, [AgentSourceLink]) {
+        let hits = await fetchArxivPapers(query: query)
+        guard !hits.isEmpty else {
+            return ("No recent arXiv papers found for \"\(query)\". Try a shorter keyword like 'quantization' or 'LLM quantization'.", false, [])
+        }
+        var lines: [String] = ["Recent arXiv papers for \"\(query)\" (sorted newest first, \(hits.count) results):"]
+        var links: [AgentSourceLink] = []
+        for (idx, r) in hits.enumerated() {
+            let datePart = r.pubDate.isEmpty ? "" : " [\(r.pubDate)]"
+            let snipPart = r.snippet.isEmpty ? "" : "\n   \(r.snippet)"
+            lines.append("\(idx + 1). \(r.title)\(datePart)\n   URL: \(r.url)\(snipPart)")
+            links.append(AgentSourceLink(title: r.title, url: r.url))
+        }
+        return (String(lines.joined(separator: "\n").prefix(maxSearchChars)), true, links)
+    }
+
+    private static func fetchArxivPapers(query: String) async -> [SearchHit] {
+        // Strip natural-language filler ("top 10", "last 2 months", "recent", "papers", "arxiv", etc.)
+        let stopWords: Set<String> = [
+            "top", "best", "latest", "recent", "new", "newest", "most", "important", "notable",
+            "paper", "papers", "arxiv", "preprint", "preprints", "research", "study", "studies",
+            "publication", "publications", "last", "past", "month", "months", "week", "weeks",
+            "year", "years", "day", "days", "in", "of", "for", "on", "the", "a", "an", "and", "or",
+            "from", "about", "what", "are", "give", "me", "find", "list", "show", "10", "5", "2", "3", "6"
+        ]
+        let rawWords = query
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9\-\+ ]+"#, with: " ", options: .regularExpression)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty && !stopWords.contains($0) && !($0.allSatisfy(\.isNumber)) }
+        let terms = Array(rawWords.prefix(4))
+        let searchExpr: String
+        if terms.isEmpty {
+            searchExpr = "all:\(query)"
+        } else {
+            let joined = terms.map { "all:\($0)" }.joined(separator: " AND ")
+            searchExpr = "(\(joined)) AND (cat:cs.LG OR cat:cs.CL OR cat:cs.AI OR cat:cs.CV)"
+        }
+
+        let hits = await queryArxivAPI(searchQuery: searchExpr)
+        if !hits.isEmpty { return hits }
+        // Fallback without category filter if strict query returned 0 hits
+        if !terms.isEmpty {
+            return await queryArxivAPI(searchQuery: terms.map { "all:\($0)" }.joined(separator: " AND "))
+        }
+        return []
+    }
+
+    private static func queryArxivAPI(searchQuery: String) async -> [SearchHit] {
+        var comps = URLComponents(string: "https://export.arxiv.org/api/query")
+        comps?.queryItems = [
+            URLQueryItem(name: "search_query", value: searchQuery),
+            URLQueryItem(name: "sortBy", value: "submittedDate"),
+            URLQueryItem(name: "sortOrder", value: "descending"),
+            URLQueryItem(name: "max_results", value: "10"),
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 9.0)
+        req.setValue("AnemllForge/0.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let xml = String(data: data.prefix(512 * 1024), encoding: .utf8) else { return [] }
+
+        guard let entryRe = try? NSRegularExpression(pattern: #"(?is)<entry>(.*?)</entry>"#, options: []) else { return [] }
+        let ns = xml as NSString
+        let matches = entryRe.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+        var out: [SearchHit] = []
+        for m in matches.prefix(10) {
+            let block = ns.substring(with: m.range(at: 1))
+            let title = cleanHTMLFragment(extractXMLTag("title", in: block))
+            var link = cleanHTMLFragment(extractXMLTag("id", in: block))
+            if link.hasPrefix("http://arxiv.org/") {
+                link = link.replacingOccurrences(of: "http://arxiv.org/", with: "https://arxiv.org/")
+            }
+            let published = String(cleanHTMLFragment(extractXMLTag("published", in: block)).prefix(10))
+            let summary = cleanHTMLFragment(extractXMLTag("summary", in: block))
+            let shortSummary = summary.count > 190 ? String(summary.prefix(190)) + "…" : summary
+            if !title.isEmpty && link.hasPrefix("http") {
+                out.append(SearchHit(title: title, url: link, snippet: shortSummary, pubDate: published))
+            }
+        }
+        return out
     }
 
     private static func webSearch(query: String) async -> (String, Bool, [AgentSourceLink]) {
         let qLower = query.lowercased()
+        // Auto-route academic / arXiv paper queries FIRST (before "top 10" / "latest" news routing!)
+        if looksLikePaperQuery(query) {
+            let p = await webPapers(query: query)
+            if p.1 { return p }
+        }
         // Auto-route weather queries cleanly to Open-Meteo
         if qLower.contains("weather") || qLower.contains("forecast") || qLower.contains("temperature") {
             let cityGuess = query
@@ -365,7 +486,7 @@ enum Qwen4AgentToolExecutor {
             lines.append("\(idx + 1). \(r.title)\n   URL: \(r.url)\(snipPart)")
             links.append(AgentSourceLink(title: r.title, url: r.url))
         }
-        return (String(lines.joined(separator: "\n").prefix(5000)), true, links)
+        return (String(lines.joined(separator: "\n").prefix(maxSearchChars)), true, links)
     }
 
     // MARK: Live Weather (Open-Meteo Free Public JSON API — Zero API Key, ~150 ms)

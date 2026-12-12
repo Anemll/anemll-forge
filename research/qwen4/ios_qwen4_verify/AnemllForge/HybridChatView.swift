@@ -570,24 +570,49 @@ final class HybridChatViewModel: ObservableObject {
                 }
 
                 let maxRounds = isAgent ? 5 : 1
+                var seenToolSignatures = Set<String>()
+                var hadAnyToolCall = false
+                var forceFinalNextRound = false
+                var lastRawText = ""
+                var lastHitEog = true
+                var lastExpectsThinking = (activeThinking != .off)
+                var turnLog: [String] = [
+                    "=== Agent Turn (\(Date())) ===",
+                    "agent=\(isAgent) allowWeb=\(allowWeb) think=\(activeThinking.rawValue) maxCtx=\(maxCtx) maxOut=\(maxOut)",
+                    "user: \(userText.prefix(200))"
+                ]
+                defer {
+                    if isAgent {
+                        Qwen4AgentToolExecutor.writeTurnLog(turnLog)
+                    }
+                }
+
                 for round in 0..<maxRounds {
                     let stoppedNow = await MainActor.run { box.vm?.stopRequested ?? true }
-                    if stoppedNow { break }
+                    if stoppedNow {
+                        turnLog.append("[round \(round)] stopped by user")
+                        break
+                    }
+
+                    let isFinalRound = (round + 1 >= maxRounds) || forceFinalNextRound
+                    let roundExpectsThinking = (isFinalRound && hadAnyToolCall) ? false : (activeThinking != .off)
+                    lastExpectsThinking = roundExpectsThinking
 
                     if round > 0 {
                         await MainActor.run {
                             guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
                             vm.pendingStreamText = ""
                             vm.messages[assistantIdx].text = ""
-                            vm.messages[assistantIdx].expectsThinking = (activeThinking != .off)
+                            vm.messages[assistantIdx].expectsThinking = roundExpectsThinking
                         }
                     }
 
+                    let posBefore = await sess.currentPos
                     let res = try await sess.generateTurnWithResult(
                         promptText: currentTurnPrompt,
                         maxNewTokens: maxOut,
                         enableMtp: true,
-                        stopOnSubstrings: isAgent ? ["</tool_call>"] : [],
+                        stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
                         shouldStop: {
                             await MainActor.run { box.vm?.stopRequested ?? true }
                         },
@@ -637,10 +662,17 @@ final class HybridChatViewModel: ObservableObject {
                         }
                     )
                     summary = prefixNote + res.summary
+                    lastRawText = res.text
+                    lastHitEog = res.hitEog
+                    let posAfter = await sess.currentPos
+                    let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
+                    let calls = isAgent ? Qwen4ToolCallParser.parse(res.text) : []
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount)")
 
                     guard isAgent else { break }
-                    let calls = Qwen4ToolCallParser.parse(res.text)
-                    guard !calls.isEmpty, round + 1 < maxRounds else { break }
+                    guard !calls.isEmpty, !isFinalRound else { break }
+
+                    hadAnyToolCall = true
 
                     // Flush stream buffer cleanly and strip raw <tool_call> XML before showing tool cards
                     await MainActor.run {
@@ -654,6 +686,14 @@ final class HybridChatViewModel: ObservableObject {
 
                     var toolResults: [String] = []
                     for call in calls {
+                        let sig = "\(call.name)|\(call.shortSummary.lowercased())"
+                        if seenToolSignatures.contains(sig) {
+                            turnLog.append("  [dup-skip] \(call.shortSummary)")
+                            toolResults.append("Already fetched \(call.shortSummary) earlier in this turn. Do not call it again; synthesize the final answer for the user now.")
+                            continue
+                        }
+                        seenToolSignatures.insert(sig)
+
                         let initialStatus: AgentToolEventStatus = call.requiresUserConfirmation ? .awaitingApproval : .running
                         let event = AgentToolEvent(call: call, status: initialStatus)
                         let eventId = event.id
@@ -695,6 +735,7 @@ final class HybridChatViewModel: ObservableObject {
                             finalStatus = execRes.ok ? .done : .failed
                         }
                         let toolMs = (CFAbsoluteTimeGetCurrent() - tTool0) * 1e3
+                        turnLog.append("  [tool] \(call.shortSummary) status=\(finalStatus) ms=\(Int(toolMs)) chars=\(toolOut.count) links=\(toolLinks.count)")
                         toolResults.append(toolOut)
 
                         await MainActor.run {
@@ -708,12 +749,75 @@ final class HybridChatViewModel: ObservableObject {
                         }
                     }
 
-                    let combinedToolOut = toolResults.joined(separator: "\n\n")
+                    // Keep tool payload safely inside remaining context headroom so final synthesis never starves
+                    let curPosNow = await sess.currentPos
+                    let remToks = max(0, maxCtx - curPosNow)
+                    let maxToolChars = remToks < 2400 ? 1500 : 3800
+                    let combinedToolOut = String(toolResults.joined(separator: "\n\n").prefix(maxToolChars))
                     let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
-                    let finishHint = (round + 2 >= maxRounds)
-                        ? "\n[System note: Summarize the tool results above directly for the user with clickable [title](url) links. Do not call more tools.]"
-                        : ""
-                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    let nextIsFinal = (round + 2 >= maxRounds) || (remToks < 1800)
+                    forceFinalNextRound = nextIsFinal
+                    let finishHint = nextIsFinal
+                        ? "\n[FINAL ANSWER REQUIRED: Do NOT call any more tools. Write the complete, direct Markdown answer for the user now using the gathered results above, with clickable [title](url) links.]"
+                        : "\n[If the results above already answer the user's request, write the complete Markdown answer directly now instead of calling more tools.]"
+                    let nextThinkPrefix = nextIsFinal ? "<think>\n</think>\n" : activeThinking.assistantThinkPrefix
+                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(nextThinkPrefix)"
+                    if nextIsFinal && round + 2 < maxRounds {
+                        turnLog.append("[headroom-force-final] remToks=\(remToks)")
+                    }
+                }
+
+                // Safety net: if tools ran but final bubble has NO visible answer (e.g., model still tried <tool_call> or burned maxOut in <think>),
+                // force one direct answer pass with <think></think> prefilled and NO tool-call stop tag.
+                let stoppedAfterLoop = await MainActor.run { box.vm?.stopRequested ?? true }
+                let finalVisible = Qwen4ToolCallParser.extractVisibleAnswer(from: lastRawText, expectsThinking: lastExpectsThinking)
+                if isAgent && !stoppedAfterLoop && hadAnyToolCall && finalVisible.isEmpty {
+                    let curPosSynth = await sess.currentPos
+                    turnLog.append("[forced-synthesis] triggered! pos=\(curPosSynth)/\(maxCtx) prevRaw=\(lastRawText.count)")
+                    if curPosSynth + 256 < maxCtx {
+                        await MainActor.run {
+                            guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                            vm.pendingStreamText = ""
+                            vm.messages[assistantIdx].text = ""
+                            vm.messages[assistantIdx].expectsThinking = false
+                            vm.statusText = "Synthesizing final answer from collected sources..."
+                        }
+                        let closePrev = lastHitEog ? "\n" : "<|im_end|>\n"
+                        let synthPrompt = "\(closePrev)<|im_start|>tool\n[Tool limit reached. Do NOT emit <tool_call>. Write the final Markdown answer directly for the user based on all tool results above, with clickable [title](url) links.]\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                        let synthRes = try await sess.generateTurnWithResult(
+                            promptText: synthPrompt,
+                            maxNewTokens: maxOut,
+                            enableMtp: true,
+                            stopOnSubstrings: [],
+                            shouldStop: {
+                                await MainActor.run { box.vm?.stopRequested ?? true }
+                            },
+                            onPrefillProgress: nil,
+                            onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
+                                Task { @MainActor in
+                                    guard let vm = box.vm else { return }
+                                    vm.prefillTps = preTps
+                                    vm.aneCalls = aneCallsNow
+                                    vm.statusText = String(format: "Writing final answer · %d tok @ %.0f t/s", nTok, preTps)
+                                }
+                            },
+                            onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
+                                Task { @MainActor in
+                                    guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                                    if !piece.isEmpty {
+                                        vm.pendingStreamText += piece
+                                    }
+                                    if curTps > 0 { vm.decodeTps = curTps }
+                                    if hitPct > 0 { vm.slruHitPct = hitPct }
+                                    if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
+                                    vm.aneCalls = aneCallsNow
+                                    if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
+                                }
+                            }
+                        )
+                        summary = prefixNote + synthRes.summary
+                        turnLog.append("[forced-synthesis] done rawChars=\(synthRes.text.count) hitEog=\(synthRes.hitEog)")
+                    }
                 }
             } catch {
                 let desc = error.localizedDescription
@@ -1640,7 +1744,7 @@ private struct AssistantBubbleView: View {
                             .font(.system(size: 12, design: .monospaced))
                             .italic()
                             .foregroundColor(.white.opacity(0.72))
-                            .textSelection(.enabled)
+                            .modifier(ConditionalTextSelection(enabled: !isStreaming))
                     }
                 }
                 .padding(8)
