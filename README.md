@@ -34,7 +34,7 @@ Tap the **`Agent`** button next to the composer to switch into a lean, Pi-inspir
 | **Long Prefill & SSD Streaming** | Two-pass long prefill (down from 5 passes), packed MoE tiles, `557.7 MiB` zero-copy hidden-state handoff | **`60%` fewer prefill expert reads** (`50.415 GB → 20.178 GB`) |
 | **CoreAI ANE Offload** | Batched GDN surface transfers, optional `p512` / `p3072` 40L shared-expert prefill, serialized first-run specialization, verified Mode 2 | **`83%` fewer shared-expert ANE calls** (`1,080 → 180`) |
 | **Metal 4 NAX Kernels** | Wider 256-dim QK / 64-key attention tiles, paired queries, split decode attention, fused gate/up & packed MoE | **`+16.7%` prefill / `+22.4%` decode** MoE GPU wins; **18 Pro Max 4K prefill `575 → 647–663 tok/s`** |
-| **CPU Accelerate Overlap** | Concurrent PLE value projections (`16 MiB`) + final partial QSA K/V tail overlapped with ANE & GPU | Zero-gap overlap (`0.01 ms` measured gap on Duo) |
+| **CPU Accelerate (SME2)** | Concurrent PLE value projections (`16 MiB`) + final partial QSA K/V tail via `cblas_sgemm` overlapped with ANE & GPU | **`~908–974 GFLOP/s`** FP32 on A20 Pro (`2.04 TFLOP/s` 1T SME2 `fmopa` on M6); **`0.01 ms`** overlap gap on Duo |
 | **Speculative Drafting & Budget** | Compact prompt-aware draft vocab, optional retrieval-weighted drafts, GPU argmax, exact output/context budget enforcement | **`52.6%` smaller draft head** (`81 MiB → 38.4 MiB`) |
 | **SLRU Cache & Memory Safety** | Frequency-ranked retention, router-seeded hot experts, selective Metal buffer binding, **reactive cold-SLRU trim** on iOS memory pressure / backgrounding | Keeps full `5.50 GB` RAM cap while preventing Jetsam under background pressure |
 | **UI Streaming & Stability** | `@Observable` `ChatMessage` + 30 Hz `ChatReplyBuffer` + `.onScrollGeometryChange`; enforced **iOS 27.2+** deployment target & runtime guard | Eliminates MainActor decode stalls and iOS `27.0.1`/`27.1` CoreAI compiler crashes |
@@ -163,7 +163,7 @@ Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.
 
 ### `v0.1.3` Subsystem Distribution (Decode vs. Long-Context Prefill)
 
-| Pipeline Stage | CoreAI ANE (`Mode-2 INT8`) | Metal 4.0 NAX GPU | CPU Accelerate | NVMe SSD / Memory Strategy |
+| Pipeline Stage | CoreAI ANE (`Mode-2 INT8`) | Metal 4.0 NAX GPU | CPU Accelerate (`SME2`) | NVMe SSD / Memory Strategy |
 | --- | --- | --- | --- | --- |
 | **Token Embed + 20.5B Engram PLE** | — | `L01` norm/conv/gate & injection | Concurrent PLE value projections (`16 MiB` scratch) | Clean `MAP_SHARED` `mmap` gather (`11.52 GB` `IQ4_NL`, `0 MB` dirty RAM) |
 | **30× GDN Linear-Recurrent Mixers** | **Decode:** `6/30L` resident `t6` (`1L` experimental)<br>**Prefill:** **`30/30L`** streamed `p128+p32` w/ **batched surface transfers** | **Decode:** `24/30L` fused `simdgroup MMA`<br>**Prefill:** fused `mHC` + zero-copy handoff | — | Per-chunk ANE stream load/release in prefill (`0` memory spike) |
