@@ -948,21 +948,37 @@ final class HybridChatViewModel: ObservableObject {
     }
 }
 
-private struct IdentifiableURL: Identifiable {
-    let id = UUID()
-    let url: URL
-}
-
-private struct InAppSafariSheet: UIViewControllerRepresentable {
-    let url: URL
-    func makeUIViewController(context: Context) -> SFSafariViewController {
+/// Presents `SFSafariViewController` directly as a native UIKit modal (not embedded as a child
+/// inside a SwiftUI `.sheet` hosting controller) so iOS cleanly tears down `SafariViewService`
+/// and immediately stops webpage audio/video playback on Done or swipe-down dismiss.
+@MainActor
+private enum InAppSafariPresenter {
+    static func present(_ url: URL) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                ?? scene.windows.first?.rootViewController else {
+            UIApplication.shared.open(url)
+            return
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        if top is SFSafariViewController {
+            top.dismiss(animated: false) {
+                Self.present(url)
+            }
+            return
+        }
         let cfg = SFSafariViewController.Configuration()
         cfg.entersReaderIfAvailable = false
         let vc = SFSafariViewController(url: url, configuration: cfg)
         vc.dismissButtonStyle = .done
-        return vc
+        vc.modalPresentationStyle = .pageSheet
+        top.present(vc, animated: true)
     }
-    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
 }
 
 struct HybridChatView: View {
@@ -972,7 +988,6 @@ struct HybridChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isInputFocused: Bool
     @State private var userScrolledUp: Bool = false
-    @State private var activeSafariLink: IdentifiableURL? = nil
 
     private var isLandscape: Bool { verticalSizeClass == .compact }
 
@@ -1595,7 +1610,7 @@ struct HybridChatView: View {
         .preferredColorScheme(.dark)
         .environment(\.openURL, OpenURLAction { url in
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-                activeSafariLink = IdentifiableURL(url: url)
+                InAppSafariPresenter.present(url)
                 return .handled
             }
             return .systemAction
@@ -1608,10 +1623,6 @@ struct HybridChatView: View {
         .onAppear {
             weightsMgr.refreshLocalStatus()
             vm.boot()
-        }
-        .sheet(item: $activeSafariLink) { item in
-            InAppSafariSheet(url: item.url)
-                .ignoresSafeArea()
         }
         .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
             weightsMgr.refreshLocalStatus()
