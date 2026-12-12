@@ -1,4 +1,5 @@
 import SwiftUI
+import SafariServices
 
 enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     case off   = "off"
@@ -32,13 +33,63 @@ enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct ChatMessage: Identifiable {
-    let id = UUID()
+struct ChatMessage: Identifiable, Codable {
+    var id = UUID()
     let isUser: Bool
     var text: String
     var statsLine: String = ""
     var expectsThinking: Bool = false
     var toolEvents: [AgentToolEvent] = []
+}
+
+/// Lock-protected atomic stop flag so `shouldStop` in the decode loop NEVER hops onto MainActor!
+private final class AtomicStopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set(_ value: Bool) {
+        lock.lock()
+        flag = value
+        lock.unlock()
+    }
+    var isStopped: Bool {
+        lock.lock()
+        let v = flag
+        lock.unlock()
+        return v
+    }
+}
+
+/// Lock-protected token staging buffer so `onToken` never spawns a MainActor Task on every decode cycle.
+private final class TokenStagingBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buf = ""
+    private var lastHudUpdate: CFAbsoluteTime = 0
+    func append(_ s: String) {
+        guard !s.isEmpty else { return }
+        lock.lock()
+        buf.append(s)
+        lock.unlock()
+    }
+    func takeAll() -> String {
+        lock.lock()
+        let out = buf
+        buf.removeAll(keepingCapacity: true)
+        lock.unlock()
+        return out
+    }
+    func clear() {
+        lock.lock()
+        buf.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+    func shouldPublishHud(minInterval: Double = 0.28) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        let ok = (now - lastHudUpdate) >= minInterval
+        if ok { lastHudUpdate = now }
+        lock.unlock()
+        return ok
+    }
 }
 
 private final class WeakVMBox: @unchecked Sendable {
@@ -119,6 +170,8 @@ final class HybridChatViewModel: ObservableObject {
     private var genTask: Task<Void, Never>? = nil
     private var trickleTask: Task<Void, Never>? = nil
     private var monitorTask: Task<Void, Never>? = nil
+    private let stopFlag = AtomicStopFlag()
+    private let tokenStaging = TokenStagingBuffer()
     private var pendingStreamText: String = ""
     private var activeAssistantIdx: Int = -1
     private var streamFinished: Bool = true
@@ -126,6 +179,34 @@ final class HybridChatViewModel: ObservableObject {
     private var emaCharsPerSec: Double = 140.0
     private var emaBurstChars: Double = 24.0
     private var pendingToolApprovalCont: CheckedContinuation<Bool, Never>? = nil
+    private var needsRestoredContextCarry: Bool = false
+
+    private static var chatPersistURL: URL {
+        Qwen4AgentToolExecutor.workspaceDir.appendingPathComponent("last_chat.json")
+    }
+
+    init() {
+        loadPersistedChat()
+    }
+
+    func savePersistedChat() {
+        let snapshot = Array(messages.suffix(40))
+        guard !snapshot.isEmpty else {
+            try? FileManager.default.removeItem(at: Self.chatPersistURL)
+            return
+        }
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? data.write(to: Self.chatPersistURL, options: .atomic)
+        }
+    }
+
+    private func loadPersistedChat() {
+        guard let data = try? Data(contentsOf: Self.chatPersistURL),
+              let restored = try? JSONDecoder().decode([ChatMessage].self, from: data),
+              !restored.isEmpty else { return }
+        messages = restored
+        needsRestoredContextCarry = true
+    }
 
     static let baseEngineRamGB: Double = 0.74 // Verified 6L t6 INT8 GDN + 40L ANE ShExp + 128 MTP + lazy QSA KV/FP16 GDN (5.75 GB -> 4800 MiB SLRU, avail ~1.04 GB!)
 
@@ -430,6 +511,8 @@ final class HybridChatViewModel: ObservableObject {
         if overridePrompt == nil { inputText = "" }
         isGenerating = true
         stopRequested = false
+        stopFlag.set(false)
+        tokenStaging.clear()
 
         let activeThinking = thinkingLevel
         let maxOut = maxOutputTokens
@@ -437,10 +520,13 @@ final class HybridChatViewModel: ObservableObject {
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
         let autoCompact = autoCompactEnabled
+        let carryRestored = needsRestoredContextCarry
+        needsRestoredContextCarry = false
         let priorSnapshot = messages.map { (isUser: $0.isUser, text: $0.text) }
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
         messages.append(ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off))
+        savePersistedChat()
         let idleStatusText = statusText
         statusText = isAgent ? "Preparing Qwen4 Agent prefix..." : "Prefilling..."
 
@@ -453,38 +539,21 @@ final class HybridChatViewModel: ObservableObject {
         self.activeAssistantIdx = assistantIdx
         self.streamFinished = false
         self.lastBurstTime = CFAbsoluteTimeGetCurrent()
-        self.emaCharsPerSec = 120.0
-        self.emaBurstChars = 18.0
+        self.emaCharsPerSec = 240.0
+        self.emaBurstChars = 24.0
 
-        // 60 Hz constant-velocity EMA character pacer (spreads 4-6 token MTP5 bursts evenly across full cycle!)
+        // Lightweight 12.5 Hz UI pacer: drains lock-protected TokenStagingBuffer without starving the GPU/ANE loop!
         trickleTask?.cancel()
         trickleTask = Task { @MainActor [weak self] in
             var tickCount = 0
-            var charBudget = 0.0
-            var lastTick = CFAbsoluteTimeGetCurrent()
             while !Task.isCancelled {
                 guard let self else { break }
-                let now = CFAbsoluteTimeGetCurrent()
-                let dt = min(0.05, max(0.008, now - lastTick))
-                lastTick = now
+                let incoming = self.tokenStaging.takeAll()
+                if !incoming.isEmpty {
+                    self.pendingStreamText.append(incoming)
+                }
                 if !self.pendingStreamText.isEmpty, self.activeAssistantIdx >= 0, self.activeAssistantIdx < self.messages.count {
-                    let qLen = self.pendingStreamText.count
-                    let take: Int
-                    if self.streamFinished {
-                        take = qLen
-                    } else {
-                        let targetBuf = max(18.0, self.emaBurstChars * 1.25)
-                        let ratio = Double(qLen) / targetBuf
-                        let gain = min(2.4, max(0.55, 0.55 + 0.45 * ratio))
-                        charBudget += self.emaCharsPerSec * gain * dt
-                        let want = Int(charBudget.rounded(.down))
-                        if want > 0 {
-                            take = min(qLen, want)
-                            charBudget -= Double(take)
-                        } else {
-                            take = 0
-                        }
-                    }
+                    let take = self.streamFinished ? self.pendingStreamText.count : min(self.pendingStreamText.count, max(32, self.pendingStreamText.count / 2 + 16))
                     if take > 0 {
                         let idx = self.pendingStreamText.index(self.pendingStreamText.startIndex, offsetBy: take, limitedBy: self.pendingStreamText.endIndex) ?? self.pendingStreamText.endIndex
                         self.messages[self.activeAssistantIdx].text.append(contentsOf: self.pendingStreamText[..<idx])
@@ -497,14 +566,14 @@ final class HybridChatViewModel: ObservableObject {
                 } else if self.streamFinished {
                     self.scrollTick &+= 1
                     break
-                } else {
-                    charBudget = min(charBudget, 1.0)
                 }
-                try? await Task.sleep(nanoseconds: 50_000_000) // ~20 Hz smooth live Markdown pacing without 60Hz main-thread stalls
+                try? await Task.sleep(nanoseconds: 80_000_000) // ~12.5 Hz crisp live Markdown streaming (< 3% main-thread CPU)
             }
         }
 
         let box = WeakVMBox(self)
+        let stopFlagRef = self.stopFlag
+        let stagingRef = self.tokenStaging
         genTask = Task.detached(priority: .userInitiated) {
             var summary = ""
             var prefixNote = ""
@@ -513,7 +582,8 @@ final class HybridChatViewModel: ObservableObject {
                 var currentTurnPrompt: String
                 let curPos = await sess.currentPos
                 let compactThreshold = max(2048, Int(Double(maxCtx) * 0.80))
-                let needAutoCompact = autoCompact && !isFirstTurn && (curPos >= compactThreshold || (maxCtx - curPos) < min(1536, maxOut + 512))
+                let needAutoCompact = (carryRestored && !priorSnapshot.isEmpty)
+                    || (autoCompact && !isFirstTurn && (curPos >= compactThreshold || (maxCtx - curPos) < min(1536, maxOut + 512)))
 
                 if needAutoCompact {
                     let tCmp0 = CFAbsoluteTimeGetCurrent()
@@ -588,8 +658,7 @@ final class HybridChatViewModel: ObservableObject {
                 }
 
                 for round in 0..<maxRounds {
-                    let stoppedNow = await MainActor.run { box.vm?.stopRequested ?? true }
-                    if stoppedNow {
+                    if stopFlagRef.isStopped {
                         turnLog.append("[round \(round)] stopped by user")
                         break
                     }
@@ -599,6 +668,7 @@ final class HybridChatViewModel: ObservableObject {
                     lastExpectsThinking = roundExpectsThinking
 
                     if round > 0 {
+                        stagingRef.clear()
                         await MainActor.run {
                             guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
                             vm.pendingStreamText = ""
@@ -614,7 +684,7 @@ final class HybridChatViewModel: ObservableObject {
                         enableMtp: true,
                         stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
                         shouldStop: {
-                            await MainActor.run { box.vm?.stopRequested ?? true }
+                            stopFlagRef.isStopped
                         },
                         onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                             Task { @MainActor in
@@ -637,27 +707,20 @@ final class HybridChatViewModel: ObservableObject {
                             }
                         },
                         onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
-                            Task { @MainActor in
-                                guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
-                                if !piece.isEmpty {
-                                    let now = CFAbsoluteTimeGetCurrent()
-                                    let dt = now - vm.lastBurstTime
-                                    vm.lastBurstTime = now
-                                    let nChars = Double(piece.count)
-                                    vm.emaBurstChars = 0.75 * vm.emaBurstChars + 0.25 * nChars
-                                    if dt > 0.02 && dt < 2.0 {
-                                        let instRate = min(650.0, max(35.0, nChars / dt))
-                                        vm.emaCharsPerSec = 0.75 * vm.emaCharsPerSec + 0.25 * instRate
-                                    }
-                                    vm.pendingStreamText += piece
+                            stagingRef.append(piece)
+                            if stagingRef.shouldPublishHud(minInterval: 0.28) {
+                                let ramNow = hybridPhysFootprintMBPublic() / 1000.0
+                                let thermNow = hybridThermalStrPublic()
+                                Task { @MainActor in
+                                    guard let vm = box.vm else { return }
+                                    if curTps > 0 { vm.decodeTps = curTps }
+                                    if hitPct > 0 { vm.slruHitPct = hitPct }
+                                    if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
+                                    vm.aneCalls = aneCallsNow
+                                    if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
+                                    vm.ramGB = ramNow
+                                    vm.thermal = thermNow
                                 }
-                                if curTps > 0 { vm.decodeTps = curTps }
-                                if hitPct > 0 { vm.slruHitPct = hitPct }
-                                if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
-                                vm.aneCalls = aneCallsNow
-                                if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
-                                vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                                vm.thermal = hybridThermalStrPublic()
                             }
                         }
                     )
@@ -667,7 +730,7 @@ final class HybridChatViewModel: ObservableObject {
                     let posAfter = await sess.currentPos
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
                     let calls = isAgent ? Qwen4ToolCallParser.parse(res.text) : []
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount)")
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
 
                     guard isAgent else { break }
                     guard !calls.isEmpty, !isFinalRound else { break }
@@ -675,8 +738,12 @@ final class HybridChatViewModel: ObservableObject {
                     hadAnyToolCall = true
 
                     // Flush stream buffer cleanly and strip raw <tool_call> XML before showing tool cards
+                    let flushedPreTool = stagingRef.takeAll()
                     await MainActor.run {
                         guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                        if !flushedPreTool.isEmpty {
+                            vm.pendingStreamText.append(flushedPreTool)
+                        }
                         if !vm.pendingStreamText.isEmpty {
                             vm.messages[assistantIdx].text.append(vm.pendingStreamText)
                             vm.pendingStreamText = ""
@@ -769,12 +836,13 @@ final class HybridChatViewModel: ObservableObject {
 
                 // Safety net: if tools ran but final bubble has NO visible answer (e.g., model still tried <tool_call> or burned maxOut in <think>),
                 // force one direct answer pass with <think></think> prefilled and NO tool-call stop tag.
-                let stoppedAfterLoop = await MainActor.run { box.vm?.stopRequested ?? true }
+                let stoppedAfterLoop = stopFlagRef.isStopped
                 let finalVisible = Qwen4ToolCallParser.extractVisibleAnswer(from: lastRawText, expectsThinking: lastExpectsThinking)
                 if isAgent && !stoppedAfterLoop && hadAnyToolCall && finalVisible.isEmpty {
                     let curPosSynth = await sess.currentPos
                     turnLog.append("[forced-synthesis] triggered! pos=\(curPosSynth)/\(maxCtx) prevRaw=\(lastRawText.count)")
                     if curPosSynth + 256 < maxCtx {
+                        stagingRef.clear()
                         await MainActor.run {
                             guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
                             vm.pendingStreamText = ""
@@ -790,7 +858,7 @@ final class HybridChatViewModel: ObservableObject {
                             enableMtp: true,
                             stopOnSubstrings: [],
                             shouldStop: {
-                                await MainActor.run { box.vm?.stopRequested ?? true }
+                                stopFlagRef.isStopped
                             },
                             onPrefillProgress: nil,
                             onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
@@ -802,21 +870,21 @@ final class HybridChatViewModel: ObservableObject {
                                 }
                             },
                             onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
-                                Task { @MainActor in
-                                    guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
-                                    if !piece.isEmpty {
-                                        vm.pendingStreamText += piece
+                                stagingRef.append(piece)
+                                if stagingRef.shouldPublishHud(minInterval: 0.28) {
+                                    Task { @MainActor in
+                                        guard let vm = box.vm else { return }
+                                        if curTps > 0 { vm.decodeTps = curTps }
+                                        if hitPct > 0 { vm.slruHitPct = hitPct }
+                                        if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
+                                        vm.aneCalls = aneCallsNow
+                                        if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
                                     }
-                                    if curTps > 0 { vm.decodeTps = curTps }
-                                    if hitPct > 0 { vm.slruHitPct = hitPct }
-                                    if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
-                                    vm.aneCalls = aneCallsNow
-                                    if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
                                 }
                             }
                         )
                         summary = prefixNote + synthRes.summary
-                        turnLog.append("[forced-synthesis] done rawChars=\(synthRes.text.count) hitEog=\(synthRes.hitEog)")
+                        turnLog.append("[forced-synthesis] done rawChars=\(synthRes.text.count) hitEog=\(synthRes.hitEog) | \(synthRes.summary)")
                     }
                 }
             } catch {
@@ -830,10 +898,14 @@ final class HybridChatViewModel: ObservableObject {
             let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
             let finalPos = await sess.currentPos
+            let remainingStaged = stagingRef.takeAll()
             await MainActor.run {
                 if let vm = box.vm {
                     vm.streamFinished = true
                     vm.currentCtxPos = finalPos
+                    if !remainingStaged.isEmpty {
+                        vm.pendingStreamText.append(remainingStaged)
+                    }
                     if !vm.pendingStreamText.isEmpty, assistantIdx < vm.messages.count {
                         vm.messages[assistantIdx].text.append(vm.pendingStreamText)
                         vm.pendingStreamText = ""
@@ -849,6 +921,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.thermal = hybridThermalStrPublic()
                     vm.scrollTick &+= 1
                     vm.isGenerating = false
+                    vm.savePersistedChat()
                 }
             }
         }
@@ -856,6 +929,7 @@ final class HybridChatViewModel: ObservableObject {
 
     func stop() {
         stopRequested = true
+        stopFlag.set(true)
         resolveToolApproval(false)
     }
 
@@ -883,6 +957,8 @@ final class HybridChatViewModel: ObservableObject {
         activeAssistantIdx = -1
         streamFinished = true
         messages.removeAll()
+        needsRestoredContextCarry = false
+        savePersistedChat()
         currentCtxPos = 0
         decodeTps = 0
         prefillTps = 0
@@ -899,12 +975,31 @@ final class HybridChatViewModel: ObservableObject {
     }
 }
 
+private struct IdentifiableURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct InAppSafariSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let cfg = SFSafariViewController.Configuration()
+        cfg.entersReaderIfAvailable = false
+        let vc = SFSafariViewController(url: url, configuration: cfg)
+        vc.dismissButtonStyle = .done
+        return vc
+    }
+    func updateUIViewController(_ uiViewController: SFSafariViewController, context: Context) {}
+}
+
 struct HybridChatView: View {
     @StateObject private var vm = HybridChatViewModel()
     @StateObject private var weightsMgr = ModelWeightsManager()
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isInputFocused: Bool
     @State private var userScrolledUp: Bool = false
+    @State private var activeSafariLink: IdentifiableURL? = nil
 
     private var isLandscape: Bool { verticalSizeClass == .compact }
 
@@ -1418,9 +1513,7 @@ struct HybridChatView: View {
                     }
                     .onChange(of: vm.scrollTick) { _, _ in
                         if !userScrolledUp {
-                            withAnimation(.linear(duration: 0.08)) {
-                                proxy.scrollTo("chatBottom", anchor: .bottom)
-                            }
+                            proxy.scrollTo("chatBottom", anchor: .bottom)
                         }
                     }
 
@@ -1525,9 +1618,25 @@ struct HybridChatView: View {
             .background(Color(red: 0.08, green: 0.09, blue: 0.12))
         }
         .preferredColorScheme(.dark)
+        .environment(\.openURL, OpenURLAction { url in
+            if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                activeSafariLink = IdentifiableURL(url: url)
+                return .handled
+            }
+            return .systemAction
+        })
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background || newPhase == .inactive {
+                vm.savePersistedChat()
+            }
+        }
         .onAppear {
             weightsMgr.refreshLocalStatus()
             vm.boot()
+        }
+        .sheet(item: $activeSafariLink) { item in
+            InAppSafariSheet(url: item.url)
+                .ignoresSafeArea()
         }
         .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
             weightsMgr.refreshLocalStatus()
@@ -1971,12 +2080,18 @@ private struct MarkdownAnswerView: View {
         return (header, rows)
     }
 
+    private static let bareURLRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<!\]\()(?<!href=")(https?://[^\s\)\]\>\"\'`]+)"#,
+        options: []
+    )
+
+    @MainActor
+    private static var inlineMarkdownCache: [String: AttributedString] = [:]
+
     /// Converts bare `https://...` URLs (outside existing `[text](url)` markdown links) into clickable markdown links.
     private static func autoLinkBareURLs(_ raw: String) -> String {
         guard raw.contains("http://") || raw.contains("https://") else { return raw }
-        guard let re = try? NSRegularExpression(pattern: #"(?<!\]\()(?<!href=")(https?://[^\s\)\]\>\"\'`]+)"#, options: []) else {
-            return raw
-        }
+        guard let re = Self.bareURLRegex else { return raw }
         let ns = raw as NSString
         let matches = re.matches(in: raw, range: NSRange(location: 0, length: ns.length)).reversed()
         var out = raw
@@ -1996,10 +2111,18 @@ private struct MarkdownAnswerView: View {
         return out
     }
 
+    @MainActor
     private func inlineMarkdownText(_ raw: String) -> Text {
+        if let cached = Self.inlineMarkdownCache[raw] {
+            return Text(cached)
+        }
         let linked = Self.autoLinkBareURLs(raw)
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         if let attr = try? AttributedString(markdown: linked, options: opts) {
+            if Self.inlineMarkdownCache.count > 320 {
+                Self.inlineMarkdownCache.removeAll(keepingCapacity: true)
+            }
+            Self.inlineMarkdownCache[raw] = attr
             return Text(attr)
         }
         return Text(raw)

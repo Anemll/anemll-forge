@@ -3,8 +3,8 @@ import UIKit
 
 // MARK: - Local Qwen4 Agentic Kernel (Pi-style Minimal Core + Progressive Disclosure + Zero-Bloat Swift Tools)
 
-struct Qwen4ToolCall: Identifiable, Equatable, Sendable {
-    let id = UUID()
+struct Qwen4ToolCall: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
     let name: String
     let arguments: [String: String]
 
@@ -26,7 +26,7 @@ struct Qwen4ToolCall: Identifiable, Equatable, Sendable {
     }
 }
 
-enum AgentToolEventStatus: Equatable, Sendable {
+enum AgentToolEventStatus: String, Equatable, Sendable, Codable {
     case running
     case awaitingApproval
     case done
@@ -34,8 +34,8 @@ enum AgentToolEventStatus: Equatable, Sendable {
     case failed
 }
 
-struct AgentSourceLink: Identifiable, Equatable, Sendable {
-    let id = UUID()
+struct AgentSourceLink: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
     let title: String
     let url: String
 
@@ -47,8 +47,8 @@ struct AgentSourceLink: Identifiable, Equatable, Sendable {
     }
 }
 
-struct AgentToolEvent: Identifiable, Equatable, Sendable {
-    let id = UUID()
+struct AgentToolEvent: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
     let call: Qwen4ToolCall
     var status: AgentToolEventStatus
     var outputPreview: String = ""

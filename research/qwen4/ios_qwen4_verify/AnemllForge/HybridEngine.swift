@@ -2551,9 +2551,12 @@ actor Qwen4HybridSession {
                 fullText += s
                 genCount += 1
                 nextTok = tok
-                if !stopOnSubstrings.isEmpty && stopOnSubstrings.contains(where: { fullText.contains($0) }) {
-                    stoppedByTag = true
-                    break
+                if !stopOnSubstrings.isEmpty {
+                    let tail = fullText.suffix(64)
+                    if stopOnSubstrings.contains(where: { tail.contains($0) }) {
+                        stoppedByTag = true
+                        break
+                    }
                 }
                 if genCount >= maxNewTokens { break }
             }
