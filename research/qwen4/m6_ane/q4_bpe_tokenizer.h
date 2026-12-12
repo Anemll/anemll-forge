@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-// Standalone Qwen4 GPT-2 BPE Tokenizer (100% bit-exact with llama.cpp qwen4/qwen35 pre-tokenizer, ZERO llama.cpp!)
+// Standalone Qwen4 GPT-2 BPE Tokenizer (100% bit-exact with llama.cpp qwen4/qwen35 pre-tokenizer)
 struct q4_bpe_tokenizer {
     std::vector<std::string> id_to_token;
     std::vector<std::string> id_to_bytes;

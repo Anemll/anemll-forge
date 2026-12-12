@@ -114,6 +114,11 @@ void q4h_head_mix_to_ane(q4h_engine_t *eng, int T, bool last_only, int ane_T_str
 //    Snapshot/commit token_history + blk.1 PLE conv history (exact, < 0.02 ms).
 void q4h_snapshot_seq(q4h_engine_t *eng);
 void q4h_commit_prefix_seq(q4h_engine_t *eng, int n_keep);
+// Look up a speculative continuation in the committed history. The caller
+// must verify every returned token. On a miss, output remains untouched.
+// Consensus requires all equally long matches to agree on a single span.
+bool q4h_lookup_continuation(const q4h_engine_t *eng, const int32_t *suffix,
+                             int suffix_len, int min_match, int32_t *out, int count, bool consensus);
 
 //    Save post-blk.39 trunk res_hc[0..T-1] (T <= 4) and update pending_h = saved_trunk_h[trunk_idx].
 void q4h_save_trunk_h(q4h_engine_t *eng, int T);
@@ -187,7 +192,7 @@ int  q4h_vocab_size(q4h_engine_t *eng);
 // Helper: build C11 code prompt string matching o3_code_mtp3_c3500.log exactly.
 const char *q4h_get_code_prompt(void);
 
-// 10. Standalone Zero-llama.cpp Metal 4 Full-Decode Engine (GDN + QSA + ShExp + MoE + LM Head + MTP3/4/5)
+// 10. Standalone Metal 4 Full-Decode Engine (GDN + QSA + ShExp + MoE + LM Head + MTP3/4/5)
 typedef struct {
     double   ms_trunk;
     double   ms_trunk_gpu;
@@ -202,6 +207,10 @@ typedef struct {
     uint64_t n_emitted;
     uint64_t n_draft_proposed;
     uint64_t n_draft_accepted;
+    // Expert cache fills during decode, also included in the aggregate SSD counters.
+    uint64_t trunk_read_bytes;
+    uint64_t mtp_read_bytes;
+    double   ms_mtp_io;
 } q4h_m4_stats_t;
 
 bool    q4h_m4_init(q4h_engine_t *eng, int max_ctx);
@@ -293,8 +302,19 @@ void q4h_commit_gdn_rec_gpu(
 // 13. Interleaved Hybrid K CoreAI ANE (INT8 Mode-2) + (40 - K) Metal 4 NAX Engine:
 //     Zero duplicate weights, zero duplicate GDN states, zero duplicate QSA KV caches!
 bool    q4h_m4_init_hybrid(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask);
+// Select the h19p T6 + p128 defaults per session without changing process-wide overrides.
+typedef enum {
+    Q4H_LONG_AUTO, Q4H_LONG_DUO, Q4H_LONG_DUO_TAIL, Q4H_LONG_DUO_COMPACT
+} q4h_long_profile_t;
+bool    q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask, bool duo,
+                                      q4h_long_profile_t profile);
+// Lets the CoreAI loader select the matching shared-expert bundle for this session.
+bool    q4h_m4_duo_long_active(const q4h_engine_t *eng);
 int     q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf);
+void    q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int n);
 void    q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens);
+void    q4h_m4_hybrid_end_decode(q4h_engine_t *eng);
+void    q4h_m4_profile_decode_boundary(bool begin);
 void    q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf);
 void    q4h_m4_hybrid_run_gpu_layers(
     q4h_engine_t *eng, int il_start, int il_end,
@@ -338,6 +358,13 @@ void    q4h_m4_hybrid_wait_next_tile(q4h_engine_t *eng, int il, int tile_idx);
 void    q4h_m4_hybrid_set_active_ane_mask(q4h_engine_t *eng, uint64_t active_mask);
 typedef void (*q4h_ane_shexp_launch_fn)(void *ctx, int il, int T);
 typedef void (*q4h_ane_shexp_wait_fn)(void *ctx);
+// Separate p512 or p3072 surfaces for GDN and optional tiled QSA prefill. The
+// launch receives a count of independently padded blocks of the registered size.
+typedef bool (*q4h_ane_pf_sh_wait_fn)(void *ctx);
+bool q4h_m4_hybrid_set_pf_sh(
+    q4h_engine_t *eng, void *ctx, q4h_ane_shexp_launch_fn launch_fn,
+    q4h_ane_pf_sh_wait_fn wait_fn, int block, int count, void *const *inputs,
+    void *const *outputs, int input_stride, int output_stride, bool include_qsa);
 void    q4h_m4_hybrid_set_ane_shexp(
     q4h_engine_t *eng, void *ctx,
     q4h_ane_shexp_launch_fn launch_fn,

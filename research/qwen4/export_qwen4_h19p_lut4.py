@@ -39,6 +39,7 @@ from coreai_opt.coreai_utils._utils.palettize_utils import LutParams
 from coreai_opt.coreai_utils.passes import weight_palettization as wp, weight_quantization as wq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_ane_manifest import verify_manifest
 from export_qwen4_all40_ane import (
     GGUF_PATH, D, CDIM, NV, NK, KD, VD, DK, DV, EPS, GDN_SQ, GDN_SV, C_SUB,
     ROT, NH, NKV, HD, IDX_H, IDX_D, VOCAB,
@@ -507,10 +508,10 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int, platform: str = "iOS",
     shutil.rmtree(dst, ignore_errors=True)
     # CRITICAL for A20 Pro (h19p) / M6 (h18g) dual-ANE: MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 compiles ONLY the
     # bonded dual-ANE procedure variant (mode 0 compiles BOTH bonded + non-bonded -> ~2x wired RAM!).
-    bonded_mode = os.environ.get("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
+    bonded_mode = "1" if arch.startswith("h17") else "2"
     env = {**os.environ, "MPSGRAPH_ANE_BONDED_COMPILE_MODE": bonded_mode}
     cmd = [
-        "xcrun", "coreai-build", "compile", str(src),
+        "xcrun", os.environ.get("QWEN4_COREAI_BUILD", "coreai-build"), "compile", str(src),
         "--output", str(dst),
         "--platform", platform,
         "--preferred-compute", "neural-engine",
@@ -521,24 +522,15 @@ def compile_h19p(src: Path, dst: Path, expected_fns: int, platform: str = "iOS",
         lines = [l for l in (p.stdout + p.stderr).splitlines() if not l.startswith("objc[")]
         raise RuntimeError(f"coreai-build failed for {src.name}: " + "\n".join(lines[-25:]))
     pkg_dir = dst / f"main-{arch}-delegates" / "MPSGraph" / "mpsExecutable.mpsgraphpackage"
-    raw = b"".join(f.read_bytes() for f in pkg_dir.iterdir() if f.is_file())
-    n_ane = raw.count(b"<string>mps.fullyPlacedOnANE</string>")
-    n_nogpu = raw.count(b"<string>mps.noGPUActivity</string>")
-    mf_raw = (pkg_dir / "manifest.plist").read_bytes()
-    n_mode = mf_raw.count(f'\\"aneBondedCompileMode\\" : {bonded_mode}'.encode())
-    if n_mode == 0:
-        n_mode = mf_raw.count(f'"aneBondedCompileMode" : {bonded_mode}'.encode())
+    manifests = list(dst.glob("main-*-delegates/MPSGraph/mpsExecutable.mpsgraphpackage/manifest.plist"))
+    if pkg_dir / "manifest.plist" not in manifests:
+        raise RuntimeError(f"{dst.name}: missing bonded mode manifest for {arch}")
+    for manifest in manifests:
+        placed, _ = verify_manifest(manifest, arch, expected_fns)
     sz = sum(f.stat().st_size for f in dst.rglob("*") if f.is_file()) / 1e6
     shutil.rmtree(src, ignore_errors=True)
-    if n_ane != expected_fns or n_nogpu != expected_fns:
-        raise RuntimeError(f"{dst.name}: expected {expected_fns} fullyPlacedOnANE, got ane={n_ane} nogpu={n_nogpu}!")
-    n_mode0 = mf_raw.count(b'\\"aneBondedCompileMode\\" : 0') + mf_raw.count(b'"aneBondedCompileMode" : 0')
-    if n_mode < expected_fns or (bonded_mode != "0" and n_mode0 > 0):
-        raise RuntimeError(
-            f"{dst.name}: bonded mode check FAILED (expected mode={bonded_mode} on {expected_fns} fns, "
-            f"got mode{bonded_mode}={n_mode}, mode0={n_mode0})!"
-        )
-    return sz, n_ane, n_nogpu
+    # Each verified symbol carries both placement attributes.
+    return sz, placed, placed
 
 
 def build_trunk_chunk(start_l: int, end_l: int, data_off: int, tmap: dict, n_bits: int = 4, pf_ts: tuple[int, ...] = (64, 256), include_t1: bool = True, include_shexp: bool = True, rec_next: bool = False, platform: str = "iOS", arch: str = "h19p", include_qsa: bool = True) -> tuple[str, float, float, int]:
@@ -822,11 +814,15 @@ def main():
     ap.add_argument("--rec-next", action="store_true", help="Output new_rec + (kh,vh,bg) instead of 6x rec_all (-178 MB RAM!)")
     ap.add_argument("--no-head", action="store_true", help="Omit ANE lm_head (runs on 0-MB GPU Q5_K head)")
     ap.add_argument("--no-qsa", action="store_true", help="Omit QSA layers from trunk chunks (GDN-only chunks for mask=0x7 + streaming GDN30)")
+    ap.add_argument("--shexp-prefill-only", action="store_true",
+                    help="With --shexp-all40 and --pf-t, omit the resident T6 decode entrypoints")
     ap.add_argument("--shexp-all40", action="store_true", help="Build standalone all-40-layer ShExp bundle(s) for parallel ANE ShExp || GPU MoE")
     ap.add_argument("--trunk-only", action="store_true", help="Only export trunk chunks (reuse existing chunk_mtp40 & lm_head)")
     args = ap.parse_args()
     pf_ts = tuple(int(x.strip()) for x in args.pf_t.split(",") if x.strip())
 
+    if args.shexp_prefill_only and (not args.shexp_all40 or not pf_ts or min(pf_ts) <= 0):
+        ap.error("--shexp-prefill-only requires --shexp-all40 and positive --pf-t")
     t_all = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     data_off, tmap = parse_gguf_tensors(GGUF_PATH)
@@ -834,7 +830,7 @@ def main():
     if args.shexp_all40:
         name, sz, el, n_ane = build_shexp_all40(
             data_off, tmap, n_bits=args.trunk_bits, pf_ts=pf_ts,
-            include_t6=True, platform=args.platform, arch=args.arch,
+            include_t6=not args.shexp_prefill_only, platform=args.platform, arch=args.arch,
             tag=("shexp_all40_t6" if not pf_ts else "shexp_all40_" + "_".join(f"p{t}" for t in pf_ts)),
         )
         print(f"  [OK {n_ane}/{n_ane} {args.arch} ANE] {name:24s} {sz:6.1f} MB ({el:.1f}s)", flush=True)

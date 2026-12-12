@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build self-contained Qwen4-35B-A3B Hybrid ANE + Metal 4 engine (ZERO llama.cpp / ggml dependencies!)
+# Build self-contained Qwen4-35B-A3B Hybrid ANE + Metal 4 engine
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,7 +28,7 @@ for metal_name, hdr_name, var_name, delim in [
     )
 EOF
 
-echo "[build] Compiling libqwen4_m6_hybrid.dylib (Apple frameworks only, ZERO llama.cpp)..."
+echo "[build] Compiling libqwen4_m6_hybrid.dylib (Apple frameworks only)..."
 clang++ -std=c++17 -O3 -ObjC++ -fobjc-arc -shared \
   -I"$SCRIPT_DIR" \
   -install_name "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib" \

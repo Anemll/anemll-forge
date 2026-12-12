@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstring>
 
-// Standalone GGML-compatible GGUF quant type IDs & CPU dequant helpers (ZERO llama.cpp / ggml dependency!)
+// Standalone GGML-compatible GGUF quant type IDs & CPU dequant helpers
 enum q4_quant_type : uint32_t {
     Q4_TYPE_F32     = 0,
     Q4_TYPE_F16     = 1,

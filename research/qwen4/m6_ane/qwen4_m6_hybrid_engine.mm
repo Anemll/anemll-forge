@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <list>
@@ -218,6 +219,32 @@ struct layer_class_lru {
     }
 };
 
+// Owned by the synchronous verification loop, from trunk begin to finish.
+// Include asynchronous expert submissions, but never count GPU timestamps
+// as CPU waits. Layer 40 denotes the output head.
+struct Q4HVerifyTiming {
+    bool active = false;
+    int layer = 0, submissions = 0, waits = 0, fallbacks = 0;
+    int max_submit_layer = -1, max_wait_layer = -1;
+    double submit = 0, wait = 0, fallback = 0, max_submit = 0, max_wait = 0;
+    int gpu_samples = 0, max_gpu_layer = -1;
+    double gpu_ms = 0, max_gpu = 0;
+    int timed_waits = 0;
+    double before_gpu = 0, inside_gpu = 0, after_gpu = 0;
+
+    // Intersect the blocking wait with this command buffer's host-time
+    // interval. Earlier buffers may still be executing during before_gpu.
+    void split_wait(double start, double resume, double begin, double end) {
+        if (!(start <= resume && begin > 0 && begin < end && end <= resume + 0.0001)) return;
+        const double a = std::clamp(begin, start, resume);
+        const double b = std::clamp(end, a, resume);
+        before_gpu += (a - start) * 1000;
+        inside_gpu += (b - a) * 1000;
+        after_gpu += (resume - b) * 1000;
+        ++timed_waits;
+    }
+};
+
 struct q4h_engine {
     // Metal
     id<MTLDevice>               dev = nil;
@@ -227,6 +254,8 @@ struct q4h_engine {
     uint64_t                    moe_ev_val = 0;
     id<MTLSharedEvent>          spin_ev = nil;
     uint64_t                    spin_val = 0;
+    std::atomic<uint64_t>       delayed_polls{0};
+    Q4HVerifyTiming             verify_timing;
     id<MTLComputePipelineState> pso_hc_mix_q8 = nil;
     id<MTLComputePipelineState> pso_hc_mix_f16 = nil;
     id<MTLComputePipelineState> pso_hc_combine = nil;
@@ -321,15 +350,18 @@ struct q4h_engine {
     std::vector<float>    pending_h;        // [8192]
     std::vector<float>    saved_mtp_h;      // [8192]
 
-    // Standalone Qwen4 GPT-2 BPE Tokenizer (100% bit-exact, zero llama.cpp)
+    // Standalone Qwen4 GPT-2 BPE Tokenizer (100% bit-exact)
     q4_bpe_tokenizer      tok;
 
-    // Pure Metal 4 Routed MoE (zero ggml-metal!) + per-layer exact-slab ClassLRU expert cache
+    // Pure Metal 4 Routed MoE + per-layer exact-slab ClassLRU expert cache
     bool                        has_nax               = false;
     id<MTLComputePipelineState> pso_moe_gu[32]        = {};
     id<MTLComputePipelineState> pso_moe_gu_grp[32]    = {};
     id<MTLComputePipelineState> pso_moe_gu_grp8[32]   = {};
     id<MTLComputePipelineState> pso_moe_gu_mm[32]     = {};
+    id<MTLComputePipelineState> pso_moe_pack = nil;
+    id<MTLComputePipelineState> pso_moe_gu_packed[32] = {};
+    id<MTLComputePipelineState> pso_moe_down_packed[32] = {};
     id<MTLComputePipelineState> pso_moe_gu_nax[32]    = {};
     id<MTLComputePipelineState> pso_moe_down[32]      = {};
     id<MTLComputePipelineState> pso_moe_down_grp[32]  = {};
@@ -357,7 +389,7 @@ struct q4h_engine {
     id<MTLBuffer>         buf_moe_slot_ids  = nil; // [Q4_MAX_T, 8] i32 (used when !all_experts_resident)
     id<MTLBuffer>         buf_moe_grp_slots = nil; // [256] i32
     id<MTLBuffer>         buf_moe_grp_offs  = nil; // [257] u32
-    id<MTLBuffer>         buf_moe_grp_tk    = nil; // [Q4_MAX_T * 8] u16
+    id<MTLBuffer>         buf_moe_grp_tk    = nil; // [Q4_MAX_T * 8] u32 (token << 3 | k)
     id<MTLCommandBuffer>  pending_moe_cb    = nil;
     bool                  all_experts_resident = false;
 
@@ -2162,27 +2194,100 @@ struct MoeArgsHost {
     uint32_t n_active;
 };
 
-// Metal completion sync: defaults to clean 0W [cb waitUntilCompleted].
-// Optional adaptive spin-wait only when Q4H_SPIN_US > 0 (tight ObjC signaledValue polling
-// on A20 Pro contends with IOKit/Metal/ANE kernel drivers and causes 3x slowdown!).
-// Zero-TDP-throttling MTLSharedEvent sync: 0W nanosleep polling (never busy-spins P-core so A20 Pro GPU keeps 100% TDP!)
-static inline void q4h_wait_committed_fast(q4h_engine *eng, id<MTLCommandBuffer> cb, uint64_t target, int sleep_hint_us = -1) {
-    (void)sleep_hint_us;
-    static int spin_us = -1;
-    static long poll_ns = -1;
-    if (spin_us < 0) {
+// Zero skips the shared event. Otherwise bound the event wait so a failed
+// command buffer that never signals can still reach waitUntilCompleted.
+static inline int q4h_event_window_us() {
+    static const int window = [] {
         const char *e = getenv("Q4H_SPIN_US");
-        spin_us = e ? atoi(e) : 0;
-        const char *p = getenv("Q4H_POLL_NS");
-        poll_ns = p ? atol(p) : 8000L;
+        return e ? atoi(e) : 0;
+    }();
+    return window;
+}
+
+// Only newly committed, predictably long GPU operations supply a positive
+// hint. Keep the regular polling cadence near completion and for small jobs.
+static inline int q4h_poll_lead_us() {
+    static const int lead = [] {
+        const char *s = getenv("Q4H_POLL_LEAD_US");
+        if (!s) return 0;
+        char *end = nullptr;
+        long us = strtol(s, &end, 10);
+        return end != s && !*end && us > 0 && us <= 500 ? int(us) : 0;
+    }();
+    return lead;
+}
+
+static inline void q4h_submit(q4h_engine *eng, id<MTLCommandBuffer> cb) {
+    auto &trace = eng->verify_timing;
+    if (!trace.active) { [cb commit]; return; }
+    const double start = CFAbsoluteTimeGetCurrent();
+    [cb commit];
+    const double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+    ++trace.submissions;
+    trace.submit += ms;
+    if (ms >= trace.max_submit) {
+        trace.max_submit = ms;
+        trace.max_submit_layer = trace.layer;
     }
+}
+
+static inline void q4h_wait_impl(q4h_engine *eng, id<MTLCommandBuffer> cb, uint64_t target, int sleep_hint_us) {
+    auto timeout = [&]() {
+        auto &trace = eng->verify_timing;
+        if (!trace.active) { [cb waitUntilCompleted]; return; }
+        // Metal host times use uptime in seconds, not the wall clock.
+        const double start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+        [cb waitUntilCompleted];
+        const double resume = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+        ++trace.fallbacks;
+        trace.fallback += (resume - start) * 1000.0;
+        // Sample only buffers that already required a blocking completion.
+        // Their GPU interval can start before the host starts waiting.
+        if (cb.status == MTLCommandBufferStatusCompleted) {
+            const double begin = cb.GPUStartTime, end = cb.GPUEndTime;
+            if (begin > 0 && end > begin) {
+                const double ms = (end - begin) * 1000;
+                ++trace.gpu_samples;
+                trace.gpu_ms += ms;
+                trace.split_wait(start, resume, begin, end);
+                if (ms >= trace.max_gpu) {
+                    trace.max_gpu = ms;
+                    trace.max_gpu_layer = trace.layer;
+                }
+            }
+        }
+    };
+    const int spin_us = q4h_event_window_us();
+    static const long poll_ns = [] {
+        const char *p = getenv("Q4H_POLL_NS");
+        return p ? atol(p) : 8000L;
+    }();
+    static const bool wait_event = [] {
+        const char *e = getenv("Q4H_WAIT_EVENT");
+        return e && atoi(e) == 1;
+    }();
     if (spin_us > 0 && eng->spin_ev && target > 0) {
         if (eng->spin_ev.signaledValue >= target) return;
+        if (wait_event) {
+            if (@available(iOS 15.0, macOS 12.0, *)) {
+                const uint64_t ms = (uint64_t(spin_us) + 999) / 1000;
+                if (![eng->spin_ev waitUntilSignaledValue:target timeoutMS:ms]) {
+                    timeout();
+                }
+                return;
+            }
+        }
         const double limit = (double)spin_us * 1e-6;
         const double t0 = CFAbsoluteTimeGetCurrent();
+        if (sleep_hint_us > 0 && q4h_poll_lead_us()) {
+            const long us = std::min({q4h_poll_lead_us(), sleep_hint_us, spin_us});
+            const struct timespec initial = {0, us * 1000};
+            nanosleep(&initial, nullptr);
+            eng->delayed_polls.fetch_add(1, std::memory_order_relaxed);
+        }
         while (eng->spin_ev.signaledValue < target) {
             if ((CFAbsoluteTimeGetCurrent() - t0) > limit) {
-                [cb waitUntilCompleted];
+                timeout();
                 return;
             }
             struct timespec ts = {0, poll_ns};
@@ -2193,21 +2298,28 @@ static inline void q4h_wait_committed_fast(q4h_engine *eng, id<MTLCommandBuffer>
     }
 }
 
+static inline void q4h_wait_committed_fast(q4h_engine *eng, id<MTLCommandBuffer> cb, uint64_t target, int sleep_hint_us = -1) {
+    auto &trace = eng->verify_timing;
+    if (!trace.active) { q4h_wait_impl(eng, cb, target, sleep_hint_us); return; }
+    const double start = CFAbsoluteTimeGetCurrent();
+    q4h_wait_impl(eng, cb, target, sleep_hint_us);
+    const double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+    ++trace.waits;
+    trace.wait += ms;
+    if (ms >= trace.max_wait) {
+        trace.max_wait = ms;
+        trace.max_wait_layer = trace.layer;
+    }
+}
+
 static inline void q4h_commit_and_wait_fast(q4h_engine *eng, id<MTLCommandBuffer> cb, int sleep_hint_us = -1) {
-    static int spin_us = -1;
-    if (spin_us < 0) {
-        const char *e = getenv("Q4H_SPIN_US");
-        spin_us = e ? atoi(e) : 0;
-    }
-    if (spin_us > 0 && eng->spin_ev && sleep_hint_us != -2) {
-        const uint64_t target = ++eng->spin_val;
+    uint64_t target = 0;
+    if (q4h_event_window_us() > 0 && eng->spin_ev && sleep_hint_us != -2) {
+        target = ++eng->spin_val;
         [cb encodeSignalEvent:eng->spin_ev value:target];
-        [cb commit];
-        q4h_wait_committed_fast(eng, cb, target, sleep_hint_us);
-    } else {
-        [cb commit];
-        [cb waitUntilCompleted];
     }
+    q4h_submit(eng, cb);
+    q4h_wait_committed_fast(eng, cb, target, sleep_hint_us);
 }
 
 static id<MTLBuffer> get_cached_ane_buf(q4h_engine *eng, const void *ptr, size_t min_bytes) {
@@ -2300,7 +2412,7 @@ q4h_engine_t *q4h_init(
         L.down_type = td.type; L.down_off = td.file_off; L.down_exp_bytes = q4_row_size(td.type, Q4_FF) * Q4_D;
     }
 
-    // 2. Verify standalone Qwen4 GPT-2 BPE tokenizer loaded from GGUF header (ZERO llama.cpp!)
+    // 2. Verify standalone Qwen4 GPT-2 BPE tokenizer loaded from GGUF header
     if (eng->tok.vocab_size() <= 0) {
         fprintf(stderr, "[q4h] FATAL: standalone GGUF tokenizer load failed (0 tokens)\n");
         q4h_free(eng);
@@ -2699,7 +2811,7 @@ q4h_engine_t *q4h_init(
     }
 #endif
 
-    // 5. Compile standalone Metal 4 Routed MoE kernels (ALL 8 IQ1/IQ2/IQ3/Q4_K quant types, ZERO ggml-metal!)
+    // 5. Compile standalone Metal 4 Routed MoE kernels (ALL 8 IQ1/IQ2/IQ3/Q4_K quant types)
     {
         bool want_nax = [eng->dev supportsFamily:(MTLGPUFamily)5002] && [eng->dev supportsFamily:(MTLGPUFamily)1010];
         NSString *moeSrc = [NSString stringWithUTF8String:kQ4MoeMetalSource];
@@ -2738,6 +2850,23 @@ q4h_engine_t *q4h_init(
         };
         eng->pso_moe_reduce8     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_kernel"] error:&err];
         eng->pso_moe_reduce8_f16 = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_f16_kernel"] error:&err];
+        const char *pack = getenv("Q4H_MOE_PACKED");
+        if (eng->has_nax && (pack ? atoi(pack) != 0 : TARGET_OS_IOS)) {
+            auto build = [&](NSString *name) -> id<MTLComputePipelineState> {
+                auto fn = [moe_lib newFunctionWithName:name];
+                return fn ? [eng->dev newComputePipelineStateWithFunction:fn error:nullptr] : nil;
+            };
+            eng->pso_moe_pack = build(@"moe_pack_routes");
+            for (const auto &e : entries) {
+                bool gate = false, down = false;
+                for (int il = 0; il < 40; ++il) {
+                    gate |= eng->layers[il].gate_type == e.tp;
+                    down |= eng->layers[il].down_type == e.tp;
+                }
+                if (gate) eng->pso_moe_gu_packed[e.tp] = build([NSString stringWithFormat:@"moe_gu_packed_%s", e.tag]);
+                if (down) eng->pso_moe_down_packed[e.tp] = build([NSString stringWithFormat:@"moe_down_packed_%s", e.tag]);
+            }
+        }
         for (const auto &e : entries) {
             NSString *n_gu        = [NSString stringWithFormat:@"moe_gu_%s",        e.tag];
             NSString *n_gu_grp    = [NSString stringWithFormat:@"moe_gu_grp_%s",    e.tag];
@@ -2873,7 +3002,8 @@ q4h_engine_t *q4h_init(
     }
 
     // Dedicated blk.40 MTP Q4_K slab (zero-copy Metal buffer, runtime-tunable via Q4H_MTP_SLOTS)
-    int mtp_slots = MTP_SLRU_SLOTS;
+    const char *mtp_direct = getenv("Q4H_MTP_DIRECT");
+    int mtp_slots = (mtp_direct && atoi(mtp_direct) == 2) ? Q4_N_EXP : MTP_SLRU_SLOTS;
     if (const char *ms = getenv("Q4H_MTP_SLOTS")) {
         int v = atoi(ms);
         if (v >= 32 && v <= Q4_N_EXP) mtp_slots = v;
@@ -2904,7 +3034,7 @@ q4h_engine_t *q4h_init(
     eng->buf_moe_slot_ids  = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * sizeof(int32_t)      options:MTLResourceStorageModeShared];
     eng->buf_moe_grp_slots = [eng->dev newBufferWithLength:2ULL * (size_t)(Q4_N_EXP + Q4_MAX_T * Q4_TOP_K) * sizeof(int32_t)     options:MTLResourceStorageModeShared];
     eng->buf_moe_grp_offs  = [eng->dev newBufferWithLength:2ULL * (size_t)(Q4_N_EXP + Q4_MAX_T * Q4_TOP_K + 1) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    eng->buf_moe_grp_tk    = [eng->dev newBufferWithLength:2ULL * (size_t)Q4_MAX_T * Q4_TOP_K * sizeof(uint16_t)     options:MTLResourceStorageModeShared];
+    eng->buf_moe_grp_tk    = [eng->dev newBufferWithLength:2ULL * (size_t)Q4_MAX_T * Q4_TOP_K * sizeof(uint32_t)     options:MTLResourceStorageModeShared];
 
     // M6 mlp-in-ram preload: 3 big sequential reads per layer (123 reads vs 31,488 tiny preads -> ~30x faster boot!)
     if (slots_per_layer == Q4_N_EXP) {
@@ -3598,6 +3728,61 @@ void q4h_snapshot_seq(q4h_engine_t *eng) {
     eng->snap_tok_hist_len = eng->token_history.size();
 }
 
+bool q4h_lookup_continuation(const q4h_engine_t *eng, const int32_t *suffix,
+                             int suffix_len, int min_match, int32_t *out, int count, bool consensus) {
+    constexpr int window = 16;
+    if (!eng || !suffix || !out || suffix_len <= 0 || suffix_len > window ||
+        count <= 0 || count > 5 || min_match < 3 || min_match > window) return false;
+    const auto &history = eng->token_history;
+    if (history.size() < size_t(min_match + count)) return false;
+
+    // The pending input token and any neural drafts are not yet in the
+    // committed prefix. Match their suffix together with the preceding text.
+    int32_t query[window];
+    const int prefix = int(std::min<size_t>(history.size(), window - suffix_len));
+    std::copy_n(history.end() - prefix, prefix, query);
+    std::copy_n(suffix, suffix_len, query + prefix);
+    const int length = prefix + suffix_len;
+    int best = min_match - 1;
+    size_t next = 0;
+    bool conflict = false;
+    // Search backwards so an equally long match favors the latest example.
+    for (size_t end = history.size() - count; end >= size_t(best); --end) {
+        if (history[end - 1] != query[length - 1]) continue;
+        int n = 1;
+        while (n < length && size_t(n) < end && history[end - n - 1] == query[length - n - 1]) ++n;
+        if (consensus && next && n == best &&
+            !std::equal(history.begin() + end, history.begin() + end + count, history.begin() + next))
+            conflict = true;
+        if (n <= best) continue;
+        next = end;
+        best = n;
+        conflict = false;
+        if (n == length && !consensus) break;
+    }
+    if (!next || conflict) return false;
+    if (consensus) {
+        // Avoid copying the original formatting across a clause boundary.
+        // Reject the whole tail so MTP can continue without a KV gap.
+        for (int i = 0; i < count; ++i) {
+            const uint32_t id = history[next + i];
+            if (id >= eng->tok.id_to_bytes.size() || eng->tok.is_eog(id) ||
+                (id < eng->tok.token_type.size() && eng->tok.token_type[id] != 1)) return false;
+            const auto &bytes = eng->tok.id_to_bytes[id];
+            if (bytes.empty() || bytes == " ") return false;
+            const size_t start = bytes.front() == ' ' ? 1 : 0;
+            for (size_t j = start; j < bytes.size(); ++j) {
+                const unsigned char c = bytes[j];
+                if (c >= 128 || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/') continue;
+                return false;
+            }
+        }
+    }
+    std::copy_n(history.begin() + next, count, out);
+    return true;
+}
+
 void q4h_commit_prefix_seq(q4h_engine_t *eng, int n_keep) {
     if (eng->snap_tok_hist_len + (size_t)n_keep <= eng->token_history.size()) {
         eng->token_history.resize(eng->snap_tok_hist_len + (size_t)n_keep);
@@ -4229,7 +4414,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         }
         int32_t  *act_slots = (int32_t  *)eng->buf_moe_grp_slots.contents + half_idx * half_slots;
         uint32_t *pair_offs = (uint32_t *)eng->buf_moe_grp_offs.contents  + half_idx * half_offs;
-        uint16_t *pair_tk   = (uint16_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
+        uint32_t *pair_tk   = (uint32_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
         uint32_t cur_off[Q4_N_EXP];
         uint32_t n_act = 0, running = 0;
         for (int s = 0; s < max_slot_cap; s++) {
@@ -4252,7 +4437,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         for (int t = 0; t < T; t++) {
             for (int k = 0; k < Q4_TOP_K; k++) {
                 int s = pair_slots[t * Q4_TOP_K + k];
-                if (s >= 0) pair_tk[cur_off[s]++] = (uint16_t)((t << 3) | k);
+                if (s >= 0) pair_tk[cur_off[s]++] = (uint32_t)((t << 3) | k);
             }
         }
         return n_act;
@@ -4266,7 +4451,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         };
         const NSUInteger off_sl = (NSUInteger)(half_idx * half_slots * sizeof(int32_t));
         const NSUInteger off_of = (NSUInteger)(half_idx * half_offs  * sizeof(uint32_t));
-        const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint16_t));
+        const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint32_t));
 
         [enc setComputePipelineState:(use_grp8 ? eng->pso_moe_gu_grp8[L.gate_type] : eng->pso_moe_gu_grp[L.gate_type])];
         [enc setBuffer:wbuf                   offset:0      atIndex:0];
@@ -4676,7 +4861,7 @@ void q4h_moe_start_fused(q4h_engine_t *eng, int il, int T) {
             }
             int32_t  *act_slots = (int32_t  *)eng->buf_moe_grp_slots.contents;
             uint32_t *pair_offs = (uint32_t *)eng->buf_moe_grp_offs.contents;
-            uint16_t *pair_tk   = (uint16_t *)eng->buf_moe_grp_tk.contents;
+            uint32_t *pair_tk   = (uint32_t *)eng->buf_moe_grp_tk.contents;
             uint32_t cur_off[Q4_N_EXP];
             uint32_t n_act_h = 0, running = 0;
             for (int s = 0; s < n_pool_slots; s++) {
@@ -4697,7 +4882,7 @@ void q4h_moe_start_fused(q4h_engine_t *eng, int il, int T) {
             for (int t = 0; t < T; t++) {
                 for (int k = 0; k < Q4_TOP_K; k++) {
                     int s = hit_pair_slots[t * Q4_TOP_K + k];
-                    if (s >= 0) pair_tk[cur_off[s]++] = (uint16_t)((t << 3) | k);
+                    if (s >= 0) pair_tk[cur_off[s]++] = (uint32_t)((t << 3) | k);
                 }
             }
             uint64_t hit_ev_val = 0;
@@ -4873,7 +5058,7 @@ static void moe_finish_fused_impl(
         }
         int32_t  *act_slots = (int32_t  *)eng->buf_moe_grp_slots.contents + half_idx * half_slots;
         uint32_t *pair_offs = (uint32_t *)eng->buf_moe_grp_offs.contents  + half_idx * half_offs;
-        uint16_t *pair_tk   = (uint16_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
+        uint32_t *pair_tk   = (uint32_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
         uint32_t cur_off[Q4_N_EXP];
         uint32_t n_act = 0, running = 0;
         for (int s = 0; s < fp.n_pool_slots; s++) {
@@ -4894,7 +5079,7 @@ static void moe_finish_fused_impl(
         for (int t = 0; t < T; t++) {
             for (int k = 0; k < Q4_TOP_K; k++) {
                 int s = pair_slots[t * Q4_TOP_K + k];
-                if (s >= 0) pair_tk[cur_off[s]++] = (uint16_t)((t << 3) | k);
+                if (s >= 0) pair_tk[cur_off[s]++] = (uint32_t)((t << 3) | k);
             }
         }
         if (n_act > 0) {
@@ -4902,7 +5087,7 @@ static void moe_finish_fused_impl(
                               (uint64_t)fp.slot_off_up, (uint64_t)fp.slot_off_down, (uint32_t)T, n_act };
             const NSUInteger off_sl = (NSUInteger)(half_idx * half_slots * sizeof(int32_t));
             const NSUInteger off_of = (NSUInteger)(half_idx * half_offs  * sizeof(uint32_t));
-            const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint16_t));
+            const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint32_t));
             [enc setComputePipelineState:(fp.use_grp8 ? eng->pso_moe_gu_grp8[L.gate_type] : eng->pso_moe_gu_grp[L.gate_type])];
             [enc setBuffer:slab_buf offset:0 atIndex:0];
             [enc setBuffer:eng->buf_cur_f32 offset:0 atIndex:1];
@@ -7239,7 +7424,7 @@ void q4h_moe_finish_and_gpu_head(
         }
         int32_t  *act_slots = (int32_t  *)eng->buf_moe_grp_slots.contents + half_idx * half_slots;
         uint32_t *pair_offs = (uint32_t *)eng->buf_moe_grp_offs.contents  + half_idx * half_offs;
-        uint16_t *pair_tk   = (uint16_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
+        uint32_t *pair_tk   = (uint32_t *)eng->buf_moe_grp_tk.contents    + half_idx * half_tk;
         uint32_t cur_off[Q4_N_EXP];
         uint32_t n_act = 0, running = 0;
         for (int s = 0; s < fp.n_pool_slots; s++) {
@@ -7260,7 +7445,7 @@ void q4h_moe_finish_and_gpu_head(
         for (int t = 0; t < T; t++) {
             for (int k = 0; k < Q4_TOP_K; k++) {
                 int s = pair_slots[t * Q4_TOP_K + k];
-                if (s >= 0) pair_tk[cur_off[s]++] = (uint16_t)((t << 3) | k);
+                if (s >= 0) pair_tk[cur_off[s]++] = (uint32_t)((t << 3) | k);
             }
         }
         if (n_act > 0) {
@@ -7268,7 +7453,7 @@ void q4h_moe_finish_and_gpu_head(
                               (uint64_t)fp.slot_off_up, (uint64_t)fp.slot_off_down, (uint32_t)T, n_act };
             const NSUInteger off_sl = (NSUInteger)(half_idx * half_slots * sizeof(int32_t));
             const NSUInteger off_of = (NSUInteger)(half_idx * half_offs  * sizeof(uint32_t));
-            const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint16_t));
+            const NSUInteger off_tk = (NSUInteger)(half_idx * half_tk    * sizeof(uint32_t));
             [enc setComputePipelineState:(fp.use_grp8 ? eng->pso_moe_gu_grp8[L.gate_type] : eng->pso_moe_gu_grp[L.gate_type])];
             [enc setBuffer:slab_buf offset:0 atIndex:0];
             [enc setBuffer:eng->buf_cur_f32 offset:0 atIndex:1];

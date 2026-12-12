@@ -8,7 +8,7 @@
 //                               starting at tile 0 of layer L (75% earlier!) while ANE & GPU run!
 //
 // Cross-layer wavefront (il=1..38): ANE starts Layer il+1 Tile 0 Mixer while GPU finishes Layer il Tile K-1 MoE!
-// Zero llama.cpp / ggml symbols. Zero AGXMetal leak (mmap+NoCopy+munmap + @autoreleasepool + MADV_FREE).
+// Zero AGXMetal leak (mmap+NoCopy+munmap + @autoreleasepool + MADV_FREE).
 // =================================================================================================
 
 static constexpr int Q4_PF_MAX_TILES = 8;
@@ -241,7 +241,7 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
     for (int g = 0; g < Q4_PF_GRP_BUFS; g++) {
         pf.buf_grp_slots[g] = m4_alloc_reclaimable_buf(eng->dev, (size_t)(Q4_N_EXP + np * Q4_TOP_K) * sizeof(int32_t));
         pf.buf_grp_offs[g]  = m4_alloc_reclaimable_buf(eng->dev, (size_t)(Q4_N_EXP + np * Q4_TOP_K + 1) * sizeof(uint32_t));
-        pf.buf_grp_tk[g]    = m4_alloc_reclaimable_buf(eng->dev, np * Q4_TOP_K * sizeof(uint16_t));
+        pf.buf_grp_tk[g]    = m4_alloc_reclaimable_buf(eng->dev, np * Q4_TOP_K * sizeof(uint32_t));
     }
 
     if (pf.pf_n_bufs < 2 || !pf.buf_res_hc || !pf.buf_hc_scratch || !pf.buf_ffn_scratch || !pf.buf_moe_act || !pf.buf_ane_io[1] || (!eng->use_gpu_shexp && !pf.buf_sh_out) || (eng->use_gpu_shexp && !pf.buf_sh_out_f32)) {
@@ -771,7 +771,7 @@ void q4h_ane_pf_submit_tile_ffn_moe(q4h_engine_t *eng, int il, int tile_idx, int
 
             int32_t  *act_slots = (int32_t  *)pf2.buf_grp_slots[gbuf].contents;
             uint32_t *pair_offs = (uint32_t *)pf2.buf_grp_offs[gbuf].contents;
-            uint16_t *pair_tk   = (uint16_t *)pf2.buf_grp_tk[gbuf].contents;
+            uint32_t *pair_tk   = (uint32_t *)pf2.buf_grp_tk[gbuf].contents;
             uint32_t cur_off[Q4_N_EXP];
             uint32_t ng = 0, running = 0;
             for (int e = 0; e < Q4_N_EXP; e++) {
@@ -792,7 +792,7 @@ void q4h_ane_pf_submit_tile_ffn_moe(q4h_engine_t *eng, int il, int tile_idx, int
             for (int t = 0; t < tile_len; t++) {
                 for (int k = 0; k < Q4_TOP_K; k++) {
                     int e = r_ids[t * Q4_TOP_K + k];
-                    pair_tk[cur_off[e]++] = (uint16_t)((t << 3) | k);
+                    pair_tk[cur_off[e]++] = (uint32_t)((t << 3) | k);
                 }
             }
 

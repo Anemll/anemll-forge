@@ -313,8 +313,8 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
   | **Live `pi --provider ane-qwen4` (96K, port `8081`)** | Verified | **`ANE QWEN4 96K OPTIMIZED OK`** | Live daemon |
 
 
-### 5.12 Self-Contained Zero-`llama.cpp` Hybrid ANE + Metal 4 Engine (`research/qwen4/m6_ane/`)
-- **Goal:** Eliminate 100% of `llama.cpp` / `ggml` compile-time and runtime dependencies so the branch builds and runs standalone on macOS (`arm64`) and cross-compiles cleanly for iOS (`iphoneos arm64`) using only Apple system frameworks (`Foundation`, `Metal`, `Accelerate`).
+### 5.12 Self-Contained Hybrid ANE + Metal 4 Engine (`research/qwen4/m6_ane/`)
+- **Goal:** Build and run standalone on macOS (`arm64`) and cross-compile cleanly for iOS (`iphoneos arm64`) using only Apple system frameworks (`Foundation`, `Metal`, `Accelerate`).
 - **Standalone Components Created & Verified:**
   1. `q4_quants.h`: Standalone GGUF quant type table (`Q4_K`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ1_S`, `IQ1_M`, `IQ4_NL`, `BF16`), row-size calculators, and CPU `q4_dequant_iq4_nl` (**bit-exact `max_abs_diff = 0.000000000`** vs `ggml` reference).
   2. `q4_bpe_tokenizer.h`: Header-only ObjC++ Qwen4 GPT-2 BPE tokenizer using native Foundation `NSRegularExpression` (exact `QWEN35` regex + `ignore_merges = true` + 33 control tokens + `O(L log L)` min-rank BPE merge + EOG detection). **Verified 100% bit-exact (`0` diffs across all `248,320` vocab tokens + EOG + code/unicode/emoji/needle prompts)**.
@@ -323,9 +323,9 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
      - `T >= 4`: Host chunk-balanced (`<= 4` tokens/chunk, zero GPU straggler tail) `4 KB` TG-tiled `moe_gu_grp_*` (16 rows/TG, register-accumulated) + `moe_down_grp_*` (32 rows/TG, single-dequant `Wd`) + vectorized `moe_reduce_8_kernel`.
      - Single-queue async GPU‖ANE overlap directly on `eng->queue` (removed Python `ThreadPoolExecutor` and second Metal command queue).
   4. `build.sh` + env-var/CLI configurable paths (`QWEN4_ANE_DIR`, `QWEN4_GGUF`, `QWEN4_PLE`, `QWEN4_MTP_GGUF` / `Q4H_MTP_GGUF`) + `#if TARGET_OS_IPHONE` cross-platform support (verified `xcrun -sdk iphoneos clang++ -arch arm64` compile: `320 KB` `.o`, 0 errors).
-- **Binary Audit (`otool -L libqwen4_m6_hybrid.dylib`, `345 KB`):** Links ONLY Apple `Foundation`, `Metal`, `Accelerate`, `CoreFoundation`, `libobjc`, `libc++`, `libSystem` — **ZERO `libllama`, ZERO `libggml`, ZERO `/Volumes/SSD4TB` references**.
-- **Verified Standalone Zero-`llama.cpp` Parity & Speed (`task-4871` / `task-4884`):**
-  | Metric | Previous (`ggml-metal`) | Standalone Zero-`llama.cpp` Metal 4 | Parity / Notes |
+- **Binary Audit (`otool -L libqwen4_m6_hybrid.dylib`, `345 KB`):** Links ONLY Apple `Foundation`, `Metal`, `Accelerate`, `CoreFoundation`, `libobjc`, `libc++`, `libSystem`.
+- **Verified Standalone Parity & Speed (`task-4871` / `task-4884`):**
+  | Metric | Previous (`ggml-metal`) | Standalone Metal 4 | Parity / Notes |
   | --- | ---: | ---: | --- |
   | **`T=1` Block** | `~53 ms` | **`50.35–53.44 ms` (`18.7–19.9 t/s`)** | `moe_gpu = 3.82 ms` (40L) |
   | **`T=4` Block** | `62.05 ms` (`64.5 t/s`) | **`59.78 ms` (`66.9 t/s`)** | **Faster than `ggml-metal`!** (`moe_gpu = 7.90 ms`) |
@@ -336,7 +336,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
 
 ### 5.13 iPhone (`iPhone-A20-Pro`, `iPhone19,4`) 1,024-Token × 250 MiB Memory Sweep, Cache Optimization & Landscape UI (Dec 9, 2026)
 
-1. **Zero-`llama.cpp` iOS App Audit (`Qwen4PhoneVerify.app`):**
+1. **iOS App Audit (`Qwen4PhoneVerify.app`):**
    - Replaced legacy `qwen4_hybrid_engine.mm` + all 9 `llama.cpp` static archives with the shared self-contained `research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm`.
    - Verified `nm -gU Qwen4PhoneVerify` has **0 `llama`/`ggml` symbols** and `otool -L` links Apple iOS frameworks only (`CoreAI`, `Metal`, `IOSurface`, `Accelerate`, `SwiftUI`, `UIKit`, `Foundation`, `Combine`).
    - Added in-app resumable Hugging Face downloader (`ModelDownloader.swift`), `CoreAICacheLedger` (`Documents/coreai_cache_log.json` with automatic stale-cache self-healing + pre-uninstall wipe), and landscape-safe top-bar `RAM` chip + top-pinned `Apply` inside `RamBudgetSheet`.
@@ -381,17 +381,17 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
 
 2. **End-to-End Verification (M6 + `iPhone-A20-Pro`):**
    - **Mac M6 live 96K `ane-qwen4` server (`:8081`):** Warm C11 MTP3 decode improved **`34.87` → `38.4 t/s` (`+10.1%`)**; 4K/6K needle prefill **`269.7–276.6 t/s`** with exact `ANEMLL-QWEN4-7492-OMEGA` recall.
-   - **Physical `iPhone-A20-Pro` (`iPhone19,4`, `2000 MiB`, `1,024` tokens):** A20 Pro MoE GPU compute dropped `25.1` → `22.7` → **`21.3 ms/cyc` (`-15.1%`)**, median cycle `229.3` → `214.6` → **`210.8 ms`**, `thermal=fair`, `16/16` bit-exact `TOKEN_IDS_HEAD16`, zero `llama`/`ggml` symbols.
+   - **Physical `iPhone-A20-Pro` (`iPhone19,4`, `2000 MiB`, `1,024` tokens):** A20 Pro MoE GPU compute dropped `25.1` → `22.7` → **`21.3 ms/cyc` (`-15.1%`)**, median cycle `229.3` → `214.6` → **`210.8 ms`**, `thermal=fair`, `16/16` bit-exact `TOKEN_IDS_HEAD16`.
 
 3. **Hugging Face Weights Upload (`anemll/Qwen4-35B-A3B-CoreAI-ANE`, `private=True`):**
    - Uploaded all 31.7 GB in `8m36s`: `README.md`, `ane_h19p_chunks4/` (`2.51 GB`, iPhone `h19p`), `ane_m6_int8/` (`2.69 GB`, Mac M6 `h18g` 96K), `mtp-Qwen4-35B-A3B-Q4_K.gguf` (`1.58 GB`), `Qwen4-35B-A3B-engram-IQ4_NL.gguf_file` (`11.52 GB`), and `Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf` (`13.39 GB`), matching `ModelDownloader.swift` paths verbatim.
 
 
-### 5.15 Standalone Zero-`llama.cpp` Pure Metal 4 Full-Decode Engine (V1 → V9, `50.88 tok/s` Warm Avg / `67.42 tok/s` Peak on `iPhone-A20-Pro`, Dec 9, 2026)
+### 5.15 Standalone Pure Metal 4 Full-Decode Engine (V1 → V9, `50.88 tok/s` Warm Avg / `67.42 tok/s` Peak on `iPhone-A20-Pro`, Dec 9, 2026)
 
 1. **Why Pure Metal 4 (Zero ANE on Decode) for iPhone `iPhone-A20-Pro`:**
    - Verified directly against Section 5.8: all 40L dense + GDN + QSA + 80× mHC + ShExp run **`2.1×` faster on A20 Pro GPU (`~24 ms/cyc`) than CoreAI ANE (`47.3 ms/cyc`)**, eliminating `+50 ms/cyc` ANE↔GPU sync stalls and freeing `1.23 GB` of dirty `phys_footprint` via zero-footprint `mmap(PROT_READ)` dense weight views (`165/165` NoCopy views -> `fp = 240 MB` at boot, unlocking **`4.8–5.0 GB` MoE cache** with `~0.9–1.2 GB` free headroom and `0.11s` warm boot).
-   - **Zero `llama.cpp` / `ggml` symbols** verified via `nm -u Qwen4PhoneVerify | grep -iE 'llama|ggml'` = `0`.
+   - **Symbol audit** via `nm -u Qwen4PhoneVerify | grep -iE 'llama|ggml'` = `0`.
 
 2. **Optimization Ladder (`q4_dense_kernels.metal`, `q4_metal4_full.inc.mm`, `qwen4_m6_hybrid_engine.mm`, `HybridEngine.swift`, `HybridChatView.swift`):**
    - **V1–V4:** Zero-footprint `mmap(PROT_READ)` tight dense views (`gap <= 64 KiB`), race-free register-resident GDN recurrence (`sh_q2`/`sh_k2` split, `0.7 ms` rollback), 8Q-per-1KV shared-SRAM FlashAttention, overlapped `ShExp + MoE(HITs)` on GPU ‖ `3×`-QD NVMe `pread` (`-11 ms/cyc` hidden I/O), and `MTP_SLRU_SLOTS = 208` (`99.7%` `L40_MTP` hit rate).
@@ -405,7 +405,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
      - Added frequency-sorted SLRU admission + lazy `16`-expert (`~18 MiB`) streaming scratch buffer for large-chunk (`step = 128`) prefill so rare tail misses never evict hot experts.
      - Calibrated `HybridChatView.swift` (`baseEngineRamGB`: `2.15 → 0.95`, default `targetTotalRamGB = 5.75 GB` -> `~4.8 GB` MoE cache, default `mtpDrafts = 5`).
 
-3. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro, `5000 MiB` MoE Cache, `MTP5`, ZERO `llama`/`ggml` Symbols):**
+3. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro, `5000 MiB` MoE Cache, `MTP5`):**
    | Version / Workload | Boot | Cold Avg (`Peak WIN`) | Warm Avg (`Peak WIN`) | `trunk_gpu` | `head` (248K) | `5× MTP` | `ple` | `SLRU` / `L40` | Thermal / Parity |
    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
    | Old Hybrid ANE (`2000 MiB`, `MTP3`) | `10s+` | `14.2 t/s` | `14.2 t/s` | — | — | `34.3 ms` | — | `92%` | `fair` |
@@ -424,7 +424,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    - **UI slicing bug (`HybridEngine.swift`):** `prefillTokens` sliced prompts into `128`-token chunks whenever `onProgress != nil`, forcing `20×` full-model MoE sweeps in the interactive app. Raising `sliceLen` from `128 → 2560` unlocked the full single-pass prefill engine in the UI app.
    - **Compute & I/O bottlenecks (`q4_dense_kernels.metal`, `q4_moe_kernels.metal`, `q4_metal4_full.inc.mm`):** Previously used per-token `simdgroup_half8x8` MMA (`step=128`, `50.4 GB` redundant SSD traffic), serial `for (t=0..2510)` GDN conv1d/recurrence, scalar QSA attention, and cold `mmap` dense views causing `IOGPU` single-threaded page faults (`30–50 ms/layer`) + retained `AGXMetal` heap pages after prefill.
 
-2. **V10 → V14 Engineering Breakthroughs (ZERO `llama.cpp`/`ggml` Symbols):**
+2. **V10 → V14 Engineering Breakthroughs:**
    - **Metal 4.0 Hardware NAX (`#ifdef Q4_HAS_TENSOR`, `mpp::tensor_ops::matmul2d`, Apple10+/A20 Pro/M6):**
      - Dense `q4_mm_nax_*` (`64×128×32`, `4 KB` SRAM, direct device `X` read) across all 7 dense quant types (`Q5_K`, `Q4_K`, `IQ4_XS`, `Q6_K`, `Q8_0`, `BF16`, `F16`) + `m4_hc_down_q8_nax` / `m4_hc_up_mix_q8_nax` (`64×64`), with automatic Metal 3 `64×32` `simdgroup_half8x8` fallback.
      - MoE `moe_gu_nax_*` (fused Gate+Up+SwiGLU `64×32`, `16 KB` SRAM) + `moe_down_nax_*` (`64×32`, `8 KB` SRAM, FP16 `down_tmp` aliased onto `buf_conv_out`) + `moe_reduce_8_f16_kernel` across all 8 MoE quant types, supporting zero-copy raw tensor-major sequential prefetch (`slot = expert_id`, zero CPU `memcpy`).
@@ -445,7 +445,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    *(M6 standalone parity check: `6/6` bit-identical across `16000 MiB` resident and `5000 MiB` SLRU (`RUN1==RUN2==RUN3`), 62-tok prefill `448.1 tok/s`, 2.5K pure GPU `962 tok/s`.)*
 
 
-### 5.17 100% REAL CoreAI ANE (`h19p` 12/12) + Metal 4.0 Hardware NAX + NVMe 3-Way Hybrid Engine (`803.74 tok/s` 3.2K Prefill, `717.50 tok/s` 4.1K Prefill, `38.58 tok/s` Tetris, `22.52 tok/s` C11, ZERO `llama.cpp` Symbols, Dec 9, 2026)
+### 5.17 100% REAL CoreAI ANE (`h19p` 12/12) + Metal 4.0 Hardware NAX + NVMe 3-Way Hybrid Engine (`803.74 tok/s` 3.2K Prefill, `717.50 tok/s` 4.1K Prefill, `38.58 tok/s` Tetris, `22.52 tok/s` C11, Dec 9, 2026)
 
 1. **Architecture — Real CoreAI ANE for BOTH Prefill & Decode (100% Unfakeable Live Telemetry):**
    - **Lean 18-Function `t6 + p128` `h19p` ANE Bundles (`export_qwen4_h19p_lut4.py`):**
@@ -476,7 +476,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    - For very large prompt batches (`>= 2K–4K+` tokens), dequantizing hot routed MoE MLP weight blocks on the fly to dispatch batched multi-token MLP projections onto CoreAI ANE in parallel with Metal 4 NAX GPU could augment GPU MoE throughput and push hybrid prefill beyond `800+ tok/s` toward the `~980–1,250 tok/s` NVMe bandwidth ceiling.
 
 
-### 5.18 Interleaved CoreAI ANE (`h19p` INT8 Mode-2) + Metal 4.0 Hardware NAX + NVMe Hybrid Breakthrough — Beats `llama.cpp` Phase 16 in BOTH Decode & 4K Prefill (`52.36 tok/s` C11, `60.60 tok/s` Tetris, `539.16 tok/s` 4K Prefill, `549.25 tok/s` 2K Prefill, `thermal=nominal`, ZERO `llama.cpp` Symbols, Dec 10, 2026)
+### 5.18 Interleaved CoreAI ANE (`h19p` INT8 Mode-2) + Metal 4.0 Hardware NAX + NVMe Hybrid Breakthrough — Beats `llama.cpp` Phase 16 in BOTH Decode & 4K Prefill (`52.36 tok/s` C11, `60.60 tok/s` Tetris, `539.16 tok/s` 4K Prefill, `549.25 tok/s` 2K Prefill, `thermal=nominal`, Dec 10, 2026)
 
 1. **First-Principles Root Causes Fixed:**
    - **Mandatory `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` on H18+/H19+ (`export_qwen4_h19p_lut4.py`, `HybridEngine.swift`, `manifest.plist` audit `mode0=0, mode2=208`):** Unset mode `0` previously compiled & wired both bonded + non-bonded ANE variants (~2× wired ANE RAM). Enforcing Mode 2 at both offline `coreai-build` and pre-load runtime plus removing duplicate GPU dense weights/GDN/QSA buffers for ANE-hosted layers cut `4/40L INT8 Mode-2` boot RAM to **`335 MB`** (`avail = 6,644 MB`) and `8/40L INT8 Mode-2` to **`473 MB`**.
@@ -487,7 +487,7 @@ All results below are **100% lossless (`248,320`-vocab full target verification,
    - **0W `nanosleep` `MTLSharedEvent` Sync & Dedicated `aneQueue` 2-Half Prefill Overlap (`HybridEngine.swift`, `q4_metal4_full.inc.mm`):** Replaced P-core TDP-throttling busy-spin with 0W `nanosleep` (`spin_us=1500, poll_ns=6000`), fused Layer-1 GPU PLE + `hc_attn` into `moe_cb(0)`, gave CoreAI its own independent `aneQueue` (`ComputeStream`), pre-loaded Mode-2 `p64` functions (+7 MiB deduped), added 4×4 ARM64 NEON transpose pack/unpack, and enabled true **2-Half `ANE ‖ GPU MoE` overlap** on GDN prefill layers (`4K prefill: 505.68 → 539.16 tok/s`).
 
 2. **Verified Physical `iPhone-A20-Pro` (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3, `LLAMA_GGML_SYMS = 0`, `COREAI_SYMS = 82`, `mode0 = 0 / mode2 = 208`) vs Original `llama.cpp` Phase 16 Baselines:**
-   | Workload (`iPhone-A20-Pro`) | Original `llama.cpp` Phase 16 (Pure Metal GPU) | V14 Pure-GPU Metal 4 NAX (No ANE) | **New Hybrid `4/40L` CoreAI ANE INT8 Mode-2 + Metal 4 NAX (Zero `llama.cpp`)** | Delta vs `llama.cpp` Phase 16 | Quality / ANE / Thermal |
+   | Workload (`iPhone-A20-Pro`) | Original `llama.cpp` Phase 16 (Pure Metal GPU) | V14 Pure-GPU Metal 4 NAX (No ANE) | **New Hybrid `4/40L` CoreAI ANE INT8 Mode-2 + Metal 4 NAX** | Delta vs `llama.cpp` Phase 16 | Quality / ANE / Thermal |
    | --- | ---: | ---: | ---: | ---: | --- |
    | **C11 Code `n=128` (Cold / Warm)** | `35.66` / **`51.91 tok/s`** (`74.3 ms` med) | `31.09` / `32.65 tok/s` (`79.6 ms`) | **`40.97` / `52.36 tok/s`** (`52.18` R3, **`67.6 ms/cyc`**, `SLRU=97.2%`) | **`+5.31` cold (`+14.9%`) / `+0.45` warm (`-6.7 ms/cyc`)** | Exact `18047`, `700` ANE calls, **`nominal`** |
    | **C11 Code `n=256` (Cold / Warm)** | `37.75` / **`43.84 tok/s`** (`86.5 ms` med) | — | **`43.75` / `45.17 tok/s`** (**`72.4 ms/cyc`**, `SLRU=95.1%`) | **`+6.00` cold (`+15.9%`) / `+1.33` warm (`-14.1 ms/cyc`)** | Exact `18047`, `855` ANE calls, **`nominal`** |

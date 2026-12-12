@@ -33,65 +33,6 @@ enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct ChatMessage: Identifiable, Codable {
-    var id = UUID()
-    let isUser: Bool
-    var text: String
-    var statsLine: String = ""
-    var expectsThinking: Bool = false
-    var toolEvents: [AgentToolEvent] = []
-}
-
-/// Lock-protected atomic stop flag so `shouldStop` in the decode loop NEVER hops onto MainActor!
-private final class AtomicStopFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func set(_ value: Bool) {
-        lock.lock()
-        flag = value
-        lock.unlock()
-    }
-    var isStopped: Bool {
-        lock.lock()
-        let v = flag
-        lock.unlock()
-        return v
-    }
-}
-
-/// Lock-protected token staging buffer so `onToken` never spawns a MainActor Task on every decode cycle.
-private final class TokenStagingBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var buf = ""
-    private var lastHudUpdate: CFAbsoluteTime = 0
-    func append(_ s: String) {
-        guard !s.isEmpty else { return }
-        lock.lock()
-        buf.append(s)
-        lock.unlock()
-    }
-    func takeAll() -> String {
-        lock.lock()
-        let out = buf
-        buf.removeAll(keepingCapacity: true)
-        lock.unlock()
-        return out
-    }
-    func clear() {
-        lock.lock()
-        buf.removeAll(keepingCapacity: true)
-        lock.unlock()
-    }
-    func shouldPublishHud(minInterval: Double = 0.28) -> Bool {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        let ok = (now - lastHudUpdate) >= minInterval
-        if ok { lastHudUpdate = now }
-        lock.unlock()
-        return ok
-    }
-}
-
 private final class WeakVMBox: @unchecked Sendable {
     weak var vm: HybridChatViewModel?
     init(_ vm: HybridChatViewModel) { self.vm = vm }
@@ -112,8 +53,14 @@ final class HybridChatViewModel: ObservableObject {
         let maxCap = max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
         let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
         if saved >= 4.0 { return min(maxCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        return physGB >= 10.0 ? min(maxCap, 5.50) : 4.25
+        let suggestedGB = hybridDefaultExpertCapMiB < 4800 ? 5.50 : 5.75
+        return physGB >= 10.0 ? min(maxCap, suggestedGB) : 4.25
     }()
+    @Published var longPrefill = HybridLongPrefill(
+        rawValue: UserDefaults.standard.string(forKey: "q4_ane_long_prefill") ?? ""
+    ) ?? .automatic
+    @Published var gpuDecodeShared = ModelWeightsManager.isSupportedIphoneA20
+        && UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared")
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
         if [5120, 8192, 16384, 32768, 49152, 65536].contains(saved) { return saved }
@@ -156,8 +103,6 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneArch: String = ""
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
-    @Published var stopRequested: Bool = false
-    @Published var scrollTick: Int = 0
     @Published var coreAiCacheError: String? = nil
     @Published var coreAiRecompileNotice: String? = nil
     @Published var isRebuildingCache: Bool = false
@@ -170,14 +115,8 @@ final class HybridChatViewModel: ObservableObject {
     private var genTask: Task<Void, Never>? = nil
     private var trickleTask: Task<Void, Never>? = nil
     private var monitorTask: Task<Void, Never>? = nil
-    private let stopFlag = AtomicStopFlag()
-    private let tokenStaging = TokenStagingBuffer()
     private var pendingStreamText: String = ""
-    private var activeAssistantIdx: Int = -1
-    private var streamFinished: Bool = true
-    private var lastBurstTime: CFAbsoluteTime = 0
-    private var emaCharsPerSec: Double = 140.0
-    private var emaBurstChars: Double = 24.0
+    private var activeReply: ChatReplyBuffer?
     private var pendingToolApprovalCont: CheckedContinuation<Bool, Never>? = nil
     private var needsRestoredContextCarry: Bool = false
 
@@ -190,7 +129,7 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     func savePersistedChat() {
-        let snapshot = Array(messages.suffix(40))
+        let snapshot = Array(messages.suffix(40)).map { PersistedChatMessage(from: $0) }
         guard !snapshot.isEmpty else {
             try? FileManager.default.removeItem(at: Self.chatPersistURL)
             return
@@ -202,9 +141,9 @@ final class HybridChatViewModel: ObservableObject {
 
     private func loadPersistedChat() {
         guard let data = try? Data(contentsOf: Self.chatPersistURL),
-              let restored = try? JSONDecoder().decode([ChatMessage].self, from: data),
+              let restored = try? JSONDecoder().decode([PersistedChatMessage].self, from: data),
               !restored.isEmpty else { return }
-        messages = restored
+        messages = restored.map { $0.toChatMessage() }
         needsRestoredContextCarry = true
     }
 
@@ -232,6 +171,11 @@ final class HybridChatViewModel: ObservableObject {
         Self.moeCacheMiB(forTotalRamGB: targetTotalRamGB, maxCtx: maxContextTokens)
     }
 
+    var decodeSharedLabel: String {
+        if isLoaded { return aneShExpActive ? "ANE" : "GPU" }
+        return gpuDecodeShared ? "GPU" : "ANE when available"
+    }
+
     var estimatedExpertsPerLayer: Int {
         // ~37.55 MiB per slot across all 40 trunk layers (exact-slab average 961 KiB/expert)
         return max(32, min(256, Int(Double(computedMoeCacheMiB) / 37.55)))
@@ -246,6 +190,8 @@ final class HybridChatViewModel: ObservableObject {
         maxCtx newMaxCtx: Int,
         maxOut newMaxOut: Int,
         thinking newThinking: Qwen4ThinkingLevel,
+        longPrefill newPrefill: HybridLongPrefill,
+        gpuDecodeShared newGpuDecodeShared: Bool,
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
@@ -253,17 +199,23 @@ final class HybridChatViewModel: ObservableObject {
         let clampedOut = max(128, min(validCtx, newMaxOut))
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
+            || (validCtx > 16384 && newPrefill != longPrefill)
+            || newGpuDecodeShared != gpuDecodeShared
         let thinkingChanged = (newThinking != thinkingLevel)
 
         targetTotalRamGB = clampedRam
         maxContextTokens = validCtx
         maxOutputTokens = clampedOut
         thinkingLevel = newThinking
+        longPrefill = newPrefill
+        gpuDecodeShared = newGpuDecodeShared
 
         UserDefaults.standard.set(clampedRam, forKey: "q4_ane_target_total_ram_gb")
         UserDefaults.standard.set(validCtx, forKey: "q4_ane_max_ctx")
         UserDefaults.standard.set(clampedOut, forKey: "q4_ane_max_out_tokens")
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
+        UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
+        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
@@ -280,6 +232,8 @@ final class HybridChatViewModel: ObservableObject {
             maxCtx: maxContextTokens,
             maxOut: maxOutputTokens,
             thinking: thinkingLevel,
+            longPrefill: longPrefill,
+            gpuDecodeShared: gpuDecodeShared,
             reloadIfNeeded: reloadNow
         )
     }
@@ -313,6 +267,8 @@ final class HybridChatViewModel: ObservableObject {
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
         let ctxToks = maxContextTokens
+        let prefill = longPrefill
+        let gpuShared = gpuDecodeShared
         statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
@@ -320,6 +276,8 @@ final class HybridChatViewModel: ObservableObject {
                 let sess = try await Qwen4HybridSession(
                     moeCacheMiB: cacheMiB,
                     maxCtx: ctxToks,
+                    longPrefill: prefill,
+                    gpuDecodeShared: gpuShared,
                     onProgress: { progress in
                         Task { @MainActor in
                             box.vm?.statusText = progress
@@ -410,10 +368,70 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     private func requestToolApproval(eventId: UUID) async -> Bool {
-        if stopRequested { return false }
+        if activeReply?.stopped ?? false { return false }
         return await withCheckedContinuation { cont in
             self.pendingToolApprovalId = eventId
             self.pendingToolApprovalCont = cont
+        }
+    }
+
+    private func publish(_ sample: ChatReplyBuffer.Metrics?) {
+        guard let sample else { return }
+        if sample.tps > 0 { decodeTps = sample.tps }
+        if sample.hitPct > 0 { slruHitPct = sample.hitPct }
+        if sample.tokensPerCycle > 0 { mtpTokPerCyc = sample.tokensPerCycle }
+        aneCalls = sample.calls
+        if sample.aneMs > 0 { aneMsPerCyc = sample.aneMs }
+    }
+
+    // Silky-smooth 30 Hz EMA constant-velocity character pacer.
+    // Mutates ONLY `@Observable message.text` (isolating redraws to the single active bubble)
+    // and refreshes global HUD metrics at most 4x/sec (zero GPU/ANE stalls!).
+    private func startStreaming(_ reply: ChatReplyBuffer, into message: ChatMessage) {
+        trickleTask?.cancel()
+        trickleTask = Task { @MainActor [weak self] in
+            var lastTick = CFAbsoluteTimeGetCurrent()
+            var lastBurst = lastTick
+            var lastMetrics = 0.0
+            var emaCharsPerSec = 140.0
+            var emaBurstChars = 18.0
+            var budget = 0.0
+            while !Task.isCancelled {
+                guard let self, self.activeReply === reply else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = min(0.08, max(0, now - lastTick))
+                lastTick = now
+                let update = reply.take(publishMetrics: now - lastMetrics >= 0.25)
+                if let sample = update.metrics {
+                    self.publish(sample)
+                    lastMetrics = now
+                }
+                if !update.text.isEmpty {
+                    let interval = now - lastBurst
+                    lastBurst = now
+                    let count = Double(update.text.count)
+                    emaBurstChars = 0.75 * emaBurstChars + 0.25 * count
+                    if interval > 0.02 && interval < 2.0 {
+                        let rate = min(650.0, max(35.0, count / interval))
+                        emaCharsPerSec = 0.75 * emaCharsPerSec + 0.25 * rate
+                    }
+                    self.pendingStreamText.append(update.text)
+                }
+                let available = self.pendingStreamText.count
+                if available > 0 {
+                    let ratio = Double(available) / max(18.0, emaBurstChars * 1.25)
+                    budget += emaCharsPerSec * min(2.4, max(0.55, 0.55 + 0.45 * ratio)) * dt
+                    let take = min(available, Int(budget))
+                    if take > 0 {
+                        budget -= Double(take)
+                        message.text.append(contentsOf: self.pendingStreamText.prefix(take))
+                        self.pendingStreamText.removeFirst(take)
+                    }
+                } else {
+                    budget = min(budget, 1.0)
+                }
+                try? await Task.sleep(nanoseconds: 33_000_000) // ~30 Hz fluid character reveal
+            }
         }
     }
 
@@ -510,9 +528,8 @@ final class HybridChatViewModel: ObservableObject {
         guard !userText.isEmpty, let sess = session, !isGenerating else { return }
         if overridePrompt == nil { inputText = "" }
         isGenerating = true
-        stopRequested = false
-        stopFlag.set(false)
-        tokenStaging.clear()
+        let reply = ChatReplyBuffer()
+        activeReply = reply
 
         let activeThinking = thinkingLevel
         let maxOut = maxOutputTokens
@@ -525,7 +542,8 @@ final class HybridChatViewModel: ObservableObject {
         let priorSnapshot = messages.map { (isUser: $0.isUser, text: $0.text) }
         messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
         let assistantIdx = messages.count
-        messages.append(ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off))
+        let assistantMsg = ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off)
+        messages.append(assistantMsg)
         savePersistedChat()
         let idleStatusText = statusText
         statusText = isAgent ? "Preparing Qwen4 Agent prefix..." : "Prefilling..."
@@ -536,44 +554,9 @@ final class HybridChatViewModel: ObservableObject {
             : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
 
         self.pendingStreamText = ""
-        self.activeAssistantIdx = assistantIdx
-        self.streamFinished = false
-        self.lastBurstTime = CFAbsoluteTimeGetCurrent()
-        self.emaCharsPerSec = 240.0
-        self.emaBurstChars = 24.0
-
-        // Lightweight 12.5 Hz UI pacer: drains lock-protected TokenStagingBuffer without starving the GPU/ANE loop!
         trickleTask?.cancel()
-        trickleTask = Task { @MainActor [weak self] in
-            var tickCount = 0
-            while !Task.isCancelled {
-                guard let self else { break }
-                let incoming = self.tokenStaging.takeAll()
-                if !incoming.isEmpty {
-                    self.pendingStreamText.append(incoming)
-                }
-                if !self.pendingStreamText.isEmpty, self.activeAssistantIdx >= 0, self.activeAssistantIdx < self.messages.count {
-                    let take = self.streamFinished ? self.pendingStreamText.count : min(self.pendingStreamText.count, max(32, self.pendingStreamText.count / 2 + 16))
-                    if take > 0 {
-                        let idx = self.pendingStreamText.index(self.pendingStreamText.startIndex, offsetBy: take, limitedBy: self.pendingStreamText.endIndex) ?? self.pendingStreamText.endIndex
-                        self.messages[self.activeAssistantIdx].text.append(contentsOf: self.pendingStreamText[..<idx])
-                        self.pendingStreamText.removeSubrange(..<idx)
-                        tickCount += 1
-                        if tickCount % 2 == 0 || self.pendingStreamText.isEmpty {
-                            self.scrollTick &+= 1
-                        }
-                    }
-                } else if self.streamFinished {
-                    self.scrollTick &+= 1
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 80_000_000) // ~12.5 Hz crisp live Markdown streaming (< 3% main-thread CPU)
-            }
-        }
 
         let box = WeakVMBox(self)
-        let stopFlagRef = self.stopFlag
-        let stagingRef = self.tokenStaging
         genTask = Task.detached(priority: .userInitiated) {
             var summary = ""
             var prefixNote = ""
@@ -658,7 +641,7 @@ final class HybridChatViewModel: ObservableObject {
                 }
 
                 for round in 0..<maxRounds {
-                    if stopFlagRef.isStopped {
+                    if reply.stopped || Task.isCancelled {
                         turnLog.append("[round \(round)] stopped by user")
                         break
                     }
@@ -668,9 +651,11 @@ final class HybridChatViewModel: ObservableObject {
                     lastExpectsThinking = roundExpectsThinking
 
                     if round > 0 {
-                        stagingRef.clear()
+                        reply.clearText()
                         await MainActor.run {
-                            guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                            guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                            vm.trickleTask?.cancel()
+                            vm.trickleTask = nil
                             vm.pendingStreamText = ""
                             vm.messages[assistantIdx].text = ""
                             vm.messages[assistantIdx].expectsThinking = roundExpectsThinking
@@ -684,11 +669,11 @@ final class HybridChatViewModel: ObservableObject {
                         enableMtp: true,
                         stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
                         shouldStop: {
-                            stopFlagRef.isStopped
+                            reply.stopped || Task.isCancelled
                         },
                         onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                             Task { @MainActor in
-                                guard let vm = box.vm else { return }
+                                guard let vm = box.vm, vm.activeReply === reply else { return }
                                 vm.prefillTps = tpsSoFar
                                 vm.aneCalls = aneCallsSoFar
                                 vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
@@ -698,7 +683,8 @@ final class HybridChatViewModel: ObservableObject {
                         },
                         onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                             Task { @MainActor in
-                                guard let vm = box.vm else { return }
+                                guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                 vm.prefillTps = preTps
                                 vm.aneCalls = aneCallsNow
                                 vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
@@ -707,21 +693,10 @@ final class HybridChatViewModel: ObservableObject {
                             }
                         },
                         onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
-                            stagingRef.append(piece)
-                            if stagingRef.shouldPublishHud(minInterval: 0.28) {
-                                let ramNow = hybridPhysFootprintMBPublic() / 1000.0
-                                let thermNow = hybridThermalStrPublic()
-                                Task { @MainActor in
-                                    guard let vm = box.vm else { return }
-                                    if curTps > 0 { vm.decodeTps = curTps }
-                                    if hitPct > 0 { vm.slruHitPct = hitPct }
-                                    if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
-                                    vm.aneCalls = aneCallsNow
-                                    if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
-                                    vm.ramGB = ramNow
-                                    vm.thermal = thermNow
-                                }
-                            }
+                            reply.append(piece, metrics: .init(
+                                tps: curTps, hitPct: hitPct,
+                                tokensPerCycle: tokPerCyc, calls: aneCallsNow, aneMs: aneMsCyc
+                            ))
                         }
                     )
                     summary = prefixNote + res.summary
@@ -738,11 +713,14 @@ final class HybridChatViewModel: ObservableObject {
                     hadAnyToolCall = true
 
                     // Flush stream buffer cleanly and strip raw <tool_call> XML before showing tool cards
-                    let flushedPreTool = stagingRef.takeAll()
+                    let flushedPreTool = reply.take(publishMetrics: true)
                     await MainActor.run {
-                        guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
-                        if !flushedPreTool.isEmpty {
-                            vm.pendingStreamText.append(flushedPreTool)
+                        guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                        vm.trickleTask?.cancel()
+                        vm.trickleTask = nil
+                        vm.publish(flushedPreTool.metrics)
+                        if !flushedPreTool.text.isEmpty {
+                            vm.pendingStreamText.append(flushedPreTool.text)
                         }
                         if !vm.pendingStreamText.isEmpty {
                             vm.messages[assistantIdx].text.append(vm.pendingStreamText)
@@ -770,7 +748,6 @@ final class HybridChatViewModel: ObservableObject {
                             vm.statusText = call.requiresUserConfirmation
                                 ? "Awaiting approval: \(call.shortSummary)"
                                 : "Running \(call.shortSummary)..."
-                            vm.scrollTick &+= 1
                         }
 
                         var approved = true
@@ -812,7 +789,6 @@ final class HybridChatViewModel: ObservableObject {
                             vm.messages[assistantIdx].toolEvents[eIdx].outputPreview = String(toolOut.prefix(800))
                             vm.messages[assistantIdx].toolEvents[eIdx].sourceLinks = toolLinks
                             vm.messages[assistantIdx].toolEvents[eIdx].durationMs = toolMs
-                            vm.scrollTick &+= 1
                         }
                     }
 
@@ -836,15 +812,17 @@ final class HybridChatViewModel: ObservableObject {
 
                 // Safety net: if tools ran but final bubble has NO visible answer (e.g., model still tried <tool_call> or burned maxOut in <think>),
                 // force one direct answer pass with <think></think> prefilled and NO tool-call stop tag.
-                let stoppedAfterLoop = stopFlagRef.isStopped
+                let stoppedAfterLoop = reply.stopped || Task.isCancelled
                 let finalVisible = Qwen4ToolCallParser.extractVisibleAnswer(from: lastRawText, expectsThinking: lastExpectsThinking)
                 if isAgent && !stoppedAfterLoop && hadAnyToolCall && finalVisible.isEmpty {
                     let curPosSynth = await sess.currentPos
                     turnLog.append("[forced-synthesis] triggered! pos=\(curPosSynth)/\(maxCtx) prevRaw=\(lastRawText.count)")
                     if curPosSynth + 256 < maxCtx {
-                        stagingRef.clear()
+                        reply.clearText()
                         await MainActor.run {
-                            guard let vm = box.vm, assistantIdx < vm.messages.count else { return }
+                            guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                            vm.trickleTask?.cancel()
+                            vm.trickleTask = nil
                             vm.pendingStreamText = ""
                             vm.messages[assistantIdx].text = ""
                             vm.messages[assistantIdx].expectsThinking = false
@@ -858,29 +836,23 @@ final class HybridChatViewModel: ObservableObject {
                             enableMtp: true,
                             stopOnSubstrings: [],
                             shouldStop: {
-                                stopFlagRef.isStopped
+                                reply.stopped || Task.isCancelled
                             },
                             onPrefillProgress: nil,
                             onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                                 Task { @MainActor in
-                                    guard let vm = box.vm else { return }
+                                    guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                    vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                     vm.prefillTps = preTps
                                     vm.aneCalls = aneCallsNow
                                     vm.statusText = String(format: "Writing final answer · %d tok @ %.0f t/s", nTok, preTps)
                                 }
                             },
                             onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
-                                stagingRef.append(piece)
-                                if stagingRef.shouldPublishHud(minInterval: 0.28) {
-                                    Task { @MainActor in
-                                        guard let vm = box.vm else { return }
-                                        if curTps > 0 { vm.decodeTps = curTps }
-                                        if hitPct > 0 { vm.slruHitPct = hitPct }
-                                        if tokPerCyc > 0 { vm.mtpTokPerCyc = tokPerCyc }
-                                        vm.aneCalls = aneCallsNow
-                                        if aneMsCyc > 0 { vm.aneMsPerCyc = aneMsCyc }
-                                    }
-                                }
+                                reply.append(piece, metrics: .init(
+                                    tps: curTps, hitPct: hitPct,
+                                    tokensPerCycle: tokPerCyc, calls: aneCallsNow, aneMs: aneMsCyc
+                                ))
                             }
                         )
                         summary = prefixNote + synthRes.summary
@@ -898,20 +870,24 @@ final class HybridChatViewModel: ObservableObject {
             let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
             let finalPos = await sess.currentPos
-            let remainingStaged = stagingRef.takeAll()
             await MainActor.run {
-                if let vm = box.vm {
-                    vm.streamFinished = true
+                if let vm = box.vm, vm.activeReply === reply {
+                    vm.activeReply = nil
+                    vm.trickleTask?.cancel()
+                    vm.trickleTask = nil
+                    let last = reply.take(publishMetrics: true)
+                    vm.publish(last.metrics)
                     vm.currentCtxPos = finalPos
-                    if !remainingStaged.isEmpty {
-                        vm.pendingStreamText.append(remainingStaged)
-                    }
-                    if !vm.pendingStreamText.isEmpty, assistantIdx < vm.messages.count {
-                        vm.messages[assistantIdx].text.append(vm.pendingStreamText)
-                        vm.pendingStreamText = ""
-                    }
                     if assistantIdx < vm.messages.count {
-                        vm.messages[assistantIdx].statsLine = finalSummary
+                        let message = vm.messages[assistantIdx]
+                        if !vm.pendingStreamText.isEmpty {
+                            message.text.append(vm.pendingStreamText)
+                            vm.pendingStreamText = ""
+                        }
+                        if !last.text.isEmpty {
+                            message.text.append(last.text)
+                        }
+                        message.statsLine = finalSummary
                     }
                     vm.statusText = idleStatusText
                     if let errStr = finalCoreAiErr {
@@ -919,7 +895,6 @@ final class HybridChatViewModel: ObservableObject {
                     }
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
-                    vm.scrollTick &+= 1
                     vm.isGenerating = false
                     vm.savePersistedChat()
                 }
@@ -928,13 +903,13 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     func stop() {
-        stopRequested = true
-        stopFlag.set(true)
+        activeReply?.stop()
         resolveToolApproval(false)
     }
 
     func unloadEngine() {
         stop()
+        activeReply = nil
         genTask?.cancel()
         genTask = nil
         trickleTask?.cancel()
@@ -954,8 +929,6 @@ final class HybridChatViewModel: ObservableObject {
         trickleTask?.cancel()
         trickleTask = nil
         pendingStreamText = ""
-        activeAssistantIdx = -1
-        streamFinished = true
         messages.removeAll()
         needsRestoredContextCarry = false
         savePersistedChat()
@@ -1072,7 +1045,7 @@ struct HybridChatView: View {
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
-        ("Tetris HTML", "Make a game of tetris in HTML", nil),
+        ("Tetris HTML", hybridTetrisShortcut, nil),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
         ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
         ("8K Prefill", HybridChatView.build8KPrefillPrompt(), "[8K Prefill Test (~8,100 tokens)] Recall hidden passkey FORGE-NAX-8192 from Section 14 across 2×4K chunks."),
@@ -1397,7 +1370,7 @@ struct HybridChatView: View {
                                     Text("Anemll Forge · Qwen4-35B-A3B")
                                         .font(.system(size: 17, weight: .bold, design: .rounded))
                                         .foregroundColor(.white)
-                                    Text("CoreAI ANE Mode-2 INT8 (6L GDN + 40L ShExp decode, 30L p128 prefill) + Metal 4 NAX MoE + \(vm.maxContextLabel) QSA + SSD Engram")
+                                    Text("CoreAI ANE Mode-2 INT8 · Metal 4 NAX MoE · \(vm.maxContextLabel) QSA · SSD Engram\nDecode shared experts on \(vm.decodeSharedLabel)")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)
@@ -1511,8 +1484,10 @@ struct HybridChatView: View {
                             proxy.scrollTo("chatBottom", anchor: .bottom)
                         }
                     }
-                    .onChange(of: vm.scrollTick) { _, _ in
-                        if !userScrolledUp {
+                    .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                        geometry.contentSize.height
+                    } action: { oldHeight, newHeight in
+                        if newHeight > oldHeight && !userScrolledUp {
                             proxy.scrollTo("chatBottom", anchor: .bottom)
                         }
                     }
@@ -2268,6 +2243,8 @@ private struct RamBudgetSheet: View {
     @State private var draftTotalGB: Double = 5.75
     @State private var draftMaxCtx: Int = 16384
     @State private var draftMaxOut: Int = 2048
+    @State private var draftLongPrefill: HybridLongPrefill = .automatic
+    @State private var draftGpuDecodeShared = false
     @State private var draftThinking: Qwen4ThinkingLevel = .off
 
     private var previewCacheMiB: Int {
@@ -2289,6 +2266,8 @@ private struct RamBudgetSheet: View {
 
     private var needsEngineReload: Bool {
         (abs(draftTotalGB - vm.targetTotalRamGB) > 0.01) || (draftMaxCtx != vm.maxContextTokens)
+            || (draftMaxCtx > 16384 && draftLongPrefill != vm.longPrefill)
+            || draftGpuDecodeShared != vm.gpuDecodeShared
     }
 
     private func applyAndDismiss() {
@@ -2297,6 +2276,8 @@ private struct RamBudgetSheet: View {
             maxCtx: draftMaxCtx,
             maxOut: draftMaxOut,
             thinking: draftThinking,
+            longPrefill: draftLongPrefill,
+            gpuDecodeShared: draftGpuDecodeShared,
             reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
         )
         dismiss()
@@ -2398,6 +2379,36 @@ private struct RamBudgetSheet: View {
                     Text("Context Window (No ANE Recompile Needed)")
                 } footer: {
                     Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, MoE SLRU cache auto-reserves KV headroom to stay safely under iOS jetsam limits.")
+                }
+
+                if ModelWeightsManager.isSupportedIphoneA20 {
+                    Section {
+                        Picker("Decode shared experts", selection: $draftGpuDecodeShared) {
+                            Text("ANE when available").tag(false)
+                            Text("GPU").tag(true)
+                        }
+                        .pickerStyle(.menu)
+                    } footer: {
+                        Text("GPU can reduce waiting during repeated replies. ANE still runs recurrent layers and eligible long-prompt work. Changing this setting reloads the engine and may change generated text.")
+                    }
+                }
+
+                if draftMaxCtx > 16384 && ModelWeightsManager.isSupportedIphoneA20 {
+                    Section {
+                        Picker("Long-context inference", selection: $draftLongPrefill) {
+                            Text("Automatic").tag(HybridLongPrefill.automatic)
+                            Text("ANE + NAX").tag(HybridLongPrefill.duo)
+                            Text("ANE + NAX with Accelerate tail").tag(HybridLongPrefill.duoTail)
+                            Text("Accelerate tail + compact drafts").tag(HybridLongPrefill.duoCompact)
+                        }
+                        .pickerStyle(.menu)
+                    } footer: {
+                        if draftLongPrefill == .duoCompact {
+                            Text("Uses ANE + NAX with the Accelerate tail. On long prompts, a smaller draft vocabulary can speed up replies. The full model checks every proposal. Speed varies by language and prompt.")
+                        } else {
+                            Text("ANE + NAX uses shared experts when the p3072 model is installed. Accelerate handles the final partial block of key and value projections.")
+                        }
+                    }
                 }
 
                 Section {
@@ -2567,6 +2578,8 @@ private struct RamBudgetSheet: View {
                 draftMaxCtx = vm.maxContextTokens
                 draftMaxOut = vm.maxOutputTokens
                 draftThinking = vm.thinkingLevel
+                draftLongPrefill = vm.longPrefill
+                draftGpuDecodeShared = vm.gpuDecodeShared
             }
         }
         .preferredColorScheme(.dark)

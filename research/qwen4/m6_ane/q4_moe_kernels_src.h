@@ -1,7 +1,7 @@
 #pragma once
 // Auto-generated embedded Metal 4 shader source from q4_moe_kernels.metal
 static const char kQ4MoeMetalSource[] = R"Q4MOE(
-// Standalone Self-Contained Metal 4 MoE Kernels for Qwen4-35B-A3B (ZERO ggml / llama.cpp runtime dependency!)
+// Standalone Self-Contained Metal 4 MoE Kernels for Qwen4-35B-A3B
 // Quantization block formats, codebooks, and dequantizers adapted from ggml (MIT License, Georgi Gerganov / ggml-org).
 #include <metal_stdlib>
 #ifdef Q4_HAS_TENSOR
@@ -1104,6 +1104,19 @@ struct MoeArgs {
     uint32_t n_active;
 };
 
+// A zero stride selects an indirect table of the active decode slots.
+// The host declares the matching page-aligned buffers on this encoder.
+#ifdef Q4_HAS_TENSOR
+struct MoeSlotAddress { device const uint8_t *base; };
+#endif
+inline device const uint8_t *moe_slot_base(device const uint8_t *slab,
+                                            constant MoeArgs &a, int slot) {
+#ifdef Q4_HAS_TENSOR
+    if (!a.slot_bytes) return ((device const MoeSlotAddress *)slab)[slot].base;
+#endif
+    return slab + a.slab_off + (size_t)slot * a.slot_bytes;
+}
+
 // 1. Direct Fused Gate + Up + SwiGLU for T == 1 (or small T):
 //    Vectorized half4 dequant + post-dot dl + preloaded X[t] in half4 registers + half act_out!
 //    Grid: (512 / 8 = 64, 8, T), TG: (32, 4, 1) -> 4 SGs x 2 rows = 8 rows/TG!
@@ -1138,7 +1151,7 @@ kernel void moe_gate_up_swiglu_t(
     }
 
     const int32_t slot = slot_ids[t * 8 + k];
-    device const uint8_t *exp_base = slab + a.slab_off + (size_t)slot * a.slot_bytes;
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate);
     device const block_t *Wu = (device const block_t *)(exp_base + a.off_up);
 
@@ -1164,23 +1177,59 @@ kernel void moe_gate_up_swiglu_t(
     }
 }
 
-// 2a. Chunk-Balanced Expert-Grouped Fused Gate + Up + SwiGLU for T == 4..15 (max_chunk <= 4):
-//     NR_SG = 2 (16 accumulators -> 2x occupancy + 2x grid parallelism!) & shX[0..cnt-1] hoisted ONCE per s!
-//     Grid: (512 / 8 = 64, n_chunks, 1), TG: (32, 4, 1) -> 4 SGs x 2 rows = 8 rows/TG!
+// 2a. Grouped decode uses one to four routes per expert. Each SIMD
+// group computes two rows of the gate and up projections. The group's
+// width is uniform, so specialize the accumulators and the input loads.
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), int N>
+inline void moe_gu_simd(device const block_t *gate, device const block_t *up,
+                        device const float *x, device const uint *tk, device half *out,
+                        uint lane, uint row0) {
+    float g[2][N] = {}, u[2][N] = {};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        half4x4 v[N];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            device const float4 *a = (device const float4 *)(x + (tk[j] >> 3) * 2048 + s * 512 + lane * 16);
+            v[j] = half4x4(half4(a[0]), half4(a[1]), half4(a[2]), half4(a[3]));
+        }
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            half4x4 wg, wu;
+            const uint ib = r * 8 + s * 2 + (lane >> 4);
+            float dg = deq_fn(gate + ib, short(lane & 15), wg);
+            float du = deq_fn(up + ib, short(lane & 15), wu);
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                g[r][j] = fma(dg, dot4_h4(wg, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                u[r][j] = fma(du, dot4_h4(wu, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float a = simd_sum(g[r][j]);
+            float b = simd_sum(u[r][j]);
+            if (!lane) out[tk[j] * 512 + row0 + r] = half((a / (1.0f + exp(-a))) * b);
+        }
+    }
+}
+
 template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
 kernel void moe_gate_up_swiglu_grouped_t(
         device const uint8_t  *slab        [[buffer(0)]],
         device const float    *X           [[buffer(1)]], // [T, 2048]
         device const int32_t  *act_slots   [[buffer(2)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(3)]], // [n_chunks + 1] (each chunk <= 4 tokens!)
-        device const uint16_t *pair_tk     [[buffer(4)]], // [T * 8] packed (t << 3) | k
+        device const uint32_t *pair_tk     [[buffer(4)]], // [T * 8] packed (t << 3) | k
         device       half     *act_out     [[buffer(5)]], // [T, 8, 512] fp16
         constant     MoeArgs  &a           [[buffer(6)]],
         uint2 tgid                         [[threadgroup_position_in_grid]],
         uint2 lid                          [[thread_position_in_threadgroup]]) {
     const uint lane = lid.x;
     const uint sg   = lid.y;
-    const uint tid  = sg * 32 + lane;
     const uint row0 = tgid.x * 8 + sg * 2;
     const uint ai   = tgid.y;
     if (row0 >= 512 || ai >= a.n_active) return;
@@ -1188,82 +1237,19 @@ kernel void moe_gate_up_swiglu_grouped_t(
     const uint p0  = pair_offs[ai];
     const uint p1  = pair_offs[ai + 1];
     const uint cnt = p1 - p0;
-    if (cnt == 0) return;
-
-    const uint ib0 = lane >> 4;
-    const uint il  = lane & 15u;
-    const uint l4  = ib0 * 64 + il * 4;
+    if (cnt == 0 || cnt > 4) return;
 
     const int32_t slot = act_slots[ai];
-    device const uint8_t *exp_base = slab + a.slab_off + (size_t)slot * a.slot_bytes;
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
     device const block_t *Wu = (device const block_t *)(exp_base + a.off_up)   + (size_t)row0 * 8;
 
-    threadgroup half4 shX[4][128];
-    threadgroup uint  sh_tk[4];
-    if (tid < cnt) sh_tk[tid] = pair_tk[p0 + tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    float g00=0, g01=0, g02=0, g03=0, u00=0, u01=0, u02=0, u03=0;
-    float g10=0, g11=0, g12=0, g13=0, u10=0, u11=0, u12=0, u13=0;
-
-    for (uint s = 0; s < 4; s++) {
-        uint k4 = s * 128 + tid;
-        for (uint j = 0; j < cnt; j++) {
-            device const float4 *xj = (device const float4 *)(X + (size_t)(sh_tk[j] >> 3) * 2048);
-            shX[j][tid] = half4(xj[k4]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint ib = s * 2 + ib0;
-        half4 a0 = shX[0][l4+0], a1 = shX[0][l4+1], a2 = shX[0][l4+2], a3 = shX[0][l4+3];
-        half4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-        half4 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-        half4 d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-        if (cnt > 1) { b0 = shX[1][l4+0]; b1 = shX[1][l4+1]; b2 = shX[1][l4+2]; b3 = shX[1][l4+3]; }
-        if (cnt > 2) { c0 = shX[2][l4+0]; c1 = shX[2][l4+1]; c2 = shX[2][l4+2]; c3 = shX[2][l4+3]; }
-        if (cnt > 3) { d0 = shX[3][l4+0]; d1 = shX[3][l4+1]; d2 = shX[3][l4+2]; d3 = shX[3][l4+3]; }
-
-        #define ACC_ROW(R, G0, G1, G2, G3, U0, U1, U2, U3) \
-        { \
-            half4x4 w; \
-            float dl = deq_fn(Wg + (R) * 8 + ib, (short)il, w); \
-            G0 = fma(dl, dot4_h4(w, a0, a1, a2, a3), G0); \
-            if (cnt > 1) G1 = fma(dl, dot4_h4(w, b0, b1, b2, b3), G1); \
-            if (cnt > 2) G2 = fma(dl, dot4_h4(w, c0, c1, c2, c3), G2); \
-            if (cnt > 3) G3 = fma(dl, dot4_h4(w, d0, d1, d2, d3), G3); \
-            dl = deq_fn(Wu + (R) * 8 + ib, (short)il, w); \
-            U0 = fma(dl, dot4_h4(w, a0, a1, a2, a3), U0); \
-            if (cnt > 1) U1 = fma(dl, dot4_h4(w, b0, b1, b2, b3), U1); \
-            if (cnt > 2) U2 = fma(dl, dot4_h4(w, c0, c1, c2, c3), U2); \
-            if (cnt > 3) U3 = fma(dl, dot4_h4(w, d0, d1, d2, d3), U3); \
-        }
-        ACC_ROW(0, g00, g01, g02, g03, u00, u01, u02, u03)
-        ACC_ROW(1, g10, g11, g12, g13, u10, u11, u12, u13)
-        #undef ACC_ROW
-        if (s < 3) threadgroup_barrier(mem_flags::mem_threadgroup);
+    switch (cnt) {
+        case 1: moe_gu_simd<block_t, deq_fn, 1>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 2: moe_gu_simd<block_t, deq_fn, 2>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 3: moe_gu_simd<block_t, deq_fn, 3>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 4: moe_gu_simd<block_t, deq_fn, 4>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
     }
-
-    #define STORE_ROW(R, G0, G1, G2, G3, U0, U1, U2, U3) \
-    { \
-        float sg0 = simd_sum(G0), su0 = simd_sum(U0); \
-        if (lane == 0) act_out[(size_t)sh_tk[0] * 512 + row0 + (R)] = half((sg0 / (1.0f + exp(-sg0))) * su0); \
-        if (cnt > 1) { \
-            float sg1 = simd_sum(G1), su1 = simd_sum(U1); \
-            if (lane == 0) act_out[(size_t)sh_tk[1] * 512 + row0 + (R)] = half((sg1 / (1.0f + exp(-sg1))) * su1); \
-        } \
-        if (cnt > 2) { \
-            float sg2 = simd_sum(G2), su2 = simd_sum(U2); \
-            if (lane == 0) act_out[(size_t)sh_tk[2] * 512 + row0 + (R)] = half((sg2 / (1.0f + exp(-sg2))) * su2); \
-        } \
-        if (cnt > 3) { \
-            float sg3 = simd_sum(G3), su3 = simd_sum(U3); \
-            if (lane == 0) act_out[(size_t)sh_tk[3] * 512 + row0 + (R)] = half((sg3 / (1.0f + exp(-sg3))) * su3); \
-        } \
-    }
-    STORE_ROW(0, g00, g01, g02, g03, u00, u01, u02, u03)
-    STORE_ROW(1, g10, g11, g12, g13, u10, u11, u12, u13)
-    #undef STORE_ROW
 }
 
 // 2b. 8-Token Expert-Grouped Fused Gate + Up + SwiGLU for Prefill T >= 16 (max_chunk <= 8):
@@ -1276,7 +1262,7 @@ kernel void moe_gate_up_swiglu_grouped8_t(
         device const float    *X           [[buffer(1)]], // [T, 2048]
         device const int32_t  *act_slots   [[buffer(2)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(3)]], // [n_chunks + 1] (each chunk <= 8 tokens!)
-        device const uint16_t *pair_tk     [[buffer(4)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(4)]], // [T * 8]
         device       half     *act_out     [[buffer(5)]], // [T, 8, 512] fp16
         constant     MoeArgs  &a           [[buffer(6)]],
         uint2 tgid                         [[threadgroup_position_in_grid]],
@@ -1298,7 +1284,7 @@ kernel void moe_gate_up_swiglu_grouped8_t(
     const uint l4  = ib0 * 64 + il * 4;
 
     const int32_t slot = act_slots[ai];
-    device const uint8_t *exp_base = slab + a.slab_off + (size_t)slot * a.slot_bytes;
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
     device const block_t *Wu = (device const block_t *)(exp_base + a.off_up)   + (size_t)row0 * 8;
 
@@ -1399,7 +1385,7 @@ kernel void moe_down_reduce_t(
 
     const int32_t slot = slot_ids[t * 8 + k];
     const float   wt   = wts[t * 8 + k];
-    device const block_t *Wd = (device const block_t *)(slab + a.slab_off + (size_t)slot * a.slot_bytes + a.off_down);
+    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
 
     threadgroup float sh[8][4];
     for (uint r = 0; r < 4; r++) {
@@ -1420,6 +1406,28 @@ kernel void moe_down_reduce_t(
 
 // 3b. Chunk-Balanced Expert-Grouped Down + Router Weight for T == 4..15 (max_chunk <= 4, fp16 act):
 //     Grid: (2048 / 64 = 32, n_chunks, 1), TG: (32, 4, 1) -> 4 SGs x 16 rows = 64 rows/TG!
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), int N>
+inline void moe_down_simd(device const block_t *wd, device const half *act, device const float *wts,
+                        device const uint *tk, device float *out, uint lane, uint row0) {
+    half4x4 v[N];
+    float weight[N];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        v[j] = ((device const half4x4 *)act)[tk[j] * 32 + lane];
+        weight[j] = wts[tk[j]];
+    }
+    #pragma unroll 2
+    for (int r = 0; r < 16; ++r) {
+        half4x4 w;
+        float scale = deq_fn(wd + (row0 + r) * 2 + (lane >> 4), short(lane & 15), w);
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float sum = simd_sum(scale * dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]));
+            if (!lane) out[tk[j] * 2048 + row0 + r] = sum * weight[j];
+        }
+    }
+}
+
 template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
 kernel void moe_down_grouped_t(
         device const uint8_t  *slab        [[buffer(0)]],
@@ -1427,7 +1435,7 @@ kernel void moe_down_grouped_t(
         device const float    *wts         [[buffer(2)]], // [T, 8]
         device const int32_t  *act_slots   [[buffer(3)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(4)]], // [n_chunks + 1] (each chunk <= 4 tokens!)
-        device const uint16_t *pair_tk     [[buffer(5)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(5)]], // [T * 8]
         device       float    *down_tmp    [[buffer(6)]], // [T, 8, 2048]
         constant     MoeArgs  &a           [[buffer(7)]],
         uint2 tgid                         [[threadgroup_position_in_grid]],
@@ -1435,7 +1443,6 @@ kernel void moe_down_grouped_t(
     constexpr uint NR_SG = 16;
     const uint lane = lid.x;
     const uint sg   = lid.y;
-    const uint tid  = sg * 32 + lane;
     const uint row0 = (tgid.x * 4 + sg) * NR_SG;
     const uint ai   = tgid.y;
     if (row0 >= 2048 || ai >= a.n_active) return;
@@ -1443,53 +1450,16 @@ kernel void moe_down_grouped_t(
     const uint p0  = pair_offs[ai];
     const uint p1  = pair_offs[ai + 1];
     const uint cnt = p1 - p0;
-    if (cnt == 0) return;
-
-    const uint ib = lane >> 4;
-    const uint il = lane & 15u;
-    const uint l4 = ib * 64 + il * 4;
+    if (cnt == 0 || cnt > 4) return;
 
     const int32_t slot = act_slots[ai];
-    device const block_t *Wd = (device const block_t *)(slab + a.slab_off + (size_t)slot * a.slot_bytes + a.off_down);
+    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
 
-    threadgroup half4 shA[4][128];
-    threadgroup uint  sh_tk[4];
-    threadgroup float sh_wt[4];
-    for (uint j = 0; j < cnt; j++) {
-        uint tk = pair_tk[p0 + j];
-        if (tid == 0) { sh_tk[j] = tk; sh_wt[j] = wts[tk]; }
-        shA[j][tid] = ((device const half4 *)(act + (size_t)tk * 512))[tid];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    half4 a0 = shA[0][l4+0], a1 = shA[0][l4+1], a2 = shA[0][l4+2], a3 = shA[0][l4+3];
-    half4 b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-    half4 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-    half4 d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-    uint  tk0 = sh_tk[0], tk1 = 0, tk2 = 0, tk3 = 0;
-    float wt0 = sh_wt[0], wt1 = 0, wt2 = 0, wt3 = 0;
-    if (cnt > 1) { b0 = shA[1][l4+0]; b1 = shA[1][l4+1]; b2 = shA[1][l4+2]; b3 = shA[1][l4+3]; tk1 = sh_tk[1]; wt1 = sh_wt[1]; }
-    if (cnt > 2) { c0 = shA[2][l4+0]; c1 = shA[2][l4+1]; c2 = shA[2][l4+2]; c3 = shA[2][l4+3]; tk2 = sh_tk[2]; wt2 = sh_wt[2]; }
-    if (cnt > 3) { d0 = shA[3][l4+0]; d1 = shA[3][l4+1]; d2 = shA[3][l4+2]; d3 = shA[3][l4+3]; tk3 = sh_tk[3]; wt3 = sh_wt[3]; }
-
-    for (uint r = 0; r < NR_SG; r++) {
-        uint row = row0 + r;
-        half4x4 wd;
-        float dl = deq_fn(Wd + (size_t)row * 2 + ib, (short)il, wd);
-        float s0 = simd_sum(dl * dot4_h4(wd, a0, a1, a2, a3)) * wt0;
-        if (lane == 0) down_tmp[(size_t)tk0 * 2048 + row] = s0;
-        if (cnt > 1) {
-            float s1 = simd_sum(dl * dot4_h4(wd, b0, b1, b2, b3)) * wt1;
-            if (lane == 0) down_tmp[(size_t)tk1 * 2048 + row] = s1;
-        }
-        if (cnt > 2) {
-            float s2 = simd_sum(dl * dot4_h4(wd, c0, c1, c2, c3)) * wt2;
-            if (lane == 0) down_tmp[(size_t)tk2 * 2048 + row] = s2;
-        }
-        if (cnt > 3) {
-            float s3 = simd_sum(dl * dot4_h4(wd, d0, d1, d2, d3)) * wt3;
-            if (lane == 0) down_tmp[(size_t)tk3 * 2048 + row] = s3;
-        }
+    switch (cnt) {
+        case 1: moe_down_simd<block_t, deq_fn, 1>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 2: moe_down_simd<block_t, deq_fn, 2>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 3: moe_down_simd<block_t, deq_fn, 3>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 4: moe_down_simd<block_t, deq_fn, 4>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
     }
 }
 
@@ -1503,7 +1473,7 @@ kernel void moe_down_grouped8_t(
         device const float    *wts         [[buffer(2)]], // [T, 8]
         device const int32_t  *act_slots   [[buffer(3)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(4)]], // [n_chunks + 1] (each chunk <= 8 tokens!)
-        device const uint16_t *pair_tk     [[buffer(5)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(5)]], // [T * 8]
         device       float    *down_tmp    [[buffer(6)]], // [T, 8, 2048]
         constant     MoeArgs  &a           [[buffer(7)]],
         uint2 tgid                         [[threadgroup_position_in_grid]],
@@ -1526,7 +1496,7 @@ kernel void moe_down_grouped8_t(
     const uint l4 = ib * 64 + il * 4;
 
     const int32_t slot = act_slots[ai];
-    device const block_t *Wd = (device const block_t *)(slab + a.slab_off + (size_t)slot * a.slot_bytes + a.off_down);
+    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
 
     threadgroup half4 shA[8][128];
     threadgroup uint  sh_tk[8];
@@ -1625,7 +1595,7 @@ kernel void moe_gu_mm64x32_t(
         device const float    *X           [[buffer(1)]], // [T, 2048]
         device const int32_t  *act_slots   [[buffer(2)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(3)]], // [n_chunks + 1] (each chunk <= 32 tokens!)
-        device const uint16_t *pair_tk     [[buffer(4)]], // [T * 8] packed (t << 3) | k
+        device const uint32_t *pair_tk     [[buffer(4)]], // [T * 8] packed (t << 3) | k
         device       half     *act_out     [[buffer(5)]], // [T, 8, 512] fp16
         constant     MoeMmArgs &a          [[buffer(6)]],
         threadgroup  char     *shmem       [[threadgroup(0)]],
@@ -1804,7 +1774,7 @@ kernel void moe_down_mm64x32_t(
         device const float    *wts         [[buffer(2)]], // [T, 8]
         device const int32_t  *act_slots   [[buffer(3)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(4)]], // [n_chunks + 1] (each chunk <= 32 tokens!)
-        device const uint16_t *pair_tk     [[buffer(5)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(5)]], // [T * 8]
         device       float    *down_tmp    [[buffer(6)]], // [T, 8, 2048]
         constant     MoeMmArgs &a          [[buffer(7)]],
         threadgroup  char     *shmem       [[threadgroup(0)]],
@@ -1938,7 +1908,7 @@ kernel void moe_gu_nax_t(
         device const float    *X           [[buffer(1)]], // [T, 2048]
         device const int32_t  *act_slots   [[buffer(2)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(3)]], // [n_chunks + 1] (each chunk <= 32 tokens!)
-        device const uint16_t *pair_tk     [[buffer(4)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(4)]], // [T * 8]
         device       half     *act_out     [[buffer(5)]], // [T, 8, 512] fp16
         constant     MoeMmArgs &a          [[buffer(6)]],
         threadgroup  char     *shmem       [[threadgroup(0)]],
@@ -2064,7 +2034,7 @@ kernel void moe_down_nax_t(
         device const float    *wts         [[buffer(2)]], // [T, 8]
         device const int32_t  *act_slots   [[buffer(3)]], // [n_chunks]
         device const uint32_t *pair_offs   [[buffer(4)]], // [n_chunks + 1]
-        device const uint16_t *pair_tk     [[buffer(5)]], // [T * 8]
+        device const uint32_t *pair_tk     [[buffer(5)]], // [T * 8]
         device       half     *down_tmp    [[buffer(6)]], // [T, 8, 2048] fp16 (2x less RAM & DRAM!)
         constant     MoeMmArgs &a          [[buffer(7)]],
         threadgroup  char     *shmem       [[threadgroup(0)]],
@@ -2162,16 +2132,182 @@ kernel void moe_down_nax_t(
         down_tmp[(size_t)sh_tk[j] * 2048 + (r0 + col)] = half(sc[idx] * sh_wt[j]);
     }
 }
+
+// Packed prefill keeps activations in expert order through both products.
+// A 64-channel tile holds either 32 gate + 32 up rows or 64 down rows.
+// The paired gate/up product reads its input once per K step. Specialize
+// the final group of each expert to 32 routes whenever it fits.
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+inline half4x4 moe_packed_weights(device const block_t *w, short il) {
+    half4x4 block;
+    float scale = deq_fn(w, il, block);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) block[i] = half4(float4(block[i]) * scale);
+    return block;
+}
+
+// Every lane writes 16 contiguous weights per matrix. Both projections
+// reuse the weight storage for the final float results (64 x 64 at most).
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &),
+          bool gate_up, int NT>
+inline void moe_packed_product(device const block_t *weights, device const block_t *up,
+                               device half *input, uint cnt, ushort tid, threadgroup char *shmem) {
+    constexpr int K = gate_up ? 2048 : 512, NK = gate_up ? 64 : 32;
+    constexpr int lanes = NK / 16;
+    const int row = tid / lanes;
+    const short part = short(tid % lanes);
+    weights += row * (K / 256);
+    if (gate_up) up += row * (K / 256);
+    threadgroup half *sa = (threadgroup half *)shmem;
+    threadgroup half4 *w4 = (threadgroup half4 *)(sa + row * NK + part * 16);
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        sa, dextents<int32_t, 2>(NK, 64));
+    auto tB = tensor(input, dextents<int32_t, 2>(NK, int(cnt)), array<int, 2>({1, K}));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NT, 64, NK, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+    auto acc = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    #pragma unroll
+    for (uint i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    short il = part;
+    for (int k = 0; k < K; k += NK) {
+        half4x4 w = moe_packed_weights<block_t, deq_fn>(weights, il);
+        half4x4 u;
+        if (gate_up) u = moe_packed_weights<block_t, deq_fn>(up, il);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            w4[i] = w[i];
+            if (gate_up) w4[32 * NK / 4 + i] = u[i];
+        }
+        auto tile = tensor(input + k, dextents<int32_t, 2>(NK, int(cnt)), array<int, 2>({1, K}));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm.run(tile, tA, acc);
+        il += lanes;
+        if (il >= 16) {
+            il = part;
+            ++weights;
+            if (gate_up) ++up;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto dst = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        (threadgroup float *)shmem, dextents<int32_t, 2>(64, NT));
+    acc.store(dst);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+kernel void moe_gu_packed_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device half           *X           [[buffer(1)]], // [T * 8, 2048] in expert order
+        device const int32_t  *act_slots   [[buffer(2)]], // [n_chunks]
+        device const uint32_t *pair_offs   [[buffer(3)]], // [n_chunks + 1], at most 64 routes per group
+        device const uint32_t *pair_tk     [[buffer(4)]], // [T * 8]
+        device       half     *act_out     [[buffer(5)]], // [T * 8, 512] in expert order
+        constant     MoeMmArgs &a          [[buffer(6)]],
+        threadgroup  char     *shmem       [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int NR0 = 32, NT = 64;
+    const uint ai = tgpig.x;
+    const int  r0 = (int)tgpig.y * NR0;
+    if (ai >= a.n_active || r0 >= 512) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > NT) return;
+
+    const size_t slot = act_slots[ai];
+    const auto gate = (device const block_t *)(slab + a.off_gate + slot * a.stride_gate) + r0 * 8;
+    const auto up   = (device const block_t *)(slab + a.off_up   + slot * a.stride_up)   + r0 * 8;
+    device half *input = X + (size_t)p0 * 2048;
+    if (cnt <= 32) moe_packed_product<block_t, deq_fn, true, 32>(gate, up, input, cnt, tiitg, shmem);
+    else           moe_packed_product<block_t, deq_fn, true, 64>(gate, up, input, cnt, tiitg, shmem);
+
+    // Keep both projections in float until after SwiGLU.
+    threadgroup float4 *sc = (threadgroup float4 *)shmem;
+    for (uint i = tiitg; i < cnt * (NR0 / 4); i += 128) {
+        const uint j = i / (NR0 / 4);
+        const uint col = i % (NR0 / 4);
+        float4 g = sc[j * 16 + col];
+        float4 u = sc[j * 16 + col + NR0 / 4];
+        *(device half4 *)(act_out + (size_t)(p0 + j) * 512 + r0 + col * 4) = half4((g / (1.0f + exp(-g))) * u);
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+kernel void moe_down_packed_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device half           *act         [[buffer(1)]], // [T * 8, 512] in expert order
+        device const float    *wts         [[buffer(2)]], // [T, 8]
+        device const int32_t  *act_slots   [[buffer(3)]], // [n_chunks]
+        device const uint32_t *pair_offs   [[buffer(4)]], // [n_chunks + 1]
+        device const uint32_t *pair_tk     [[buffer(5)]], // [T * 8]
+        device       half     *down_tmp    [[buffer(6)]], // [T, 8, 2048] in token order
+        constant     MoeMmArgs &a          [[buffer(7)]],
+        threadgroup  char     *shmem       [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int NR0 = 64, NT = 64;
+    const uint ai = tgpig.x;
+    const int  r0 = (int)tgpig.y * NR0;
+    if (ai >= a.n_active || r0 >= 2048) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > NT) return;
+
+    threadgroup uint  sh_tk[NT];
+    threadgroup float sh_wt[NT];
+    if (tiitg < cnt) {
+        uint tk = pair_tk[p0 + tiitg];
+        sh_tk[tiitg] = tk;
+        sh_wt[tiitg] = wts[tk];
+    }
+
+    const size_t slot = act_slots[ai];
+    const auto down = (device const block_t *)(slab + a.off_down + slot * a.stride_down) + r0 * 2;
+    device half *input = act + (size_t)p0 * 512;
+    if (cnt <= 32) moe_packed_product<block_t, deq_fn, false, 32>(down, down, input, cnt, tiitg, shmem);
+    else           moe_packed_product<block_t, deq_fn, false, 64>(down, down, input, cnt, tiitg, shmem);
+
+    threadgroup float4 *sc = (threadgroup float4 *)shmem;
+    for (uint i = tiitg; i < cnt * (NR0 / 4); i += 128) {
+        const uint j = i / (NR0 / 4);
+        const uint col = (i % (NR0 / 4)) * 4;
+        *(device half4 *)(down_tmp + (size_t)sh_tk[j] * 2048 + r0 + col) = half4(sc[i] * sh_wt[j]);
+    }
+}
+
+kernel void moe_pack_routes(device const float4 *x [[buffer(0)]],
+                    device const uint *pairs [[buffer(1)]],
+                    device half4 *out [[buffer(2)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    out[gid.y * 512 + gid.x] = half4(x[(pairs[gid.y] >> 3) * 512 + gid.x]);
+}
 #endif // Q4_HAS_TENSOR
 
 #ifdef Q4_HAS_TENSOR
 #define INSTANTIATE_MOE_NAX(TAG, BLOCK_T, DEQ_FN) \
 template [[host_name("moe_gu_nax_" #TAG)]] \
 kernel void moe_gu_nax_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort); \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort); \
 template [[host_name("moe_down_nax_" #TAG)]] \
 kernel void moe_down_nax_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort);
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort); \
+template [[host_name("moe_gu_packed_" #TAG)]] \
+kernel void moe_gu_packed_t<BLOCK_T, DEQ_FN>( \
+    device const uint8_t *, device half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort); \
+template [[host_name("moe_down_packed_" #TAG)]] \
+kernel void moe_down_packed_t<BLOCK_T, DEQ_FN>( \
+    device const uint8_t *, device half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort);
 #else
 #define INSTANTIATE_MOE_NAX(TAG, BLOCK_T, DEQ_FN)
 #endif
@@ -2182,25 +2318,25 @@ kernel void moe_gate_up_swiglu_t<BLOCK_T, DEQ_FN>( \
     device const uint8_t *, device const float *, device const int32_t *, device half *, constant MoeArgs &, uint3, uint3); \
 template [[host_name("moe_gu_grp_" #TAG)]] \
 kernel void moe_gate_up_swiglu_grouped_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device half *, constant MoeArgs &, uint2, uint2); \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeArgs &, uint2, uint2); \
 template [[host_name("moe_gu_grp8_" #TAG)]] \
 kernel void moe_gate_up_swiglu_grouped8_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device half *, constant MoeArgs &, uint2, uint2); \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeArgs &, uint2, uint2); \
 template [[host_name("moe_gu_mm_" #TAG)]] \
 kernel void moe_gu_mm64x32_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
 template [[host_name("moe_down_" #TAG)]] \
 kernel void moe_down_reduce_t<BLOCK_T, DEQ_FN>( \
     device const uint8_t *, device const half *, device const int32_t *, device const float *, device float *, constant MoeArgs &, uint2, uint2); \
 template [[host_name("moe_down_grp_" #TAG)]] \
 kernel void moe_down_grouped_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device float *, constant MoeArgs &, uint2, uint2); \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2); \
 template [[host_name("moe_down_grp8_" #TAG)]] \
 kernel void moe_down_grouped8_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device float *, constant MoeArgs &, uint2, uint2); \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2); \
 template [[host_name("moe_down_mm_" #TAG)]] \
 kernel void moe_down_mm64x32_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint16_t *, device float *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
 INSTANTIATE_MOE_NAX(TAG, BLOCK_T, DEQ_FN)
 
 INSTANTIATE_MOE(q4_K,    block_q4_K,    dequantize_q4_K)

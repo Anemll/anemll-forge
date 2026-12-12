@@ -23,6 +23,17 @@ func hybridAvailMemMBPublic() -> Double {
     Double(os_proc_available_memory()) / 1e6
 }
 
+// Share the actual shortcut text with the CLI. Preserve the historical
+// longer benchmark under -prompt tetris so old results stay comparable.
+let hybridTetrisShortcut = "Make a game of tetris in HTML"
+
+// Mapped dense weights and the vocabulary head share the app memory limit
+// with the expert cache. Leave extra headroom on the ~6.44 GB iOS budget.
+let hybridDefaultExpertCapMiB: Int = {
+    let limitMB = hybridPhysFootprintMBPublic() + hybridAvailMemMBPublic()
+    return limitMB > 0 && limitMB < 6700 ? 4544 : 4800
+}()
+
 func hybridThermalStrPublic() -> String {
     switch ProcessInfo.processInfo.thermalState {
     case .nominal:  return "nominal"
@@ -100,19 +111,34 @@ private final class HybridBuf: @unchecked Sendable {
     }
 }
 
+// Only sample the synchronous CoreAI call. A Swift task may resume on a
+// different thread after an await, so a thread CPU clock cannot span drain.
+private struct SharedEncodeTiming {
+    var wallNs: UInt64 = 0
+    var threadNs: UInt64 = 0
+}
+
+@discardableResult
 @inline(__always)
 private func encodeANEImpl(
     _ fn: InferenceFunction,
     inputs: [String: InferenceFunction.AsyncValue],
     outputs outPairs: [(String, HybridBuf)],
-    to stream: ComputeStream
-) throws {
+    to stream: ComputeStream,
+    profileShared: Bool = false
+) throws -> SharedEncodeTiming {
     var views = InferenceFunction.AsyncMutableViews()
     switch outPairs.count {
     case 1:
         var m0 = outPairs[0].1.makeMut()
         views.insert(&m0, for: outPairs[0].0)
+        let wall = profileShared ? DispatchTime.now().uptimeNanoseconds : 0
+        let cpu = profileShared ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0
         _ = try fn.encode(inputs: inputs, outputViews: views, to: stream)
+        if profileShared {
+            let used = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu
+            return SharedEncodeTiming(wallNs: DispatchTime.now().uptimeNanoseconds - wall, threadNs: used)
+        }
     case 3:
         var m0 = outPairs[0].1.makeMut()
         var m1 = outPairs[1].1.makeMut()
@@ -138,6 +164,7 @@ private func encodeANEImpl(
     default:
         fatalError("Unsupported ANE output count \(outPairs.count)")
     }
+    return SharedEncodeTiming()
 }
 
 private func descIn(_ fn: InferenceFunction, _ name: String) -> NDArrayDescriptor {
@@ -376,48 +403,191 @@ private final class StreamPrefillChunk: @unchecked Sendable {
 private final class AneShExpRunner: @unchecked Sendable {
     let model: AIModel
     let fns: [InferenceFunction]
-    let inBuf: HybridBuf
-    let outBuf: HybridBuf
+    let inputs: [HybridBuf]
+    let outputs: [HybridBuf]
+    var inBuf: HybridBuf { inputs[0] }
+    var outBuf: HybridBuf { outputs[0] }
     let shStream: ComputeStream
-    let shQueue = DispatchQueue(label: "com.anemll.qwen4.ane_shexp", qos: .userInteractive)
+    let blockRows: Int
+    // One outstanding launch at a time. The Metal consumer waits on sem
+    // before it can read outBuf or let the next layer reuse either buffer.
+    private var encodeError: Error?
     let sem = DispatchSemaphore(value: 0)
+    private struct Submission: Sendable {
+        let layer: Int
+        let blocks: Int
+        let launched: UInt64
+    }
+    private var requests: AsyncStream<Submission>.Continuation?
+    private let shQueue: DispatchQueue?
+    private let profileSubmission: Bool
+    var submitMode: String { shQueue != nil ? "gcd" : (usesWorker ? "worker" : "task") }
+    private(set) var dispatchNs: UInt64 = 0
+    private(set) var encodeNs: UInt64 = 0
+    private(set) var coreAI = SharedEncodeTiming()
+    private(set) var drainNs: UInt64 = 0
+    var usesWorker: Bool { requests != nil }
     var calls: UInt64 = 0
     var sessionCalls: UInt64 = 0
     var waitMs: Double = 0
 
-    init(url: URL, dev: MTLDevice, eng: OpaquePointer) async throws {
+    init(url: URL, dev: MTLDevice, eng: OpaquePointer, prefillRows: Int? = nil) async throws {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        let env = ProcessInfo.processInfo.environment
+        let worker = env["Q4H_ANE_SH_WORKER"] == "1"
+        let queueDecode = prefillRows == nil && !worker && env["Q4H_ANE_SH_QUEUE"] == "1"
+        shQueue = queueDecode ? DispatchQueue(label: "com.anemll.qwen4.ane_shexp", qos: .userInteractive) : nil
+        profileSubmission = prefillRows == nil && env["Q4H_PROFILE_SH"] == "1"
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
         let m = try await AIModel(contentsOf: url, options: opts)
         var arr: [InferenceFunction] = []
         arr.reserveCapacity(40)
+        self.blockRows = prefillRows ?? 6
+        let suffix = prefillRows.map { "p\($0)" } ?? "t6"
         for il in 0..<40 {
-            arr.append(try m.loadFunction(named: String(format: "L%02d_sh_t6", il))!)
+            let name = String(format: "L%02d_sh_", il) + suffix
+            guard let fn = try m.loadFunction(named: name) else {
+                throw NSError(domain: "Qwen4Hybrid", code: 12, userInfo: [NSLocalizedDescriptionKey: "Missing \(name)"])
+            }
+            arr.append(fn)
+        }
+        let input = descIn(arr[0], "h")
+        let output = descOut(arr[0], "sh_out")
+        if let rows = prefillRows {
+            // One stream reuses these buffers across all 40 functions.
+            for fn in arr {
+                for (d, layout) in [(descIn(fn, "h"), input), (descOut(fn, "sh_out"), output)] {
+                    guard d.shape == [1, 2048, 1, rows], d.scalarType == .float16,
+                          d.preferredStrides.count == 4, d.preferredStrides.last == 1,
+                          d.preferredStrides[1] >= rows, d.preferredStrides == layout.preferredStrides,
+                          d.minimumByteCount <= layout.minimumByteCount else {
+                        throw NSError(domain: "Qwen4Hybrid", code: 13,
+                                      userInfo: [NSLocalizedDescriptionKey: "Unexpected \(suffix) layout"])
+                    }
+                }
+            }
         }
         self.model = m
         self.fns = arr
-        self.inBuf  = HybridBuf(dev: dev, eng: eng, desc: descIn(arr[0], "h"))
-        self.outBuf = HybridBuf(dev: dev, eng: eng, desc: descOut(arr[0], "sh_out"))
-        let q = dev.makeCommandQueue()!
+        // The automatic three-tile schedule needs at most 3,072 rows.
+        // Larger manual tiles use the original NAX shared expert.
+        let count = prefillRows == 512 ? 6 : 1
+        self.inputs = (0..<count).map { _ in HybridBuf(dev: dev, eng: eng, desc: input) }
+        self.outputs = (0..<count).map { _ in HybridBuf(dev: dev, eng: eng, desc: output) }
+        guard let q = dev.makeCommandQueue() else { throw NSError(domain: "Qwen4Hybrid", code: 14) }
         self.shStream = ComputeStream(commandQueue: q)
+        if worker {
+            // The matching wait gates the next launch. One buffered element
+            // suffices even when the consumer hasn't yet reached its next await.
+            let (stream, sender) = AsyncStream<Submission>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            requests = sender
+            Task.detached(priority: .userInitiated) { [weak self] in
+                for await job in stream {
+                    guard let runner = self else { return }
+                    await runner.execute(job)
+                }
+            }
+        }
     }
 
+    deinit {
+        requests?.finish()
+    }
+
+    // The serial GPU post queue submits at most one group per runner.
+    // Each group owns its input/output surfaces through the matching wait.
     @inline(__always)
-    func launch(il: Int) {
-        guard il >= 0 && il < fns.count else { return }
-        calls &+= 1
-        sessionCalls &+= 1
-        let fn = fns[il]
-        let inVal = inBuf.asyncVal
-        let ob = outBuf
-        let s = shStream
-        let sm = sem
-        shQueue.async {
-            _ = try? encodeANEImpl(fn, inputs: ["h": inVal], outputs: [("sh_out", ob)], to: s)
-            Task.detached(priority: .userInitiated) {
-                await s.currentWorkCompleted()
-                sm.signal()
+    func launch(il: Int, blocks: Int = 1) {
+        precondition(fns.indices.contains(il) && (1...inputs.count).contains(blocks))
+        let job = Submission(layer: il, blocks: blocks,
+                             launched: profileSubmission ? DispatchTime.now().uptimeNanoseconds : 0)
+        if let requests {
+            guard case .enqueued = requests.yield(job) else {
+                preconditionFailure("ANE shared expert already has an outstanding submission")
             }
+        } else if let shQueue {
+            // Enqueue the ANE work on the serial GCD queue itself. Only the
+            // async completion needs a Swift task, as in the 0.1.2 runner.
+            shQueue.async { [self] in
+                let submitted = encode(job)
+                Task.detached(priority: .userInitiated) { [self] in await complete(submitted) }
+            }
+        } else {
+            Task.detached(priority: .userInitiated) { [self] in await execute(job) }
+        }
+    }
+
+    private func execute(_ job: Submission) async {
+        let submitted = encode(job)
+        await complete(submitted)
+    }
+
+    private func encode(_ job: Submission) -> (count: Int, end: UInt64) {
+        let start = profileSubmission ? DispatchTime.now().uptimeNanoseconds : 0
+        let fn = fns[job.layer]
+        var encoded = 0
+        do {
+            for i in 0..<job.blocks {
+                let timing = try encodeANEImpl(fn, inputs: ["h": inputs[i].asyncVal],
+                    outputs: [("sh_out", outputs[i])], to: shStream, profileShared: profileSubmission)
+                if profileSubmission {
+                    coreAI.wallNs &+= timing.wallNs
+                    coreAI.threadNs &+= timing.threadNs
+                }
+                encoded += 1
+            }
+        } catch {
+            encodeError = error
+        }
+        let end = profileSubmission ? DispatchTime.now().uptimeNanoseconds : 0
+        dispatchNs &+= start - job.launched
+        encodeNs &+= end - start
+        return (encoded, end)
+    }
+
+    private func complete(_ submitted: (count: Int, end: UInt64)) async {
+        defer { sem.signal() }
+        // Also drain any successfully encoded blocks when a later one failed.
+        await shStream.currentWorkCompleted()
+        if profileSubmission { drainNs &+= DispatchTime.now().uptimeNanoseconds - submitted.end }
+        calls &+= UInt64(submitted.count)
+        sessionCalls &+= UInt64(submitted.count)
+    }
+
+    func resetStats() {
+        calls = 0
+        waitMs = 0
+        dispatchNs = 0
+        encodeNs = 0
+        coreAI = SharedEncodeTiming()
+        drainNs = 0
+    }
+
+    func bindPrefill(_ eng: OpaquePointer, includeQSA: Bool) -> Bool {
+        let src = inputs.map { Optional($0.baseAddress) }
+        let dst = outputs.map { Optional($0.baseAddress) }
+        return src.withUnsafeBufferPointer { i in
+            dst.withUnsafeBufferPointer { o in
+                q4h_m4_hybrid_set_pf_sh(eng, Unmanaged.passUnretained(self).toOpaque(),
+                    q4hPrefillShLaunch, q4hPrefillShWait, Int32(blockRows), Int32(i.count), i.baseAddress, o.baseAddress,
+                    Int32(inBuf.strideElems(1)), Int32(outBuf.strideElems(1)), includeQSA)
+            }
+        }
+    }
+
+    func waitForPrefill() -> Bool {
+        wait()
+        if let error = encodeError {
+            print("[ANE_SH] Prefill fell back to Metal after \(error)")
+            return false
+        }
+        return true
+    }
+
+    func checkCompletion() throws {
+        if let error = encodeError {
+            encodeError = nil
+            throw error
         }
     }
 
@@ -427,6 +597,16 @@ private final class AneShExpRunner: @unchecked Sendable {
         sem.wait()
         waitMs += (CFAbsoluteTimeGetCurrent() - t0) * 1e3
     }
+}
+
+private let q4hPrefillShLaunch: q4h_ane_shexp_launch_fn = { ctx, il, blocks in
+    guard let ctx else { return }
+    Unmanaged<AneShExpRunner>.fromOpaque(ctx).takeUnretainedValue().launch(il: Int(il), blocks: Int(blocks))
+}
+
+private let q4hPrefillShWait: q4h_ane_pf_sh_wait_fn = { ctx in
+    guard let ctx else { return false }
+    return Unmanaged<AneShExpRunner>.fromOpaque(ctx).takeUnretainedValue().waitForPrefill()
 }
 
 private let q4hAneShExpLaunchTrampoline: q4h_ane_shexp_launch_fn = { ctx, il, _ in
@@ -439,6 +619,23 @@ private let q4hAneShExpWaitTrampoline: q4h_ane_shexp_wait_fn = { ctx in
     guard let ctx else { return }
     let r = Unmanaged<AneShExpRunner>.fromOpaque(ctx).takeUnretainedValue()
     r.wait()
+}
+
+// Session-scoped choices for the settings sheet and device benchmark.
+enum HybridLongPrefill: String, Sendable {
+    case automatic
+    case duo
+    case duoTail
+    case duoCompact
+
+    var profile: q4h_long_profile_t {
+        switch self {
+        case .automatic: return Q4H_LONG_AUTO
+        case .duo: return Q4H_LONG_DUO
+        case .duoTail: return Q4H_LONG_DUO_TAIL
+        case .duoCompact: return Q4H_LONG_DUO_COMPACT
+        }
+    }
 }
 
 // MARK: - Reusable Interactive & Benchmark Session (Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX)
@@ -493,6 +690,7 @@ actor Qwen4HybridSession {
     private let aneDirURL: URL
     private let hasAll10AneChunks: Bool
     private let aneShExpRunner: AneShExpRunner?
+    private let prefillShRunner: AneShExpRunner?
 
     private let s6: BatchSurfs?
     private var s128: BatchSurfs? = nil
@@ -518,6 +716,7 @@ actor Qwen4HybridSession {
     private let ctxLimit: Int
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
     private var pos: Int = 0
+    var contextTokens: Int { pos }
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
     var msAneSh: Double = 0
@@ -534,6 +733,21 @@ actor Qwen4HybridSession {
     var mtpCycles: Int = 0
     var mtpAcceptedTotal: Int = 0
     var mtpDraftedTotal: Int = 0
+    private let allowFinish = ProcessInfo.processInfo.environment["Q4H_MTP_FINISH"] == "1"
+    private var finishTried = 0
+    private var finishAccepted = 0
+    var finishStats: (tried: Int, accepted: Int)? {
+        allowFinish ? (finishTried, finishAccepted) : nil
+    }
+    private let lookupMin: Int32 = {
+        guard let value = ProcessInfo.processInfo.environment["Q4H_LOOKUP_MIN"],
+              let n = Int32(value), (3...16).contains(n) else { return 0 }
+        return n
+    }()
+    private let lookupConsensus = ProcessInfo.processInfo.environment["Q4H_LOOKUP_CONSENSUS"] == "1"
+    var lookupMode: (minimum: Int32, consensus: Bool) { (lookupMin, lookupConsensus) }
+    var lookupDrafted = 0
+    var lookupAccepted = 0
     var mtpPosAcc: [Int] = [0, 0, 0, 0, 0]
 
     // Unfakeable live CoreAI ANE execution counters (incremented ONLY after InferenceFunction completes!)
@@ -570,10 +784,23 @@ actor Qwen4HybridSession {
     }
 
     func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int, gdnLayers: Int, shExpActive: Bool) {
-        let shC = aneShExpRunner?.calls ?? 0
-        let shS = aneShExpRunner?.sessionCalls ?? 0
-        let shW = aneShExpRunner?.waitMs ?? 0
-        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpRunner != nil)
+        let shC = (aneShExpRunner?.calls ?? 0) + (prefillShRunner?.calls ?? 0)
+        let shS = (aneShExpRunner?.sessionCalls ?? 0) + (prefillShRunner?.sessionCalls ?? 0)
+        let shW = (aneShExpRunner?.waitMs ?? 0) + (prefillShRunner?.waitMs ?? 0)
+        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpRunner != nil)
+    }
+
+    func endDecode() {
+        q4h_m4_hybrid_end_decode(eng)
+    }
+
+    func sharedDecodeStats() -> (worker: Bool, calls: UInt64, waitMs: Double, mode: String,
+                                 dispatchMs: Double, encodeMs: Double, drainMs: Double,
+                                 coreWallMs: Double, coreThreadMs: Double)? {
+        guard let runner = aneShExpRunner else { return nil }
+        return (runner.usesWorker, runner.calls, runner.waitMs, runner.submitMode,
+                Double(runner.dispatchNs) / 1e6, Double(runner.encodeNs) / 1e6, Double(runner.drainNs) / 1e6,
+                Double(runner.coreAI.wallNs) / 1e6, Double(runner.coreAI.threadNs) / 1e6)
     }
 
     private static func loadBundlesAndVerify(
@@ -650,8 +877,8 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = 4800, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
-        // Enforce 0W nanosleep Metal SharedEvent sync defaults for interactive UI (no P-core TDP throttling!)
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = false, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+        // Keep the interactive defaults in sync with the command-line benchmark.
         setenv("Q4H_SPIN_US", "1500", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
@@ -747,7 +974,15 @@ actor Qwen4HybridSession {
             throw NSError(domain: "Qwen4Hybrid", code: 1, userInfo: [NSLocalizedDescriptionKey: "q4h_init failed"])
         }
         q4h_qsa_init_mask(e, Int32(maxCtx), mask)
-        guard q4h_m4_init_hybrid(e, Int32(maxCtx), mask) else {
+        // Preserve the full 30-layer streamed prefill when benchmarking
+        // lighter T6 residency. Layer zero owns the Accelerate PLE handoff.
+        // Keep other masks and short-context sessions on their usual path.
+        let settings = ProcessInfo.processInfo.environment
+        let wantsLong = settings["Q4H_DUO_LONG"].map { $0 == "1" } ?? (longPrefill != .automatic)
+        let reducedT6 = wantsLong && maxCtx > 16384 && (mask == 0x7 || mask == 0x1)
+        let duo = AIModel.deviceArchitectureName == "h19p" && useT6DecodeDir && hasP128Bundle &&
+            (mask == 0x70007 || reducedT6) && settings["Q4H_DUO_AUTO"] != "0"
+        guard q4h_m4_init_hybrid_configured(e, Int32(maxCtx), mask, duo, longPrefill.profile) else {
             q4h_free(e)
             throw NSError(domain: "Qwen4Hybrid", code: 2, userInfo: [NSLocalizedDescriptionKey: "q4h_m4_init_hybrid failed"])
         }
@@ -788,7 +1023,7 @@ actor Qwen4HybridSession {
         let shArgs = ProcessInfo.processInfo.arguments
         let wantAneShExp: Bool = {
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
-            return true
+            return !gpuDecodeShared
         }()
         let shURL = docs.appendingPathComponent("ane_h19p_m2_shexp40_int8/shexp_all40_t6.aimodelc")
         var shRunner: AneShExpRunner? = nil
@@ -815,6 +1050,26 @@ actor Qwen4HybridSession {
             }
         }
         self.aneShExpRunner = shRunner
+        var pfRunner: AneShExpRunner?
+        let longDuo = q4h_m4_duo_long_active(e)
+        let sharedMode = settings["Q4H_ANE_PF_SH"] ?? (longDuo ? "1" : "0")
+        if duo && (sharedMode == "1" || sharedMode == "2") {
+            let block = settings["Q4H_ANE_PF_SH_BLOCK"] ?? (longDuo ? "3072" : "512")
+            let rows = block == "3072" ? 3072 : 512
+            let url = shURL.deletingLastPathComponent().appendingPathComponent("shexp_all40_p\(rows).aimodelc")
+            do {
+                let runner = try await AneShExpRunner(url: url, dev: dev, eng: e, prefillRows: rows)
+                guard runner.bindPrefill(e, includeQSA: sharedMode == "2") else { throw NSError(domain: "Qwen4Hybrid", code: 15) }
+                pfRunner = runner
+                await CoreAICacheLedger.shared.record(bundleName: url.lastPathComponent,
+                    modelURL: url, bookmarkData: runner.model.bookmarkData, deviceArch: AIModel.deviceArchitectureName)
+                let stages = sharedMode == "2" ? "GDN and tiled QSA" : "GDN"
+                onProgress("Loaded ANE shared experts for \(stages) prefill (INT8 p\(rows))")
+            } catch {
+                onProgress("ANE shared prefill unavailable, using Metal: \(error)")
+            }
+        }
+        self.prefillShRunner = pfRunner
 
         self.eng = e
         self.mtlDev = dev
@@ -989,7 +1244,6 @@ actor Qwen4HybridSession {
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         print(String(format: "[Q4PrefixCache] MISS %@ (prefilled %d tok in %.1f ms, saved=%d)", fileURL.lastPathComponent, pos, ms, saved ? 1 : 0))
 
-        // Keep at most 4 recent prefix snapshots on disk (~180 MB max) so old skill/thinking variants don't pile up.
         if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
             let states = files.filter { $0.pathExtension == "q4state" }
             if states.count > 4 {
@@ -1010,8 +1264,13 @@ actor Qwen4HybridSession {
         msMtpTotal = 0; msMtpHead = 0; msMtpCatchup = 0; msRollback = 0
         msGpuLayersWall = 0; msAnePreWall = 0; msAnePostWall = 0
         mtpCycles = 0; mtpAcceptedTotal = 0; mtpDraftedTotal = 0; mtpPosAcc = [0, 0, 0, 0, 0]
+        finishTried = 0
+        finishAccepted = 0
+        lookupDrafted = 0
+        lookupAccepted = 0
         aneCallsTotal = 0; aneActiveMsTotal = 0
-        aneShExpRunner?.calls = 0; aneShExpRunner?.waitMs = 0
+        aneShExpRunner?.resetStats()
+        prefillShRunner?.resetStats()
     }
 
     func getStats() -> q4h_stats_t {
@@ -1693,8 +1952,15 @@ actor Qwen4HybridSession {
             let tMid = max(s, min(T - s, ((T / 2 + s / 2) / s) * s))
             return [(0, tMid), (tMid, T - tMid)]
         }
-        if mode == "n4" || mode == "n4_x" || mode == "n6" || mode == "n6_x" || mode == "n8" || mode == "n8_x" {
-            let n = mode.hasPrefix("n8") ? 8 : (mode.hasPrefix("n6") ? 6 : 4)
+        let n: Int
+        switch mode {
+        case "n3", "n3_x": n = 3
+        case "n4", "n4_x": n = 4
+        case "n6", "n6_x": n = 6
+        case "n8", "n8_x": n = 8
+        default: n = 0
+        }
+        if n > 0 {
             let base = max(s, ((T / n) / s) * s)
             var out: [(off: Int, len: Int)] = []
             var off = 0
@@ -1728,7 +1994,7 @@ actor Qwen4HybridSession {
         return out
     }
 
-    // Unified Interleaved Hybrid Trunk Forward (works for BOTH Decode T=1..6 AND Single-Pass Prefill T=1..4224!)
+    // Unified Interleaved Hybrid Trunk Forward (works for BOTH Decode T=1..6 AND multi-token prefill)
     private func forwardTrunkHybrid(
         tokens: [Int32],
         computeLogits: Bool,
@@ -1759,7 +2025,7 @@ actor Qwen4HybridSession {
             if let i = pfArgs.firstIndex(of: k), i + 1 < pfArgs.count, let v = Int(pfArgs[i + 1]) { return v }
             return d
         }
-        let pfTileMode = pfArgStr("-pf_tile_mode", "2half_x")
+        let pfTileMode = pfArgStr("-pf_tile_mode", T > 6144 ? "n3_x" : "2half_x")
         let pfEarlyPf  = (pfTileMode == "2half_sync") ? false : (pfArgInt("-early_pf", 1) != 0)
         let pfHeadTok  = pfArgInt("-pf_head_tok", 512)
         let pfMidMax   = pfArgInt("-pf_mid_max", 1536)
@@ -2205,11 +2471,16 @@ actor Qwen4HybridSession {
             }
         }
         syncWaitGroup(gpuPostGroup)
+        if useSeqPf, let runner = prefillShRunner {
+            print(String(format: "[ANE_SH] cumulative p%d calls=%llu join=%.2f ms", runner.blockRows, runner.calls, runner.waitMs))
+        }
 
         let wantAll = (allLogits && T > 1)
         var outIds = [Int32](repeating: 0, count: computeLogits ? (wantAll ? T : 1) : 1)
         let tH0 = CFAbsoluteTimeGetCurrent()
-        if computeLogits && !wantAll {
+        // Verification only consumes the device argmax, including a final
+        // one-row batch. Leave the CPU vocabulary scan to the prefill path.
+        if computeLogits && !allLogits {
             var t5i = [Int32](repeating: 0, count: 5)
             var t5v = [Float](repeating: 0, count: 5)
             outIds.withUnsafeMutableBufferPointer { ob in
@@ -2226,6 +2497,8 @@ actor Qwen4HybridSession {
             }
         }
         if computeLogits { msAneHead += (CFAbsoluteTimeGetCurrent() - tH0) * 1e3 }
+        // trunk_finish has joined the final shared expert, including on failure.
+        try aneShExpRunner?.checkCompletion()
         return computeLogits ? outIds : []
     }
 
@@ -2249,12 +2522,21 @@ actor Qwen4HybridSession {
         let tStart = CFAbsoluteTimeGetCurrent()
         var useSeqPf = false
         let rawStepCap = Int(q4h_m4_hybrid_prefill_begin(eng, Int32(N), &useSeqPf))
+        if useSeqPf {
+            effToks.withUnsafeBufferPointer { q4h_m4_hybrid_plan_passage(eng, $0.baseAddress, Int32(N)) }
+        }
         let maxPfStepArg: Int? = {
             let a = ProcessInfo.processInfo.arguments
             if let i = a.firstIndex(of: "-pf_max_step"), i + 1 < a.count { return Int(a[i + 1]) }
             return nil
         }()
-        let stepCap = maxPfStepArg.map { min(rawStepCap, max(1, $0)) } ?? rawStepCap
+        // Keep the final chunk large enough for the streamed 30-layer ANE
+        // path. Align intermediate chunks to whole p128 tiles. Explicit
+        // -pf_max_step preserves fixed-size chunking for A/B tests.
+        let passes = (N + rawStepCap - 1) / rawStepCap
+        let balanced = ((N + passes - 1) / passes + 127) & ~127
+        let stepCap = maxPfStepArg.map { min(rawStepCap, max(1, $0)) }
+            ?? (useSeqPf ? min(balanced, rawStepCap) : rawStepCap)
         defer { q4h_m4_hybrid_prefill_end(eng, Int32(N)) }
 
         var idx = 0
@@ -2313,17 +2595,16 @@ actor Qwen4HybridSession {
     }
 
     // Dec 7 MTP4/5 Decode Cycle:
-    //   1. Draft 4-5 tokens on GPU blk.40 (2 CBs/draft, 0-MB mmap Q5_K 73K draft head!)
+    //   1. Draft up to five tokens on GPU blk.40 using the session's proposal vocabulary.
     //   2. Verify [lastTok, d0..d{k-1}] on Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX!
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
-    func decodeCycleMtp5(lastTok: Int32, maxDrafts: Int = 5) async throws -> [Int32] {
-        let capDrafts = max(1, min(5, maxDrafts))
-        if pos + capDrafts + 1 > ctxLimit {
-            if pos >= ctxLimit { return [] }
-            let r = try await forwardBatch(tokens: [lastTok], computeLogits: true)
-            return r >= 0 ? [r] : []
-        }
+    func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
+        guard pos < ctxLimit, remaining > 0 else { return [] }
+        // Verification always contributes one target token. Keep both the
+        // draft work and the committed prefix within the remaining budget.
+        let budget = MTPDraftBudget(remaining: remaining, context: ctxLimit - pos, maxDrafts: maxDrafts)
+        let capDrafts = budget.limit
 
         let pos0 = pos
         let minMargin: Float = {
@@ -2340,25 +2621,49 @@ actor Qwen4HybridSession {
         }()
 
         let tm0 = CFAbsoluteTimeGetCurrent()
-        var drafts: [Int32] = []
-        drafts.reserveCapacity(capDrafts)
-        var margin: Float = 0.0
-        let d0 = q4h_m4_hybrid_mtp_draft_t1(eng, lastTok, Int32(pos0), 0, 0, &margin)
-        drafts.append(d0)
-        var prevMargin = margin
-        for k in 1..<capDrafts {
+        var verifyBatch = [lastTok]
+        verifyBatch.reserveCapacity(capDrafts + 1)
+        var ranDraft = false
+        var finishStep: Int?
+        var copied = 0
+        var prevMargin = Float.infinity
+        for k in 0..<capDrafts {
+            // For repeated text, complete the proposal from an earlier
+            // matching span. Every token still goes through the verifier.
+            if lookupMin > 0 {
+                let count = capDrafts - k
+                var candidates = [Int32](repeating: 0, count: count)
+                let found = verifyBatch.withUnsafeBufferPointer { input in
+                    q4h_lookup_continuation(eng, input.baseAddress!, Int32(input.count),
+                                            lookupMin, &candidates, Int32(count), lookupConsensus)
+                }
+                if found {
+                    for tok in candidates {
+                        if q4h_is_eog(eng, tok) { break }
+                        verifyBatch.append(tok)
+                        copied += 1
+                    }
+                    break
+                }
+            }
             let mThresh = (k >= 3) ? hiMargin : minMargin
-            if mThresh > 0.0 && prevMargin < mThresh { break }
+            if mThresh > 0.0 && prevMargin < mThresh {
+                guard allowFinish, budget.canFinish(step: k, drafted: mtpDraftedTotal,
+                                                    accepted: mtpAcceptedTotal) else { break }
+                finishStep = k
+            }
             var mk: Float = 0.0
-            let dk = q4h_m4_hybrid_mtp_draft_t1(eng, drafts[k - 1], Int32(pos0 + k), 2, 0, &mk)
-            drafts.append(dk)
+            let dk = q4h_m4_hybrid_mtp_draft_t1(eng, verifyBatch[k],
+                                                 Int32(pos0 + k), k == 0 ? 0 : 2, 0, &mk)
+            ranDraft = true
+            // Let the target predict the terminator. No subsequent tokens
+            // should enter the history if that prediction agrees.
+            if q4h_is_eog(eng, dk) { break }
+            verifyBatch.append(dk)
             prevMargin = mk
         }
         msMtpTotal += (CFAbsoluteTimeGetCurrent() - tm0) * 1e3
-        let nDrafts = drafts.count
-
-        var verifyBatch: [Int32] = [lastTok]
-        verifyBatch.append(contentsOf: drafts)
+        let nDrafts = verifyBatch.count - 1
         let tgtPreds = try await forwardTrunkHybrid(
             tokens: verifyBatch,
             computeLogits: true,
@@ -2370,13 +2675,19 @@ actor Qwen4HybridSession {
         )
 
         var nAcc = 0
-        while nAcc < nDrafts && drafts[nAcc] == tgtPreds[nAcc] {
+        while nAcc < nDrafts && verifyBatch[nAcc + 1] == tgtPreds[nAcc] {
             mtpPosAcc[nAcc] += 1
             nAcc += 1
         }
         mtpCycles += 1
         mtpDraftedTotal += nDrafts
         mtpAcceptedTotal += nAcc
+        if let finishStep {
+            finishTried += 1
+            if nAcc > finishStep { finishAccepted += 1 }
+        }
+        lookupDrafted += copied
+        lookupAccepted += max(0, nAcc - (nDrafts - copied))
 
         let nKeep = nAcc + 1
         commitGdnT6(nAcc: nAcc)
@@ -2388,11 +2699,15 @@ actor Qwen4HybridSession {
         msRollback += (CFAbsoluteTimeGetCurrent() - trb0) * 1e3
         pos = pos0 + nKeep
 
-        if nAcc > 0 {
+        // A history-only proposal and a one-token tail both skip the
+        // first draft model call, so KV needs the pending input as well.
+        let includeLast = !ranDraft
+        if includeLast || nAcc > 0 {
             let tcu0 = CFAbsoluteTimeGetCurrent()
-            let accSlice = Array(drafts[0..<nAcc])
-            accSlice.withUnsafeBufferPointer { tp in
-                q4h_m4_hybrid_mtp_catchup(eng, tp.baseAddress!, Int32(nAcc), Int32(pos0 + 1), false, false)
+            let skip = includeLast ? 0 : 1
+            verifyBatch.withUnsafeBufferPointer { tp in
+                q4h_m4_hybrid_mtp_catchup(eng, tp.baseAddress! + skip, Int32(nKeep - skip),
+                                         Int32(pos0 + skip), includeLast, false)
             }
             let dcu = (CFAbsoluteTimeGetCurrent() - tcu0) * 1e3
             msMtpCatchup += dcu
@@ -2402,7 +2717,7 @@ actor Qwen4HybridSession {
 
         var emitted: [Int32] = []
         emitted.reserveCapacity(nKeep)
-        for j in 0..<nAcc { emitted.append(drafts[j]) }
+        for j in 0..<nAcc { emitted.append(verifyBatch[j + 1]) }
         emitted.append(tgtPreds[nAcc])
         return emitted
     }
@@ -2463,6 +2778,7 @@ actor Qwen4HybridSession {
         let ptoks = rawToks.count > maxAvail ? Array(rawToks.prefix(maxAvail)) : rawToks
         let nPtoks = ptoks.count
         guard nPtoks > 0 else { return ("", "Empty prompt", false, false) }
+        defer { endDecode() }
 
         let aneCallsBeforePrefill = getAneTelemetry().sessionCalls
         let tPre0 = CFAbsoluteTimeGetCurrent()
@@ -2493,23 +2809,21 @@ actor Qwen4HybridSession {
                 utf8Pending.removeAll()
                 return s
             }
-            // Find longest prefix of complete UTF-8 sequences; retain trailing incomplete 1..3 bytes for next token
             let n = utf8Pending.count
             var safeLen = n
             var back = 1
             while back <= min(3, n) {
                 let b = utf8Pending[n - back]
                 if (b & 0x80) == 0 {
-                    break // ASCII byte -> everything up to n is complete
+                    break
                 } else if (b & 0xC0) == 0xC0 {
-                    // Found UTF-8 leading byte at (n - back)
                     let expectedLen: Int
                     if (b & 0xE0) == 0xC0 { expectedLen = 2 }
                     else if (b & 0xF0) == 0xE0 { expectedLen = 3 }
                     else if (b & 0xF8) == 0xF0 { expectedLen = 4 }
                     else { expectedLen = 1 }
                     if back < expectedLen {
-                        safeLen = n - back // Incomplete multi-byte char at tail -> hold for next token!
+                        safeLen = n - back
                     }
                     break
                 }
@@ -2534,7 +2848,7 @@ actor Qwen4HybridSession {
             if await shouldStop() { break }
             let newToks: [Int32]
             if enableMtp {
-                newToks = try await decodeCycleMtp5(lastTok: nextTok)
+                newToks = try await decodeCycleMtp5(lastTok: nextTok, remaining: maxNewTokens - genCount)
             } else {
                 let t = try await forwardBatch(tokens: [nextTok], computeLogits: true)
                 newToks = [t]
@@ -2568,7 +2882,7 @@ actor Qwen4HybridSession {
                 let tokPerCyc = mtpCycles > 0 ? Double(mtpAcceptedTotal + mtpCycles) / Double(mtpCycles) : 1.0
                 let tel = getAneTelemetry()
                 let aneMsPerCyc = mtpCycles > 0 ? tel.ms / Double(mtpCycles) : tel.ms
-                onToken(piece, Double(max(1, genCount - 1)) / elSec, hitPct, tokPerCyc, tel.sessionCalls, aneMsPerCyc)
+                onToken(piece, Double(max(0, genCount - 1)) / elSec, hitPct, tokPerCyc, tel.sessionCalls, aneMsPerCyc)
             }
         }
         let tailFlush = decodeUtf8Chunk([], flush: true)
@@ -2577,7 +2891,7 @@ actor Qwen4HybridSession {
             onToken(tailFlush, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
         }
         let decSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
-        let nDec = max(1, genCount - 1)
+        let nDec = max(0, genCount - 1)
         let st = getStats()
         let hitPct = (st.slru_hits + st.slru_misses > 0)
             ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
@@ -2588,13 +2902,53 @@ actor Qwen4HybridSession {
         let truncNote = rawToks.count > nPtoks ? " (capped at \(ctxLimit))" : ""
         let ctxCapStr = ctxLimit >= 1024 ? "\(ctxLimit / 1024)K" : "\(ctxLimit)"
         let summary = String(format: "Ctx %d/%@ | Prefill %d tok%@ @ %.1f t/s | Decode %d tok @ %.2f t/s (MTP5 %.2f t/c) | ANE(%@ %dL%@) %llu calls (%.1f ms/c) | SLRU=%.0f%% | RAM=%.2f GB",
-                      pos, ctxCapStr, nPtoks, truncNote, preTps, genCount, Double(nDec) / decSec, tokPerCyc,
+                      pos, ctxCapStr, nPtoks, truncNote, preTps, nDec, Double(nDec) / max(decSec, 1e-6), tokPerCyc,
                       aneDeviceArch, aneLayerCount, shTag, preAneCalls + tel.calls, aneMsPerCyc, hitPct, hybridPhysFootprintMBPublic() / 1000.0)
         return (fullText, summary, hitEog, stoppedByTag)
     }
 }
 
 // MARK: - CLI Benchmark Entrypoint (-hybrid_full)
+
+// Sample at stage boundaries so startup and tokenization are excluded.
+// Report task counters in their native units. They do not measure battery drain.
+private struct HybridTaskCounters {
+    let interrupts: UInt64
+    let idleWakeups: UInt64
+    let gpu: UInt64
+    let energy: UInt64
+
+    init?() {
+        var info = task_power_info_v2_data_t()
+        let size = MemoryLayout.size(ofValue: info) / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: size) {
+                task_info(mach_task_self_, task_flavor_t(TASK_POWER_INFO_V2), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS, count == size else { return nil }
+        interrupts = info.cpu_energy.task_interrupt_wakeups
+        idleWakeups = info.cpu_energy.task_platform_idle_wakeups
+        gpu = info.gpu_energy.task_gpu_utilisation
+        #if arch(arm64)
+        energy = info.task_energy
+        #else
+        energy = 0
+        #endif
+    }
+
+    static func delta(from start: Self?, to end: Self?) -> String {
+        guard let start, let end else { return "unavailable" }
+        func change(_ key: KeyPath<Self, UInt64>, requireActivity: Bool = false) -> String {
+            let a = start[keyPath: key], b = end[keyPath: key]
+            guard b >= a, !requireActivity || b > a else { return "n/a" }
+            return String(b - a)
+        }
+        return "interrupt_wakeups=\(change(\.interrupts)) idle_wakeups=\(change(\.idleWakeups))"
+            + " gpu_raw=\(change(\.gpu, requireActivity: true)) energy_raw=\(change(\.energy, requireActivity: true))"
+    }
+}
 
 func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) async {
     let args = ProcessInfo.processInfo.arguments
@@ -2606,9 +2960,40 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         if let i = args.firstIndex(of: flag), i + 1 < args.count { return args[i + 1] }
         return def
     }
+    func cpuMs() -> Double {
+        var ru = rusage()
+        guard getrusage(RUSAGE_SELF, &ru) == 0 else { return .nan }
+        return Double(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1e3
+            + Double(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e3
+    }
+    // Instruments can launch the iOS app without forwarding its stdout.
+    // Capture Swift and native metrics together for a single profiled run.
+    if args.contains("-benchmark_log_id") {
+        guard let id = UUID(uuidString: argStr("-benchmark_log_id", "")) else {
+            emit("ERROR invalid benchmark log UUID")
+            return
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("forge-\(id.uuidString).log")
+        let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            emit("ERROR cannot create benchmark log")
+            return
+        }
+        if fd != STDOUT_FILENO {
+            defer { close(fd) }
+            guard dup2(fd, STDOUT_FILENO) == STDOUT_FILENO else {
+                emit("ERROR cannot redirect benchmark output")
+                return
+            }
+        }
+    }
+    if args.contains("-thermal_probe") {
+        emit("[THERMAL] state=\(hybridThermalStrPublic()) low_power=\(ProcessInfo.processInfo.isLowPowerModeEnabled)")
+        return
+    }
     let maxCtxArg   = argInt("-max_ctx", 16384)
     let extraKvMiB  = max(0, ((maxCtxArg - 16384) / 1024) * 22)
-    let autoMoeMiB  = max(2400, 4800 - extraKvMiB)
+    let autoMoeMiB  = max(2400, hybridDefaultExpertCapMiB - extraKvMiB)
     let moeCacheMiB = argInt("-moe_cache_mib", autoMoeMiB)
     let aneLayers   = argInt("-ane_layers", Qwen4HybridSession.defaultAneLayers)
     let aneMaskStr  = argStr("-ane_mask", "")
@@ -2617,7 +3002,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         let s = aneMaskStr.hasPrefix("0x") || aneMaskStr.hasPrefix("0X") ? String(aneMaskStr.dropFirst(2)) : aneMaskStr
         return UInt64(s, radix: 16)
     }()
-    let pfTileMode  = argStr("-pf_tile_mode", "2half_x")
+    let pfTileMode  = argStr("-pf_tile_mode", "auto")
     let aneQuant    = argStr("-ane_quant", "int8")
     let nGen        = argInt("-n_gen", 128)
     let nRuns       = argInt("-runs", 2)
@@ -2650,7 +3035,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                 effAneL, aneQuant, aneMaskStr.isEmpty ? "default" : aneMaskStr, pfTileMode, moeCacheMiB, maxCtxArg, thinkEffort, mtpMode, spinUs, pollNs, headNsg, headNt, q8Nt, nGen, nRuns, promptKind))
 
     do {
-        let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant) { msg in
+        let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant,
+            longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic) { msg in
             emit("  \(msg)")
         }
 
@@ -2725,11 +3111,14 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
 
         let thinkSuffix = (thinkEffort == "off") ? "<think></think>" : "<think>"
         let promptStr: String
-        if promptKind == "tetris" {
+        var expectedPasskey: String?
+        if promptKind == "tetris_ui" {
+            promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(hybridTetrisShortcut)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
+        } else if promptKind == "tetris" {
             promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\nBuild a complete, playable Tetris game in a single self-contained HTML5 file with inline CSS and JavaScript, smooth canvas rendering, score, next piece preview, and keyboard controls.<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
         } else if promptKind == "prose" {
             promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\nExplain clearly how a B+ tree with 16 KiB pages achieves O(log n) lookups with only 3-4 NVMe reads over 100 million keys compared to a binary search tree, and why database engines prefer B+ trees for range scans.<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
-        } else if ["prefill2k", "prefill4k", "prefill8k", "prefill16k", "prefill32k", "prefill48k", "prefill64k"].contains(promptKind) {
+        } else if ["prefill2k", "prefill4k", "prefill8k", "prefill16k", "prefill18k", "prefill32k", "prefill48k", "prefill64k"].contains(promptKind) {
             let nSections: Int
             let needleIdx: Int
             let key: String
@@ -2738,11 +3127,13 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             case "prefill64k": nSections = 300; needleIdx = 123; key = "FORGE-NAX-65536"; target = "350 tok/s"
             case "prefill48k": nSections = 224; needleIdx = 89;  key = "FORGE-NAX-49152"; target = "400 tok/s"
             case "prefill32k": nSections = 148; needleIdx = 57;  key = "FORGE-NAX-32768"; target = "450 tok/s"
+            case "prefill18k": nSections = 85; needleIdx = 43; key = "FORGE-NAX-18432"; target = "700 tok/s"
             case "prefill16k": nSections = 72;  needleIdx = 23;  key = "FORGE-NAX-16384"; target = "500 tok/s"
             case "prefill8k":  nSections = 38;  needleIdx = 14;  key = "FORGE-NAX-8192";  target = "550 tok/s"
             case "prefill4k":  nSections = 19;  needleIdx = 11;  key = "FORGE-NAX-4096";  target = "600 tok/s"
             default:           nSections = 15;  needleIdx = 8;   key = "ANEMLL-H19P-2048"; target = "500 tok/s"
             }
+            expectedPasskey = key
             var body = "You are reviewing a long technical architecture report on mobile LLM inference. Read all sections carefully and answer the final question concisely.\n\n"
             for i in 1...nSections {
                 let kind = (i % 4 == 0) ? "QSA Sparse Attention (top-k block selection, 16 query heads, 2 KV heads, head_dim=256)" : "Gated DeltaNet Recurrent Layer (32 value heads, conv1d kernel=4, FP32 state)"
@@ -2762,13 +3153,48 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         let ptoks = await sess.tokenize(promptStr)
         emit("PROMPT_TOKENS: count=\(ptoks.count) (first4=\(ptoks.prefix(4).map(String.init).joined(separator: ",")) last4=\(ptoks.suffix(4).map(String.init).joined(separator: ",")))")
 
-        for runIdx in 1...max(1, nRuns) {
-            let tag = (runIdx == 1) ? "RUN1_COLD" : "RUN\(runIdx)_WARM"
-            await sess.resetConversation()
+        let followup = args.contains("-followup")
+        if followup && (nRuns != 1 || promptKind != "prefill18k") {
+            emit("ERROR: -followup requires -prompt prefill18k -runs 1")
+            return
+        }
+        var nextPrompt = ptoks
+        var carried = 0
+        for runIdx in 1...(followup ? 2 : max(1, nRuns)) {
+            let append = followup && runIdx == 2
+            let tag = append ? "FOLLOWUP" : (runIdx == 1 ? "RUN1_COLD" : "RUN\(runIdx)_WARM")
+            let ptoks = nextPrompt
+            if append {
+                let cached = await sess.contextTokens
+                guard cached == carried else {
+                    emit("ERROR: follow-up cache position \(cached) disagrees with \(carried) committed tokens")
+                    return
+                }
+                emit("[FOLLOWUP] retained=\(cached) append=\(ptoks.count)")
+                await sess.resetTimersAndStats()
+            } else {
+                await sess.resetConversation()
+            }
 
+            // Leave room for the final speculative batch even when the
+            // requested output count falls partway through that batch.
+            guard !ptoks.isEmpty, nGen > 0, nGen <= maxCtxArg,
+                  ptoks.count <= maxCtxArg - carried - max(32, nGen + 6) else {
+                emit("ERROR: invalid token count or insufficient context for prompt and generation.")
+                return
+            }
+            let preStart = HybridTaskCounters()
+            let cpuStart = cpuMs()
             let tPre0 = CFAbsoluteTimeGetCurrent()
             let firstTok = try await sess.prefillTokens(ptoks, enableMtp: enableMtp)
+            guard firstTok >= 0 else {
+                emit("ERROR: prefill produced no next token.")
+                return
+            }
             let preMs = (CFAbsoluteTimeGetCurrent() - tPre0) * 1e3
+            let cpuPre = cpuMs() - cpuStart
+            let preEnd = HybridTaskCounters()
+            let preReadBytes = await sess.getStats().ssd_bytes_read
             let preTel = await sess.getAneTelemetry()
             let pfGpuW = await sess.msGpuLayersWall
             let pfPreW = await sess.msAnePreWall
@@ -2786,21 +3212,41 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             emit("[\(tag)] prefill_top5: " + top5.map { String(format: "%d(%.4f,'%@')", $0.0, $0.1, $0.2) }.joined(separator: " "))
 
             await sess.resetTimersAndStats()
+            let profileCycles = ProcessInfo.processInfo.environment["Q4H_PROFILE_CYCLES"] == "1"
+            if profileCycles { q4h_m4_profile_decode_boundary(true) }
+            let decStart = HybridTaskCounters()
+            let cpuDecStart = cpuMs()
             let tDec0 = CFAbsoluteTimeGetCurrent()
             var curTok = firstTok
             var genToks: [Int32] = [firstTok]
             var genText = await sess.detokenize(firstTok)
             var cycTimes: [Double] = []
+            var prevBytes: UInt64 = 0
+            var prevIO = 0.0, prevCPU = cpuDecStart, prevMtp = 0.0
             while genToks.count < nGen {
                 if await sess.isEog(curTok) { break }
                 let tc0 = CFAbsoluteTimeGetCurrent()
                 let emitted: [Int32]
                 if enableMtp {
-                    emitted = try await sess.decodeCycleMtp5(lastTok: curTok, maxDrafts: mtpMode)
+                    emitted = try await sess.decodeCycleMtp5(lastTok: curTok, remaining: nGen - genToks.count,
+                                                             maxDrafts: mtpMode)
                 } else {
                     emitted = [try await sess.forwardBatch(tokens: [curTok], computeLogits: true)]
                 }
                 cycTimes.append((CFAbsoluteTimeGetCurrent() - tc0) * 1e3)
+                if profileCycles {
+                    let stats = await sess.getStats()
+                    let mtp = await sess.msMtpTotal
+                    let cpu = cpuMs()
+                    emit(String(format: "[%@] CYCLE %d tokens=%d wall=%.2f cpu=%.2f io=%.2f read_MB=%.2f draft=%.2f",
+                                tag, cycTimes.count, emitted.count, cycTimes.last ?? 0, cpu - prevCPU,
+                                stats.ms_ssd_io - prevIO, Double(stats.ssd_bytes_read - prevBytes) / 1e6,
+                                mtp - prevMtp))
+                    prevIO = stats.ms_ssd_io
+                    prevBytes = stats.ssd_bytes_read
+                    prevCPU = cpu
+                    prevMtp = mtp
+                }
                 if emitted.isEmpty { break }
                 for t in emitted {
                     genToks.append(t)
@@ -2809,10 +3255,19 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                     if genToks.count >= nGen { break }
                 }
             }
+            await sess.endDecode()
             let decMs = (CFAbsoluteTimeGetCurrent() - tDec0) * 1e3
+            let cpuDec = cpuMs() - cpuDecStart
+            let decEnd = HybridTaskCounters()
+            if profileCycles { q4h_m4_profile_decode_boundary(false) }
+            let firstCycle = cycTimes.first ?? 0
             cycTimes.sort()
             let medCyc = cycTimes.isEmpty ? 0.0 : cycTimes[cycTimes.count / 2]
-            let nDecToks = max(1, genToks.count - 1)
+            // The first token was produced by prefill. A one-token request
+            // or an immediate end-of-text has no measured decode throughput.
+            let nDecToks = genToks.count - 1
+            let decRate = decMs > 0 ? Double(nDecToks) * 1e3 / decMs : 0
+            let cpuPerDecTok = nDecToks > 0 ? cpuDec / Double(nDecToks) : 0
             let st = await sess.getStats()
             let m4 = await sess.getM4Stats()
             let gdnMs = await sess.msAneGdn
@@ -2839,29 +3294,84 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             let modeLabel = enableMtp
                 ? String(format: "MTP%d Interleaved %d/40L ANE INT8 + %d/40L Metal4 NAX", mtpMode, aneL, 40 - aneL)
                 : String(format: "T=1 Interleaved %d/40L ANE INT8 + %d/40L Metal4 NAX", aneL, 40 - aneL)
-            emit(String(format: "[%@] ANE_VERIFY | arch=%@ layers=%d/40 (%d/10 chunks) | calls=%llu (session=%llu) | active_ane_ms=%.1f (%.1f ms/cyc)",
-                        tag, aneTel.arch, aneL, aneTel.bundles, aneTel.calls, aneTel.sessionCalls,
+            emit(String(format: "[%@] ANE_VERIFY | arch=%@ layers=%d/40 (%d/10 chunks) | calls=%llu (session=%llu) | ane_host_ms=%.1f (%.1f ms/cyc)",
+                        tag, aneTel.arch, aneL, sess.aneBundleCount, aneTel.calls, aneTel.sessionCalls,
                         aneTel.ms, cycs > 0 ? aneTel.ms / Double(cycs) : aneTel.ms))
-            emit(String(format: "[%@] DECODE (%@): %d tok in %.1f ms -> %.2f tok/s (med_cyc=%.1f ms) | fp=%.1f MB | avail=%.1f MB | thermal=%@",
-                        tag, modeLabel, nDecToks, decMs, Double(nDecToks) / (decMs / 1000.0), medCyc,
+            emit(String(format: "[%@] DECODE (%@): %d tok in %.1f ms -> %.2f tok/s (med_cyc=%.1f ms) | first_cyc=%.1f ms max_cyc=%.1f ms | fp=%.1f MB | avail=%.1f MB | thermal=%@",
+                        tag, modeLabel, nDecToks, decMs, decRate, medCyc, firstCycle, cycTimes.last ?? 0,
                         hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic()))
             if enableMtp && cycs > 0 {
                 let c = Double(cycs)
+                if let finish = await sess.finishStats {
+                    emit("[\(tag)] MTP_FINISH tried=\(finish.tried) accepted=\(finish.accepted)")
+                }
+                let mode = await sess.lookupMode
+                if mode.minimum > 0 {
+                    let proposed = await sess.lookupDrafted
+                    let accepted = await sess.lookupAccepted
+                    emit("[\(tag)] HISTORY drafted=\(proposed) accepted=\(accepted) min=\(mode.minimum) consensus=\(mode.consensus ? 1 : 0)")
+                }
                 emit(String(format: "[%@] MTP%d STATS | cycles=%d drafted=%d accepted=%d (%.1f%%) | committed=%.2f tok/cyc | pos_acc=(%.2f,%.2f,%.2f,%.2f,%.2f) | mtp=%.1f ms/cyc (catchup=%.1f mtp_hit=%.1f%%) rb=%.2f ms/cyc",
                             tag, mtpMode, cycs, dftT, accT, 100.0 * Double(accT) / Double(max(1, dftT)),
                             Double(accT + cycs) / c,
                             Double(pAcc[0]) / c, Double(pAcc[1]) / c, Double(pAcc[2]) / c, Double(pAcc[3]) / c, Double(pAcc[4]) / c,
                             mtpMs / c, mCuMs / c, mtpHitRate, rbMs / c))
+                // The aggregate read count also includes the PLE gather, timed separately.
+                let expertBytes = Double(m4.trunk_read_bytes + m4.mtp_read_bytes)
                 emit(String(format: "[%@] PROFILE/CYC (%.1f ms) | ANE(GDN=%.1f QSA=%.1f QSA_M=%.1f Pre=%.1f Post=%.1f) | GpuL=%.1f HeadWall=%.1f | SSD=%.1f (%.1f MB, %.2f GB/s) | PLE=%.1f | MTP=%.1f RB=%.2f | SLRU=%.1f%%",
                             tag, decMs / c,
                             gdnMs / c, qsaMs / c, qsaMMs / c, anePreW / c, anePostW / c,
                             gpuLW / c, hdMs / c,
-                            st.ms_ssd_io / c, Double(st.ssd_bytes_read) / (1e6 * c),
-                            st.ms_ssd_io > 0 ? (Double(st.ssd_bytes_read) / 1e9) / (st.ms_ssd_io / 1e3) : 0.0,
+                            st.ms_ssd_io / c, expertBytes / (1e6 * c),
+                            st.ms_ssd_io > 0 ? expertBytes / (1e6 * st.ms_ssd_io) : 0.0,
                             m4.ms_embed_ple / c, mtpMs / c, rbMs / c, hitRate))
+                if profileCycles {
+                    if let shared = await sess.sharedDecodeStats() {
+                        emit(String(format: "[%@] ANE_SHARED_VERIFY worker=%d calls=%llu join_ms=%.2f",
+                                    tag, shared.worker ? 1 : 0, shared.calls, shared.waitMs))
+                        if shared.mode != "task" || shared.drainMs > 0 {
+                            emit(String(format: "[%@] ANE_SUBMIT mode=%@ dispatch_ms=%.3f encode_ms=%.3f drain_ms=%.3f",
+                                        tag, shared.mode, shared.dispatchMs, shared.encodeMs, shared.drainMs))
+                            if shared.coreWallMs > 0 {
+                                emit(String(format: "[%@] ANE_SHARED_COREAI calls=%llu wall_ms=%.3f thread_cpu_ms=%.3f",
+                                            tag, shared.calls, shared.coreWallMs, shared.coreThreadMs))
+                            }
+                        }
+                    }
+                    // GpuL is the host interval, including waits. These sums use
+                    // only available Metal timestamps. Both expert command buffers
+                    // can carry routed work, even when the shared expert is on ANE.
+                    emit(String(format: "[%@] METAL/CYC trunk_ms=%.2f experts_ms=%.2f | decode_misses trunk=%llu draft=%llu",
+                                tag, m4.ms_trunk_gpu / c, (m4.ms_moe_gpu + m4.ms_shexp) / c,
+                                st.slru_misses, st.mtp_misses))
+                    emit(String(format: "[%@] READS/CYC trunk_MB=%.3f trunk_ms=%.3f draft_MB=%.3f draft_ms=%.3f other_MB=%.3f",
+                                tag, Double(m4.trunk_read_bytes) / (1e6 * c), m4.ms_moe_io / c,
+                                Double(m4.mtp_read_bytes) / (1e6 * c), m4.ms_mtp_io / c,
+                                (Double(st.ssd_bytes_read) - expertBytes) / (1e6 * c)))
+                }
+            }
+            emit("[\(tag)] TASK prefill \(HybridTaskCounters.delta(from: preStart, to: preEnd))")
+            if nDecToks > 0 {
+                emit("[\(tag)] TASK decode \(HybridTaskCounters.delta(from: decStart, to: decEnd))")
+            }
+            let digest = genToks.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64(UInt32(bitPattern: $1))) &* 1099511628211 }
+            emit(String(format: "[%@] WORK | CPU_ms/tok prefill=%.3f decode=%.3f | prefill_read_GB=%.3f decode_read_MB/tok=%.3f | token_hash=%016llx",
+                        tag, cpuPre / Double(ptoks.count), cpuPerDecTok,
+                        Double(preReadBytes) / 1e9, nDecToks > 0 ? Double(st.ssd_bytes_read) / (1e6 * Double(nDecToks)) : 0, digest))
+            if let key = expectedPasskey {
+                let status = genText.contains(key) ? "PASS" : "MISSING"
+                emit("[\(tag)] PASSKEY \(status)")
             }
             emit("[\(tag)] TOKEN_IDS_HEAD16: \(Array(genToks.prefix(16)))")
             emit("[\(tag)] TEXT:\n\(genText.prefix(400))")
+            if followup && runIdx == 1 {
+                // The last prediction has not been passed back as an input.
+                // Include it once, then close the assistant turn if needed.
+                carried = ptoks.count + genToks.count - 1
+                let close = await sess.isEog(curTok) ? "" : "<|im_end|>"
+                let question = "\(close)\n<|im_start|>user\nQuote the entire CRITICAL AUDIT NOTE verbatim, including its passkey and target rate. Then cite its section number.<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
+                nextPrompt = [curTok] + (await sess.tokenize(question))
+            }
         }
     } catch {
         emit("ERROR in full hybrid engine: \(error)")

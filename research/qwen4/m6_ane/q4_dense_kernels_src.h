@@ -9,7 +9,7 @@ static const char kQ4DenseMetalSource[] = R"Q4DENSE(
 //   - Zero-staging direct simdgroup_half8x8 MMA for mHC down (260x8192) & up+mix (8192x256)!
 //   - GPU-resident PLE blk.1 (norm+gate+dilated conv1d+rollback) -> ZERO Layer-0 blocking wait!
 //   - Dedicated 2-row/SG yl/yh-reuse T=1 mul_mv_q5_K & mul_mv_q4_K (NO select()!)
-// ZERO llama.cpp / ggml runtime dependency! (Quant block formats & MMA patterns adapted from ggml, MIT License.)
+// Quant block formats & MMA patterns adapted from ggml, MIT License.
 #include <metal_stdlib>
 #ifdef Q4_HAS_TENSOR
 #include <metal_tensor>
@@ -2465,8 +2465,9 @@ kernel void m4_hc_up_mix_q8_mm64x32(
 }
 
 #ifdef Q4_HAS_TENSOR
-// Metal 4 NAX 64x64 mHC Down (260x8192) & Up+Mix (4x2048x256)
-kernel void m4_hc_down_q8_nax(
+// Metal 4 NAX mHC Down (260x8192) & Up+Mix (4x2048x256)
+template<int NRA>
+kernel void m4_hc_down_q8_tile(
         device const float *xn      [[buffer(0)]],
         device const char  *w_di_q8 [[buffer(1)]],
         device const float *w_di_sc [[buffer(2)]],
@@ -2476,7 +2477,9 @@ kernel void m4_hc_down_q8_nax(
         threadgroup  char  *shmem   [[threadgroup(0)]],
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]]) {
-    constexpr int NRA = 64, NRB = 64, NK = 32;
+    // The 96-row tile covers all 260 outputs, including the four
+    // injection values, in three groups. Preserve the accumulation order.
+    constexpr int NRB = 64, NK = 32;
     const int ra = (int)tgpig.y * NRA;
     const int rb = (int)tgpig.x * NRB;
     const int tileM = min(NRA, 260 - ra);
@@ -2485,8 +2488,6 @@ kernel void m4_hc_down_q8_nax(
     threadgroup half *sa = (threadgroup half *)(shmem);
     const int row    = (int)(tiitg >> 1);
     const int k_base = (int)(tiitg & 1) * 16;
-    const bool row_ok = (ra + row < 260);
-    device const char *wrow = w_di_q8 + (size_t)min(ra + row, 259) * 8192;
     device float *ptrB = const_cast<device float *>(xn);
 
     auto tA = tensor(sa, dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK}));
@@ -2495,19 +2496,20 @@ kernel void m4_hc_down_q8_nax(
         mpp::tensor_ops::matmul2d_descriptor(NRB, NRA, NK, false, true, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     #pragma unroll
     for (uint i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     }
 
     for (int loop_k = 0; loop_k < 8192; loop_k += NK) {
-        threadgroup half4 *sa4 = (threadgroup half4 *)(sa + row * NK + k_base);
-        if (row_ok) {
-            device const char4 *q4 = (device const char4 *)(wrow + loop_k + k_base);
+        #pragma unroll
+        for (int r = row; r < NRA; r += 64) {
+            // Reuse the last valid row for padding. tileM excludes it from writes.
+            const size_t off = (size_t)min(ra + r, 259) * 8192 + loop_k + k_base;
+            device const char4 *q4 = (device const char4 *)(w_di_q8 + off);
+            threadgroup half4 *sa4 = (threadgroup half4 *)(sa + r * NK + k_base);
             sa4[0] = half4(q4[0]); sa4[1] = half4(q4[1]); sa4[2] = half4(q4[2]); sa4[3] = half4(q4[3]);
-        } else {
-            sa4[0] = half4(0.0h); sa4[1] = half4(0.0h); sa4[2] = half4(0.0h); sa4[3] = half4(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tBv = tensor(ptrB + (size_t)rb * 8192 + loop_k, dextents<int32_t, 2>(NK, tileN), array<int, 2>({1, 8192}));
@@ -2531,7 +2533,15 @@ kernel void m4_hc_down_q8_nax(
     }
 }
 
-kernel void m4_hc_up_mix_q8_nax(
+template [[host_name("m4_hc_down_q8_nax")]]
+kernel void m4_hc_down_q8_tile<64>(device const float *, device const char *, device const float *,
+                                device float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
+template [[host_name("m4_hc_down_q8_wide")]]
+kernel void m4_hc_down_q8_tile<96>(device const float *, device const char *, device const float *,
+                                device float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
+
+template<bool Direct>
+kernel void m4_hc_up_mix_q8_tile(
         device const float *xn      [[buffer(0)]],
         device const float *lo      [[buffer(1)]],
         device const char  *w_up_q8 [[buffer(2)]],
@@ -2558,6 +2568,10 @@ kernel void m4_hc_up_mix_q8_nax(
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
 
+    auto mix_tensor = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    #pragma unroll
+    for (uint i = 0; i < mix_tensor.get_capacity(); ++i)
+        if (mix_tensor.is_valid_element(i)) mix_tensor[i] = 0.0f;
     float mix_reg[32];
     #pragma unroll
     for (int m = 0; m < 32; m++) mix_reg[m] = 0.0f;
@@ -2578,24 +2592,40 @@ kernel void m4_hc_up_mix_q8_nax(
             mm.run(tBv, tA, cT);
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup float *sc = (threadgroup float *)(shmem);
-        auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NRA, NRB));
-        cT.store(tC);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma unroll
-        for (int m = 0; m < 32; m++) {
-            int idx = (int)tiitg + m * 128;
-            int j   = idx >> 6;
-            int col = idx & 63;
-            if (j < tileN) {
-                float g = sc[idx] * w_up_sc[h * 2048 + ra + col];
-                mix_reg[m] += xn[((size_t)(rb + j) * 4 + h) * 2048 + (ra + col)] / (1.0f + exp(-g));
+        if (Direct) {
+            // Each group uses the same coordinate layout for all four streams.
+            // Accumulate the gated result without staging each product in SRAM.
+            #pragma unroll
+            for (uint i = 0; i < cT.get_capacity(); ++i) {
+                if (!cT.is_valid_element(i)) continue;
+                auto idx = cT.get_multidimensional_index(i);
+                int j = idx[1], col = ra + idx[0];
+                if (j >= tileN) continue;
+                float g = cT[i] * w_up_sc[h * 2048 + col];
+                mix_tensor[i] += xn[((size_t)(rb + j) * 4 + h) * 2048 + col] / (1.0f + exp(-g));
+                if (h == 3) cur_f32[(size_t)(rb + j) * 2048 + col] = mix_tensor[i] * 0.25f;
             }
+        } else {
+            threadgroup float *sc = (threadgroup float *)(shmem);
+            auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc, dextents<int32_t, 2>(NRA, NRB));
+            cT.store(tC);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (int m = 0; m < 32; m++) {
+                int idx = (int)tiitg + m * 128;
+                int j   = idx >> 6;
+                int col = idx & 63;
+                if (j < tileN) {
+                    float g = sc[idx] * w_up_sc[h * 2048 + ra + col];
+                    mix_reg[m] += xn[((size_t)(rb + j) * 4 + h) * 2048 + (ra + col)] / (1.0f + exp(-g));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    if (Direct) return;
     #pragma unroll
     for (int m = 0; m < 32; m++) {
         int idx = (int)tiitg + m * 128;
@@ -2606,6 +2636,12 @@ kernel void m4_hc_up_mix_q8_nax(
         }
     }
 }
+template [[host_name("m4_hc_up_mix_q8_nax")]]
+kernel void m4_hc_up_mix_q8_tile<false>(device const float *, device const float *, device const char *,
+                                      device const float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
+template [[host_name("m4_hc_up_mix_q8_wide")]]
+kernel void m4_hc_up_mix_q8_tile<true>(device const float *, device const float *, device const char *,
+                                      device const float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
 #endif // Q4_HAS_TENSOR
 
 kernel void m4_hc_down_q8_t1(
@@ -3498,6 +3534,59 @@ kernel void shexp_gate_scale_kernel(
     o4[lid + 256] *= g;
 }
 
+// Keep all four streams in registers between the expert residual update
+// and the next attention RMSNorm. One group handles one prefill token.
+kernel void mhc_combine_moe_sh_norm_f32(
+        device       float  *res_hc  [[buffer(0)]],
+        device const float  *moe_out [[buffer(1)]],
+        device const float  *sh_out  [[buffer(2)]],
+        device const float4 *inj     [[buffer(3)]],
+        device const float  *weight  [[buffer(4)]],
+        device       float  *xn      [[buffer(5)]],
+        uint t                       [[threadgroup_position_in_grid]],
+        uint tid                     [[thread_index_in_threadgroup]]) {
+    device float *res = res_hc + t * 8192;
+    device float *out = xn + t * 8192;
+    const float4 gate = 2.0f / (1.0f + exp(-inj[t]));
+    float4 row[8];
+    float4 sum = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        const uint d = tid + k * 256;
+        const uint i = t * 2048 + d;
+        const float v = moe_out[i] + sh_out[i];
+        float4 a = {res[d], res[d + 2048], res[d + 4096], res[d + 6144]};
+        // Round before the residual addition, as in the standalone kernel.
+        volatile float4 delta = gate * v;
+        a += delta;
+        res[d]        = a.x;
+        res[d + 2048] = a.y;
+        res[d + 4096] = a.z;
+        res[d + 6144] = a.w;
+        row[k] = a;
+        sum += a * a;
+    }
+
+    // Preserve the reduction order of hc_norm_and_down_q8 for each stream.
+    threadgroup float4 partial[256];
+    partial[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) partial[tid] += partial[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float4 inv = rsqrt(partial[0] / 2048.0f + 1e-6f);
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        const uint d = tid + k * 256;
+        const float4 a = row[k] * inv;
+        out[d]        = a.x * weight[d];
+        out[d + 2048] = a.y * weight[d + 2048];
+        out[d + 4096] = a.z * weight[d + 4096];
+        out[d + 6144] = a.w * weight[d + 6144];
+    }
+}
+
 kernel void mhc_combine_moe_sh_f32_kernel(
         device       float *res_hc  [[buffer(0)]],
         device const float *moe_out [[buffer(1)]],
@@ -3582,6 +3671,51 @@ kernel void f32_row_to_fp16_col_kernel(
     dst[(size_t)d * stride + t] = (t < T_blk) ? half(src[(size_t)t * 2048 + d]) : half(0.0h);
 }
 
+inline void q4_add_ane_row(device float *res_hc, device const half *ane_out,
+                            device const float *inj, uint stride, uint d, uint t) {
+    float v = float(ane_out[(size_t)d * stride + t]);
+    device const float *ij = inj + (size_t)t * 4;
+    device float *rh = res_hc + (size_t)t * 8192 + d;
+    rh[0 * 2048] += v * (2.0f / (1.0f + exp(-ij[0])));
+    rh[1 * 2048] += v * (2.0f / (1.0f + exp(-ij[1])));
+    rh[2 * 2048] += v * (2.0f / (1.0f + exp(-ij[2])));
+    rh[3 * 2048] += v * (2.0f / (1.0f + exp(-ij[3])));
+}
+
+#ifdef Q4_HAS_TENSOR
+// Independent registered ANE buffers. The encoder declares each resource
+// and passes its GPU address. The grid's z dimension selects the block.
+struct Q4PrefillSurface { device half4 *data; };
+
+kernel void q4_pack_ane_blocks(
+        device const float4 *rows [[buffer(0)]],
+        constant Q4PrefillSurface *blocks [[buffer(1)]],
+        constant uint2 &layout [[buffer(2)]],
+        uint3 gid [[thread_position_in_grid]]) {
+    const uint stride = layout.y / 4;
+    device half4 *dst = blocks[gid.z].data;
+    const uint t0 = gid.z * layout.x + gid.y * 4;
+    half4 a[4];
+    #pragma unroll
+    for (uint r = 0; r < 4; ++r)
+        a[r] = half4(rows[(t0 + r) * 512 + gid.x]);
+    #pragma unroll
+    for (uint d = 0; d < 4; ++d)
+        dst[(gid.x * 4 + d) * stride + gid.y] = half4(a[0][d], a[1][d], a[2][d], a[3][d]);
+}
+
+kernel void q4_combine_ane_blocks(
+        device float *residual [[buffer(0)]],
+        constant Q4PrefillSurface *blocks [[buffer(1)]],
+        constant uint2 &layout [[buffer(2)]],
+        device const float *inject [[buffer(3)]],
+        uint3 gid [[thread_position_in_grid]]) {
+    const uint offset = gid.z * layout.x;
+    q4_add_ane_row(residual + offset * 8192, (device const half *)blocks[gid.z].data,
+                   inject + offset * 4, layout.y, gid.x, gid.y);
+}
+#endif
+
 // Zero-copy fused GPU unpack + mHC single combine directly from ANE IOSurface fp16 [2048, stride] into res_hc [T_blk, 8192]
 kernel void mhc_combine_single_ane_f16_kernel(
         device       float *res_hc  [[buffer(0)]],
@@ -3593,13 +3727,7 @@ kernel void mhc_combine_single_ane_f16_kernel(
     const uint d = gid.x;
     const uint t = gid.y;
     if (d >= 2048 || t >= T_blk) return;
-    float v = float(ane_out[(size_t)d * stride + t]);
-    device const float *ij = inj + (size_t)t * 4;
-    device float *rh = res_hc + (size_t)t * 8192 + d;
-    rh[0 * 2048] += v * (2.0f / (1.0f + exp(-ij[0])));
-    rh[1 * 2048] += v * (2.0f / (1.0f + exp(-ij[1])));
-    rh[2 * 2048] += v * (2.0f / (1.0f + exp(-ij[2])));
-    rh[3 * 2048] += v * (2.0f / (1.0f + exp(-ij[3])));
+    q4_add_ane_row(res_hc, ane_out, inj, stride, d, t);
 }
 
 // ============================================================================
@@ -4431,65 +4559,292 @@ kernel void qsa_attend_gate_kernel(
     dst[lane * 2 + 1] = (acc1 * inv_l) / (1.0f + exp(-gv1));
 }
 
-// V16 8-Token/TG Metal 4.0 Hardware NAX FlashAttention-2 Prefill Kernel (4x less KV DRAM traffic + 2x NAX M=16 tile!)
-//   - Q4_HAS_TENSOR: Grid (2, ceil(T/8), 1), TG (32, 8, 1) -> 8 SGs = 4 token-pairs (8 tok) x 2 D-halves, shmem = 28672 B
-//     Q is read directly from L1/L2 in packed [2, T_pad8, 8, 256] layout (zero sh_q!), sharing sh_kv across ALL 8 tokens!
-//   - Fallback (!Q4_HAS_TENSOR): Grid (2, ceil(T/2), 1), TG (32, 4, 1) -> 4 SGs (2 tok x 2 D-halves), shmem = 27648 B
-kernel void qsa_attend_prefill_kernel(
-        device       half  *q_in    [[buffer(0)]], // NAX: [2, T_pad8, 8, 256] | Fallback: [T, 16, 256]
-        device const half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
-        device const half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
-        device const float *g_in    [[buffer(3)]], // [T, 16, 256]
-        device       float *o_out   [[buffer(4)]], // [T, 16, 256]
-        constant     QsaFullArgs &a [[buffer(5)]],
-        threadgroup  char  *shmem   [[threadgroup(0)]],
-        uint3  tgpig [[threadgroup_position_in_grid]],
-        ushort tiisg [[thread_index_in_simdgroup]],
-        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const int kvh   = (int)tgpig.x;
-    const float scale = 1.0f / 16.0f;
+struct QsaPartial {
+    float4 acc0, acc1;
+    float m, l;
+};
+
+// Block-4 indexer for the draft model. Keep the unpooled keys so a
+// speculative suffix can be overwritten at any position, including in
+// the middle of a block. Only complete blocks participate in scoring.
+inline half qsa_index_norm(float x, device const float *w, uint pos, uint d,
+                           threadgroup float *scratch) {
+    float sum = simd_sum(x * x);
+    if ((d & 31) == 0) scratch[d >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z = x * rsqrt((scratch[0] + scratch[1] + scratch[2] + scratch[3]) / 128.0f + 1e-6f) * w[d];
+    if (d < 64) scratch[4 + d] = z;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < 64) {
+        uint pair = d & 31;
+        float angle = float(pos) * pow(10000000.0f, -float(pair) / 32.0f);
+        float lo = scratch[4 + pair], hi = scratch[36 + pair];
+        z = d < 32 ? lo * cos(angle) - hi * sin(angle) : hi * cos(angle) + lo * sin(angle);
+    }
+    return half(z);
+}
+
+kernel void qsa_index_pool(
+        device const float *raw [[buffer(0)]], device const float *norm [[buffer(1)]],
+        device half *pool [[buffer(2)]], constant QsaFullArgs &a [[buffer(3)]],
+        uint group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    uint block = a.pos_start / 4 + group;
+    threadgroup float scratch[68];
+    float x = 0;
+    for (uint t = 0; t < 4; ++t) x += float(half(raw[(block * 4 + t) * 128 + d]));
+    pool[block * 128 + d] = qsa_index_norm(x * 0.25f, norm, block * 4, d, scratch);
+}
+
+kernel void qsa_index_query(
+        device const float *raw [[buffer(0)]], device const float *norm [[buffer(1)]],
+        device half *query [[buffer(2)]], constant QsaFullArgs &a [[buffer(3)]],
+        uint h [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
+    threadgroup float scratch[68];
+    uint i = h * 128 + d;
+    query[i] = qsa_index_norm(raw[i], norm, a.pos_start, d, scratch);
+}
+
+// One SIMD group scores a block across all four index heads.
+kernel void qsa_index_scores(
+        device const half4 *query [[buffer(0)]], device const half4 *pool [[buffer(1)]],
+        device uint *scores [[buffer(2)]], uint b [[threadgroup_position_in_grid]],
+        uint d [[thread_index_in_threadgroup]]) {
+    float4 k = float4(pool[b * 32 + d]);
+    float total = 0;
+    for (uint h = 0; h < 4; ++h)
+        total += max(0.0f, simd_sum(dot(float4(query[h * 32 + d]), k)));
+    // Positive float bit patterns sort as unsigned integers. The common
+    // scale 1/sqrt(128) does not change the ranking.
+    if (d == 0) scores[b] = total > 0 ? as_type<uint>(total) : 0;
+}
+
+// Select the 512 largest scores in four radix passes. Threads own
+// consecutive ranges so ties favor older blocks, and the compact list
+// stays chronological. Append the incomplete block without scoring it.
+kernel void qsa_index_select(
+        device const uint *scores [[buffer(0)]], device uint *blocks [[buffer(1)]],
+        constant uint &n [[buffer(2)]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint bins[256];
+    threadgroup uint threshold, remaining;
+    threadgroup uint2 counts[256];
+    if (tid == 0) { threshold = 0; remaining = 512; }
+    uint mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&bins[tid], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint prefix = threshold;
+        for (uint i = tid; i < n; i += 256) {
+            uint v = scores[i];
+            if ((v & mask) == prefix)
+                atomic_fetch_add_explicit(&bins[(v >> shift) & 255], 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint rank = remaining;
+            for (int k = 255; k >= 0; --k) {
+                uint count = atomic_load_explicit(&bins[k], memory_order_relaxed);
+                if (rank <= count) {
+                    threshold = prefix | (uint(k) << shift);
+                    remaining = rank;
+                    break;
+                }
+                rank -= count;
+            }
+        }
+        mask |= 255u << shift;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint start = n * tid / 256, end = n * (tid + 1) / 256;
+    uint2 localCount = 0;
+    for (uint i = start; i < end; ++i) {
+        localCount.x += uint(scores[i] > threshold);
+        localCount.y += uint(scores[i] == threshold);
+    }
+    counts[tid] = localCount;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint2 prior = 0;
+        for (uint i = 0; i < 256; ++i) {
+            uint2 cur = counts[i];
+            counts[i] = prior;
+            prior += cur;
+        }
+        blocks[512] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset = counts[tid].x + min(remaining, counts[tid].y);
+    uint tied = counts[tid].y;
+    for (uint i = start; i < end; ++i) {
+        if (scores[i] > threshold || (scores[i] == threshold && tied++ < remaining))
+            blocks[offset++] = i;
+    }
+}
+
+// Grid (2, ceil(T/2), splits). Pair adjacent queries to reuse the same
+// K/V loads. Split the common prefix on four-key boundaries. Only the
+// last partition may have a partial vector or different causal limits.
+// Single-token draft steps have no adjacent query. Specialize them
+// separately so each key/value block produces just one softmax update.
+template <uint R, bool Sparse>
+kernel void qsa_gate_split_tile(
+        device const half *q        [[buffer(0)]],
+        device const half *k        [[buffer(1)]],
+        device const half *v        [[buffer(2)]],
+        device float4 *partial      [[buffer(3)]],
+        device float2 *ml           [[buffer(4)]],
+        constant QsaFullArgs &a     [[buffer(5)]],
+        device const uint *blocks   [[buffer(6)]],
+        uint3 group                 [[threadgroup_position_in_grid]],
+        uint3 grid                  [[threadgroups_per_grid]],
+        uint tid                    [[thread_index_in_threadgroup]]) {
+    const uint first = group.y * R;
+    const uint total = a.pos_start + first + 1;
+    const uint begin = (total / 4) * group.z / grid.z * 4;
+    const uint end = group.z + 1 < grid.z ? (total / 4) * (group.z + 1) / grid.z * 4
+                                           : a.pos_start + min(first + R, a.T);
+    const uint head = first * 16 + group.x * 8 + (tid >> 5);
+    const uint lane = tid & 31u;
+    half4 q0[R], q1[R];
+    QsaPartial parts[R];
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        // Reuse the last valid row for an odd tail. It is never stored twice.
+        const uint srcHead = head + min(r, a.T - first - 1) * 16;
+        device const half4 *query = (device const half4 *)q + srcHead * 64 + lane * 2;
+        q0[r] = query[0]; q1[r] = query[1];
+        parts[r] = QsaPartial{float4(0), float4(0), -1e30f, 0.0f};
+    }
+    for (uint j = begin; j < end; j += 4) {
+        float4 logits[R];
+        half4 v0[4], v1[4];
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            uint pos = min(j + i, end - 1);
+            if (Sparse) pos = 4 * blocks[pos / 4] + (pos & 3);
+            uint off = (pos * 2 + group.x) * 64 + lane * 2;
+            device const half4 *key = (device const half4 *)k + off;
+            device const half4 *value = (device const half4 *)v + off;
+            #pragma unroll
+            for (uint r = 0; r < R; ++r)
+                logits[r][i] = float(dot(q0[r], key[0])) + float(dot(q1[r], key[1]));
+            v0[i] = value[0];
+            v1[i] = value[1];
+        }
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            float4 scores = simd_sum(logits[r]) * (1.0f / 16.0f);
+            // A later query can see one more key. Mask before taking the
+            // maximum so that key cannot affect the earlier normalization.
+            scores = select(float4(-1e30f), scores, j + uint4(0, 1, 2, 3) < min(total + r, end));
+            QsaPartial part = parts[r];
+            float m = max(part.m, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+            float scale = exp(part.m - m);
+            float4 w = exp(scores - m);
+            part.l = part.l * scale + dot(w, float4(1));
+            part.m = m;
+            part.acc0 *= scale;
+            part.acc1 *= scale;
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                part.acc0 += w[i] * float4(v0[i]);
+                part.acc1 += w[i] * float4(v1[i]);
+            }
+            parts[r] = part;
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        if (first + r >= a.T) break;
+        uint idx = (head + 16 * r) * grid.z + group.z;
+        partial[idx * 64 + lane * 2] = parts[r].acc0;
+        partial[idx * 64 + lane * 2 + 1] = parts[r].acc1;
+        if (lane == 0) ml[idx] = float2(parts[r].m, parts[r].l);
+    }
+}
+
+template [[host_name("qsa_gate_split_part")]] kernel void qsa_gate_split_tile<2, false>(
+    device const half *, device const half *, device const half *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_one")]] kernel void qsa_gate_split_tile<1, false>(
+    device const half *, device const half *, device const half *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_indexed")]] kernel void qsa_gate_split_tile<1, true>(
+    device const half *, device const half *, device const half *, device float4 *,
+    device float2 *, constant QsaFullArgs &, device const uint *, uint3, uint3, uint);
+
+// Grid (16, T). Apply the original sigmoid gate once, after merging all ranges.
+kernel void qsa_gate_split_reduce(
+        device const float4 *partial [[buffer(0)]],
+        device const float2 *ml      [[buffer(1)]],
+        device const float4 *gate    [[buffer(2)]],
+        device float4 *out           [[buffer(3)]],
+        constant uint &splits        [[buffer(4)]],
+        uint2 group                  [[threadgroup_position_in_grid]],
+        uint lane                    [[thread_index_in_threadgroup]]) {
+    const uint head = group.y * 16 + group.x;
+    const uint base = head * splits;
+    float m = -1e30f;
+    for (uint i = 0; i < splits; ++i) m = max(m, ml[base + i].x);
+    float l = 0.0f;
+    float4 acc = 0.0f;
+    for (uint i = 0; i < splits; ++i) {
+        float2 stats = ml[base + i];
+        float scale = exp(stats.x - m);
+        l += scale * stats.y;
+        acc += scale * partial[(base + i) * 64 + lane];
+    }
+    const uint dst = head * 64 + lane;
+    out[dst] = (acc / l) / (1.0f + exp(-gate[dst]));
+}
 
 #ifdef Q4_HAS_TENSOR
-    const int t0 = (int)tgpig.y * 8;
-    if (kvh >= 2 || t0 >= (int)a.T) return;
+// GQA for 16 heads sharing two KV heads. The prefill grid covers entire
+// prefixes. Decode partitions each prefix on whole key tiles so the final
+// partition alone contains the different causal limits of a query pair.
+template <int keys, int pairs, int groups, int depth, bool split, class Query>
+inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cache,
+                         device const float *g_in, device float *o_out, device float2 *ml,
+                         constant QsaFullArgs &a, threadgroup char *shmem,
+                         uint3 tgpig, int splits, ushort tiisg, ushort sgitg) {
+    constexpr int blocks = keys / 32, rows = 16 / groups;
+    const int kvh = int(tgpig.x);
+    const float scale = 1.0f / 16.0f;
+    const int t0 = int(tgpig.y) * (pairs * 2);
+    const int t_pair = sgitg / groups;
+    const int part = sgitg % groups;
+    const int tok0 = t0 + t_pair * 2;
+    const int token = tok0 + part * rows / 8;
+    const int seq_len = token < int(a.T) ? int(a.pos_start) + token + 1 : 0;
+    const int tiles = (int(a.pos_start) + t0 + 1) / keys;
+    const int begin = split ? tiles * int(tgpig.z) / splits * keys : 0;
+    const int max_seq_len = split && int(tgpig.z) + 1 < splits
+        ? tiles * (int(tgpig.z) + 1) / splits * keys
+        : int(a.pos_start) + min(t0 + pairs * 2, int(a.T));
+    const int d_off = part * (256 / groups);
 
-    const int  t_pair      = (int)(sgitg >> 1); // 0..3 (4 pairs = 8 tokens per TG!)
-    const int  half_id     = (int)(sgitg & 1);  // 0..1 (left 128 vs right 128 dims)
-    const uint tid         = (uint)sgitg * 32u + (uint)tiisg; // 0..255
-    const int  tok0        = t0 + t_pair * 2;
-    const int  tok1        = tok0 + 1;
-    const int  seq_len0    = (tok0 < (int)a.T) ? ((int)a.pos_start + tok0 + 1) : 0;
-    const int  seq_len1    = (tok1 < (int)a.T) ? ((int)a.pos_start + tok1 + 1) : 0;
-    const int  max_seq_len = (int)a.pos_start + min(t0 + 7, (int)a.T - 1) + 1;
-    const int  d_off       = half_id * 128;
-    const uint T_pad8      = (a.T + 7u) & ~7u;
+    // Scores, probabilities, then one rescale factor per row and block.
+    threadgroup float *sh_s = (threadgroup float *)shmem;
+    threadgroup half *sh_p = (threadgroup half *)(sh_s + pairs * 16 * keys);
+    threadgroup float *sh_s_p = sh_s + t_pair * 16 * keys;
+    threadgroup half *sh_p_p = sh_p + t_pair * 16 * keys;
+    threadgroup float *rescale = (threadgroup float *)(sh_p + pairs * 16 * keys) + t_pair * 16 * blocks;
 
-    // shmem = 28672 B: sh_kv (16384 B) + sh_s (8192 B) + sh_p (4096 B)
-    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem);         // 32 * 256 * 2     = 16384 B
-    threadgroup float *sh_s   = (threadgroup float *)(shmem + 16384); // 4 * 16 * 32 * 4  = 8192 B
-    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + 24576); // 4 * 16 * 32 * 2  = 4096 B
-    threadgroup float *sh_s_p = sh_s + t_pair * 512;
-    threadgroup half  *sh_p_p = sh_p + t_pair * 512;
-
-    device half *Q_pair_ptr = q_in + ((size_t)kvh * T_pad8 + (size_t)tok0) * 8 * 256;
-
-    float m_row[16], l_row[16];
+    float m_row[rows], l_row[rows];
     #pragma unroll
-    for (int r = 0; r < 16; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    for (int r = 0; r < rows; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
 
     constexpr auto desc_qk = mpp::tensor_ops::matmul2d_descriptor(
-        16, 16, 64, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16, keys / groups, depth, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_qk, execution_simdgroups<1>> mm_qk;
 
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
         16, 64, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<1>> mm_pv;
 
-    auto tQ_base = tensor<device half,      dextents<int32_t, 2>, tensor_inline>(Q_pair_ptr, dextents<int32_t, 2>(256, 16));
-    auto tK_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_kv + half_id * 16 * 256, dextents<int32_t, 2>(256, 16));
-    auto tP_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_p_p, dextents<int32_t, 2>(32, 16));
-    auto tV_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_kv, dextents<int32_t, 2>(256, 32));
-    auto tS_full = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sh_s_p, dextents<int32_t, 2>(32, 16));
+    auto tK_base = tensor<device half, dextents<int32_t, 2>, tensor_inline>(k_cache, dextents<int32_t, 2>(512, max_seq_len));
+    auto tP_base = tensor<threadgroup half,  dextents<int32_t, 2>, tensor_inline>(sh_p_p, dextents<int32_t, 2>(keys, 16));
+    auto tV_base = tensor<device half, dextents<int32_t, 2>, tensor_inline>(v_cache, dextents<int32_t, 2>(512, max_seq_len));
+    auto tS_full = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sh_s_p, dextents<int32_t, 2>(keys, 16));
 
     auto cO0 = mm_pv.template get_destination_cooperative_tensor<decltype(tP_base), decltype(tV_base), float>();
     auto cO1 = mm_pv.template get_destination_cooperative_tensor<decltype(tP_base), decltype(tV_base), float>();
@@ -4498,19 +4853,7 @@ kernel void qsa_attend_prefill_kernel(
         if (cO0.is_valid_element(i)) { cO0[i] = 0.0f; cO1[i] = 0.0f; }
     }
 
-    for (int j0 = 0; j0 < max_seq_len; j0 += 32) {
-        #pragma unroll
-        for (int m = 0; m < 8; m++) {
-            int idx4 = (int)tid + m * 256;
-            int kr   = idx4 >> 6;
-            int kc4  = idx4 & 63;
-            int j    = j0 + kr;
-            ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
-                ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc4]
-                : half4(0.0h);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    for (int j0 = begin; j0 < max_seq_len; j0 += keys) {
         if (tok0 < (int)a.T) {
             auto cQK = mm_qk.template get_destination_cooperative_tensor<decltype(tQ_base), decltype(tK_base), float>();
             #pragma unroll
@@ -4518,70 +4861,85 @@ kernel void qsa_attend_prefill_kernel(
                 if (cQK.is_valid_element(i)) cQK[i] = 0.0f;
             }
             #pragma unroll
-            for (int kd = 0; kd < 256; kd += 64) {
+            for (int kd = 0; kd < 256; kd += depth) {
                 auto sQ = tQ_base.slice(kd, 0);
-                auto sK = tK_base.slice(kd, 0);
+                auto sK = tK_base.slice(kvh * 256 + kd, j0 + part * (keys / groups));
                 mm_qk.run(sQ, sK, cQK);
             }
-            auto sS = tS_full.slice(half_id * 16, 0);
+            auto sS = tS_full.slice(part * (keys / groups), 0);
             cQK.store(sS);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tok0 < (int)a.T) {
-            const bool v0 = (j0 + (int)tiisg < seq_len0);
-            const bool v1 = (j0 + (int)tiisg < seq_len1);
-            float exp_row[16];
+            // Batch QK across the full tile but retain the 32-key
+            // normalization and PV order. Each block has its own scale.
+            // Prefill reuses a score column. Split decode sends the
+            // unnormalized numerator and (max,sum) to the existing reducer.
             #pragma unroll
-            for (int r = 0; r < 16; r++) {
-                const bool kv = (r < 8) ? v0 : v1;
-                float sc = kv ? (sh_s_p[r * 32 + tiisg] * scale) : -1e30f;
-                float rmax = simd_max(sc);
-                float m_new = max(m_row[r], rmax);
-                float eo = (m_new > -1e29f) ? exp(m_row[r] - m_new) : 0.0f;
-                float w  = kv ? exp(sc - m_new) : 0.0f;
-                l_row[r] = l_row[r] * eo + simd_sum(w);
-                m_row[r] = m_new;
-                exp_row[r] = eo;
-                if (half_id == 0) sh_p_p[r * 32 + tiisg] = half(w);
-            }
-            #pragma unroll
-            for (uint i = 0; i < cO0.get_capacity(); ++i) {
-                if (cO0.is_valid_element(i)) {
-                    auto idx = cO0.get_multidimensional_index(i);
-                    float eo = exp_row[idx[1]];
-                    cO0[i] *= eo;
-                    cO1[i] *= eo;
+            for (int h = 0; h < blocks; ++h) {
+                const bool kv = j0 + h * 32 + (int)tiisg < seq_len;
+                #pragma unroll
+                for (int i = 0; i < rows; ++i) {
+                    int row = part * rows + i;
+                    int off = row * keys + h * 32 + tiisg;
+                    float sc = kv ? sh_s_p[off] * scale : -1e30f;
+                    float m_new = max(m_row[i], simd_max(sc));
+                    float eo = (m_new > -1e29f) ? exp(m_row[i] - m_new) : 0.0f;
+                    float w = kv ? exp(sc - m_new) : 0.0f;
+                    l_row[i] = l_row[i] * eo + simd_sum(w);
+                    m_row[i] = m_new;
+                    sh_p_p[off] = half(w);
+                    if (tiisg == 0) rescale[h * 16 + row] = eo;
+                    if (h == blocks - 1 && j0 + keys >= max_seq_len) {
+                        if constexpr (split) {
+                            if (tiisg == 0 && token < int(a.T)) {
+                                uint head = token * 16 + kvh * 8 + row % 8;
+                                ml[head * splits + tgpig.z] = float2(m_row[i], l_row[i]);
+                            }
+                        } else if (tiisg == 1) {
+                            sh_s_p[off] = l_row[i];
+                        }
+                    }
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (int m = 0; m < 8; m++) {
-            int idx4 = (int)tid + m * 256;
-            int vr   = idx4 >> 6;
-            int vc4  = idx4 & 63;
-            int j    = j0 + vr;
-            ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
-                ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[vc4]
-                : half4(0.0h);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         if (tok0 < (int)a.T) {
-            auto sV0 = tV_base.slice(d_off + 0,  0);
-            auto sV1 = tV_base.slice(d_off + 64, 0);
-            mm_pv.run(tP_base, sV0, cO0);
-            mm_pv.run(tP_base, sV1, cO1);
+            #pragma unroll
+            for (int h = 0; h < blocks; ++h) {
+                if (simd_any(rescale[h * 16 + (tiisg & 15)] != 1.0f)) {
+                    #pragma unroll
+                    for (uint i = 0; i < cO0.get_capacity(); ++i) {
+                        if (cO0.is_valid_element(i)) {
+                            auto idx = cO0.get_multidimensional_index(i);
+                            float eo = rescale[h * 16 + idx[1]];
+                            cO0[i] *= eo;
+                            if (groups == 2) cO1[i] *= eo;
+                        }
+                    }
+                }
+                auto pHalf = tP_base.slice(h * 32, 0);
+                auto sV0 = tV_base.slice(kvh * 256 + d_off, j0 + h * 32);
+                mm_pv.run(pHalf, sV0, cO0);
+                if (groups == 2) {
+                    auto sV1 = tV_base.slice(kvh * 256 + d_off + 64, j0 + h * 32);
+                    mm_pv.run(pHalf, sV1, cO1);
+                }
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (tok0 < (int)a.T) {
         float inv_l[16];
-        #pragma unroll
-        for (int r = 0; r < 16; r++) inv_l[r] = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        if constexpr (!split) {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                float denom = sh_s_p[r * keys + (blocks - 1) * 32 + 1];
+                inv_l[r] = denom > 0.0f ? 1.0f / denom : 0.0f;
+            }
+        }
         #pragma unroll
         for (uint i = 0; i < cO0.get_capacity(); ++i) {
             if (cO0.is_valid_element(i)) {
@@ -4591,17 +4949,104 @@ kernel void qsa_attend_prefill_kernel(
                 if (my_t < (int)a.T) {
                     int qh   = kvh * 8 + (r & 7);
                     int col0 = d_off + (int)idx[0];
-                    int col1 = d_off + 64 + (int)idx[0];
-                    size_t base = ((size_t)my_t * 16 + (size_t)qh) * 256;
-                    float g0 = g_in[base + col0];
-                    float g1 = g_in[base + col1];
-                    o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
-                    o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
+                    const size_t head = (size_t)my_t * 16 + qh;
+                    if constexpr (split) {
+                        size_t base = (head * splits + tgpig.z) * 256;
+                        o_out[base + col0] = cO0[i];
+                        if (groups == 2) o_out[base + col0 + 64] = cO1[i];
+                    } else {
+                        size_t base = head * 256;
+                        float g0 = g_in[base + col0];
+                        o_out[base + col0] = (cO0[i] * inv_l[r]) / (1.0f + exp(-g0));
+                        if (groups == 2) {
+                            int col1 = col0 + 64;
+                            float g1 = g_in[base + col1];
+                            o_out[base + col1] = (cO1[i] * inv_l[r]) / (1.0f + exp(-g1));
+                        }
+                    }
                 }
             }
         }
     }
+}
+
+// Pack just this pair out of the standard [T,16,256] decode tensor. An odd
+// last row is duplicated for the matrix multiply but does not write output.
+kernel void qsa_gate_split_nax(
+        device const half4 *q      [[buffer(0)]],
+        device half *k             [[buffer(1)]],
+        device half *v             [[buffer(2)]],
+        device float *partial      [[buffer(3)]],
+        device float2 *ml          [[buffer(4)]],
+        constant QsaFullArgs &a    [[buffer(5)]],
+        threadgroup char *scratch  [[threadgroup(0)]],
+        uint3 group                [[threadgroup_position_in_grid]],
+        uint3 grid                 [[threadgroups_per_grid]],
+        ushort lane                [[thread_index_in_simdgroup]],
+        ushort sg                  [[simdgroup_index_in_threadgroup]]) {
+    constexpr int keys = 64, groups = 2;
+    const uint first = group.y * 2;
+    if (first >= a.T || group.x >= 2) return;
+    threadgroup half4 *packed = (threadgroup half4 *)(scratch + keys * 98);
+    for (uint i = 32u * sg + lane; i < 1024u; i += groups * 32u) {
+        const uint row = min(first + i / 512, a.T - 1);
+        packed[i] = q[(row * 2 + group.x) * 512 + i % 512];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto query = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
+        (threadgroup half *)packed, dextents<int32_t, 2>(256, 16));
+    qsa_nax_tile<keys, 1, groups, 256, true>(query, k, v, nullptr, partial, ml, a,
+                                             scratch, group, int(grid.z), lane, sg);
+}
+#endif
+
+// The 32/64-key NAX paths use two SIMD groups per query pair and
+// four pairs per threadgroup. The 128-key path uses four SIMD groups
+// for a single pair. All paths update online softmax every 32 keys.
+// Fallback: two tokens per threadgroup, four SIMD groups, 27648 bytes.
+kernel void qsa_attend_prefill_kernel(
+        device       half  *q_in    [[buffer(0)]], // NAX: [2, T_pad8, 8, 256] | Fallback: [T, 16, 256]
+        device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
+        device       half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
+        device const float *g_in    [[buffer(3)]], // [T, 16, 256]
+        device       float *o_out   [[buffer(4)]], // [T, 16, 256]
+        constant     QsaFullArgs &a [[buffer(5)]],
+        threadgroup  char  *shmem   [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+#if defined(Q4_HAS_TENSOR) && defined(Q4_QSA_DEEP) && defined(Q4_QSA_HEAD_ORDER)
+    // Each head shares its K/V rows across every eight-query tile.
+    // Assign neighboring groups to the same head, longest causal window
+    // first. Both the query load and output store use the remapped tile.
+    const uint tiles = (a.T + 7u) / 8u;
+    const uint linear = 2u * tgpig.y + tgpig.x;
+    tgpig.x = linear / tiles;
+    tgpig.y = tiles - 1u - (linear % tiles);
+#endif
+    const int kvh   = (int)tgpig.x;
+
+#ifdef Q4_HAS_TENSOR
+#if defined(Q4_QSA_128)
+    constexpr int keys = 128, pairs = 1, groups = 4, depth = 256;
+#elif defined(Q4_QSA_DEEP)
+    constexpr int keys = 64, pairs = 4, groups = 2, depth = 256;
+#elif defined(Q4_QSA_WIDE)
+    constexpr int keys = 64, pairs = 4, groups = 2, depth = 64;
 #else
+    constexpr int keys = 32, pairs = 4, groups = 2, depth = 64;
+#endif
+    const int t0 = int(tgpig.y) * (pairs * 2);
+    if (kvh >= 2 || t0 >= int(a.T)) return;
+    const int tok0 = t0 + (sgitg / groups) * 2;
+    const uint T_pad8 = (a.T + 7u) & ~7u;
+    device half *src = q_in + ((size_t)kvh * T_pad8 + (size_t)tok0) * 8 * 256;
+    auto query = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        src, dextents<int32_t, 2>(256, 16));
+    qsa_nax_tile<keys, pairs, groups, depth, false>(query, k_cache, v_cache, g_in, o_out,
+                                                   nullptr, a, shmem, tgpig, 1, tiisg, sgitg);
+#else
+    const float scale = 1.0f / 16.0f;
     const int t0 = (int)tgpig.y * 2;
     if (kvh >= 2 || t0 >= (int)a.T) return;
 

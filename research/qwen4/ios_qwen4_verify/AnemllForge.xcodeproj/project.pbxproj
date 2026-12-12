@@ -14,6 +14,8 @@
 		A10000960000000000000001 /* ModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000980000000000000001 /* ModelDownloader.swift */; };
 		A10000970000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000990000000000000001 /* Assets.xcassets */; };
 		A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100009A0000000000000001 /* Qwen4AgentKernel.swift */; };
+		A10000990000000000000001 /* ChatStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001000000000000000001 /* ChatStream.swift */; };
+		A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001010000000000000001 /* MTPDraftBudget.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -28,6 +30,8 @@
 		B10000980000000000000001 /* ModelDownloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelDownloader.swift; sourceTree = "<group>"; };
 		B10000990000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B100009A0000000000000001 /* Qwen4AgentKernel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4AgentKernel.swift; sourceTree = "<group>"; };
+		B10001000000000000000001 /* ChatStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatStream.swift; sourceTree = "<group>"; };
+		B10001010000000000000001 /* MTPDraftBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MTPDraftBudget.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -59,6 +63,8 @@
 				B10000970000000000000001 /* HybridChatView.swift */,
 				B10000980000000000000001 /* ModelDownloader.swift */,
 				B100009A0000000000000001 /* Qwen4AgentKernel.swift */,
+				B10001000000000000000001 /* ChatStream.swift */,
+				B10001010000000000000001 /* MTPDraftBudget.swift */,
 				B10000040000000000000001 /* Info.plist */,
 				B10000050000000000000001 /* AnemllForge.entitlements */,
 				B10000990000000000000001 /* Assets.xcassets */,
@@ -142,6 +148,8 @@
 				A10000950000000000000001 /* HybridChatView.swift in Sources */,
 				A10000960000000000000001 /* ModelDownloader.swift in Sources */,
 				A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */,
+				A10000990000000000000001 /* ChatStream.swift in Sources */,
+				A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -175,7 +183,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Anemll Forge";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.2;
+				MARKETING_VERSION = 0.1.3;
 				OTHER_LDFLAGS = (
 					"-lc++",
 					"-framework",
