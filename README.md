@@ -5,7 +5,7 @@
 > **Status: Research Preview (`v0.1.3`, branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 18 Pro / iPhone 18 Pro Max / Duo (Apple A20 Pro, `h19p`, iOS 27.2+)** across **CoreAI ANE (Mode-2 INT8)**, **Metal 4 NAX GPU**, **CPU Accelerate**, and **8-lane NVMe SSD streaming** — now with an opt-in **on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, inline-approved iOS actions, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
 >
-> **iOS Public TestFlight:** https://testflight.apple.com/join/Z9vasyqk *(Requires iPhone 18 Pro / Pro Max / Duo on **iOS 27.2+**. Or build directly from Xcode using the 5-step guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on **iPhone 18 Pro / 18 Pro Max / Duo (iOS 27.2+)** without Xcode, or build from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`753 tok/s`) |
 | :---: | :---: |
@@ -55,10 +55,16 @@ Each row pairs rates from the same signed Release launches (excluding SwiftUI dr
 
 For warm interactive chat on **iPhone 18 Pro Max**, try **Engine Settings → Decode shared experts → GPU** (keeps ANE recurrent layers and prefill offload; see the [36-run comparison](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md)).
 
-## Quick Start: Build & Run the iOS App (Before TestFlight Is Live)
+## Quick Start: Install via Public TestFlight (or Build in Xcode)
 
-### What You Need
-- **iPhone:** **iPhone 18 Pro** or **iPhone 18 Pro Max** (**Apple A20 Pro, `h19p`**) on **iOS 27.2+** *(earlier iPhones are intentionally gated in the UI)*.
+### Option 1 — Install via Public TestFlight (Recommended, No Mac Needed)
+1. On your **iPhone 18 Pro / 18 Pro Max / Duo** running **iOS 27.2+** (with at least **~32 GB free**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/Z9vasyqk**.
+2. Tap **Accept → Install**, open **Anemll Forge**, and follow **Step 5** below to download the ~28.4 GB open-source model weights directly on device.
+
+### Option 2 — Build & Run from Source in Xcode
+
+#### What You Need
+- **iPhone:** **iPhone 18 Pro / 18 Pro Max / Duo** (**Apple A20 Pro, `h19p`**) on **iOS 27.2+** *(earlier iPhones and iOS `< 27.2` are intentionally gated in the UI)*.
 - **Free Storage on iPhone:** At least **~32 GB free** (~28.4 GB open-source model download + ~1.5 GB on-device CoreAI compile cache).
 - **Mac:** Apple Silicon Mac with **Xcode 27.2 (`27B52`) or Xcode 27.3+** (iOS 27 CoreAI SDK).
 - **Apple Developer Program Account:** Required to sign the iOS high-memory entitlements (`increased-memory-limit` and `extended-virtual-addressing`) onto your iPhone.
