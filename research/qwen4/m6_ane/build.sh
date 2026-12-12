@@ -6,9 +6,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 echo "[build] Validating & embedding standalone Metal 4 shaders (q4_moe_kernels + q4_dense_kernels)..."
-xcrun -sdk macosx metal -O3 -c "$SCRIPT_DIR/q4_moe_kernels.metal" -o "$SCRIPT_DIR/.q4_moe_check.air"
-xcrun -sdk macosx metal -O3 -c "$SCRIPT_DIR/q4_dense_kernels.metal" -o "$SCRIPT_DIR/.q4_dense_check.air"
-rm -f "$SCRIPT_DIR/.q4_moe_check.air" "$SCRIPT_DIR/.q4_dense_check.air"
+if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+  xcrun -sdk macosx metal -O3 -c "$SCRIPT_DIR/q4_moe_kernels.metal" -o "$SCRIPT_DIR/.q4_moe_check.air"
+  xcrun -sdk macosx metal -O3 -c "$SCRIPT_DIR/q4_dense_kernels.metal" -o "$SCRIPT_DIR/.q4_dense_check.air"
+  rm -f "$SCRIPT_DIR/.q4_moe_check.air" "$SCRIPT_DIR/.q4_dense_check.air"
+else
+  echo "[build] Note: offline 'metal' CLI toolchain not installed; skipping offline .air check (runtime Metal compiler will validate)."
+fi
 
 python3 - "$SCRIPT_DIR" <<'EOF'
 import sys
