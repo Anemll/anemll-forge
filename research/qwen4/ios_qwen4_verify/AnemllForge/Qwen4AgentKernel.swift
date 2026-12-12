@@ -34,11 +34,25 @@ enum AgentToolEventStatus: Equatable, Sendable {
     case failed
 }
 
+struct AgentSourceLink: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let title: String
+    let url: String
+
+    var hostLabel: String {
+        if let u = URL(string: url), let h = u.host {
+            return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        }
+        return String(title.prefix(24))
+    }
+}
+
 struct AgentToolEvent: Identifiable, Equatable, Sendable {
     let id = UUID()
     let call: Qwen4ToolCall
     var status: AgentToolEventStatus
     var outputPreview: String = ""
+    var sourceLinks: [AgentSourceLink] = []
     var durationMs: Double = 0
 }
 
@@ -51,9 +65,9 @@ enum Qwen4AgentPromptBuilder {
 
         if allowWeb {
             tools.append("""
-            {"type": "function", "function": {"name": "web", "description": "Search the web or fetch a webpage as clean plain text.", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["search", "fetch"]}, "target": {"type": "string", "description": "Search query for mode=search, or https URL for mode=fetch"}}, "required": ["mode", "target"]}}}
+            {"type": "function", "function": {"name": "web", "description": "Get live news, web search results, live weather for any city, or fetch a webpage as plain text.", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["search", "news", "weather", "fetch"]}, "target": {"type": "string", "description": "Search query, news topic, city name (for weather), or https URL (for fetch)"}}, "required": ["mode", "target"]}}}
             """)
-            skills.append("- web_research: search query refinement, fetching primary pages, and concise citations")
+            skills.append("- web_research: search query refinement, live news/weather lookups, and clickable [title](url) citations")
         }
 
         tools.append("""
@@ -221,18 +235,24 @@ enum Qwen4AgentToolExecutor {
             .map { $0 }
     }
 
-    static func execute(_ call: Qwen4ToolCall, allowWeb: Bool) async -> (output: String, ok: Bool) {
+    static func execute(_ call: Qwen4ToolCall, allowWeb: Bool) async -> (output: String, ok: Bool, links: [AgentSourceLink]) {
         switch call.name {
         case "web":
             guard allowWeb else {
-                return ("Web tool is disabled (Offline mode). Answer using local knowledge or ask the user to enable Web in Engine Settings.", false)
+                return ("Web tool is disabled (Offline mode). Answer using local knowledge or ask the user to enable Web in Engine Settings.", false, [])
             }
             let mode = (call.arguments["mode"] ?? "search").lowercased()
-            let target = (call.arguments["target"] ?? call.arguments["query"] ?? call.arguments["url"] ?? "")
+            let target = (call.arguments["target"] ?? call.arguments["query"] ?? call.arguments["url"] ?? call.arguments["city"] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !target.isEmpty else { return ("Error: missing 'target' parameter.", false) }
+            guard !target.isEmpty else { return ("Error: missing 'target' parameter.", false, []) }
             if mode == "fetch" {
-                return await webFetch(urlString: target)
+                let r = await webFetch(urlString: target)
+                return (r.0, r.1, [AgentSourceLink(title: target, url: target)])
+            } else if mode == "weather" {
+                let r = await webWeather(city: target)
+                return (r.0, r.1, [])
+            } else if mode == "news" {
+                return await webNews(query: target)
             } else {
                 return await webSearch(query: target)
             }
@@ -241,75 +261,283 @@ enum Qwen4AgentToolExecutor {
             let action = (call.arguments["action"] ?? "device_info").lowercased()
             let arg = (call.arguments["arg"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let input = (call.arguments["input"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return await executeIosAction(action: action, arg: arg, input: input)
+            let r = await executeIosAction(action: action, arg: arg, input: input)
+            return (r.0, r.1, [])
 
         case "note":
             let op = (call.arguments["op"] ?? "ls").lowercased()
             let path = (call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let content = call.arguments["content"] ?? ""
-            return executeNoteOp(op: op, path: path, content: content)
+            let r = executeNoteOp(op: op, path: path, content: content)
+            return (r.0, r.1, [])
 
         case "skill":
             let name = (call.arguments["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return loadSkill(name: name)
+            let r = loadSkill(name: name)
+            return (r.0, r.1, [])
 
         default:
-            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, note, skill.", false)
+            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, note, skill.", false, [])
         }
     }
 
-    // MARK: Web Search (Pure URLSession DuckDuckGo HTML Lite — zero API key, < 2 MB RAM)
+    // MARK: Live News & Web Search (Zero API Key, Zero Captcha: Bing News RSS + Google News RSS + HN Algolia + Wikipedia)
 
-    private static func webSearch(query: String) async -> (String, Bool) {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else {
-            return ("Invalid search query.", false)
-        }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148", forHTTPHeaderField: "User-Agent")
-        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200...299).contains(code), let html = String(data: data.prefix(256 * 1024), encoding: .utf8) else {
-                return await wikipediaFallbackSearch(query: query)
-            }
-            let results = parseDuckDuckGoHTML(html)
-            if results.isEmpty {
-                return await wikipediaFallbackSearch(query: query)
-            }
-            var lines: [String] = ["Web search results for \"\(query)\":"]
-            for (idx, r) in results.prefix(10).enumerated() {
-                lines.append("\(idx + 1). \(r.title)\n   URL: \(r.url)\n   \(r.snippet)")
-            }
-            let out = lines.joined(separator: "\n")
-            return (String(out.prefix(4800)), true)
-        } catch {
-            return ("Web search failed: \(error.localizedDescription)", false)
-        }
+    private struct SearchHit {
+        let title: String
+        let url: String
+        let snippet: String
+        let pubDate: String
     }
 
-    private static func wikipediaFallbackSearch(query: String) async -> (String, Bool) {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://en.wikipedia.org/w/api.php?action=opensearch&search=\(encoded)&limit=5&namespace=0&format=json") else {
-            return ("No web search results returned.", false)
+    private static func webNews(query: String) async -> (String, Bool, [AgentSourceLink]) {
+        async let bingHits = fetchBingNewsRSS(query: query)
+        async let googleHits = fetchGoogleNewsRSS(query: query)
+        let (b, g) = await (bingHits, googleHits)
+
+        var merged: [SearchHit] = []
+        var seenTitles = Set<String>()
+        // Prefer Bing News first (direct publisher URLs!), then fill up to 10 with Google News RSS
+        for item in b + g {
+            let key = item.title.lowercased().prefix(48)
+            if !seenTitles.contains(String(key)) {
+                seenTitles.insert(String(key))
+                merged.append(item)
+            }
+            if merged.count >= 10 { break }
+        }
+        guard !merged.isEmpty else {
+            return ("Could not fetch live news right now (check network connection).", false, [])
+        }
+        var lines: [String] = ["Live news results for \"\(query)\" (\(merged.count) stories):"]
+        var links: [AgentSourceLink] = []
+        for (idx, r) in merged.enumerated() {
+            let datePart = r.pubDate.isEmpty ? "" : " [\(r.pubDate)]"
+            let snipPart = r.snippet.isEmpty ? "" : "\n   Summary: \(r.snippet)"
+            lines.append("\(idx + 1). \(r.title)\(datePart)\n   URL: \(r.url)\(snipPart)")
+            links.append(AgentSourceLink(title: r.title, url: r.url))
+        }
+        return (String(lines.joined(separator: "\n").prefix(5200)), true, links)
+    }
+
+    private static func webSearch(query: String) async -> (String, Bool, [AgentSourceLink]) {
+        let qLower = query.lowercased()
+        // Auto-route weather queries cleanly to Open-Meteo
+        if qLower.contains("weather") || qLower.contains("forecast") || qLower.contains("temperature") {
+            let cityGuess = query
+                .replacingOccurrences(of: #"(?i)\b(current|live|today'?s?|local|what'?s|what|is|the|weather|forecast|temperature|in|for|at|right|now)\b"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+            if !cityGuess.isEmpty {
+                let w = await webWeather(city: cityGuess)
+                if w.1 { return (w.0, true, []) }
+            }
+        }
+        // Auto-route news / latest / top-10 queries straight to Bing + Google News RSS (zero captcha!)
+        if qLower.contains("news") || qLower.contains("today") || qLower.contains("latest") || qLower.contains("top 10") || qLower.contains("headlines") {
+            let newsRes = await webNews(query: query)
+            if newsRes.1 { return newsRes }
+        }
+
+        // General web search: run Bing News RSS + Wikipedia + HN Algolia + DDG HTML in parallel (never fails on DDG HTTP 202!)
+        async let ddgHits = fetchDuckDuckGoHTML(query: query)
+        async let wikiHits = fetchWikipediaSearch(query: query)
+        async let bingHits = fetchBingNewsRSS(query: query)
+        async let hnHits = fetchHackerNewsSearch(query: query)
+        let (d, w, b, h) = await (ddgHits, wikiHits, bingHits, hnHits)
+
+        var merged: [SearchHit] = []
+        var seen = Set<String>()
+        for item in d + w + b + h {
+            let key = item.url.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                merged.append(item)
+            }
+            if merged.count >= 10 { break }
+        }
+        guard !merged.isEmpty else {
+            return ("No web search results found for \"\(query)\".", false, [])
+        }
+        var lines: [String] = ["Web search results for \"\(query)\":"]
+        var links: [AgentSourceLink] = []
+        for (idx, r) in merged.enumerated() {
+            let snipPart = r.snippet.isEmpty ? "" : "\n   \(r.snippet)"
+            lines.append("\(idx + 1). \(r.title)\n   URL: \(r.url)\(snipPart)")
+            links.append(AgentSourceLink(title: r.title, url: r.url))
+        }
+        return (String(lines.joined(separator: "\n").prefix(5000)), true, links)
+    }
+
+    // MARK: Live Weather (Open-Meteo Free Public JSON API — Zero API Key, ~150 ms)
+
+    private static func webWeather(city: String) async -> (String, Bool) {
+        guard let enc = city.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let geoURL = URL(string: "https://geocoding-api.open-meteo.com/v1/search?name=\(enc)&count=1&language=en&format=json") else {
+            return ("Invalid city name '\(city)'.", false)
         }
         do {
-            let (data, _) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 6.0))
-            if let arr = try JSONSerialization.jsonObject(with: data) as? [Any], arr.count >= 4,
-               let titles = arr[1] as? [String], let descs = arr[2] as? [String], let urls = arr[3] as? [String],
-               !titles.isEmpty {
-                var lines = ["Search results (Wikipedia fallback) for \"\(query)\":"]
-                for i in 0..<min(5, titles.count) {
-                    let d = i < descs.count ? descs[i] : ""
-                    let u = i < urls.count ? urls[i] : ""
-                    lines.append("\(i + 1). \(titles[i]) — \(d) (\(u))")
+            let (gData, _) = try await URLSession.shared.data(for: URLRequest(url: geoURL, timeoutInterval: 8.0))
+            guard let gObj = try JSONSerialization.jsonObject(with: gData) as? [String: Any],
+                  let results = gObj["results"] as? [[String: Any]],
+                  let first = results.first,
+                  let lat = first["latitude"] as? Double,
+                  let lon = first["longitude"] as? Double else {
+                return ("Could not find location '\(city)'.", false)
+            }
+            let name = first["name"] as? String ?? city
+            let admin = first["admin1"] as? String ?? ""
+            let country = first["country"] as? String ?? ""
+            let place = [name, admin, country].filter { !$0.isEmpty }.joined(separator: ", ")
+
+            let fURLStr = String(format: "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days=3", lat, lon)
+            guard let fURL = URL(string: fURLStr) else { return ("Weather request error.", false) }
+            let (fData, _) = try await URLSession.shared.data(for: URLRequest(url: fURL, timeoutInterval: 8.0))
+            guard let fObj = try JSONSerialization.jsonObject(with: fData) as? [String: Any],
+                  let cur = fObj["current"] as? [String: Any] else {
+                return ("Weather API returned unexpected format.", false)
+            }
+            let tempF = cur["temperature_2m"] as? Double ?? 0
+            let tempC = (tempF - 32.0) * 5.0 / 9.0
+            let feelsF = cur["apparent_temperature"] as? Double ?? tempF
+            let hum = cur["relative_humidity_2m"] as? Double ?? 0
+            let wind = cur["wind_speed_10m"] as? Double ?? 0
+            let wCode = cur["weather_code"] as? Int ?? 0
+            let cond = wmoCondition(wCode)
+
+            var lines = [
+                "Live Weather for \(place):",
+                String(format: "Current: %@ · %.0f°F (%.0f°C), feels like %.0f°F, humidity %.0f%%, wind %.0f mph", cond, tempF, tempC, feelsF, hum, wind),
+            ]
+            if let daily = fObj["daily"] as? [String: Any],
+               let dates = daily["time"] as? [String],
+               let highs = daily["temperature_2m_max"] as? [Double],
+               let lows = daily["temperature_2m_min"] as? [Double],
+               let codes = daily["weather_code"] as? [Int] {
+                let probs = daily["precipitation_probability_max"] as? [Int] ?? []
+                lines.append("3-Day Forecast:")
+                for i in 0..<min(3, dates.count, highs.count, lows.count, codes.count) {
+                    let pStr = i < probs.count ? ", precip \(probs[i])%" : ""
+                    lines.append(String(format: "- %@: %@, High %.0f°F / Low %.0f°F%@", dates[i], wmoCondition(codes[i]), highs[i], lows[i], pStr))
                 }
-                return (lines.joined(separator: "\n"), true)
             }
-        } catch {}
-        return ("No web search results found for \"\(query)\".", false)
+            return (lines.joined(separator: "\n"), true)
+        } catch {
+            return ("Weather lookup failed: \(error.localizedDescription)", false)
+        }
+    }
+
+    private static func wmoCondition(_ code: Int) -> String {
+        switch code {
+        case 0: return "Clear sky"
+        case 1, 2: return "Partly cloudy"
+        case 3: return "Overcast"
+        case 45, 48: return "Foggy"
+        case 51, 53, 55: return "Drizzle"
+        case 61, 63, 65: return "Rain"
+        case 71, 73, 75, 77: return "Snow"
+        case 80, 81, 82: return "Rain showers"
+        case 95, 96, 99: return "Thunderstorm"
+        default: return "Mixed conditions"
+        }
+    }
+
+    private static func fetchBingNewsRSS(query: String) async -> [SearchHit] {
+        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://www.bing.com/news/search?q=\(enc)&format=rss") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.setValue("AnemllForge/0.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let xml = String(data: data.prefix(256 * 1024), encoding: .utf8) else { return [] }
+        return parseRSSItems(xml, extractBingDirectURL: true)
+    }
+
+    private static func fetchGoogleNewsRSS(query: String) async -> [SearchHit] {
+        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://news.google.com/rss/search?q=\(enc)&hl=en-US&gl=US&ceid=US:en") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.setValue("AnemllForge/0.1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let xml = String(data: data.prefix(384 * 1024), encoding: .utf8) else { return [] }
+        return parseRSSItems(xml, extractBingDirectURL: false)
+    }
+
+    private static func parseRSSItems(_ xml: String, extractBingDirectURL: Bool) -> [SearchHit] {
+        guard let itemRe = try? NSRegularExpression(pattern: #"(?is)<item>(.*?)</item>"#, options: []) else { return [] }
+        let ns = xml as NSString
+        let matches = itemRe.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+        var out: [SearchHit] = []
+        for m in matches.prefix(12) {
+            let block = ns.substring(with: m.range(at: 1))
+            let title = cleanHTMLFragment(extractXMLTag("title", in: block))
+            var link = decodeHTMLEntities(extractXMLTag("link", in: block)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if extractBingDirectURL, let uRange = link.range(of: "url=") {
+                let tail = String(link[uRange.upperBound...])
+                let raw = tail.components(separatedBy: "&").first ?? tail
+                if let dec = raw.removingPercentEncoding, dec.hasPrefix("http") { link = dec }
+            }
+            let desc = cleanHTMLFragment(extractXMLTag("description", in: block))
+            let pub = cleanHTMLFragment(extractXMLTag("pubDate", in: block))
+            let shortPub = pub.components(separatedBy: " ").prefix(4).joined(separator: " ")
+            if !title.isEmpty && link.hasPrefix("http") {
+                let cleanDesc = desc == title ? "" : String(desc.prefix(200))
+                out.append(SearchHit(title: title, url: link, snippet: cleanDesc, pubDate: shortPub))
+            }
+        }
+        return out
+    }
+
+    private static func extractXMLTag(_ tag: String, in block: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: "(?is)<\(tag)[^>]*>(.*?)</\(tag)>", options: []) else { return "" }
+        let ns = block as NSString
+        guard let m = re.firstMatch(in: block, range: NSRange(location: 0, length: ns.length)) else { return "" }
+        var val = ns.substring(with: m.range(at: 1))
+        if val.hasPrefix("<![CDATA[") && val.hasSuffix("]]>") {
+            val = String(val.dropFirst(9).dropLast(3))
+        }
+        return val
+    }
+
+    private static func fetchHackerNewsSearch(query: String) async -> [SearchHit] {
+        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://hn.algolia.com/api/v1/search?query=\(enc)&tags=story&hitsPerPage=5") else { return [] }
+        guard let (data, resp) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 6.0)),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hits = obj["hits"] as? [[String: Any]] else { return [] }
+        return hits.compactMap { h in
+            guard let title = h["title"] as? String, !title.isEmpty else { return nil }
+            let u = (h["url"] as? String).flatMap { $0.hasPrefix("http") ? $0 : nil }
+                ?? "https://news.ycombinator.com/item?id=\(h["objectID"] ?? "")"
+            return SearchHit(title: title, url: u, snippet: "Hacker News discussion", pubDate: "")
+        }
+    }
+
+    private static func fetchWikipediaSearch(query: String) async -> [SearchHit] {
+        guard let enc = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://en.wikipedia.org/w/api.php?action=opensearch&search=\(enc)&limit=5&namespace=0&format=json") else { return [] }
+        guard let (data, resp) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 6.0)),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [Any], arr.count >= 4,
+              let titles = arr[1] as? [String], let descs = arr[2] as? [String], let urls = arr[3] as? [String] else { return [] }
+        var out: [SearchHit] = []
+        for i in 0..<min(5, titles.count, urls.count) {
+            let d = i < descs.count ? descs[i] : ""
+            out.append(SearchHit(title: titles[i], url: urls[i], snippet: d, pubDate: ""))
+        }
+        return out
+    }
+
+    private static func fetchDuckDuckGoHTML(query: String) async -> [SearchHit] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://html.duckduckgo.com/html/?q=\(encoded)") else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 6.0)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let html = String(data: data.prefix(256 * 1024), encoding: .utf8) else { return [] }
+        return parseDuckDuckGoHTML(html).map { SearchHit(title: $0.title, url: $0.url, snippet: $0.snippet, pubDate: "") }
     }
 
     private static func parseDuckDuckGoHTML(_ html: String) -> [(title: String, url: String, snippet: String)] {

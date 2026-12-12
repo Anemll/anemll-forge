@@ -404,7 +404,7 @@ final class HybridChatViewModel: ObservableObject {
                 } else {
                     charBudget = min(charBudget, 1.0)
                 }
-                try? await Task.sleep(nanoseconds: 16_000_000) // ~60 Hz
+                try? await Task.sleep(nanoseconds: 50_000_000) // ~20 Hz smooth live Markdown pacing without 60Hz main-thread stalls
             }
         }
 
@@ -549,9 +549,11 @@ final class HybridChatViewModel: ObservableObject {
 
                         let tTool0 = CFAbsoluteTimeGetCurrent()
                         let toolOut: String
+                        let toolLinks: [AgentSourceLink]
                         let finalStatus: AgentToolEventStatus
                         if !approved {
                             toolOut = "User denied permission for \(call.shortSummary)."
+                            toolLinks = []
                             finalStatus = .denied
                         } else {
                             await MainActor.run {
@@ -562,6 +564,7 @@ final class HybridChatViewModel: ObservableObject {
                             }
                             let execRes = await Qwen4AgentToolExecutor.execute(call, allowWeb: allowWeb)
                             toolOut = execRes.output
+                            toolLinks = execRes.links
                             finalStatus = execRes.ok ? .done : .failed
                         }
                         let toolMs = (CFAbsoluteTimeGetCurrent() - tTool0) * 1e3
@@ -571,7 +574,8 @@ final class HybridChatViewModel: ObservableObject {
                             guard let vm = box.vm, assistantIdx < vm.messages.count,
                                   let eIdx = vm.messages[assistantIdx].toolEvents.firstIndex(where: { $0.id == eventId }) else { return }
                             vm.messages[assistantIdx].toolEvents[eIdx].status = finalStatus
-                            vm.messages[assistantIdx].toolEvents[eIdx].outputPreview = String(toolOut.prefix(600))
+                            vm.messages[assistantIdx].toolEvents[eIdx].outputPreview = String(toolOut.prefix(800))
+                            vm.messages[assistantIdx].toolEvents[eIdx].sourceLinks = toolLinks
                             vm.messages[assistantIdx].toolEvents[eIdx].durationMs = toolMs
                             vm.scrollTick &+= 1
                         }
@@ -579,7 +583,10 @@ final class HybridChatViewModel: ObservableObject {
 
                     let combinedToolOut = toolResults.joined(separator: "\n\n")
                     let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
-                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\n<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                    let finishHint = (round + 2 >= maxRounds)
+                        ? "\n[System note: Summarize the tool results above directly for the user with clickable [title](url) links. Do not call more tools.]"
+                        : ""
+                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
                 }
             } catch {
                 let desc = error.localizedDescription
@@ -728,7 +735,8 @@ struct HybridChatView: View {
     }
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
-        ("🌐 AI News", "Search the web for the top 10 latest AI news stories today and present a numbered Top 10 list with a concise 1-sentence summary and clickable source link for each.", nil),
+        ("🌐 AI News", "Search the web for the top 10 latest AI news stories today and present a numbered Top 10 list with a concise 1-sentence summary and clickable [Source](url) link for each.", nil),
+        ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
@@ -1439,11 +1447,35 @@ private struct AssistantBubbleView: View {
                                 .padding(.top, 2)
                             }
 
+                            if !ev.sourceLinks.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(ev.sourceLinks.prefix(10)) { link in
+                                            if let u = URL(string: link.url) {
+                                                Link(destination: u) {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: "arrow.up.right.square")
+                                                            .font(.system(size: 9))
+                                                        Text(link.hostLabel)
+                                                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                            .lineLimit(1)
+                                                    }
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.cyan.opacity(0.16))
+                                                    .foregroundColor(.cyan)
+                                                    .cornerRadius(6)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if isExp && !ev.outputPreview.isEmpty {
                                 Text(ev.outputPreview)
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.white.opacity(0.75))
-                                    .textSelection(.enabled)
                                     .padding(6)
                                     .background(Color.black.opacity(0.35))
                                     .cornerRadius(6)
@@ -1492,14 +1524,8 @@ private struct AssistantBubbleView: View {
                     Text("▌")
                         .font(.system(size: 15))
                         .foregroundColor(.white)
-                } else if isStreaming {
-                    // Lightweight streaming text view (avoids 60Hz AttributedString/TextSelection rebuild stalls & crashes)
-                    Text(p.answer)
-                        .font(.system(size: 15))
-                        .foregroundColor(.white.opacity(0.95))
-                        .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    MarkdownAnswerView(text: p.answer)
+                    MarkdownAnswerView(text: p.answer, isStreaming: isStreaming)
                 }
             }
         }
@@ -1511,23 +1537,34 @@ private struct AssistantBubbleView: View {
 
 // MARK: - Lightweight Native SwiftUI Markdown Renderer (Zero Dependencies, Streaming-Safe)
 
+private struct ConditionalTextSelection: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled {
+            content.textSelection(.enabled)
+        } else {
+            content
+        }
+    }
+}
+
 private enum MarkdownBlock: Identifiable {
     case heading(id: Int, level: Int, text: String)
-    case paragraph(id: Int, text: String)
-    case bullet(id: Int, marker: String, text: String)
+    case paragraph(id: Int, lines: [String])
+    case bullet(id: Int, indent: Int, marker: String, text: String)
     case quote(id: Int, text: String)
     case code(id: Int, lang: String, content: String)
-    case table(id: Int, lines: [String])
+    case table(id: Int, header: [String], rows: [[String]])
     case divider(id: Int)
 
     var id: Int {
         switch self {
         case .heading(let id, _, _),
              .paragraph(let id, _),
-             .bullet(let id, _, _),
+             .bullet(let id, _, _, _),
              .quote(let id, _),
              .code(let id, _, _),
-             .table(let id, _),
+             .table(let id, _, _),
              .divider(let id):
             return id
         }
@@ -1536,6 +1573,7 @@ private enum MarkdownBlock: Identifiable {
 
 private struct MarkdownAnswerView: View {
     let text: String
+    let isStreaming: Bool
     @State private var copiedBlockId: Int? = nil
 
     private var blocks: [MarkdownBlock] {
@@ -1546,7 +1584,7 @@ private struct MarkdownAnswerView: View {
 
         func flushParagraph(_ buf: inout [String]) {
             if !buf.isEmpty {
-                result.append(.paragraph(id: nextId, text: buf.joined(separator: "\n")))
+                result.append(.paragraph(id: nextId, lines: buf))
                 nextId += 1
                 buf.removeAll()
             }
@@ -1591,7 +1629,7 @@ private struct MarkdownAnswerView: View {
                 continue
             }
 
-            // Headings (# / ## / ### / ####)
+            // Headings (# through ######)
             if let hMatch = parseHeading(trimmed) {
                 flushParagraph(&paraBuf)
                 result.append(.heading(id: nextId, level: hMatch.level, text: hMatch.text))
@@ -1600,16 +1638,19 @@ private struct MarkdownAnswerView: View {
                 continue
             }
 
-            // Pipe table block
-            if trimmed.hasPrefix("|") && trimmed.contains("|") && trimmed.count > 2 {
+            // Pipe table block (parses real cells & skips |---|---| separator lines!)
+            if trimmed.hasPrefix("|") && trimmed.filter({ $0 == "|" }).count >= 2 {
                 flushParagraph(&paraBuf)
                 var tLines: [String] = []
                 while idx < rawLines.count {
                     let t = rawLines[idx].trimmingCharacters(in: .whitespaces)
                     if t.hasPrefix("|") { tLines.append(t); idx += 1 } else { break }
                 }
-                result.append(.table(id: nextId, lines: tLines))
-                nextId += 1
+                let parsed = parseMarkdownTable(tLines)
+                if !parsed.header.isEmpty || !parsed.rows.isEmpty {
+                    result.append(.table(id: nextId, header: parsed.header, rows: parsed.rows))
+                    nextId += 1
+                }
                 continue
             }
 
@@ -1623,10 +1664,11 @@ private struct MarkdownAnswerView: View {
                 continue
             }
 
-            // Unordered / ordered list item
+            // Unordered / ordered list item (preserving nesting indentation)
+            let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" }).count
             if let listMatch = parseListItem(trimmed) {
                 flushParagraph(&paraBuf)
-                result.append(.bullet(id: nextId, marker: listMatch.marker, text: listMatch.text))
+                result.append(.bullet(id: nextId, indent: min(2, leadingSpaces / 2), marker: listMatch.marker, text: listMatch.text))
                 nextId += 1
                 idx += 1
                 continue
@@ -1644,7 +1686,7 @@ private struct MarkdownAnswerView: View {
         for ch in s {
             if ch == "#" { lvl += 1 } else { break }
         }
-        guard lvl >= 1 && lvl <= 4 else { return nil }
+        guard lvl >= 1 && lvl <= 6 else { return nil }
         let rest = s.dropFirst(lvl)
         guard rest.first == " " else { return nil }
         return (lvl, String(rest.dropFirst()).trimmingCharacters(in: .whitespaces))
@@ -1654,22 +1696,76 @@ private struct MarkdownAnswerView: View {
         if s.hasPrefix("- ") || s.hasPrefix("* ") || s.hasPrefix("• ") {
             return ("•", String(s.dropFirst(2)))
         }
-        // Ordered list: "1. text" or "12. text"
-        if let dot = s.firstIndex(of: ".") {
-            let prefix = s[..<dot]
-            if !prefix.isEmpty && prefix.count <= 3 && prefix.allSatisfy({ $0.isNumber }) {
-                let after = s.index(after: dot)
-                if after < s.endIndex && s[after] == " " {
-                    return ("\(prefix).", String(s[s.index(after: after)...]))
+        // Ordered list: "1. text" or "1) text"
+        for sep: Character in [".", ")"] {
+            if let idx = s.firstIndex(of: sep) {
+                let prefix = s[..<idx]
+                if !prefix.isEmpty && prefix.count <= 3 && prefix.allSatisfy({ $0.isNumber }) {
+                    let after = s.index(after: idx)
+                    if after < s.endIndex && s[after] == " " {
+                        return ("\(prefix).", String(s[s.index(after: after)...]))
+                    }
                 }
             }
         }
         return nil
     }
 
+    private func parseMarkdownTable(_ lines: [String]) -> (header: [String], rows: [[String]]) {
+        func splitRow(_ line: String) -> [String] {
+            var s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("|") { s.removeFirst() }
+            if s.hasSuffix("|") { s.removeLast() }
+            return s.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        func isSeparatorRow(_ cells: [String]) -> Bool {
+            !cells.isEmpty && cells.allSatisfy { c in
+                !c.isEmpty && c.allSatisfy { $0 == "-" || $0 == ":" || $0 == " " }
+            }
+        }
+        var header: [String] = []
+        var rows: [[String]] = []
+        for (i, line) in lines.enumerated() {
+            let cells = splitRow(line)
+            if isSeparatorRow(cells) { continue }
+            if i == 0 && header.isEmpty {
+                header = cells
+            } else if !cells.isEmpty {
+                rows.append(cells)
+            }
+        }
+        return (header, rows)
+    }
+
+    /// Converts bare `https://...` URLs (outside existing `[text](url)` markdown links) into clickable markdown links.
+    private static func autoLinkBareURLs(_ raw: String) -> String {
+        guard raw.contains("http://") || raw.contains("https://") else { return raw }
+        guard let re = try? NSRegularExpression(pattern: #"(?<!\]\()(?<!href=")(https?://[^\s\)\]\>\"\'`]+)"#, options: []) else {
+            return raw
+        }
+        let ns = raw as NSString
+        let matches = re.matches(in: raw, range: NSRange(location: 0, length: ns.length)).reversed()
+        var out = raw
+        for m in matches {
+            let curNS = out as NSString
+            var urlStr = curNS.substring(with: m.range(at: 1))
+            var trailing = ""
+            while let last = urlStr.last, [".", ",", ";", ":", "!", "?"].contains(String(last)) {
+                trailing = String(last) + trailing
+                urlStr.removeLast()
+            }
+            guard let u = URL(string: urlStr), let host = u.host else { continue }
+            let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            let replacement = "[\(cleanHost)](\(urlStr))\(trailing)"
+            out = curNS.replacingCharacters(in: m.range(at: 1), with: replacement)
+        }
+        return out
+    }
+
     private func inlineMarkdownText(_ raw: String) -> Text {
+        let linked = Self.autoLinkBareURLs(raw)
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let attr = try? AttributedString(markdown: raw, options: opts) {
+        if let attr = try? AttributedString(markdown: linked, options: opts) {
             return Text(attr)
         }
         return Text(raw)
@@ -1683,30 +1779,36 @@ private struct MarkdownAnswerView: View {
                     inlineMarkdownText(content)
                         .font(.system(size: level == 1 ? 18 : (level == 2 ? 16 : 15), weight: .bold, design: .rounded))
                         .foregroundColor(level <= 2 ? .white : .cyan.opacity(0.95))
-                        .padding(.top, level == 1 ? 4 : 2)
-                        .textSelection(.enabled)
-
-                case .paragraph(_, let content):
-                    inlineMarkdownText(content)
-                        .font(.system(size: 15))
-                        .foregroundColor(.white.opacity(0.95))
                         .tint(.cyan)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                        .padding(.top, level == 1 ? 4 : 2)
+                        .modifier(ConditionalTextSelection(enabled: !isStreaming))
 
-                case .bullet(_, let marker, let content):
+                case .paragraph(_, let lines):
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            inlineMarkdownText(line)
+                                .font(.system(size: 15))
+                                .foregroundColor(.white.opacity(0.95))
+                                .tint(.cyan)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .modifier(ConditionalTextSelection(enabled: !isStreaming))
+                        }
+                    }
+
+                case .bullet(_, let indent, let marker, let content):
                     HStack(alignment: .top, spacing: 6) {
                         Text(marker)
                             .font(.system(size: 14, weight: .bold, design: .monospaced))
                             .foregroundColor(.cyan)
-                            .frame(minWidth: marker == "•" ? 10 : 20, alignment: .trailing)
+                            .frame(minWidth: marker == "•" ? 10 : 22, alignment: .trailing)
                         inlineMarkdownText(content)
                             .font(.system(size: 15))
                             .foregroundColor(.white.opacity(0.95))
                             .tint(.cyan)
                             .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                            .modifier(ConditionalTextSelection(enabled: !isStreaming))
                     }
+                    .padding(.leading, CGFloat(indent) * 14)
 
                 case .quote(_, let content):
                     HStack(alignment: .top, spacing: 8) {
@@ -1719,20 +1821,45 @@ private struct MarkdownAnswerView: View {
                             .foregroundColor(.white.opacity(0.8))
                             .tint(.cyan)
                             .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                            .modifier(ConditionalTextSelection(enabled: !isStreaming))
                     }
                     .padding(.vertical, 2)
 
                 case .divider:
                     Divider().background(Color.white.opacity(0.22))
 
-                case .table(_, let lines):
+                case .table(_, let header, let rows):
                     ScrollView(.horizontal, showsIndicators: false) {
-                        Text(lines.joined(separator: "\n"))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.9))
-                            .textSelection(.enabled)
-                            .padding(8)
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !header.isEmpty {
+                                HStack(alignment: .top, spacing: 12) {
+                                    ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
+                                        inlineMarkdownText(cell)
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(.cyan)
+                                            .frame(minWidth: 72, alignment: .leading)
+                                    }
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.08))
+                            }
+                            ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                                Divider().background(Color.white.opacity(0.12))
+                                HStack(alignment: .top, spacing: 12) {
+                                    ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                        inlineMarkdownText(cell)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.white.opacity(0.92))
+                                            .tint(.cyan)
+                                            .frame(minWidth: 72, alignment: .leading)
+                                    }
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(rIdx % 2 == 1 ? Color.white.opacity(0.03) : Color.clear)
+                            }
+                        }
                     }
                     .background(Color.black.opacity(0.35))
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
@@ -1763,7 +1890,7 @@ private struct MarkdownAnswerView: View {
                             Text(content)
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
-                                .textSelection(.enabled)
+                                .modifier(ConditionalTextSelection(enabled: !isStreaming))
                                 .padding(9)
                         }
                     }
