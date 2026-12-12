@@ -1092,6 +1092,20 @@ final class ModelWeightsManager: ObservableObject {
         return arch.hasPrefix("h19")
     }
 
+    // CoreAI MPSGraph 7.1.2 / Mode-2 ANE bundles crash CoreAICompiler on iOS 27.0 / 27.1.
+    static let minimumSupportedIOS = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+
+    static var detectedIOSVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.patchVersion > 0
+            ? "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+            : "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    static var isSupportedIOSVersion: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumSupportedIOS)
+    }
+
     static func activeAneDir() -> URL {
         let docs = documentsDir
         let p128 = docs.appendingPathComponent(aneSubdirP128)
@@ -1353,6 +1367,11 @@ final class ModelWeightsManager: ObservableObject {
         guard Self.isSupportedIphoneA20 else {
             errorMessage = "Unsupported iPhone chip (\(Self.detectedDeviceArch)). Anemll Forge requires Apple A20 / A20 Pro (h19p) for CoreAI ANE Mode-2."
             statusLine = "Apple A20 (h19p) required."
+            return
+        }
+        guard Self.isSupportedIOSVersion else {
+            errorMessage = "Unsupported iOS version (iOS \(Self.detectedIOSVersion)). Anemll Forge requires iOS 27.2 or later for CoreAI ANE Mode-2 bundles. Please update iOS in Settings."
+            statusLine = "iOS 27.2 or later required."
             return
         }
         errorMessage = nil

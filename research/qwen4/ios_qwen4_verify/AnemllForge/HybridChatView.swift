@@ -285,6 +285,10 @@ final class HybridChatViewModel: ObservableObject {
             statusText = "Apple A20 (h19p) required — detected \(ModelWeightsManager.detectedDeviceArch)"
             return
         }
+        guard ModelWeightsManager.isSupportedIOSVersion else {
+            statusText = "iOS 27.2 or later required — detected iOS \(ModelWeightsManager.detectedIOSVersion)"
+            return
+        }
         if !ModelWeightsManager.hasAllRequiredWeights() {
             statusText = "Weights not installed — tap Download to fetch Qwen4-35B-A3B from Hugging Face"
             showWeightsSheet = true
@@ -1110,6 +1114,26 @@ struct HybridChatView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.orange)
                 Text("This build uses h19p Mode-2 CoreAI ANE bundles optimized for Apple A20 silicon.\n\nDetected chip: \(ModelWeightsManager.detectedDeviceArch)")
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black.ignoresSafeArea())
+            .preferredColorScheme(.dark)
+        } else if !ModelWeightsManager.isSupportedIOSVersion {
+            VStack(spacing: 18) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 52))
+                    .foregroundColor(.orange)
+                Text("Anemll Forge")
+                    .font(.system(size: 26, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                Text("iOS 27.2 or Later Required")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.orange)
+                Text("CoreAI ANE Mode-2 bundles require iOS 27.2 or later.\nEarlier iOS 27.0 / 27.1 runtimes crash during on-device ANE compilation.\n\nDetected: iOS \(ModelWeightsManager.detectedIOSVersion) · \(ModelWeightsManager.detectedDeviceArch)\n\nPlease update in Settings → General → Software Update.")
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(.gray)
                     .multilineTextAlignment(.center)

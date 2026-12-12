@@ -935,39 +935,28 @@ actor Qwen4HybridSession {
         let maskLayers = aneMask.nonzeroBitCount
         onProgress("Loading \(names.count) INT8 Mode-2 ANE chunks (\(maskLayers)/40L, \(arch))...")
 
-        var loaded = [AIModel?](repeating: nil, count: names.count)
-        var done = 0
-        for waveStart in stride(from: 0, to: names.count, by: 4) {
-            let waveEnd = min(names.count, waveStart + 4)
-            try await withThrowingTaskGroup(of: (Int, AIModel, URL, Double).self) { group in
-                for i in waveStart..<waveEnd {
-                    let n = names[i]
-                    let u = aneDir.appendingPathComponent(n)
-                    group.addTask {
-                        let tb0 = CFAbsoluteTimeGetCurrent()
-                        let m = try await AIModel(contentsOf: u, options: aneOpts)
-                        return (i, m, u, CFAbsoluteTimeGetCurrent() - tb0)
-                    }
-                }
-                for try await (i, m, u, bSec) in group {
-                    loaded[i] = m
-                    done += 1
-                    await CoreAICacheLedger.shared.record(
-                        bundleName: names[i],
-                        modelURL: u,
-                        bookmarkData: m.bookmarkData,
-                        deviceArch: arch
-                    )
-                    let verb = bSec > 3.0 ? "Compiled" : "Loaded"
-                    onProgress(String(format: "%@ ANE %d/%d: %@ (%.1fs) | fp=%.0f MB",
-                                      verb, done, names.count,
-                                      names[i].replacingOccurrences(of: ".aimodelc", with: ""),
-                                      CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic()))
-                }
-            }
+        // Serialize AIModel specialization to avoid spawning concurrent libODIECompiler
+        // thread pools during first-run CoreAI ANE compilation.
+        var chunks: [AIModel] = []
+        chunks.reserveCapacity(names.count)
+        for (i, n) in names.enumerated() {
+            let u = aneDir.appendingPathComponent(n)
+            let tb0 = CFAbsoluteTimeGetCurrent()
+            let m = try await AIModel(contentsOf: u, options: aneOpts)
+            let bSec = CFAbsoluteTimeGetCurrent() - tb0
+            chunks.append(m)
+            await CoreAICacheLedger.shared.record(
+                bundleName: n,
+                modelURL: u,
+                bookmarkData: m.bookmarkData,
+                deviceArch: arch
+            )
+            let verb = bSec > 3.0 ? "Compiled" : "Loaded"
+            onProgress(String(format: "%@ ANE %d/%d: %@ (%.1fs) | fp=%.0f MB",
+                              verb, i + 1, names.count,
+                              n.replacingOccurrences(of: ".aimodelc", with: ""),
+                              CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic()))
         }
-
-        let chunks = loaded.map { $0! }
         let modeStr = getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE").map { String(cString: $0) } ?? "unset"
         print(String(format: "[ANE_MEM] mode=%@ | after %d INT8 AIModels (%d/40L mask=0x%llx): fp=%.1f MB | avail=%.1f MB",
                      modeStr, chunks.count, maskLayers, aneMask, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
