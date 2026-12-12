@@ -1319,11 +1319,12 @@ INST_MM64X32(f16,    DeqMmF16)
 
 #ifdef Q4_HAS_TENSOR
 // ============================================================================
-// 1f-3. Metal 4 Hardware NAX (mpp::tensor_ops::matmul2d) 64x128 Dense MMA!
-//       128 prompt tokens or 16 verification tokens x 64 rows per TG, 4 KB shmem.
+// 1f-3. Metal 4 NAX dense projections. Keep the 4 KiB weight tile and
+//       128 lanes fixed. Verification can trade output columns for K depth
+//       to expose more independent groups and reduce barriers per output.
 // ============================================================================
 
-template <typename DEQ, int NRB>
+template <typename DEQ, int NRB, int NRA = 64>
 kernel void q4_mm_nax_t(
         device const uint8_t *w_base [[buffer(0)]],
         device const float   *X      [[buffer(1)]],
@@ -1334,8 +1335,8 @@ kernel void q4_mm_nax_t(
         ushort tiitg [[thread_index_in_threadgroup]]) {
     using block_q = typename DEQ::block_t;
     constexpr short NL  = DEQ::NL;
-    constexpr int   NRA = 64;
-    constexpr int   NK  = 32;
+    constexpr int lanes = 128 / NRA;
+    constexpr int NK = lanes * 16;
 
     const int K = (int)a.K;
     const int M = (int)a.N;
@@ -1346,8 +1347,8 @@ kernel void q4_mm_nax_t(
 
     threadgroup half *sa = (threadgroup half *)(shmem);
 
-    const int row     = (int)(tiitg >> 1); // 0..63
-    const int k_chunk = (int)(tiitg & 1);  // 0..1
+    const int row     = tiitg / lanes;
+    const int k_chunk = tiitg % lanes;
     const short k_base = (short)(k_chunk * 16);
     const bool row_ok = (ra + row < M);
 
@@ -1409,6 +1410,8 @@ kernel void q4_mm_nax_t(
 template [[host_name("q4_mm_nax_" #TAG)]] kernel void q4_mm_nax_t<DEQ,128>( \
     device const uint8_t *, device const float *, device float *, constant DenseMMArgs &, threadgroup char *, uint2, ushort); \
 template [[host_name("q4_verify_nax_" #TAG)]] kernel void q4_mm_nax_t<DEQ,16>( \
+    device const uint8_t *, device const float *, device float *, constant DenseMMArgs &, threadgroup char *, uint2, ushort); \
+template [[host_name("q4_verify_nax16_" #TAG)]] kernel void q4_mm_nax_t<DEQ,16,16>( \
     device const uint8_t *, device const float *, device float *, constant DenseMMArgs &, threadgroup char *, uint2, ushort);
 
 INST_MM_NAX(q5_K,   DeqMmQ5K)

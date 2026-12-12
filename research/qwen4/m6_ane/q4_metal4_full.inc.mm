@@ -436,6 +436,76 @@ struct M4NextRoute {
     }
 };
 
+// The one-layer projection can also identify likely first uses of weights
+// retained during prefill. The workers only read occupied, untouched slots.
+// Finish before the target layer can evict or overwrite any of them.
+struct M4SeedWarm {
+    M4NextRoute plan;
+    dispatch_group_t group = dispatch_group_create();
+    size_t offsets[M4NextRoute::max_count] = {};
+    uint64_t finished[M4NextRoute::max_count] = {};
+    uint64_t issued = 0, ready = 0, elapsed = 0, waited = 0;
+
+    ~M4SeedWarm() {
+        if (plan.queued >= 0) dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    }
+
+    void start(int il, const float *scores, int rows, const layer_class_lru &cache,
+               int seeded, const layer_exp_info &l, const void *mem, size_t bytes) {
+        if (!group || plan.queued >= 0 || il < 1 || il >= 40 || !mem || seeded <= 0 ||
+            seeded > cache.n_filled || cache.n_filled > cache.n_slots || cache.n_slots > Q4_N_EXP ||
+            !l.slot_bytes || l.slab_byte_off >= bytes ||
+            l.slot_bytes > (bytes - l.slab_byte_off) / seeded) return;
+        const auto begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        ++plan.passes;
+        plan.select(scores, rows, cache, seeded, .125f);
+        const int count = plan.count;
+        if (count) {
+            const size_t stride = l.slot_bytes;
+            for (int i = 0; i < count; ++i)
+                offsets[i] = l.slab_byte_off + size_t(cache.slot_of[plan.choices[i].id]) * stride;
+            plan.queued = il;
+            plan.requested += count;
+            plan.bytes += count * stride;
+            ++plan.batches;
+            const auto *base = static_cast<const volatile uint8_t *>(mem);
+            const auto *starts = offsets;
+            auto *done = finished;
+            const int lanes = std::min(2, count);
+            issued = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            for (int lane = 0; lane < lanes; ++lane) {
+                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    constexpr size_t mask = 16383;
+                    for (int j = lane; j < count; j += lanes) {
+                        const size_t end = starts[j] + stride;
+                        for (size_t off = starts[j]; off < end; off = (off | mask) + 1)
+                            (void)base[off];
+                        done[j] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    }
+                });
+            }
+        }
+        plan.ms += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begin) * 1e-6;
+    }
+
+    void finish(int il, const int32_t *routes, int rows) {
+        if (plan.queued < 0) return;
+        const auto demand = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        waited += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - demand;
+        elapsed += *std::max_element(finished, finished + plan.count) - issued;
+        if (plan.queued != il || !routes || rows < 1 || rows > M4_MAX_VERIFY_T) {
+            ++plan.failures;
+        } else {
+            const auto *end = routes + rows * Q4_TOP_K;
+            for (int j = 0; j < plan.count; ++j)
+                if (finished[j] <= demand && std::find(routes, end, plan.choices[j].id) != end)
+                    ++ready;
+        }
+        plan.observe(il, routes, rows);
+    }
+};
+
 struct M4ReadCounters {
     uint64_t projected = 0, copied = 0, read_bytes = 0, saved_bytes = 0, failures = 0;
     uint64_t ready = 0, late = 0, window_ns = 0, early_ns = 0, late_ns = 0;
@@ -449,10 +519,225 @@ struct M4ReadCounters {
     }
 };
 
+// Estimate the bytes that can arrive before the next router asks for them.
+// Only completed D1 batches update the estimate. Use separate time windows
+// for recurrent and attention targets and one storage rate for the device.
+struct M4ReadWindow {
+    int cutoff = 0;
+    double ns[2] = {1350000., 2000000.};
+    double bytes_per_ns = 3.6;
+    uint64_t samples = 0, trimmed = 0, limited = 0, selected = 0, last_bytes = 0;
+    uint64_t extra = 0, extra_used = 0, extra_ready = 0, extra_bytes = 0, extra_saved = 0;
+    int ordinary = 0;
+
+    int admit(int il, const M4NextRoute &plan, size_t bytes) {
+        const double budget = ns[il % 4 == 3] * bytes_per_ns * .85;
+        // Keep at least the top choice for feedback even on a slow read.
+        const int keep = std::min(plan.count, std::max(1, int(budget / bytes)));
+        selected += plan.count;
+        trimmed += plan.count - keep;
+        limited += keep < plan.count;
+        ordinary = keep;
+        while (ordinary && plan.choices[ordinary-1].margin < q4_predict::original.wide_cutoff)
+            --ordinary;
+        extra += keep - ordinary;
+        extra_bytes += (keep - ordinary) * bytes;
+        last_bytes = keep * bytes;
+        return keep;
+    }
+
+    void observe(int il, uint64_t issued, uint64_t demand, uint64_t last) {
+        if (!last_bytes || demand <= issued || last <= issued) return;
+        // Bound long GPU stalls and avoid fitting bandwidth to single reads
+        // where fixed dispatch and storage latency dominate.
+        auto &estimate = ns[il % 4 == 3];
+        estimate += .25 * (std::clamp(double(demand-issued), 500000., 2500000.) - estimate);
+        if (last_bytes >= 2000000) {
+            const double rate = std::clamp(double(last_bytes) / (last-issued), 1., 4.5);
+            bytes_per_ns += .125 * (rate - bytes_per_ns);
+        }
+        ++samples;
+    }
+};
+
+// A separate CPU-to-GPU timeline for the joined demand worker. The normal
+// GPU-to-CPU completion event can signal independently of this timeline.
+struct M4DemandFence {
+    id<MTLSharedEvent> event = nil;
+    uint64_t batches = 0, early = 0, lead_ns = 0, signal_ns = 0;
+
+    void record(uint64_t committed, uint64_t filled, uint64_t signaled) {
+        if (committed < filled) {
+            ++early;
+            lead_ns += filled - committed;
+        }
+        signal_ns += signaled - filled;
+    }
+};
+
+// A zero completion target still means the command was submitted when
+// polling is disabled. Track submission separately to prevent a second commit.
+struct M4TrunkSubmission {
+    bool submitted = false;
+    uint64_t target = 0;
+};
+
+// Inspect the actual pinned hits of split batches. Never touch boundary
+// pages shared with adjacent slots being filled by the demand worker.
+struct M4HitPages {
+    using Interval = Q4HVerifyTiming::Interval;
+    struct Sample {
+        int slots = 0, cold = 0, pages = 0, absent = 0, out = 0, touched = 0;
+        uint64_t join_ns = 0;
+        double issued = 0, to_gpu = -1, kernel = -1;
+        double before = 0, inside = 0, after = 0;
+
+        // Partition only the unaccounted wait preceding the hit buffer.
+        // Exclude the current buffer's kernel interval, already accounted for.
+        void attribute(Interval wait, Interval current, Interval earlier) {
+            if (!wait.valid() || !earlier.valid()) return;
+            const auto net = [&](Interval span) {
+                const auto part = span.clipped(wait);
+                return part.ms() - part.clipped(current).ms();
+            };
+            before += net({wait.left, earlier.left});
+            inside += net(earlier);
+            after += net({earlier.right, wait.right});
+        }
+    };
+    Sample samples[40];
+    Sample *pending = nullptr;
+    int mode, failures = 0;
+    unsigned completed = 0;
+    bool stalled = false, previous_stall = false;
+    const size_t page = size_t(getpagesize());
+    uint64_t scan_ns = 0, join_ns = 0;
+    dispatch_group_t group = dispatch_group_create();
+    std::vector<const uint8_t *> touches;
+
+    using Probe = int (*)(const void *, size_t, char *);
+    const Probe probe;
+    explicit M4HitPages(int m, Probe query = ::mincore) : mode(m), probe(query) {}
+    ~M4HitPages() { finish(); }
+
+    // Modes 5 and 6 keep the timing samples on every split, including
+    // those where we skip mincore and leave the GPU schedule untouched.
+    bool should_probe(int layer) const {
+        if (mode == 5) return completed >= 2 && layer < 18;
+        if (mode == 6) return (stalled || previous_stall) && layer < 18;
+        return true;
+    }
+    void observe(double inside_ms) {
+        // Compare at the same microsecond precision as the logged interval.
+        if (std::llround(inside_ms * 1000) >= 5000) stalled = true;
+    }
+    void next_pass() {
+        ++completed;
+        previous_stall = stalled;
+        stalled = false;
+    }
+
+    // 'late' initially marks true misses. Deferring a cold hit only changes
+    // its Metal slice. The cache, read jobs and route weights stay unchanged.
+    void inspect(int il, const uint16_t *counts, bool *late, int slots, const uint8_t *base,
+                 size_t length, size_t stride) {
+        if (unsigned(il) >= 40 || !counts || !late || !base || slots <= 0 || slots > Q4_N_EXP ||
+            !stride || stride > length / slots || stride / page > 512 || !group || !touches.empty()) {
+            ++failures;
+            return;
+        }
+        auto &s = samples[il];
+        pending = &s;
+        if (!should_probe(il)) {
+            for (int i = 0; i < slots; ++i) s.slots += counts[i] && !late[i];
+            return;
+        }
+        const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        char flags[512];
+        for (int i = 0; i < slots; ++i) {
+            if (!counts[i] || late[i]) continue;
+            ++s.slots;
+            const auto [addr, len] = M4EvictedPages::interior(uintptr_t(base + i * stride), stride, page);
+            if (!len) continue;
+            const auto *ptr = reinterpret_cast<const uint8_t *>(addr);
+            // Most cold slots in full scans had every interior page out.
+            // Sample one center page to avoid probing entire MiB ranges.
+            const bool sample = mode >= 3;
+            const size_t n_full = len / page;
+            const uint8_t *query = sample ? ptr + n_full / 2 * page : ptr;
+            if (probe(query, sample ? page : len, flags)) { ++failures; continue; }
+            const int prior = s.absent;
+            const int n = sample ? 1 : int(n_full);
+            s.pages += n;
+            for (int j = 0; j < n; ++j) {
+                if (flags[j] & MINCORE_INCORE) continue;
+                ++s.absent;
+                s.out += (flags[j] & MINCORE_PAGED_OUT) != 0;
+                if (mode == 2) touches.push_back(ptr + j * page);
+            }
+            if (s.absent > prior) {
+                ++s.cold;
+                if (mode >= 4) {
+                    for (size_t j = 0; j < n_full; ++j) touches.push_back(ptr + j * page);
+                }
+                if (mode == 2 || mode >= 4) late[i] = true;
+            }
+        }
+        s.touched = int(touches.size());
+        const auto *addresses = touches.data();
+        const size_t count = touches.size(), lanes = std::min<size_t>(count, 2);
+        for (size_t k = 0; k < lanes; ++k) {
+            dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                for (size_t j = k; j < count; j += lanes)
+                    (void)*static_cast<const volatile uint8_t *>(addresses[j]);
+            });
+        }
+        scan_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+    }
+    void finish() {
+        if (touches.empty()) return;
+        const auto start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        const auto waited = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+        join_ns += waited;
+        if (pending) pending->join_ns += waited;
+        touches.clear();
+    }
+    void collect(id<MTLCommandBuffer> cb) {
+        auto *s = pending;
+        pending = nullptr;
+        if (!s || !s->issued || !cb) return;
+        if (mode == 6) observe(s->inside);
+        const Interval gpu{cb.GPUStartTime, cb.GPUEndTime}, k{cb.kernelStartTime, cb.kernelEndTime};
+        if (gpu.valid() && gpu.left >= s->issued) {
+            s->to_gpu = (gpu.left - s->issued) * 1000;
+            if (k.valid()) s->kernel = k.clipped({s->issued, gpu.left}).ms();
+        }
+    }
+    void report() {
+        printf("[q4h_m4] hit pages mode=%d page=%zu scan_ms=%.3f join_ms=%.3f failures=%d\n",
+               mode, page, scan_ns * 1e-6, join_ns * 1e-6, failures);
+        for (int il = 0; il < 40; ++il) {
+            auto &s = samples[il];
+            if (s.issued)
+                printf("[q4h_m4] hit L%d slots=%d cold=%d pages=%d absent=%d out=%d touched=%d to_gpu=%.3f kernel=%.3f gap=%.3f/%.3f/%.3f join_ns=%llu\n",
+                       il, s.slots, s.cold, s.pages, s.absent, s.out, s.touched, s.to_gpu, s.kernel,
+                       s.before, s.inside, s.after, (unsigned long long)s.join_ns);
+            s = {};
+        }
+        failures = 0;
+        scan_ns = join_ns = 0;
+        pending = nullptr;
+        next_pass();
+    }
+};
+
 // Stage speculative reads outside the occupied LRU. An unused prediction
 // cannot evict a weight, alter a route or overwrite a verified slot.
 struct M4NextReads : M4ReadCounters {
     std::unique_ptr<q4_predict::History> predictor;
+    std::unique_ptr<M4SeedWarm> warm;
+    M4ReadWindow window;
     static constexpr int capacity = 8;
     static constexpr size_t stride = 2 << 20;
     std::unique_ptr<M4NextReads> odd;
@@ -461,8 +746,12 @@ struct M4NextReads : M4ReadCounters {
     // One short-lived task per layer with misses. Only the caller reuses
     // the prediction bank, after the demand task and its copies finish.
     dispatch_group_t demand_group = nil;
+    M4DemandFence fence;
+    std::unique_ptr<M4HitPages> hit_pages;
     uint64_t demand_batches = 0, demand_misses = 0, demand_bytes = 0, demand_saved = 0;
     double demand_elapsed_ms = 0, demand_wait_ms = 0, drain_ms = 0;
+    uint64_t prepared_trunks = 0;
+    double prepare_ms = 0;
     int layer = -1, count = 0, slots = 0, ids[capacity] = {};
     bool vacant = false;
     int first = 0, borrowed = 0;
@@ -509,7 +798,9 @@ struct M4NextReads : M4ReadCounters {
         for (int i = 0; i < plan.count; ++i)
             if (unsigned(plan.choices[i].id) >= Q4_N_EXP) return 0;
         layer = il;
-        count = plan.count;
+        // The prior demand worker has joined before the caller can submit
+        // the next forecast, even when ranking overlaps the previous reads.
+        count = window.cutoff ? window.admit(il, plan, len[0] + len[1] + len[2]) : plan.count;
         first = borrowed = 0;
         uint8_t *slab = nullptr;
         if (vacant && eng && !odd && eng->slru_mem && !eng->all_experts_resident) {
@@ -586,6 +877,8 @@ struct M4NextReads : M4ReadCounters {
         // against all three completed reads only after the group has joined.
         if (!demand) demand = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         join();
+        if (window.cutoff && layer == il && std::all_of(complete, complete + 3*count, [](bool x){ return x; }))
+            window.observe(il, issued_ns, demand, *std::max_element(finished_ns, finished_ns + 3*count));
         int matched = 0;
         for (int i = 0; i < count; ++i) {
             if (!complete[3*i] || !complete[3*i+1] || !complete[3*i+2]) { ++failures; continue; }
@@ -597,6 +890,11 @@ struct M4NextReads : M4ReadCounters {
                 window_ns += demand - issued_ns;
                 if (finish <= demand) { ++ready; early_ns += demand - finish; }
                 else { ++late; late_ns += finish - demand; }
+                if (window.cutoff && i >= window.ordinary) {
+                    ++window.extra_used;
+                    window.extra_ready += finish <= demand;
+                    window.extra_saved += l.gate_exp_bytes + l.up_exp_bytes + l.down_exp_bytes;
+                }
                 ++matched;
                 break;
             }
@@ -801,6 +1099,8 @@ struct M4DraftRouter {
 struct M4DraftVocabulary {
     static constexpr uint32_t max_prompt = 2048, max_punctuation = 2048;
     uint32_t prefix = M4_DRAFT_VOCAB, prompt = 0;
+    bool spacing_forms = false;
+    uint32_t variants = 0;
     std::vector<int32_t> ids;
     id<MTLBuffer> weights = nil;
     int calls = 0, wins = 0, accepted = 0;
@@ -814,7 +1114,8 @@ struct M4DraftVocabulary {
 
     uint32_t rows() const { return prefix + uint32_t(ids.size()); }
 
-    void select(const q4_bpe_tokenizer &tok, const std::vector<int32_t> &history, uint32_t limit) {
+    void select(const q4_bpe_tokenizer &tok, const std::vector<int32_t> &history, uint32_t limit,
+                bool forms = false) {
         prefix = limit;
         const uint32_t n = uint32_t(std::min<size_t>(M4_FULL_VOCAB, tok.id_to_bytes.size()));
         std::vector<uint8_t> seen(n);
@@ -827,10 +1128,37 @@ struct M4DraftVocabulary {
             seen[*it] = 1;
             ids.push_back(*it);
         }
+        // After a quote or markup a word in the prompt may recur without
+        // its leading space, or vice versa. Keep the exact pieces first.
+        spacing_forms = forms && prefix == 16384 && !tok.byte_to_u8[' '].empty();
+        if (spacing_forms) {
+            const auto &space = tok.byte_to_u8[' '];
+            std::vector<uint8_t> visited(n);
+            for (auto it = history.rbegin(); it != history.rend() && ids.size() < max_prompt && variants < 256; ++it) {
+                const uint32_t id = *it;
+                if (id >= n || id >= tok.id_to_token.size() || visited[id] || tok.is_eog(id) ||
+                    (id < tok.token_type.size() && tok.token_type[id] != 1)) continue;
+                visited[id] = 1;
+                const auto &bytes = tok.id_to_bytes[id];
+                if (bytes.empty()) continue;
+                const size_t start = bytes.front() == ' ';
+                if (start == bytes.size() || !std::all_of(bytes.begin() + start, bytes.end(), [](unsigned char c) {
+                    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 128;
+                })) continue;
+                const auto &piece = tok.id_to_token[id];
+                if (start && piece.compare(0, space.size(), space)) continue;
+                auto match = tok.tok_to_id.find(start ? piece.substr(space.size()) : space + piece);
+                if (match == tok.tok_to_id.end() || !eligible(match->second)) continue;
+                seen[match->second] = 1;
+                ids.push_back(match->second);
+                ++variants;
+            }
+        }
         prompt = uint32_t(ids.size());
         // Include short combinations of delimiters, whitespace and markup
         // even if the exact merged piece never occurred in the prompt.
-        for (uint32_t i = prefix; i < n && ids.size() < prompt + max_punctuation; ++i) {
+        const uint32_t budget = (spacing_forms ? max_prompt : prompt) + max_punctuation;
+        for (uint32_t i = prefix; i < n && ids.size() < budget; ++i) {
             const auto &bytes = tok.id_to_bytes[i];
             if (bytes.size() > 4 || !eligible(i)) continue;
             if (std::all_of(bytes.begin(), bytes.end(), [](unsigned char c) {
@@ -1048,8 +1376,10 @@ struct q4_m4_state {
     id<MTLComputePipelineState> pso_mm64x32[32]     = {};
     id<MTLComputePipelineState> pso_mm_nax[32]      = {};
     id<MTLComputePipelineState> pso_verify_nax[32]  = {};
+    id<MTLComputePipelineState> pso_verify_nax16[32] = {};
     int verify_nax_rows = 0;
     uint32_t verify_nax_calls = 0, verify_nax_heads = 0, verify_nax_tokens = 0;
+    uint32_t verify_cols16_calls = 0, verify_cols16_heads = 0;
     id<MTLComputePipelineState> pso_mm_f32          = nil;
     id<MTLComputePipelineState> pso_mhc_down_t1     = nil;
     id<MTLComputePipelineState> pso_mhc_up_t1       = nil;
@@ -1388,18 +1718,25 @@ static inline void m4_encode_raw_mm(
     const bool verify = T == s->verify_nax_rows && T > 8 && T <= M4_MAX_VERIFY_T &&
                         s->pso_verify_nax[qt] && K % 32 == 0;
     if (alpha == 1.0f && (verify || (T >= 24 && s->pso_mm_nax[qt]))) {
+        // The narrower tile reads 128 weights per row. Keep 32-aligned
+        // reductions and all prefill work on the original 64-column tile.
+        const bool narrow = verify && K % 128 == 0 && s->pso_verify_nax16[qt];
+        const uint32_t cols = narrow ? 16 : 64;
         DenseMMArgsHost a = { w_off, K, N_use, (uint32_t)T, 1.0f, 4u, rbytes };
         [enc setBytes:&a length:sizeof(a) atIndex:3];
         [enc setThreadgroupMemoryLength:4096 atIndex:0];
         if (verify) {
             ++s->verify_nax_calls;
+            s->verify_cols16_calls += narrow;
             if (N_use == M4_FULL_VOCAB) {
                 ++s->verify_nax_heads;
+                s->verify_cols16_heads += narrow;
                 s->verify_nax_tokens += T;
             }
         }
-        [enc setComputePipelineState:verify ? s->pso_verify_nax[qt] : s->pso_mm_nax[qt]];
-        [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)T + 127) / 128, (N_use + 63) / 64, 1)
+        [enc setComputePipelineState:narrow ? s->pso_verify_nax16[qt] :
+                                     verify ? s->pso_verify_nax[qt] : s->pso_mm_nax[qt]];
+        [enc dispatchThreadgroups:MTLSizeMake(((uint32_t)T + 127) / 128, (N_use + cols - 1) / cols, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         return;
     }
@@ -1993,7 +2330,13 @@ static void m4_profile_wait_prefix(q4h_engine *eng, id<MTLCommandBuffer> cb, dou
     };
     Interval kernel{cb.kernelStartTime, cb.kernelEndTime};
     trace.kernel_valid += kernel.valid();
-    trace.prefix({start, end}, prior(s->pending_shexp_cb), prior(s->pending_moe_cb), kernel);
+    const auto hit = prior(s->pending_shexp_cb), tail = prior(s->pending_moe_cb);
+    trace.prefix({start, end}, hit, tail, kernel);
+    if (s->next_reads && s->next_reads->hit_pages && hit.valid() && (!tail.valid() || hit.left <= tail.left)) {
+        auto cb_hit = s->pending_shexp_cb;
+        if (auto *sample = s->next_reads->hit_pages->pending)
+            sample->attribute({start, std::min(end, hit.left)}, kernel, {cb_hit.kernelStartTime, cb_hit.kernelEndTime});
+    }
 }
 
 static void m4_collect_pending_gpu_times(q4_m4_state *s) {
@@ -2003,6 +2346,8 @@ static void m4_collect_pending_gpu_times(q4_m4_state *s) {
         s->pf_routed_cb = nil;
     }
     if (s->pending_shexp_cb) {
+        if (s->next_reads && s->next_reads->hit_pages)
+            s->next_reads->hit_pages->collect(s->pending_shexp_cb);
         if (s->pending_shexp_cb.GPUEndTime > s->pending_shexp_cb.GPUStartTime) {
             s->stats.ms_shexp += (s->pending_shexp_cb.GPUEndTime - s->pending_shexp_cb.GPUStartTime) * 1000.0;
         }
@@ -2483,10 +2828,29 @@ void q4h_m4_hybrid_end_decode(q4h_engine_t *eng) {
         const auto &reader = *s->next_reads;
         M4ReadCounters r = reader;
         if (reader.odd) r.add(*reader.odd);
+        if (const auto &w = reader.window; w.cutoff)
+            printf("[q4h_m4] read window cutoff=%d samples=%llu selected=%llu trimmed=%llu limited=%llu "
+                   "extra=%llu/%llu ready=%llu extra_bytes=%llu saved=%llu gdn_us=%.2f qsa_us=%.2f GBps=%.3f\n",
+                   w.cutoff, w.samples, w.selected, w.trimmed, w.limited,
+                   w.extra_used, w.extra, w.extra_ready, w.extra_bytes, w.extra_saved,
+                   w.ns[0]*.001, w.ns[1]*.001, w.bytes_per_ns);
         if (reader.demand_group)
             printf("[q4h_m4] parallel demand batches=%llu misses=%llu bytes=%llu saved=%llu elapsed_ms=%.3f wait_ms=%.3f drain_ms=%.3f\n",
                    reader.demand_batches, reader.demand_misses, reader.demand_bytes, reader.demand_saved,
                    reader.demand_elapsed_ms, reader.demand_wait_ms, reader.drain_ms);
+        if (reader.prepared_trunks)
+            printf("[q4h_m4] prepared trunks batches=%llu encode_ms=%.3f\n",
+                   reader.prepared_trunks, reader.prepare_ms);
+        if (const auto &f = reader.fence; f.event)
+            printf("[q4h_m4] demand fence batches=%llu early=%llu lead_ms=%.3f signal_ms=%.3f completed=%llu\n",
+                   f.batches, f.early, f.lead_ns * 1e-6, f.signal_ns * 1e-6, f.event.signaledValue);
+        if (const auto *w = reader.warm.get()) {
+            const auto &p = w->plan;
+            printf("[q4h_m4] seed lookahead cap=%d passes=%llu batches=%llu used=%llu/%llu ready=%llu bytes=%llu "
+                   "plan_ms=%.3f worker_ms=%.3f wait_ms=%.3f failures=%llu\n",
+                   p.limit, p.passes, p.batches, p.used, p.requested, w->ready, p.bytes,
+                   p.ms, w->elapsed * 1e-6, w->waited * 1e-6, p.failures + (p.queued >= 0));
+        }
         if (const auto *p = reader.predictor.get())
             printf("[q4h_m4] history model wide=%d predicted=%u observed=%u history=%u observe_ms=%.3f %s\n",
                    int(p->wide), p->predicted, p->observed, p->with_history, p->observe_ms, p->model->label);
@@ -2535,6 +2899,9 @@ void q4h_m4_hybrid_end_decode(q4h_engine_t *eng) {
                "calls=%d extra_wins=%d extra_accepted=%d setup=%.2f ms\n",
                v.prefix, v.prompt, v.ids.size() - v.prompt, v.rows(),
                v.calls, v.wins, v.accepted, v.setup_ms);
+        if (v.spacing_forms)
+            printf("[q4h_m4] draft forms exact=%u variants=%u budget=%u\n",
+                   v.prompt - v.variants, v.variants, M4DraftVocabulary::max_prompt + M4DraftVocabulary::max_punctuation);
         if (v.prompt_rows)
             printf("[q4h_m4] draft recent window=64 rows=%zu replacements=%u accepted=%u\n",
                    v.prompt_rows, v.replacements, v.retained);
@@ -3160,8 +3527,13 @@ static inline void m4_encode_layer_prefix(
 
 // A non-nil next_trunk belongs to the next GPU layer. End the expert encoder
 // but let that layer append its work and commit both encoders together.
+// The optional block may append commands synchronously during the read.
+// The caller normally submits after the join. With a demand event we may
+// submit here once all encoders are finished and the GPU wait is in place.
+using M4AppendTrunk = void (^)(id<MTLCommandBuffer>);
 static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, int il, int T,
-        bool use_seq_pf = false, bool seed_slru_from_pf = false, id<MTLCommandBuffer> next_trunk = nil) {
+        bool use_seq_pf = false, bool seed_slru_from_pf = false, id<MTLCommandBuffer> next_trunk = nil,
+        M4AppendTrunk append_trunk = nil, M4TrunkSubmission *submission = nullptr) {
     const bool is_mtp = (il == 40);
     const auto &L = eng->layers[il];
     uint8_t *slab_mem = (is_mtp ? (uint8_t *)eng->mtp_slru_mem : (uint8_t *)eng->slru_mem) + L.slab_byte_off;
@@ -3533,6 +3905,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
 #if Q4H_ROUTE_TRACE
     if (!is_mtp) s->route_trace.record(eng, il, T);
 #endif
+    if (!is_mtp && s->next_reads && s->next_reads->warm)
+        s->next_reads->warm->finish(il, r_ids, T);
     if (s->next_route.logits && !is_mtp) s->next_route.observe(il, r_ids, T);
     if (!is_mtp && il > 0 && s->next_reads && s->next_reads->predictor) {
         auto &p = *s->next_reads->predictor;
@@ -3632,6 +4006,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     auto *ahead = reader ? &reader->bank(il) : nullptr;
     const bool parallel = reader && reader->demand_group;
     const bool early_reads = n_misses && (s->decode_reads || parallel) && !is_mtp && T <= M4_MAX_VERIFY_T;
+    const bool gated = early_reads && parallel && next_trunk && append_trunk && submission && reader->fence.event;
+    const uint64_t ticket = gated ? ++reader->fence.batches : 0;
+    uint64_t filled_ns = 0, signaled_ns = 0, committed_ns = 0;
     const int fetch_fd = (is_mtp && eng->mtp_fd >= 0) ? eng->mtp_fd : eng->gguf_fd;
     const layer_exp_info Li = L;
     miss_job *mp = misses;
@@ -3694,6 +4071,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     if (early_reads && !io_cmd) {
         double *elapsed = &io_ms;
         uint64_t *saved = &reused;
+        uint64_t *filled = &filled_ns, *signaled = &signaled_ns;
         // Measure readiness at demand, before GCD scheduling. While the
         // worker resolves the previous forecast the CPU uses only route IDs
         // and slot metadata. The early GPU slice touches only pinned hits.
@@ -3703,7 +4081,20 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             if (parallel) *saved = ahead->load(il, Li, mp, n_misses, slab_mem, fetch, demand);
             else fetch();
             *elapsed = (CFAbsoluteTimeGetCurrent() - io_start) * 1000.0;
+            if (ticket) {
+                // All copies, direct reads and retries finished. The worker
+                // owns no GPU resources after publishing this value.
+                *filled = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                reader->fence.event.signaledValue = ticket;
+                *signaled = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
         });
+    }
+
+    if (reader && reader->warm && il >= 0 && il < 39 && s->next_route.layer == il + 1) {
+        reader->warm->start(il + 1, (const float *)s->next_route.logits.contents, T,
+                           eng->layer_lru[il + 1], s->pf_seeded_slots[il + 1],
+                           eng->layers[il + 1], eng->slru_mem, eng->slru_bytes);
     }
 
     // Build the grouped schedule, partitioned into hit and miss slices.
@@ -3714,6 +4105,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         s_grp8_t = ge ? atoi(ge) : 16;
     }
     const bool use_grouped = (T >= 4);
+    auto *hit_pages = parallel && early_reads && use_grouped && !ticket && !planes &&
+                      !eng->all_experts_resident && eng->verify_timing.active && L.slab_byte_off < eng->slru_bytes
+                      ? reader->hit_pages.get() : nullptr;
     const bool use_mm64    = (T >= 32);
     const bool use_grp8    = (T >= s_grp8_t && !use_mm64);
     const uint32_t max_chk = use_mm64 ? 32u : (use_grp8 ? 8u : 4u);
@@ -3725,6 +4119,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         uint16_t cnt[Q4_N_EXP] = {};
         const int n_pairs = T * Q4_TOP_K;
         for (int i = 0; i < n_pairs; i++) cnt[ids_src[i]]++;
+        if (hit_pages)
+            hit_pages->inspect(il, cnt, slot_is_miss, n_pool_slots, slab_mem,
+                               eng->slru_bytes - L.slab_byte_off, slot_bytes);
         int32_t  *act_slots = (int32_t  *)eng->buf_moe_grp_slots.contents;
         uint32_t *pair_offs = (uint32_t *)eng->buf_moe_grp_offs.contents;
         uint32_t *pair_tk   = (uint32_t *)eng->buf_moe_grp_tk.contents;
@@ -3823,6 +4220,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     // submission until all consumers of the bank have returned.
     auto &next = s->next_route;
     const int target = reader ? il + reader->distance() : 40;
+    // Consume the current layer tag before building the next encoder. Its
+    // forecast writes the same GPU buffer only after the eventual commit.
+    const bool forecast = target < 40 && next.layer == target;
+    if (forecast) next.layer = -1;
     bool planned = false;
     const auto plan_reads = [&]() {
         if (reader->predictor) {
@@ -3862,6 +4263,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             }
             if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
             [enc endEncoding];
+            if (hit_pages && hit_pages->pending)
+                hit_pages->pending->issued = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
             q4h_submit(eng, sh_cb);
             if (eng->verify_timing.active) ++eng->verify_timing.split_experts;
         }
@@ -3875,6 +4278,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
 
         // CB 2 (ASYNC): Run ONLY the 1-2 newly fetched MISS experts + moe_reduce8 (+ fused next ANE pre)!
         id<MTLCommandBuffer> moe_cb = next_trunk ?: [eng->queue commandBuffer];
+        if (ticket) [moe_cb encodeWaitForEvent:reader->fence.event value:ticket];
         id<MTLComputeCommandEncoder> enc2 = [moe_cb computeCommandEncoder];
         if (use_grouped) {
             if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc2, il, T, slab_buf, mm_args, n_act_hit, n_act_miss, true);
@@ -3895,10 +4299,23 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         } else if (fuse_next_ane) {
             s->fused_next_ane_il = il + 1;
         }
-        if (parallel && early_reads && target < 40 && next.layer == target) {
+        if (parallel && early_reads && forecast) {
             const auto start = CFAbsoluteTimeGetCurrent();
             plan_reads();
             next.ms += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+        }
+        if (parallel && early_reads && next_trunk && append_trunk) {
+            const auto start = CFAbsoluteTimeGetCurrent();
+            append_trunk(next_trunk);
+            reader->prepare_ms += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+            ++reader->prepared_trunks;
+            if (ticket) {
+                // plan_reads has already consumed all CPU-visible router
+                // outputs. The next trunk may now overwrite them on the GPU.
+                submission->target = q4h_submit_for_wait(eng, next_trunk, 500);
+                submission->submitted = true;
+                committed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            }
         }
         if (early_reads) {
             const double t0 = CFAbsoluteTimeGetCurrent();
@@ -3911,6 +4328,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             } else if (parallel) {
                 dispatch_group_wait(reader->demand_group, DISPATCH_TIME_FOREVER);
                 reader->demand_wait_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+                if (ticket) reader->fence.record(committed_ns, filled_ns, signaled_ns);
                 reader->demand_elapsed_ms += io_ms;
                 reader->demand_misses += n_misses;
                 reader->demand_saved += reused;
@@ -3935,6 +4353,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             s->stats.trunk_read_bytes += read_bytes;
             s->stats.ms_moe_io += io_ms;
         }
+        if (hit_pages) hit_pages->finish();
         finish_experts(moe_cb);
         s->pending_shexp_cb = sh_cb;
     } else if (fuse_next_ane && use_ane_shexp) {
@@ -3996,10 +4415,9 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             eng->stats.ms_ssd_io += elapsed;
             s->stats.ms_moe_io += elapsed;
         }
-        if (target < 40 && next.layer == target) {
+        if (forecast) {
             const auto start = CFAbsoluteTimeGetCurrent();
             if (!planned) plan_reads();
-            next.layer = -1;
             // With distance two, demand for L and speculation for L+2
             // use the same bank. The copy in fetch() has already returned.
             const auto bytes = s->has_tail(target) ? 0 :
@@ -5142,6 +5560,10 @@ static void m4_size_kv_tail(id<MTLDevice> dev, q4_m4_state *s, int extra_tiles) 
     s->kv_tail_weights.resize(512 * Q4_D);
 }
 
+#ifdef Q4H_TEST_VERIFY_TILES
+#include "test_verify_device.inc.mm"
+#endif
+
 bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask, bool duo,
                                       q4h_long_profile_t profile) {
     if (!eng) return false;
@@ -5298,12 +5720,18 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_mm_nax[Q4_TYPE_BF16]   = mk("q4_mm_nax_bf16");
         const char *verify = getenv("Q4H_NAX_VERIFY");
         if (verify && !strcmp(verify, "1")) {
+            const char *cols = getenv("Q4H_NAX_VERIFY_COLS");
             for (int type : {Q4_TYPE_Q4_K, Q4_TYPE_Q5_K, Q4_TYPE_Q6_K, Q4_TYPE_Q8_0,
                              Q4_TYPE_IQ4_XS, Q4_TYPE_BF16, Q4_TYPE_F16}) {
                 char name[64];
                 snprintf(name, sizeof(name), "q4_verify_nax_%s", m4_qt_tag(type));
                 auto pso = mk(name);
                 if (pso.maxTotalThreadsPerThreadgroup >= 128) s->pso_verify_nax[type] = pso;
+                if (cols && !strcmp(cols, "16")) {
+                    snprintf(name, sizeof(name), "q4_verify_nax16_%s", m4_qt_tag(type));
+                    auto tile = mk(name);
+                    if (tile.maxTotalThreadsPerThreadgroup >= 128) s->pso_verify_nax16[type] = tile;
+                }
             }
         }
         s->pso_mhc_down_nax           = mk("m4_hc_down_q8_nax");
@@ -5818,6 +6246,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
 
     q4h_m4_reset(eng);
     m4_warm_dense_mmap(eng, s);
+#ifdef Q4H_TEST_VERIFY_TILES
+    if (const auto *test = getenv("Q4H_TEST_VERIFY_TILES");
+        test && (!strcmp(test, "1") || !strcmp(test, "2")) && !m4_test_verify_tiles(eng, s, test[0] == '2')) {
+        fprintf(stderr, "[verify_tiles] FAILED\n");
+        q4h_m4_free(eng);
+        return false;
+    }
+#endif
     // 1-CB GPU IOMMU page-table pre-wire for persistent buffers so first prompt has ZERO cold L00 stall!
     @autoreleasepool {
         id<MTLCommandBuffer> wcb = [eng->queue commandBuffer];
@@ -5889,6 +6325,9 @@ void q4h_m4_free(q4h_engine_t *eng) {
     if (s->verify_nax_calls)
         printf("[q4h_m4] NAX verify dense calls=%u heads=%u rows=%u\n",
                s->verify_nax_calls, s->verify_nax_heads, s->verify_nax_tokens);
+    if (s->verify_cols16_calls)
+        printf("[q4h_m4] NAX verify tile cols=16 k=128 calls=%u heads=%u\n",
+               s->verify_cols16_calls, s->verify_cols16_heads);
     if (s->pf_sh_blocks)
         printf("[q4h_m4] ANE shared prefill tiles=%d p%d_calls=%d token_layers=%d\n",
                s->pf_sh_tiles, s->pf_sh_block, s->pf_sh_blocks, s->pf_sh_rows);
@@ -7214,19 +7653,14 @@ static void m4_hybrid_run_gpu_layers_impl(
 
     // Swift passes a contiguous GPU range. Keep the final layer independent
     // so no work is deferred across an ANE handoff, output head or return.
-    const bool chain = s->chain_gpu_trunk && !s->ane_shexp_launch && !s->next_route.logits &&
-                       save_gdn_rb && !use_seq_pf && !skip_last_moe && T >= 1 && T <= 6;
-    id<MTLCommandBuffer> carry = nil;
-    for (int il = il_start; il < il_end; il++) {
-        if (T >= 192 && (il == 4 || il == 39)) m4_log_mem(il == 4 ? "pf_L04" : "pf_L39");
-        @autoreleasepool {
+    const bool chain = s->chain_gpu_trunk && !s->ane_shexp_launch &&
+                       (!s->next_route.logits || s->next_reads) &&
+                       save_gdn_rb && !use_seq_pf && !skip_last_moe && T >= 1 && T <= M4_MAX_VERIFY_T;
+    const bool overlap = chain && s->next_reads && s->next_reads->demand_group;
+    const auto encode_trunk = [&](int il, id<MTLCommandBuffer> __strong &cb, bool need_wait_sh,
+                                  id<MTLCommandBuffer> __strong &prefix_cb,
+                                  id<MTLCommandBuffer> __strong &projection_cb) {
         const auto &L = s->layers[il];
-        if (eng->verify_timing.active) eng->verify_timing.layer = il;
-        const bool need_wait_sh = (il >= 1 && s->ane_shexp_pending);
-
-        id<MTLCommandBuffer> prefix_cb = nil, projection_cb = nil;
-        id<MTLCommandBuffer> cb = carry ?: [eng->queue commandBuffer];
-        carry = nil;
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         m4_encode_layer_prefix(eng, s, enc, il, T, save_gdn_rb);
 
@@ -7381,8 +7815,28 @@ static void m4_hybrid_run_gpu_layers_impl(
         }
 
         [enc endEncoding];
+    };
+
+    id<MTLCommandBuffer> carry = nil;
+    __block bool prepared = false;
+    M4TrunkSubmission submission;
+    for (int il = il_start; il < il_end; il++) {
+        if (T >= 192 && (il == 4 || il == 39)) m4_log_mem(il == 4 ? "pf_L04" : "pf_L39");
+        @autoreleasepool {
+        if (eng->verify_timing.active) eng->verify_timing.layer = il;
+        const bool need_wait_sh = (il >= 1 && s->ane_shexp_pending);
+        id<MTLCommandBuffer> prefix_cb = nil, projection_cb = nil;
+        id<MTLCommandBuffer> cb = carry ?: [eng->queue commandBuffer];
+        carry = nil;
+        if (!prepared) encode_trunk(il, cb, need_wait_sh, prefix_cb, projection_cb);
+        prepared = false;
         if (need_wait_sh && s->ane_shexp_wait) s->ane_shexp_wait(s->ane_shexp_ctx);
-        q4h_commit_and_wait_fast(eng, cb, (T > M4_MAX_VERIFY_T) ? -2 : 500);
+        if (submission.submitted) {
+            q4h_wait_committed_fast(eng, cb, submission.target, 500);
+            submission = {};
+        } else {
+            q4h_commit_and_wait_fast(eng, cb, (T > M4_MAX_VERIFY_T) ? -2 : 500);
+        }
         if (cb.GPUEndTime > cb.GPUStartTime) {
             s->stats.ms_trunk_gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
@@ -7406,7 +7860,17 @@ static void m4_hybrid_run_gpu_layers_impl(
         if (!(skip_last_moe && il == il_end - 1)) {
             if (chain && il + 1 < il_end && !(s->ane_layer_mask & (1ULL << (il + 1))))
                 carry = [eng->queue commandBuffer];
-            m4_run_ffn_shexp_and_moe_async(eng, s, il, T, use_seq_pf, seed_slru_from_pf, carry);
+            M4AppendTrunk append = nil;
+            if (carry && overlap) {
+                append = ^(id<MTLCommandBuffer> pending) {
+                    // Verification never takes the prefill-only path that
+                    // submits partial buffers for the Accelerate tail.
+                    id<MTLCommandBuffer> prefix = nil, projection = nil;
+                    encode_trunk(il + 1, pending, false, prefix, projection);
+                    prepared = true;
+                };
+            }
+            m4_run_ffn_shexp_and_moe_async(eng, s, il, T, use_seq_pf, seed_slru_from_pf, carry, append, &submission);
         }
         }
     }
@@ -8053,6 +8517,12 @@ void q4h_m4_hybrid_trunk_finish(
             printf("[q4h_m4] wait prefix prior=%d/%d kernel=%d prior_ms=%.3f kernel_ms=%.3f both_ms=%.3f other_ms=%.3f\n",
                    trace.prior_valid, trace.prior_total, trace.kernel_valid, trace.prior_gpu_ms, trace.kernel_ms,
                    trace.overlap_ms, std::max(0.0, other));
+            if (s->next_reads && s->next_reads->demand_group && trace.chained_experts)
+                printf("[q4h_m4] wait gaps before_prior_ms=%.3f between_ms=%.3f remaining_ms=%.3f peak=L%d/%.3f\n",
+                       trace.before_first_ms, trace.between_ms,
+                       std::max(0., other - trace.before_first_ms - trace.between_ms),
+                       trace.max_gap_layer, trace.max_gap_ms);
+            if (s->next_reads && s->next_reads->hit_pages) s->next_reads->hit_pages->report();
         }
     }
 }
@@ -8091,7 +8561,8 @@ static void m4_prepare_draft_vocab(q4h_engine_t *eng, q4_m4_state *s, const char
     if (!src.contents || !stride || head.off > src.length ||
         M4_FULL_VOCAB > (src.length - head.off) / stride) return;
     M4DraftVocabulary v;
-    v.select(eng->tok, eng->token_history, prefix);
+    const auto forms = getenv("Q4H_DRAFT_FORMS");
+    v.select(eng->tok, eng->token_history, prefix, forms && !strcmp(forms, "1"));
     if (v.ids.empty()) return;
     if (const char *recent = getenv("Q4H_DRAFT_RECENT"); recent ? !strcmp(recent, "1") : s->retrieval_drafts)
         v.prepare_recent(eng->tok, eng->token_history);
@@ -8173,6 +8644,35 @@ void q4h_m4_hybrid_mtp_catchup(
                     if (d2) p.model = &q4_predict::distance_two;
                     if (const auto opt = getenv("Q4H_NEXT_OVERLAP"); opt && !strcmp(opt, "1"))
                         s->next_reads->demand_group = dispatch_group_create();
+                    if (const auto opt = getenv("Q4H_DEMAND_FENCE"); opt && !strcmp(opt, "1") &&
+                        s->chain_gpu_trunk && s->next_reads->demand_group)
+                        s->next_reads->fence.event = [eng->dev newSharedEvent];
+                    if (const int mode = M4RouterSeed::parse_limit(getenv("Q4H_HIT_PAGES"), 6);
+                        mode && s->chain_gpu_trunk && s->next_reads->demand_group && !s->next_reads->fence.event &&
+                        !s->next_reads->vacant && !s->tail_layers)
+                        s->next_reads->hit_pages = std::make_unique<M4HitPages>(mode);
+                    const char *window = getenv("Q4H_NEXT_WINDOW");
+                    if (window && (!strcmp(window, "40") || !strcmp(window, "55")) &&
+                        !strcmp(model, "wide") && next.limit == 8 && s->next_reads->distance() == 1 &&
+                        s->next_reads->demand_group && !s->tail_layers) {
+                        s->next_reads->window.cutoff = atoi(window);
+                        if (s->next_reads->window.cutoff == 40) {
+                            // Use the original fitted network with the logit
+                            // of probability .40 for the relaxed trial only.
+                            static const auto relaxed = [] {
+                                auto network = q4_predict::original;
+                                network.wide_cutoff = std::log(.40f / .60f);
+                                return network;
+                            }();
+                            p.model = &relaxed;
+                        }
+                    }
+                    const int warm = M4RouterSeed::parse_limit(getenv("Q4H_SEED_LOOKAHEAD"), M4NextRoute::max_count);
+                    if (warm && !s->next_reads->hit_pages && s->next_reads->distance() == 1 && !s->pf_borrowed_slru &&
+                        !eng->all_experts_resident && !s->tail_layers) {
+                        s->next_reads->warm = std::make_unique<M4SeedWarm>();
+                        s->next_reads->warm->plan.limit = warm;
+                    }
                 }
             }
         }

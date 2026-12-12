@@ -285,6 +285,8 @@ struct Q4HVerifyTiming {
     double before_gpu = 0, inside_gpu = 0, after_gpu = 0;
     double prior_gpu_ms = 0, kernel_ms = 0, overlap_ms = 0;
     int prior_valid = 0, prior_total = 0, kernel_valid = 0;
+    double before_first_ms = 0, between_ms = 0, max_gap_ms = 0;
+    int max_gap_layer = 0;
 
     // Measure the union of the two preceding GPU intervals and its
     // intersection with this buffer's kernel interval. All inputs are
@@ -307,6 +309,20 @@ struct Q4HVerifyTiming {
         prior_gpu_ms += prior(range);
         kernel_ms += k.ms();
         overlap_ms += prior(k);
+        // Split only the unaccounted time. The earliest start can precede
+        // the timeout. With no valid prior timestamp leave it unassigned.
+        const double gap = std::max(0., range.ms() - prior(range) - k.ms() + prior(k));
+        if (gap > max_gap_ms) { max_gap_ms = gap; max_gap_layer = layer; }
+        if (first.valid() && second.valid() && second.left < first.left) std::swap(first, second);
+        if (!first.valid()) first = second;
+        if (first.valid()) {
+            const Interval before{range.left, std::min(first.left, range.right)};
+            before_first_ms += before.ms() - k.clipped(before).ms();
+            if (second.valid() && first.right < second.left) {
+                const auto between = Interval{first.right, second.left}.clipped(range);
+                between_ms += between.ms() - k.clipped(between).ms();
+            }
+        }
     }
 
     // Intersect the blocking wait with this command buffer's host-time
@@ -2395,13 +2411,18 @@ static inline void q4h_wait_committed_fast(q4h_engine *eng, id<MTLCommandBuffer>
     }
 }
 
-static inline void q4h_commit_and_wait_fast(q4h_engine *eng, id<MTLCommandBuffer> cb, int sleep_hint_us = -1) {
+static inline uint64_t q4h_submit_for_wait(q4h_engine *eng, id<MTLCommandBuffer> cb, int sleep_hint_us) {
     uint64_t target = 0;
     if (q4h_event_window_us() > 0 && eng->spin_ev && sleep_hint_us != -2) {
         target = ++eng->spin_val;
         [cb encodeSignalEvent:eng->spin_ev value:target];
     }
     q4h_submit(eng, cb);
+    return target;
+}
+
+static inline void q4h_commit_and_wait_fast(q4h_engine *eng, id<MTLCommandBuffer> cb, int sleep_hint_us = -1) {
+    const auto target = q4h_submit_for_wait(eng, cb, sleep_hint_us);
     q4h_wait_committed_fast(eng, cb, target, sleep_hint_us);
 }
 
@@ -2899,16 +2920,29 @@ q4h_engine_t *q4h_init(
         bool want_nax = [eng->dev supportsFamily:(MTLGPUFamily)5002] && [eng->dev supportsFamily:(MTLGPUFamily)1010];
         NSString *moeSrc = [NSString stringWithUTF8String:kQ4MoeMetalSource];
         id<MTLLibrary> moe_lib = nil;
+        const char *grid = getenv("Q4H_MOE_FP_GRID");
+        const bool fp_grid = grid && !strcmp(grid, "1");
         if (want_nax) {
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.languageVersion = (MTLLanguageVersion)(4 << 16);
-            opts.preprocessorMacros = @{ @"Q4_HAS_TENSOR": @(1) };
+            opts.preprocessorMacros = fp_grid ? @{ @"Q4_HAS_TENSOR": @1, @"Q4_IQ_FP16": @1 }
+                                              : @{ @"Q4_HAS_TENSOR": @1 };
             moe_lib = [eng->dev newLibraryWithSource:moeSrc options:opts error:&err];
+            if (!moe_lib && fp_grid) {
+                fprintf(stderr, "[q4h] MoE FP16 grid unavailable: %s\n", err.localizedDescription.UTF8String);
+                q4h_free(eng);
+                return nullptr;
+            }
             if (!moe_lib) {
                 fprintf(stderr, "[q4h] WARN: Metal 4 NAX MoE compile failed (%s), falling back to Metal 3\n",
                         err ? err.localizedDescription.UTF8String : "");
                 want_nax = false;
             }
+        }
+        if (fp_grid && !want_nax) {
+            fprintf(stderr, "[q4h] MoE FP16 grid requires Metal 4 NAX\n");
+            q4h_free(eng);
+            return nullptr;
         }
         if (!moe_lib) {
             moe_lib = [eng->dev newLibraryWithSource:moeSrc options:nil error:&err];
@@ -2983,6 +3017,7 @@ q4h_engine_t *q4h_init(
                 return nullptr;
             }
         }
+        int grid_projections = 0;
         for (int il = 0; il < Q4_N_LAYER; il++) {
             const auto &L = eng->layers[il];
             if (L.gate_type != L.up_type || L.gate_type >= 32 || L.down_type >= 32 ||
@@ -2992,7 +3027,12 @@ q4h_engine_t *q4h_init(
                 q4h_free(eng);
                 return nullptr;
             }
+            for (auto type : {L.gate_type, L.up_type, L.down_type})
+                grid_projections += type == Q4_TYPE_IQ2_XXS || type == Q4_TYPE_IQ2_XS ||
+                                    type == Q4_TYPE_IQ2_S || type == Q4_TYPE_IQ3_XXS || type == Q4_TYPE_IQ3_S;
         }
+        if (fp_grid)
+            printf("[q4h] MoE FP16 grid projections=%d/%d\n", grid_projections, 3 * Q4_N_LAYER);
     }
 
     // Compute exact 256B-aligned per-layer expert slot sizes (ZERO wasted padding!)

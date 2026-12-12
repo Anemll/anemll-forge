@@ -8,6 +8,19 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 ---
 
+## v0.1.3 (Build 1) — Unreleased
+
+December 12, 2026 · [App settings and reproduction](research/qwen4/ios_qwen4_verify/README.md) · [All optimization studies since 0.1.2](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md)
+
+- Balanced long prefill across larger passes, batched ANE transfers and added optional p3072 shared experts. Fused routed projections, widened NAX attention and overlapped Accelerate work with ANE and Metal.
+- Reduced temporary allocations, reused prefill states for draft K/V, protected the expert cache budget and seeded likely experts for the first reply.
+- Added 32K shortcuts for compact and retrieval drafts, independent GPU or ANE shared experts for decode, and lower-overhead chat streaming. Limited committed tokens to the remaining output and context budgets.
+- Added a separate MTP11 benchmark, expert prediction and replay tools, memory and timing counters, native numerical tests and strict checks for ANE placement, bonded mode and output identity.
+- Duo reached 723.93 prefill and 47.69 cold decode tok/s in one experimental 17,847-token launch. A separate attention experiment reached 744.44 and 38.41. Cold decode varied considerably on repeats. Battery savings and sustained 80 tok/s decode remain unverified.
+- **Local Agentic Mode (opt-in `Agent` toggle):** Added a 100% on-device Qwen4-35B-A3B tool-calling kernel (`web` search/news/arXiv papers/weather/GitHub REST smart-fetch, `ios` device/Shortcuts/URLs with inline approval, local `memory`, and `notes`) with invariant `.q4state` prefix caching (`~11–15 ms` restore), fast extractive Auto-Compact at 80% context, guaranteed final synthesis pass, streaming Markdown with clickable source pills via modal `SFSafariViewController`, and persistent chat restore across app backgrounding.
+- **Stability & iOS 27.2+ enforcement:** Bumped `IPHONEOS_DEPLOYMENT_TARGET` to `27.2` and added an in-app iOS `27.2+` guard (fixing TestFlight `CoreAICompiler`/`MPSGraph` crashes on iOS `27.0.1`/`27.1`), serialized `AIModel(contentsOf:)` specialization, and added zero-overhead reactive cold-SLRU trimming on iOS memory pressure / backgrounding without lowering the full `5.50 GB` RAM cap.
+- **macOS M6 server:** Fixed multi-turn prefix reuse when `enable_thinking=False` and made `m6_ane/build.sh` skip the offline `metal` CLI pre-check gracefully when `MetalToolchain` is not installed.
+
 ## v0.1.2 (Build 1) — 2026-12-11
 
 ### Highlights

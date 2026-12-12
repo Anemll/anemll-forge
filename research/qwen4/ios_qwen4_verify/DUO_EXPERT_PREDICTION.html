@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How far can one layer see? · Duo expert routing</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:900px;padding:clamp(18px,4vw,40px);font:16px/1.5 system-ui,sans-serif;color:#162d36;background:#f4f6f2;font-variant-numeric:tabular-nums}
+header,section{margin-bottom:24px}
+small{font-weight:700;color:#096557;text-transform:uppercase;letter-spacing:.09em}
+h1,h2,p{margin:0 0 10px}
+h1{letter-spacing:-.035em;font-size:clamp(27px,5vw,42px);line-height:1.18;margin:8px 0}
+h2{font-size:20px;letter-spacing:-.02em}
+p,footer{color:#3d555b}
+.panel{background:white;border:1px solid #d5dfd9;border-radius:16px;padding:clamp(16px,3vw,24px)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:16px;margin-top:18px}
+.steps div{border-top:2px solid #87aa9e;padding-top:8px}
+.steps p{font-size:15px;margin:4px 0 0}
+.row{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.grow{flex:1;min-width:210px}
+label{font-weight:600}
+output{float:right;color:#08695b}
+input{display:block;width:100%;accent-color:#087867;margin:10px 0 0}
+select,button{padding:7px 12px;background:white;color:inherit;border:1px solid #bccdca;border-radius:8px;font:inherit;cursor:pointer}
+button:hover,select:hover{background:#f4f6f2}
+.bar{height:14px;display:flex;border-radius:5px;overflow:hidden;margin:5px 0}
+.used{background:#087867}.waste{background:#ce631e}.regular{background:#afc1cf}
+.key{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-top:16px}
+strong{font-size:22px;line-height:1.1}
+.note,footer{font-size:14px}
+#balance{border-top:1px solid #dae3df;margin:18px 0 0;padding-top:12px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;border-bottom:1px solid #e1e8e4;padding:7px 3px}
+td:nth-child(1){font-weight:650}td:last-child{font-weight:600}
+.hit{color:#096557}.miss{color:#9b450d}
+#example p{margin:14px 0 0}
+.fit-row{margin-top:16px}
+.fit-row .key{margin:0}
+.fit-row strong{text-align:right}
+.fit-row strong span{font-size:13px;font-weight:500;color:#39545b}
+.fit-row .bar{background:#eef2f2}
+.fit-row .note{margin-bottom:0}
+#fit-difference{margin:20px 0 8px;padding:12px 14px;background:#eef6f4;border-left:3px solid #087867}
+#limits label{display:grid;gap:3px}
+#limits select{padding:6px 8px}
+#limits .key{margin-top:10px;gap:6px}
+#limits .key b{font-size:15px}
+#limits .bar{height:8px;background:#eef2f2}
+#limit-summary{margin:18px 0 10px;border-top:1px solid #dae3df;padding-top:12px}
+@media(max-width:530px){.row{gap:12px}.grow{flex-basis:100%}table{font-size:14px}}
+</style>
+<header>
+<small>Duo &nbsp; / &nbsp; Qwen4-35B-A3B &nbsp; / &nbsp; 17,847 tokens</small>
+<h1>How far can one layer see?</h1>
+<p>Each token uses eight of 256 routed experts per layer. A separate shared expert always runs. Can we start fetching the eight experts’ weights before we know which ones the model will choose?</p>
+<div class="steps">
+<div><b>1 · Estimate on the GPU</b><p>Use the next layer’s router on the current state after attention. The state will change as the current experts and the next attention step run.</p></div>
+<div><b>2 · Read ahead</b><p>Subtract the eighth-highest score for each token. Keep each expert’s largest margin across the batch. Fetch the strongest uncached candidates into a temporary buffer.</p></div>
+<div><b>3 · Check the real routes</b><p>Run the router again with the finished state. Reuse matching reads, discard wrong guesses and load any missing weights. No guess can evict a cached expert.</p></div>
+</div>
+</header>
+<main>
+<section class="panel" id="fit">
+<small>Learned read prediction · Five verification passes</small>
+<h2>Does training on wider batches help?</h2>
+<p>Both networks see the same 195 layer forecasts and 1,327 cache misses. They use early activations and the errors from earlier batches to score candidate reads.</p>
+<div class="row">
+<label for="fit-cap" class="grow">Reads per layer <output id="fit-limit" for="fit-cap"></output>
+<input type="range" min="1" max="8" step="1" id="fit-cap" value="8"></label>
+<label for="fit-mode">Policy <select id="fit-mode"><option value="3" selected>Wider</option><option value="0">Conservative</option></select></label>
+</div>
+<div aria-live="polite">
+<div id="fit-bars"></div>
+<p id="fit-difference"></p>
+</div>
+<p class="note">Green shows useful reads and orange shows unused reads, on a common scale. The matched run keeps the six-row model’s read count in each layer and batch. Coverage counts all misses. This replay measures no deadlines, time or energy.</p>
+</section>
+<section class="panel" id="limits">
+<small>Fixed read budget · Eight reads maximum</small>
+<h2>What can better ranking recover?</h2>
+<p>Try more candidates while keeping each layer’s read count fixed. The budget comes from the chosen model’s wider policy with 12 candidates. These controls are independent of the comparison above.</p>
+<div class="row">
+<label>Training width<select id="pool-fit"><option value="6">6 rows</option><option value="12">12 rows</option></select></label>
+<label>Candidates<select id="pool-size"><option>12</option><option>16</option><option>24</option><option>32</option><option>48</option><option>64</option></select></label>
+<label>Verification pass<select id="pool-pass"><option value="0">All five</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select></label>
+</div>
+<div aria-live="polite">
+<p id="limit-summary"></p>
+<div id="limit-bars"></div>
+</div>
+<p class="note">Each miss appears once. The second bar uses the actual routes to calculate a best case at the current budget. The third adds enough requests to reach the cap wherever there are more correct candidates. These bounds ignore arrival times and energy.</p>
+</section>
+<section class="panel">
+<small>Earlier margin rule · Nine verification passes</small>
+<h2>Replay the original router scores</h2>
+<p class="note">Lower the margin to try more reads. Increase it to favor confident guesses. The margin is a raw score difference.</p>
+<div class="row">
+<label class="grow" for="gap">Minimum score margin <output id="cut" for="gap"></output>
+<input type="range" min="0" max="12" step="1" value="5" id="gap"></label>
+<label for="cap">Read limit <select id="cap"><option>1</option><option>2</option><option selected>3</option></select></label>
+<button id="reset">Reset</button>
+</div>
+<div aria-live="polite">
+<div class="key"><b>How often were we right?</b><strong id="precision"></strong></div>
+<div class="bar"><div class="used" id="right"></div><div class="waste" id="wrong"></div></div>
+<p id="results" class="note"></p>
+<div class="key"><b>How many cache misses did we predict?</b><strong id="coverage"></strong></div>
+<div class="bar"><div class="used" id="covered"></div><div class="regular" id="rest"></div></div>
+<p id="traffic" class="note"></p>
+<p id="balance"></p>
+<p id="oracle" class="note"></p>
+</div>
+</section>
+<section id="example">
+<h2>Layer 23 predicting layer 24</h2>
+<p class="note">First batch of six tokens. The table shows uncached experts we would fetch early or actually need. Each margin measures how far the expert scored above the eighth-place score on its best token.</p>
+<table><thead><tr><th>Expert</th><th>Margin</th><th>Needed?</th><th>Action</th></tr></thead><tbody id="examples"></tbody></table>
+<p id="sampleResult" aria-live="polite"></p>
+</section>
+<section class="panel">
+<h2>How did the margin rule perform on the phone?</h2>
+<p>Across three live runs at margin 0.3125 and a three-read limit, 586 of 666 early reads were useful (88%). They covered just 15.1% of 3,873 cache misses. Wrong guesses added 24.7 MB per reply on average.</p>
+<p>In a separate comparison using two of those runs and two controls, pooled decode fell from 33.16 to 29.56 tokens/s. GPU wait times varied. The app leaves this experiment off.</p>
+<p class="note">The app can also keep likely experts in memory after processing the prompt. A hit there avoids a read entirely. Draft token prediction is a separate step.</p>
+</section>
+</main>
+<footer>The two traces use the same retrieval prompt with different verification widths. The earlier margin trace contains 351 layer forecasts and 1,275 misses. The first layer has no predecessor. Repeated requests for an expert in one batch count once. Adjusting the controls changes only this page.</footer>
+<script>
+const data={"sweep":[[[319,214,19],[270,199,14],[245,186,11],[211,167,11],[177,147,7],[141,123,5],[113,101,5],[94,87,5],[83,79,5],[70,66,3],[61,59,2],[54,52,1],[45,44,1]],[[590,364,36],[480,328,21],[400,284,16],[319,244,16],[258,211,11],[200,175,9],[157,141,7],[127,117,7],[109,102,6],[92,86,4],[79,75,3],[68,65,2],[57,56,2]],[[829,463,43],[624,405,23],[495,341,16],[372,281,16],[294,239,11],[222,195,9],[176,158,7],[143,132,7],[120,112,6],[98,92,4],[84,80,3],[73,70,2],[61,60,2]]],"example":[[48,0.761298,1],[93,0.377431,0],[190,0.15854,0],[209,0.119764,0],[166,0.081398,0],[26,0.035676,0],[43,0.035382,0],[9,0.034111,0],[223,0.012925,0],[250,0.010357,0],[90,0.004434,0],[240,0.0,0],[99,-0.017937,1],[157,-0.101591,1],[13,-0.115488,1]]};
+const el=id=>document.getElementById(id);
+const set=(id,value)=>el(id).textContent=value;
+// Each cap stores conservative and wider results, with baseline, candidate
+// and matched allocation in each group. Rows are reads, hits and unused MB.
+const learned=[[[104,101,2.99],[117,113,3.834],[104,101,2.99],[159,143,15.548],[169,148,20.816],[159,142,16.572]],[[154,150,3.67],[178,173,4.514],[154,150,3.67],[273,240,32.53],[310,263,46.129],[273,238,34.939]],[[175,170,4.661],[207,201,5.505],[175,170,4.661],[351,305,45.711],[423,349,72.827],[351,302,48.931]],[[188,181,6.66],[227,218,8.561],[188,181,6.66],[403,346,57.549],[505,406,98.214],[403,343,60.473]],[[195,188,6.66],[237,228,8.561],[195,188,6.66],[436,375,61.481],[558,447,110.551],[436,371,65.528]],[[201,194,6.66],[243,234,8.561],[201,194,6.66],[458,393,65.479],[596,478,117.146],[458,389,69.46]],[[207,200,6.66],[249,240,8.561],[207,200,6.66],[474,408,66.486],[627,501,124.781],[474,404,70.468]],[[211,204,6.66],[253,244,8.561],[211,204,6.66],[485,418,67.281],[647,518,127.476],[485,413,72.319]]];
+function showFits() {
+  const cap=Number(el('fit-cap').value), start=Number(el('fit-mode').value);
+  const rows=learned[cap-1].slice(start,start+3);
+  const maximum=Math.max(...rows.map(r=>r[0]));
+  const names=['Trained up to 6 rows','Trained up to 12 rows','12 rows, matched reads'];
+  set('fit-limit',cap);
+  const div=el('fit-bars');
+  div.replaceChildren();
+  rows.forEach(([reads,hits,waste],i)=>{
+    const item=document.createElement('div');
+    item.className='fit-row';
+    item.innerHTML='<div class="key"><b>'+names[i]+'</b><strong>'+(100*hits/1327).toFixed(1)+'% <span>coverage</span></strong></div>'+
+      '<div class="bar"><div class="used" style="width:'+100*hits/maximum+'%"></div>'+
+      '<div class="waste" style="width:'+100*(reads-hits)/maximum+'%"></div></div>'+
+      '<p class="note">'+hits+' useful of '+reads+' reads · '+(100*hits/reads).toFixed(1)+'% precision · '+waste.toFixed(1)+' MB unused</p>';
+    div.appendChild(item);
+  });
+  const difference=(n,unit)=>n===0?'the same number of '+unit:Math.abs(n)+(n>0?' more ':' fewer ')+unit;
+  set('fit-difference','The twelve-row model issues '+difference(rows[1][0]-rows[0][0],'reads')+
+      ' and predicts '+difference(rows[1][1]-rows[0][1],'misses')+'. At matched counts it predicts '+
+      difference(rows[2][1]-rows[0][1],'misses')+'.');
+}
+el('fit-cap').oninput=el('fit-mode').onchange=showFits;
+showFits();
+// From expert_prefetch/limits12.csv. Keys are training width and pool size.
+// Index zero pools all passes. Entries store read count followed by the six miss categories below.
+const limits={"6-12":[[485,418,51,316,48,417,77],[162,137,20,68,34,194,25],[87,74,13,97,7,105,22],[107,100,5,67,2,78,12],[41,31,3,39,2,22,10],[88,76,10,45,3,18,8]],"12-12":[[647,518,93,174,48,417,77],[204,159,35,31,34,194,25],[137,112,24,48,7,105,22],[152,125,12,35,2,78,12],[47,35,8,30,2,22,10],[107,87,14,30,3,18,8]],"6-16":[[485,418,55,364,87,326,77],[162,137,23,76,63,154,25],[87,74,13,113,14,82,22],[107,100,6,81,4,61,12],[41,31,3,46,2,15,10],[88,76,10,48,4,14,8]],"12-16":[[647,514,108,215,87,326,77],[204,158,41,37,63,154,25],[137,109,28,63,14,82,22],[152,125,17,45,4,61,12],[47,35,8,37,2,15,10],[107,87,14,33,4,14,8]],"6-24":[[485,419,57,421,144,209,77],[162,137,24,92,102,98,25],[87,75,12,130,25,54,22],[107,100,7,95,10,40,12],[41,31,4,51,2,9,10],[88,76,10,53,5,8,8]],"12-24":[[647,515,113,269,144,209,77],[204,158,43,52,102,98,25],[137,110,27,80,25,54,22],[152,125,20,57,10,40,12],[47,35,9,42,2,9,10],[107,87,14,38,5,8,8]],"6-32":[[485,419,59,449,179,144,77],[162,137,25,97,129,65,25],[87,75,12,139,29,41,22],[107,100,7,102,13,30,12],[41,31,5,54,2,5,10],[88,76,10,57,6,3,8]],"12-32":[[647,514,116,297,179,144,77],[204,158,44,57,129,65,25],[137,110,27,89,29,41,22],[152,124,21,64,13,30,12],[47,35,10,45,2,5,10],[107,87,14,42,6,3,8]],"6-48":[[485,419,59,463,224,85,77],[162,137,25,99,157,35,25],[87,75,12,144,37,28,22],[107,100,7,105,22,18,12],[41,31,5,57,2,2,10],[88,76,10,58,6,2,8]],"12-48":[[647,514,117,310,224,85,77],[204,158,44,59,157,35,25],[137,110,27,94,37,28,22],[152,124,22,66,22,18,12],[47,35,10,48,2,2,10],[107,87,14,43,6,2,8]],"6-64":[[485,419,59,484,239,49,77],[162,137,25,105,165,21,25],[87,75,12,150,41,18,22],[107,100,7,112,25,8,12],[41,31,5,59,2,0,10],[88,76,10,58,6,2,8]],"12-64":[[647,514,118,330,239,49,77],[204,158,44,65,165,21,25],[137,110,27,100,41,18,22],[152,124,23,72,25,8,12],[47,35,10,50,2,0,10],[107,87,14,43,6,2,8]]};
+function showLimits() {
+  const fit=el('pool-fit').value, pool=el('pool-size').value, pass=Number(el('pool-pass').value);
+  const [reads,...counts]=limits[fit+'-'+pool][pass];
+  const total=counts.reduce((a,b)=>a+b,0);
+  const baseline=limits[fit+'-12'][pass][1];
+  const labels=['Predicted correctly','Recoverable by reordering','Require more reads within the cap',
+                'Beyond the cap','Outside the candidate list','First layer, no forecast'];
+  set('limit-summary',reads+' reads predict '+counts[0]+' of '+total+' misses. With 12 candidates the same budget predicts '+
+      baseline+'. Perfect ranking of the current list could reach '+(counts[0]+counts[1])+'.');
+  const bars=el('limit-bars');
+  bars.replaceChildren();
+  counts.forEach((count,i)=>{
+    const row=document.createElement('div');
+    const kind=i===0?'used':i===1?'waste':'regular';
+    row.innerHTML='<div class="key"><b>'+labels[i]+'</b><b>'+count+'</b></div><div class="bar"><div class="'+
+      kind+'" style="width:'+100*count/total+'%"></div></div>';
+    bars.appendChild(row);
+  });
+}
+for(const id of ['pool-fit','pool-size','pool-pass']) el(id).onchange=showLimits;
+showLimits();
+function bars(a,b,share) {
+  el(a).style.width=(share*100)+'%';
+  el(b).style.width=(100-share*100)+'%';
+}
+function update() {
+  const cap=Number(el('cap').value), index=Number(el('gap').value), cutoff=index/16;
+  const [n,hits,full]=data.sweep[cap-1][index], misses=1275;
+  set('cut',cutoff.toFixed(4));
+  set('precision',(100*hits/n).toFixed(1)+'%');
+  set('results',hits+' of '+n+' guesses were useful. '+(n-hits)+' reads would go unused.');
+  bars('right','wrong',hits/n);
+  set('coverage',(100*hits/misses).toFixed(1)+'%');
+  set('traffic',hits+' of 1,275 misses predicted. '+(misses-hits).toLocaleString('en-US')+' still need ordinary reads.');
+  bars('covered','rest',hits/misses);
+  set('balance','Of 298 next-layer batches with missing weights, only '+full+' would have every miss predicted.');
+  const [best,complete]=[[298,48],[548,111],[735,156]][cap-1];
+  set('oracle','With perfect foresight at this limit, we could predict '+best+' misses and fully cover '+complete+' batches. The first layer alone accounts for 71 misses.');
+  const body=el('examples');
+  body.replaceChildren();
+  const used=[], unused=[], missing=[];
+  data.example.forEach(([id,gap,needed],rank)=>{
+    const early=rank<cap && gap>=cutoff;
+    if (!early && !needed) return;
+    (early ? (needed ? used : unused) : missing).push(id);
+    const row=body.insertRow();
+    if (early) row.className=needed?'hit':'miss';
+    for(const text of [id,gap.toFixed(3),needed?'Yes':'No',early?(needed?'Use early read':'Discard'):'Read normally'])
+      row.insertCell().textContent=text;
+  });
+  const summary=[];
+  if (used.length) summary.push('Reuse '+used.join(', ')+'.');
+  if (unused.length) summary.push('Discard '+unused.join(', ')+'.');
+  if (missing.length) summary.push('Read '+missing.sort((a,b)=>a-b).join(', ')+' on demand.');
+  set('sampleResult',summary.join(' '));
+}
+el('reset').onclick=()=>{el('cap').value=3;el('gap').value=5;update()};
+el('gap').oninput=el('cap').onchange=update;
+update();
+</script>
+</html>

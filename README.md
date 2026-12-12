@@ -3,7 +3,7 @@
 ![Anemll Forge v0.1-alpha: 56.4B Qwen4-35B-A3B Hybrid ANE + Metal 4 NAX GPU + NVMe SSD Architecture on iPhone 18 Pro](docs/images/anemll_forge_qwen4_35b_architecture.jpg)
 
 > **Status: Research Preview (`v0.1.x-alpha`, branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally and offline** on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** at **50–65 tok/s decode** and **575–753 tok/s 4K prefill** using standalone **CoreAI ANE (Mode-2 INT8)** + **Metal 4.0 NAX GPU** + **8-lane NVMe SSD streaming**.
+> Run **Qwen4-35B-A3B** (35.9B sparse MoE + 20.5B Engram PLE) locally on **iPhone 18 Pro / iPhone 18 Pro Max (Apple A20 Pro, `h19p`)** with **CoreAI ANE (Mode-2 INT8)**, **Metal 4 NAX** and **NVMe streaming**. The original tests reached **50–65 tok/s on selected warm code replies** and **575–753 tok/s at 4K prefill**. See [0.1.3 results](#013-development-build) for cold replies after a long prompt.
 >
 > **iOS Public TestFlight:** https://testflight.apple.com/join/Z9vasyqk *(Apple Beta App Review approval is currently pending — until approved, follow the 5-step Xcode build guide below. For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
@@ -12,6 +12,28 @@
 | ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
 
 ---
+
+## 0.1.3 development build
+
+The [iOS guide](research/qwen4/ios_qwen4_verify/README.md) covers the new settings, test commands and what is ready for review. See the [optimization log since 0.1.2](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) for the full set of experiments. The figures above and the 4K diagrams describe the earlier short workloads.
+
+For a long prompt, open **Engine Settings → 32K presets · 5.50 GB**, select **Compact drafts** for general use or **Document retrieval** for questions about a document, then tap **Apply**. These shortcuts appear on supported devices with enough RAM. They keep your thinking level and output limit. Fresh chat sessions still start at 16K with automatic prefill and ANE shared experts when available.
+
+On iPhone Duo, the 17,847-token retrieval test needed two prefill passes instead of five. Logical expert reads during prefill fell from 50.415 to 20.178 GB. The engine streams all 30 recurrent layers through ANE, batches transfers, runs attention and routed experts on Metal 4 NAX, and can send the last partial K/V block to Accelerate.
+
+| Duo run, 32K capacity | Prefill tok/s | Cold decode tok/s |
+| --- | ---: | ---: |
+| [Compact drafts, same settings as chat](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md#compact-profile-in-the-app), first run and repeat | 719.05 / 727.38 | 25.79 / 32.50 |
+| [Document retrieval, same settings as chat](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md#retrieval-drafts-in-the-app), first run and repeat | 723.72 / 730.09 | 27.44 / 28.09 |
+| [Fastest cold decode, experimental MTP11](research/qwen4/ios_qwen4_verify/DUO_DIVERSE_CACHE.csv), trial 6 | 723.93 | 47.69 |
+| [Final 64-column controls, experimental MTP11](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md#verification-without-page-warming), trials 2 and 5 | 714.96 / 720.67 | 47.50 / 47.47 |
+| [Fastest prefill, experimental attention](research/qwen4/ios_qwen4_verify/DUO_NAX_NORM.csv), trial 5 | 744.44 | 38.41 |
+
+Each row pairs rates from the same launches. These signed Release tests exclude SwiftUI drawing and time all 47 tokens after the first token from prefill. **700 tok/s prefill was reached. The 80 tok/s cold decode target remains open.** The [same MTP11 configuration](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md#repeating-the-160-slot-experiment) also measured 22.29 tok/s. Temperature and waits for memory and GPU work varied. The task counters do not measure battery savings.
+
+For warm chat on **iPhone 18 Pro Max**, try **Engine Settings → Decode shared experts → GPU**. This keeps ANE recurrent layers and supported prefill offload. The [36-run comparison](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md) separates the in-app Tetris shortcut from the longer benchmark prompt.
+
+`0.1.3` also adds an optional **Local Agent Mode** (`Agent` button next to the composer) powered by the same on-device Qwen4-35B-A3B engine — with live web/news/arXiv/weather/GitHub fetch tools, inline-approved iOS actions, `~11 ms` `.q4state` system-prefix restore, fast Auto-Compact at 80% context, streaming Markdown with clickable links, reactive cold-SLRU memory-pressure trimming, and an enforced **iOS 27.2+** deployment target and runtime guard.
 
 ## Quick Start: Build & Run the iOS App (Before TestFlight Is Live)
 
@@ -64,16 +86,19 @@ open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
 <summary><strong>Optional: Build & Install via Terminal (xcodebuild + devicectl) & Troubleshooting</strong></summary>
 
 #### Build & Install via CLI
+Set `TEAM_ID` and `BUNDLE_ID` to your signing team and app identifier. Set `DEVICE` to the identifier shown by `xcrun devicectl list devices`.
+
 ```bash
 cd research/qwen4/ios_qwen4_verify
+export MPSGRAPH_ANE_BONDED_COMPILE_MODE=2
 
 xcodebuild \
   -project AnemllForge.xcodeproj \
   -scheme AnemllForge \
   -configuration Release \
   -sdk iphoneos \
-  DEVELOPMENT_TEAM=<YOUR_APPLE_DEV_TEAM_ID> \
-  PRODUCT_BUNDLE_IDENTIFIER=com.<yourname>.anemllforge \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
   -derivedDataPath ./build_ios \
   build
 
@@ -82,7 +107,7 @@ xcrun devicectl list devices
 
 # Install onto iPhone:
 xcrun devicectl device install app \
-  --device <YOUR_IPHONE_UDID> \
+  --device "$DEVICE" \
   ./build_ios/Build/Products/Release-iphoneos/AnemllForge.app
 ```
 
@@ -97,6 +122,8 @@ xcrun devicectl device install app \
 ---
 
 ## Hybrid ANE + Metal 4 GPU + NVMe SSD Architecture
+
+The diagrams show the original six-layer ANE decode configuration. In 0.1.3 the [shared-expert backend, cache size and prefill schedule](research/qwen4/ios_qwen4_verify/README.md#where-the-work-runs) depend on the session. A cold two-pass prefill can use separate buffers when memory allows. Decode with GPU shared experts still uses ANE for recurrent layers.
 
 Qwen4-35B-A3B has **56.4B total parameters** (`35.9B` sparse MoE backbone + `20.5B` Engram PLE table)—nearly **5× larger** than an iPhone 18 Pro's 12 GB unified memory (`~6.44–6.98 GB` iOS app memory envelope). Anemll Forge splits inference across all three Apple Silicon subsystems simultaneously to avoid both OOM and mobile GPU thermal throttling.
 

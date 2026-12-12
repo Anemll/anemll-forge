@@ -77,11 +77,13 @@ typedef union {
 } iq1m_scale_t;
 
 // Native Apple GPU FP16 sign selection (zero cache lookups, folds fneg+select into FP16 ALU!)
-static inline half4 apply_sign4_lo(uchar4 g, uint s8) {
+template<typename V>
+static inline half4 apply_sign4_lo(V g, uint s8) {
     const half4 h = half4(g);
     return select(h, -h, bool4(s8 & 1u, s8 & 2u, s8 & 4u, s8 & 8u));
 }
-static inline half4 apply_sign4_hi(uchar4 g, uint s8) {
+template<typename V>
+static inline half4 apply_sign4_hi(V g, uint s8) {
     const half4 h = half4(g);
     return select(h, -h, bool4(s8 & 16u, s8 & 32u, s8 & 64u, s8 & 128u));
 }
@@ -97,7 +99,7 @@ constant uint8_t ksigns_iq2xs[128] = {
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
 
-constant uint64_t iq2xxs_grid[256] = {
+constexpr constant uint64_t iq2xxs_grid[256] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -164,7 +166,7 @@ constant uint64_t iq2xxs_grid[256] = {
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 };
 
-constant uint64_t iq2xs_grid[512] = {
+constexpr constant uint64_t iq2xs_grid[512] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -295,7 +297,7 @@ constant uint64_t iq2xs_grid[512] = {
     0x2b2b2b2b082b2b08, 0x2b2b2b2b082b2b2b, 0x2b2b2b2b2b190819, 0x2b2b2b2b2b2b2b2b,
 };
 
-constant uint64_t iq2s_grid[1024] = {
+constexpr constant uint64_t iq2s_grid[1024] = {
 0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,
@@ -554,7 +556,7 @@ constant uint64_t iq2s_grid[1024] = {
     0x2b2b2b2b082b082b, 0x2b2b2b2b082b2b08, 0x2b2b2b2b2b082b08, 0x2b2b2b2b2b2b2b2b,
 };
 
-constant uint32_t iq3xxs_grid[256] = {
+constexpr constant uint32_t iq3xxs_grid[256] = {
 0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -589,7 +591,7 @@ constant uint32_t iq3xxs_grid[256] = {
     0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 };
 
-constant uint32_t iq3s_grid[512] = {
+constexpr constant uint32_t iq3s_grid[512] = {
 0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
     0x0101090b, 0x0101090f, 0x01010b03, 0x01010b07, 0x01010d01, 0x01010d05, 0x01010f03, 0x01010f09,
@@ -945,6 +947,40 @@ inline float dequantize_q4_K(device const block_q4_K * xb, short il, thread half
     return 1.0f;
 }
 
+// Expand only the small codebooks at shader compile time. All unsigned byte
+// magnitudes are exact in half. The GGUF blocks, their scales and signs stay
+// packed, and all projection kernels share the same lookup functions.
+#ifdef Q4_IQ_FP16
+template<typename U, int N, int width = sizeof(U) / 4>
+struct IQGrid {
+    half4 values[N * width];
+    constexpr IQGrid(const constant U (&grid)[N]) {
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < width; ++j) {
+                const uint v = uint(grid[i] >> (32 * j));
+                values[i * width + j] = half4(v & 255u, (v >> 8) & 255u, (v >> 16) & 255u, v >> 24);
+            }
+        }
+    }
+};
+constant IQGrid<uint64_t, 256> iq2xxs_fp(iq2xxs_grid);
+constant IQGrid<uint64_t, 512> iq2xs_fp(iq2xs_grid);
+constant IQGrid<uint64_t, 1024> iq2s_fp(iq2s_grid);
+constant IQGrid<uint32_t, 256> iq3xxs_fp(iq3xxs_grid);
+constant IQGrid<uint32_t, 512> iq3s_fp(iq3s_grid);
+inline constant half4 *iq2xxs_values(uint i) { return iq2xxs_fp.values + 2 * i; }
+inline constant half4 *iq2xs_values(uint i) { return iq2xs_fp.values + 2 * i; }
+inline constant half4 *iq2s_values(uint i) { return iq2s_fp.values + 2 * i; }
+inline half4 iq3xxs_values(uint i) { return iq3xxs_fp.values[i]; }
+inline half4 iq3s_values(uint i) { return iq3s_fp.values[i]; }
+#else
+inline constant uchar4 *iq2xxs_values(uint i) { return (constant uchar4 *)(iq2xxs_grid + i); }
+inline constant uchar4 *iq2xs_values(uint i) { return (constant uchar4 *)(iq2xs_grid + i); }
+inline constant uchar4 *iq2s_values(uint i) { return (constant uchar4 *)(iq2s_grid + i); }
+inline uchar4 iq3xxs_values(uint i) { return *(constant uchar4 *)(iq3xxs_grid + i); }
+inline uchar4 iq3s_values(uint i) { return *(constant uchar4 *)(iq3s_grid + i); }
+#endif
+
 inline float dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, thread half4x4 & reg) {
     const int ib32 = il >> 1;
     const short sub = il & 1;
@@ -955,8 +991,8 @@ inline float dequantize_iq2_xxs(device const block_iq2_xxs * xb, short il, threa
 
     const uint g0_idx = (aux32_g >> (sub ? 16 : 0)) & 0xFFu;
     const uint g1_idx = (aux32_g >> (sub ? 24 : 8)) & 0xFFu;
-    constant uchar4 * g0 = (constant uchar4 *)(iq2xxs_grid + g0_idx);
-    constant uchar4 * g1 = (constant uchar4 *)(iq2xxs_grid + g1_idx);
+    auto g0 = iq2xxs_values(g0_idx);
+    auto g1 = iq2xxs_values(g1_idx);
     const uint s0 = ksigns_iq2xs[(aux32_s >> (14 * sub)) & 127u];
     const uint s1 = ksigns_iq2xs[(aux32_s >> (14 * sub + 7)) & 127u];
 
@@ -975,8 +1011,8 @@ inline float dequantize_iq2_xs(device const block_iq2_xs * xb, short il, thread 
 
     const uint v0 = q2[0];
     const uint v1 = q2[1];
-    constant uchar4 * g0 = (constant uchar4 *)(iq2xs_grid + (v0 & 511u));
-    constant uchar4 * g1 = (constant uchar4 *)(iq2xs_grid + (v1 & 511u));
+    auto g0 = iq2xs_values(v0 & 511u);
+    auto g1 = iq2xs_values(v1 & 511u);
     const uint s0 = ksigns_iq2xs[v0 >> 9];
     const uint s1 = ksigns_iq2xs[v1 >> 9];
 
@@ -998,10 +1034,10 @@ inline float dequantize_iq3_xxs(device const block_iq3_xxs * xb, short il, threa
     const uint s0 = ksigns_iq2xs[(aux32 >> (14 * sub)) & 127u];
     const uint s1 = ksigns_iq2xs[(aux32 >> (14 * sub + 7)) & 127u];
 
-    reg[0] = apply_sign4_lo(*(constant uchar4 *)(iq3xxs_grid + q3[0]), s0);
-    reg[1] = apply_sign4_hi(*(constant uchar4 *)(iq3xxs_grid + q3[1]), s0);
-    reg[2] = apply_sign4_lo(*(constant uchar4 *)(iq3xxs_grid + q3[2]), s1);
-    reg[3] = apply_sign4_hi(*(constant uchar4 *)(iq3xxs_grid + q3[3]), s1);
+    reg[0] = apply_sign4_lo(iq3xxs_values(q3[0]), s0);
+    reg[1] = apply_sign4_hi(iq3xxs_values(q3[1]), s0);
+    reg[2] = apply_sign4_lo(iq3xxs_values(q3[2]), s1);
+    reg[3] = apply_sign4_hi(iq3xxs_values(q3[3]), s1);
     return dl;
 }
 
@@ -1016,10 +1052,10 @@ inline float dequantize_iq3_s(device const block_iq3_s * xb, short il, thread ha
     const uint s0 = signs[0];
     const uint s1 = signs[1];
 
-    reg[0] = apply_sign4_lo(*(constant uchar4 *)(iq3s_grid + (qs[0] | ((qh << 8) & 256u))), s0);
-    reg[1] = apply_sign4_hi(*(constant uchar4 *)(iq3s_grid + (qs[1] | ((qh << 7) & 256u))), s0);
-    reg[2] = apply_sign4_lo(*(constant uchar4 *)(iq3s_grid + (qs[2] | ((qh << 6) & 256u))), s1);
-    reg[3] = apply_sign4_hi(*(constant uchar4 *)(iq3s_grid + (qs[3] | ((qh << 5) & 256u))), s1);
+    reg[0] = apply_sign4_lo(iq3s_values(qs[0] | ((qh << 8) & 256u)), s0);
+    reg[1] = apply_sign4_hi(iq3s_values(qs[1] | ((qh << 7) & 256u)), s0);
+    reg[2] = apply_sign4_lo(iq3s_values(qs[2] | ((qh << 6) & 256u)), s1);
+    reg[3] = apply_sign4_hi(iq3s_values(qs[3] | ((qh << 5) & 256u)), s1);
     return dl;
 }
 
@@ -1031,8 +1067,8 @@ inline float dequantize_iq2_s(device const block_iq2_s * xb, short il, thread ha
     const uint qh = uint(xb->qh[ib32]) >> (4 * sub);
     const float dl = float(xb->d) * (0.5f + float((xb->scales[ib32] >> (4 * sub)) & 0xf)) * 0.25f;
 
-    constant uchar4 * g0 = (constant uchar4 *)(iq2s_grid + (qs[0] | ((qh << 8) & 0x300u)));
-    constant uchar4 * g1 = (constant uchar4 *)(iq2s_grid + (qs[1] | ((qh << 6) & 0x300u)));
+    auto g0 = iq2s_values(qs[0] | ((qh << 8) & 0x300u));
+    auto g1 = iq2s_values(qs[1] | ((qh << 6) & 0x300u));
     const uint s0 = signs[0];
     const uint s1 = signs[1];
 

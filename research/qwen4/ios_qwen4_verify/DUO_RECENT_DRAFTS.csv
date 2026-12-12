@@ -1,0 +1,6 @@
+trial,mode,thermal,prefill_tps,decode_tps,decode_ms,elapsed_s,cycles,drafted,accepted,neural_calls,replaced,replaced_accepted,history,history_accepted,committed_per_cycle,draft_ms,trunk_misses,draft_misses,read_mb_tok,expert_gb_s,verify_wait_ms,blocking_before_gpu_ms,entry_pageins,decode_pageins,decode_decomp,cpu_ms_tok,energy_prefill_raw,energy_decode_raw,token_hash
+1,combined,fair/serious/serious,645.78,23.21,2024.7,29.661,9,38,38,29,2,2,9,9,6 6 6 6 6 2 6 6 3,145.94,1272,107,30.152,2.3,1065.64,470.43,1080,1722,212374,18.56,8966969950,2246636405,32d08002dd963729
+2,control,fair/fair/fair,729.18,31.3,1501.7,25.977,10,38,37,38,0,0,0,0,6 6 6 6 6 2 1 6 6 2,169.68,1274,126,30.833,2.68,564.33,17.34,1137,1283,208648,17.143,8582619992,2205566186,32d08002dd963729
+3,combined,fair/fair/fair,733.58,35.39,1328.1,25.657,9,38,38,29,2,2,9,9,6 6 6 6 6 2 6 6 3,133.46,1276,108,30.287,2.7,467.22,19.61,774,1116,211985,15.283,8404881233,2339008722,32d08002dd963729
+4,combined,nominal/fair/fair,665.59,18.79,2500.8,29.315,9,38,38,29,2,2,9,9,6 6 6 6 6 2 6 6 3,137.16,1288,108,30.533,1.88,1393.35,709.92,105609,1358,211331,20.61,9200801339,2578495222,32d08002dd963729
+5,control,fair/fair/fair,692.78,15.5,3033.2,28.795,10,38,37,38,0,0,0,0,6 6 6 6 6 2 1 6 6 2,184.48,1286,125,31.143,1.66,1716.14,922.36,1262,1796,210055,22.206,8456746289,2463342598,32d08002dd963729

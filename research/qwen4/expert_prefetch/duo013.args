@@ -1,0 +1,9 @@
+wide
+--mtp=11
+--nax-verify
+--verify-cols=64
+--distance=1
+--read-cap=3
+--draft-drop-pct=25
+--diverse-slots=160
+--seed-limit=96

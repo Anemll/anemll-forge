@@ -5,6 +5,10 @@
 >
 > **iOS Public TestFlight:** https://testflight.apple.com/join/Z9vasyqk *(Apple Beta App Review approval is currently pending.)*
 
+## 0.1.3 development update
+
+The [iOS guide](research/qwen4/ios_qwen4_verify/README.md) covers the new 32K chat presets and the separate eleven-draft benchmark. The [optimization log](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) records changes to ANE scheduling, NAX kernels, the Accelerate tail, expert caching, draft verification, UI streaming and energy measurement. The architecture diagrams and benchmark tables below describe the original MTP5 path.
+
 ## Overview
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`753 tok/s`) |

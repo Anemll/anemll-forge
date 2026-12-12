@@ -2337,6 +2337,15 @@ private struct RamBudgetSheet: View {
             || draftGpuDecodeShared != vm.gpuDecodeShared
     }
 
+    // Stage the two measured chat configurations. Apply owns persistence
+    // and reloads, so Cancel and manual edits work like the other controls.
+    private func select32KPreset(_ profile: HybridLongPrefill) {
+        draftMaxCtx = 32768
+        draftTotalGB = 5.50
+        draftLongPrefill = profile
+        draftGpuDecodeShared = profile == .duoRetrieval
+    }
+
     private func applyAndDismiss() {
         vm.applyEngineSettings(
             ramGB: draftTotalGB,
@@ -2366,6 +2375,18 @@ private struct RamBudgetSheet: View {
                     .buttonStyle(.borderedProminent)
                     .tint(needsEngineReload ? .orange : .blue)
                     .disabled(vm.isGenerating || vm.isLoading)
+
+                    if ModelWeightsManager.isSupportedIphoneA20 && vm.maxSelectableTotalRamGB >= 5.50 {
+                        Menu("32K presets · 5.50 GB") {
+                            Button("Compact drafts · ANE shared experts") {
+                                select32KPreset(.duoCompact)
+                            }
+                            Button("Document retrieval · GPU shared experts") {
+                                select32KPreset(.duoRetrieval)
+                            }
+                        }
+                        .disabled(vm.isGenerating || vm.isLoading)
+                    }
                 }
 
                 Section {

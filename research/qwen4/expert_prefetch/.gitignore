@@ -1,0 +1,11 @@
+__pycache__/
+local/
+*.bin
+*.npz
+duo_features/
+duo_results/
+duo_predictors.zip
+duo_features12/
+duo_results12/
+duo_predictors12.zip
+duo_features*.zip

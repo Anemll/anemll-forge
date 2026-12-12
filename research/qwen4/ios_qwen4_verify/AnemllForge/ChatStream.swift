@@ -2,6 +2,59 @@ import Foundation
 import Observation
 import os
 
+struct Qwen4ToolCall: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
+    let name: String
+    let arguments: [String: String]
+
+    var requiresUserConfirmation: Bool {
+        if name == "ios" {
+            let act = (arguments["action"] ?? "").lowercased()
+            return act == "shortcut" || act == "open_url"
+        }
+        return false
+    }
+
+    var shortSummary: String {
+        let sorted = arguments.keys.sorted().map { k -> String in
+            let v = arguments[k] ?? ""
+            let clipped = v.count > 48 ? String(v.prefix(48)) + "…" : v
+            return "\(k)=\(clipped)"
+        }.joined(separator: ", ")
+        return sorted.isEmpty ? "\(name)()" : "\(name)(\(sorted))"
+    }
+}
+
+enum AgentToolEventStatus: String, Equatable, Sendable, Codable {
+    case running
+    case awaitingApproval
+    case done
+    case denied
+    case failed
+}
+
+struct AgentSourceLink: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
+    let title: String
+    let url: String
+
+    var hostLabel: String {
+        if let u = URL(string: url), let h = u.host {
+            return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+        }
+        return String(title.prefix(24))
+    }
+}
+
+struct AgentToolEvent: Identifiable, Equatable, Sendable, Codable {
+    var id = UUID()
+    let call: Qwen4ToolCall
+    var status: AgentToolEventStatus
+    var outputPreview: String = ""
+    var sourceLinks: [AgentSourceLink] = []
+    var durationMs: Double = 0
+}
+
 @Observable
 final class ChatMessage: Identifiable {
     let id: UUID
