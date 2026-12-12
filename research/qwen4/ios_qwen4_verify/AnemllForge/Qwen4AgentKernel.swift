@@ -267,7 +267,7 @@ enum Qwen4AgentToolExecutor {
             guard !target.isEmpty else { return ("Error: missing 'target' parameter.", false, []) }
             if mode == "fetch" {
                 let r = await webFetch(urlString: target)
-                return (r.0, r.1, [AgentSourceLink(title: target, url: target)])
+                return (r.output, r.ok, r.links)
             } else if mode == "weather" {
                 let r = await webWeather(city: target)
                 return (r.0, r.1, [])
@@ -459,16 +459,19 @@ enum Qwen4AgentToolExecutor {
             if newsRes.1 { return newsRes }
         }
 
-        // General web search: run Bing News RSS + Wikipedia + HN Algolia + DDG HTML in parallel (never fails on DDG HTTP 202!)
+        // General web search: run GitHub Repo API (when repo/github/branch mentioned) + DDG + Wikipedia + Bing + HN in parallel
+        let wantGitHub = qLower.contains("github") || qLower.contains("repo") || qLower.contains("branch")
+            || qLower.contains("anemll") || qLower.contains("fork") || qLower.contains("code")
+        async let ghHits: [SearchHit] = wantGitHub ? fetchGitHubRepoSearch(query: query) : []
         async let ddgHits = fetchDuckDuckGoHTML(query: query)
         async let wikiHits = fetchWikipediaSearch(query: query)
         async let bingHits = fetchBingNewsRSS(query: query)
         async let hnHits = fetchHackerNewsSearch(query: query)
-        let (d, w, b, h) = await (ddgHits, wikiHits, bingHits, hnHits)
+        let (gh, d, w, b, h) = await (ghHits, ddgHits, wikiHits, bingHits, hnHits)
 
         var merged: [SearchHit] = []
         var seen = Set<String>()
-        for item in d + w + b + h {
+        for item in gh + d + w + b + h {
             let key = item.url.lowercased()
             if !seen.contains(key) {
                 seen.insert(key)
@@ -698,13 +701,208 @@ enum Qwen4AgentToolExecutor {
         return out
     }
 
-    // MARK: Web Fetch (Pure URLSession + Pure-Swift HTML Stripper — Zero WKWebView, Capped 4.8 KB)
+    // MARK: GitHub Public REST API (Zero API Key, Zero HTML Clutter, Case-Insensitive Branch Resolution)
 
-    private static func webFetch(urlString: String) async -> (String, Bool) {
+    private static func githubRequest(_ url: URL, raw: Bool = false) -> URLRequest {
+        var req = URLRequest(url: url, timeoutInterval: 7.0)
+        req.setValue("AnemllForge/0.1.3 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue(raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", forHTTPHeaderField: "Accept")
+        return req
+    }
+
+    private static func fetchGitHubRepoSearch(query: String) async -> [SearchHit] {
+        // Strip search operators and filler words so GitHub repo search finds the target repo cleanly
+        let cleaned = query
+            .replacingOccurrences(of: #"(?i)\bsite:github\.com\S*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)\b(github|repo|repository|branch|branches|tree|search|find|check|show|and|the|for|in)\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+        // Try first 2-3 high-signal tokens (e.g. "anemll-forge") if full query has extra branch words
+        let tokens = cleaned.components(separatedBy: " ").filter { !$0.isEmpty }
+        let repoTerm = tokens.first(where: { $0.contains("-") || $0.contains("/") }) ?? tokens.prefix(3).joined(separator: " ")
+        var comps = URLComponents(string: "https://api.github.com/search/repositories")
+        comps?.queryItems = [
+            URLQueryItem(name: "q", value: repoTerm),
+            URLQueryItem(name: "per_page", value: "5"),
+        ]
+        guard let url = comps?.url,
+              let (data, resp) = try? await URLSession.shared.data(for: githubRequest(url)),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = obj["items"] as? [[String: Any]] else { return [] }
+        var out: [SearchHit] = []
+        for item in items.prefix(5) {
+            guard let fullName = item["full_name"] as? String,
+                  let htmlURL = item["html_url"] as? String else { continue }
+            let desc = item["description"] as? String ?? ""
+            let defBranch = item["default_branch"] as? String ?? "main"
+            let stars = item["stargazers_count"] as? Int ?? 0
+            let snip = "\(desc.isEmpty ? "GitHub repository" : desc) (★\(stars), default: \(defBranch))"
+            out.append(SearchHit(title: "GitHub: \(fullName)", url: htmlURL, snippet: snip, pubDate: ""))
+        }
+        return out
+    }
+
+    private static func fetchGitHubBranches(owner: String, repo: String) async -> [String] {
+        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/branches?per_page=40"),
+              let (data, resp) = try? await URLSession.shared.data(for: githubRequest(url)),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return arr.compactMap { $0["name"] as? String }
+    }
+
+    private static func resolveGitHubBranch(_ requested: String, in branches: [String]) -> String? {
+        if branches.contains(requested) { return requested }
+        let reqLower = requested.lowercased()
+        if let exactCI = branches.first(where: { $0.lowercased() == reqLower }) { return exactCI }
+        let norm = { (s: String) in s.lowercased().replacingOccurrences(of: #"[^a-z0-9]+"#, with: "", options: .regularExpression) }
+        let reqNorm = norm(requested)
+        if let normHit = branches.first(where: { norm($0) == reqNorm }) { return normHit }
+        if !reqNorm.isEmpty, let subHit = branches.first(where: { norm($0).contains(reqNorm) || reqNorm.contains(norm($0)) }) {
+            return subHit
+        }
+        return nil
+    }
+
+    private static func webFetchGitHub(url: URL) async -> (output: String, ok: Bool, links: [AgentSourceLink])? {
+        guard let host = url.host?.lowercased(), host == "github.com" || host == "www.github.com" else { return nil }
+        let comps = url.pathComponents.filter { $0 != "/" }
+        guard comps.count >= 2 else { return nil }
+        let owner = comps[0]
+        let repo = comps[1].hasSuffix(".git") ? String(comps[1].dropLast(4)) : comps[1]
+        // Skip non-repo GitHub pages (issues/pull/releases/search/orgs)
+        let reservedOwners: Set<String> = ["search", "explore", "topics", "trending", "features", "settings", "login", "orgs"]
+        if reservedOwners.contains(owner.lowercased()) { return nil }
+
+        // Handle /blob/<branch>/<path...> via raw.githubusercontent.com (with case-insensitive branch fallback)
+        if comps.count >= 4 && comps[2].lowercased() == "blob" {
+            let reqBranch = comps[3]
+            let filePath = comps.dropFirst(4).joined(separator: "/")
+            var branchToUse = reqBranch
+            if let rawURL = URL(string: "https://raw.githubusercontent.com/\(owner)/\(repo)/\(branchToUse)/\(filePath)"),
+               let (data, resp) = try? await URLSession.shared.data(for: URLRequest(url: rawURL, timeoutInterval: 7.0)),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let text = String(data: data.prefix(128 * 1024), encoding: .utf8) {
+                let clipped = text.count > maxFetchChars ? String(text.prefix(maxFetchChars)) + "\n...[truncated]" : text
+                return ("GitHub file \(owner)/\(repo)@\(branchToUse)/\(filePath):\n\(clipped)", true, [AgentSourceLink(title: "\(repo)/\(filePath)", url: url.absoluteString)])
+            }
+            let branches = await fetchGitHubBranches(owner: owner, repo: repo)
+            if let resolved = resolveGitHubBranch(reqBranch, in: branches), resolved != branchToUse {
+                branchToUse = resolved
+                if let rawURL = URL(string: "https://raw.githubusercontent.com/\(owner)/\(repo)/\(branchToUse)/\(filePath)"),
+                   let (data, resp) = try? await URLSession.shared.data(for: URLRequest(url: rawURL, timeoutInterval: 7.0)),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let text = String(data: data.prefix(128 * 1024), encoding: .utf8) {
+                    let fixedURL = "https://github.com/\(owner)/\(repo)/blob/\(branchToUse)/\(filePath)"
+                    let clipped = text.count > maxFetchChars ? String(text.prefix(maxFetchChars)) + "\n...[truncated]" : text
+                    return ("GitHub file \(owner)/\(repo)@\(branchToUse)/\(filePath) (resolved branch '\(reqBranch)' -> '\(branchToUse)'):\n\(clipped)", true, [AgentSourceLink(title: "\(repo)@\(branchToUse)", url: fixedURL)])
+                }
+            }
+            return nil
+        }
+
+        // Only handle repo root or /tree/<branch> (let other subpaths like /issues fall back to normal fetch)
+        var requestedBranch: String? = nil
+        if comps.count >= 3 {
+            if comps[2].lowercased() == "tree" && comps.count >= 4 {
+                requestedBranch = comps.dropFirst(3).joined(separator: "/")
+            } else if comps[2].lowercased() != "branches" {
+                return nil
+            }
+        }
+
+        guard let repoURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)") else { return nil }
+        async let repoTask: [String: Any]? = {
+            guard let (d, r) = try? await URLSession.shared.data(for: githubRequest(repoURL)),
+                  (r as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        }()
+        async let branchesTask = fetchGitHubBranches(owner: owner, repo: repo)
+        let (repoObj, branches) = await (repoTask, branchesTask)
+        guard let repoObj else { return nil }
+
+        let defaultBranch = repoObj["default_branch"] as? String ?? "main"
+        let desc = repoObj["description"] as? String ?? ""
+        let stars = repoObj["stargazers_count"] as? Int ?? 0
+        let forks = repoObj["forks_count"] as? Int ?? 0
+
+        let activeBranch: String
+        var branchNote = ""
+        if let req = requestedBranch, !req.isEmpty {
+            if let resolved = resolveGitHubBranch(req, in: branches) {
+                activeBranch = resolved
+                if resolved != req {
+                    branchNote = " (case-resolved from '\(req)')"
+                }
+            } else {
+                activeBranch = defaultBranch
+                branchNote = " (branch '\(req)' not found; showing default '\(defaultBranch)' — see exact branch list below)"
+            }
+        } else {
+            activeBranch = defaultBranch
+        }
+
+        let encRef = activeBranch.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? activeBranch
+        async let readmeTask: String = {
+            guard let u = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/readme?ref=\(encRef)"),
+                  let (d, r) = try? await URLSession.shared.data(for: githubRequest(u, raw: true)),
+                  (r as? HTTPURLResponse)?.statusCode == 200,
+                  let s = String(data: d.prefix(64 * 1024), encoding: .utf8) else { return "" }
+            return s
+        }()
+        async let commitsTask: [String] = {
+            guard let u = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/commits?sha=\(encRef)&per_page=5"),
+                  let (d, r) = try? await URLSession.shared.data(for: githubRequest(u)),
+                  (r as? HTTPURLResponse)?.statusCode == 200,
+                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [] }
+            return arr.compactMap { item in
+                let sha = String((item["sha"] as? String ?? "").prefix(7))
+                let commit = item["commit"] as? [String: Any]
+                let msg = (commit?["message"] as? String ?? "").components(separatedBy: .newlines).first ?? ""
+                let author = commit?["author"] as? [String: Any]
+                let date = String((author?["date"] as? String ?? "").prefix(10))
+                return msg.isEmpty ? nil : "- \(sha) [\(date)] \(String(msg.prefix(110)))"
+            }
+        }()
+        let (readme, commits) = await (readmeTask, commitsTask)
+
+        let canonicalURL = "https://github.com/\(owner)/\(repo)/tree/\(activeBranch)"
+        var lines: [String] = [
+            "GitHub Repo: \(owner)/\(repo) (★\(stars), forks: \(forks))",
+            "Viewing Branch: \(activeBranch)\(branchNote)",
+            "URL: \(canonicalURL)",
+        ]
+        if !desc.isEmpty { lines.append("Description: \(desc)") }
+        if !branches.isEmpty {
+            lines.append("Available Branches (\(branches.count)): \(branches.joined(separator: ", "))")
+        }
+        if !commits.isEmpty {
+            lines.append("Recent Commits on \(activeBranch):\n" + commits.joined(separator: "\n"))
+        }
+        if !readme.isEmpty {
+            let remaining = max(600, maxFetchChars - lines.joined(separator: "\n").count - 40)
+            let clippedReadme = readme.count > remaining ? String(readme.prefix(remaining)) + "\n...[truncated]" : readme
+            lines.append("README (\(activeBranch)):\n\(clippedReadme)")
+        }
+
+        var links = [AgentSourceLink(title: "\(owner)/\(repo)@\(activeBranch)", url: canonicalURL)]
+        if activeBranch != defaultBranch {
+            links.append(AgentSourceLink(title: "\(owner)/\(repo)", url: "https://github.com/\(owner)/\(repo)"))
+        }
+        return (String(lines.joined(separator: "\n").prefix(maxFetchChars + 400)), true, links)
+    }
+
+    // MARK: Web Fetch (GitHub REST Smart-Fetch + Pure URLSession HTML Stripper — Zero WKWebView)
+
+    private static func webFetch(urlString: String) async -> (output: String, ok: Bool, links: [AgentSourceLink]) {
         guard let url = URL(string: urlString),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
-            return ("Error: web fetch only allows http:// or https:// URLs.", false)
+            return ("Error: web fetch only allows http:// or https:// URLs.", false, [])
+        }
+        if let gh = await webFetchGitHub(url: url) {
+            return gh
         }
         var req = URLRequest(url: url, timeoutInterval: 8.0)
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
@@ -712,7 +910,7 @@ enum Qwen4AgentToolExecutor {
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200...299).contains(code) else {
-                return ("HTTP \(code) fetching \(urlString)", false)
+                return ("HTTP \(code) fetching \(urlString)", false, [])
             }
             let capped = data.prefix(512 * 1024)
             let raw = String(data: capped, encoding: .utf8) ?? String(data: capped, encoding: .isoLatin1) ?? ""
@@ -720,9 +918,9 @@ enum Qwen4AgentToolExecutor {
             let truncated = text.count > maxFetchChars
                 ? String(text.prefix(maxFetchChars)) + "\n...[truncated]"
                 : text
-            return ("Fetched \(urlString):\n\(truncated)", true)
+            return ("Fetched \(urlString):\n\(truncated)", true, [AgentSourceLink(title: urlString, url: urlString)])
         } catch {
-            return ("Fetch failed: \(error.localizedDescription)", false)
+            return ("Fetch failed: \(error.localizedDescription)", false, [])
         }
     }
 
