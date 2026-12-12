@@ -51,7 +51,16 @@ static constexpr int Q4_TOP_K   = 8;
 static constexpr int Q4_FF      = 512;
 static constexpr int Q4_N_LAYER = 41;
 static constexpr int Q4_MAX_T   = 128;
+static constexpr int Q4_VERIFY_ROWS = 12; // Two six-row recurrent blocks.
 static constexpr float Q4_EPS   = 1e-6f;
+
+// The ordinary per-layer targets stay in effect unless the CLI explicitly
+// requests a wider verifier. Do not raise the floor beyond the byte budget.
+static int q4h_slot_floor(int rows, size_t budget, size_t one_per_layer) {
+    if (rows < 9 || rows > Q4_VERIFY_ROWS || !one_per_layer) return 32;
+    const int slots = rows * Q4_TOP_K;
+    return budget / one_per_layer >= size_t(slots) ? slots : 32;
+}
 
 // Per-layer exact-size slab layout (zero wasted padding! avg 961 KiB/expert vs 1344 KiB fixed -> +40% more cached experts!)
 // Plus dedicated blk.40 MTP Q4_K pool (112 slots = 189 MiB, exact ClassLRU)
@@ -88,6 +97,48 @@ struct layer_exp_info {
     size_t    slot_off_gate = 0, slot_off_up = 0, slot_off_down = 0, slot_bytes = 0;
     size_t    slab_byte_off = 0;
 };
+
+// The three highest diversity weights in kLayerSlotWeight also lead the
+// distinct-expert counts on the six training prompts at twelve rows.
+static constexpr bool q4h_diverse_layer(int i) { return i == 0 || i == 14 || i == 39; }
+
+// Redistribute existing slots before assigning slab offsets. Keep the
+// original allocation intact if the new one cannot pin a complete batch.
+static bool q4h_diverse_layout(const layer_exp_info *layers, int *slots, int target,
+                                size_t budget, int floor) {
+    if (floor != Q4_VERIFY_ROWS * Q4_TOP_K ||
+        (target != 144 && target != 160 && target != 192)) return false;
+    int next[40];
+    size_t used = 0;
+    for (int i = 0; i < 40; ++i) {
+        if (slots[i] < floor || slots[i] > Q4_N_EXP || !layers[i].slot_bytes) return false;
+        if (q4h_diverse_layer(i) && slots[i] > target) return false;
+        next[i] = q4h_diverse_layer(i) ? target : slots[i];
+        used += layers[i].slot_bytes * next[i];
+    }
+    // Take one at a time from the layers that have donated the fewest.
+    while (used > budget) {
+        int take = -1;
+        for (int i = 0; i < 40; ++i)
+            if (!q4h_diverse_layer(i) && next[i] > floor &&
+                (take < 0 || slots[i] - next[i] < slots[take] - next[take])) take = i;
+        if (take < 0) return false;
+        --next[take];
+        used -= layers[take].slot_bytes;
+    }
+    // Variable expert sizes can leave room to return smaller slots.
+    for (;;) {
+        int give = -1;
+        for (int i = 0; i < 40; ++i)
+            if (next[i] < slots[i] && layers[i].slot_bytes <= budget - used &&
+                (give < 0 || slots[i] - next[i] > slots[give] - next[give])) give = i;
+        if (give < 0) break;
+        ++next[give];
+        used += layers[give].slot_bytes;
+    }
+    std::copy_n(next, 40, slots);
+    return true;
+}
 
 // Exact per-layer ClassLRU (CRF with half-life=256 tokens, true batch-count weighting, 8 frequency classes, O(1) flat arrays)
 struct layer_class_lru {
@@ -168,8 +219,8 @@ struct layer_class_lru {
     }
 
     // Exact llama-moe-cache.cpp clock advance AFTER plan: prefill advances by 1, decode by T!
-    void end_batch(int T) {
-        clock += (T > 8) ? 1 : T;
+    void end_batch(int T, bool wide_verify = false) {
+        clock += (T > 8 && !wide_verify) ? 1 : T;
     }
 
     int acquire(int e, float inc, bool &was_hit) {
@@ -225,6 +276,7 @@ struct layer_class_lru {
 struct Q4HVerifyTiming {
     bool active = false;
     int layer = 0, submissions = 0, waits = 0, fallbacks = 0;
+    int chained_experts = 0, split_experts = 0;
     int max_submit_layer = -1, max_wait_layer = -1;
     double submit = 0, wait = 0, fallback = 0, max_submit = 0, max_wait = 0;
     int gpu_samples = 0, max_gpu_layer = -1;
@@ -361,7 +413,7 @@ struct q4h_engine {
     std::vector<float>    ple_emb_cur;      // [Q4_MAX_T * 2048]
     std::vector<float>    ple_conv_hist;    // [9 * 8192] (dil=3, kern=4 -> hist=9)
     size_t                snap_tok_hist_len = 0;
-    std::vector<float>    snap_ple_padded;  // [(9 + 4) * 8192] exact causal rollback for T <= 4
+    std::vector<float>    snap_ple_padded;  // nine history rows plus the verification batch
 
     // M6 fast zero-syscall mmap for PLE (11.4 GB lazy MADV_RANDOM) + resident BF16 token_embd (970 MiB, 1 seq read!)
     void                 *ple_mmap = nullptr;
@@ -399,6 +451,7 @@ struct q4h_engine {
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
     int                   slru_slots_per_layer = 0;
+    int                   diverse_slots = 0;
     id<MTLBuffer>         buf_slru = nil;
     layer_class_lru       layer_lru[Q4_N_LAYER];
 
@@ -2802,7 +2855,7 @@ q4h_engine_t *q4h_init(
 
     eng->ple_emb_cur.resize(Q4_MAX_T * Q4_D, 0.0f);
     eng->ple_conv_hist.resize(9 * Q4_HC_DIM, 0.0f);
-    eng->snap_ple_padded.resize(17 * Q4_HC_DIM, 0.0f);
+    eng->snap_ple_padded.resize((9 + Q4_VERIFY_ROWS) * Q4_HC_DIM, 0.0f);
     eng->saved_trunk_h.resize(Q4_MAX_T * Q4_HC_DIM, 0.0f);
     eng->pending_h.resize(Q4_HC_DIM, 0.0f);
     eng->saved_mtp_h.resize(Q4_HC_DIM, 0.0f);
@@ -2971,13 +3024,17 @@ q4h_engine_t *q4h_init(
         for (int il = 0; il < 40; il++) layer_slots[il] = Q4_N_EXP;
     } else {
         const size_t budget_bytes = (size_t)moe_cache_mib * 1024ULL * 1024ULL;
+        const char *verify = getenv("Q4H_VERIFY_ROWS");
+        const int floor_slots = q4h_slot_floor(verify ? atoi(verify) : 0, budget_bytes, sum_1slot_all40);
+        if (floor_slots > 32)
+            printf("[q4h] verification floor=%d slots per layer\n", floor_slots);
         const double f_base = (double)budget_bytes / (double)sum_1slot_all40;
         double target_f[40];
         size_t total_b = 0;
         for (int il = 0; il < 40; il++) {
             target_f[il] = f_base * (double)kLayerSlotWeight[il];
             int s = (int)llround(target_f[il]);
-            s = std::max(32, std::min(Q4_N_EXP, s));
+            s = std::max(floor_slots, std::min(Q4_N_EXP, s));
             layer_slots[il] = s;
             total_b += (size_t)s * eng->layers[il].slot_bytes;
         }
@@ -2986,7 +3043,7 @@ q4h_engine_t *q4h_init(
             int hi = -1;
             double best_ov = -1e9;
             for (int il = 0; il < 40; il++) {
-                if (layer_slots[il] > 32) {
+                if (layer_slots[il] > floor_slots) {
                     double ov = (double)layer_slots[il] - target_f[il];
                     if (ov > best_ov) { best_ov = ov; hi = il; }
                 }
@@ -3008,6 +3065,11 @@ q4h_engine_t *q4h_init(
             if (lo < 0) break;
             layer_slots[lo]++;
             total_b += eng->layers[lo].slot_bytes;
+        }
+        if (const char *v = getenv("Q4H_DIVERSE_SLOTS")) {
+            const int target = !strcmp(v,"144") ? 144 : !strcmp(v,"160") ? 160 : !strcmp(v,"192") ? 192 : 0;
+            if (q4h_diverse_layout(eng->layers, layer_slots, target, budget_bytes, floor_slots))
+                eng->diverse_slots = target;
         }
     }
     size_t cur_slab_off = 0;
@@ -3111,6 +3173,9 @@ q4h_engine_t *q4h_init(
         if (s < min_sl) min_sl = s;
         if (s > max_sl) max_sl = s;
     }
+    if (eng->diverse_slots)
+        printf("[q4h] diverse cache slots=%d layers=0,14,39 min=%d total=%d bytes=%zu\n",
+               eng->diverse_slots, min_sl, total_slots, eng->slru_bytes);
     // Parallel 8-thread UBC warm of small_weights.bin (490 MiB) so mHC/Router never page-fault in IOGPU!
     if (eng->buf_small && eng->buf_small.length > 0) {
         const uint8_t *sp = (const uint8_t *)eng->buf_small.contents;
@@ -3397,7 +3462,7 @@ void q4h_apply_ple_blk1(q4h_engine_t *eng, int T) {
     std::vector<float> padded((hist + T) * Q4_HC_DIM);
     memcpy(padded.data(), eng->ple_conv_hist.data(), hist * Q4_HC_DIM * sizeof(float));
     memcpy(padded.data() + hist * Q4_HC_DIM, normed.data(), T * Q4_HC_DIM * sizeof(float));
-    if (T <= 8) {
+    if (T <= Q4_VERIFY_ROWS) {
         memcpy(eng->snap_ple_padded.data(), padded.data(), (hist + T) * Q4_HC_DIM * sizeof(float));
     }
     memcpy(eng->ple_conv_hist.data(), padded.data() + T * Q4_HC_DIM, hist * Q4_HC_DIM * sizeof(float));
@@ -3762,7 +3827,7 @@ bool q4h_lookup_continuation(const q4h_engine_t *eng, const int32_t *suffix,
                              int suffix_len, int min_match, int32_t *out, int count, bool consensus) {
     constexpr int window = 16;
     if (!eng || !suffix || !out || suffix_len <= 0 || suffix_len > window ||
-        count <= 0 || count > 5 || min_match < 3 || min_match > window) return false;
+        count <= 0 || count >= Q4_VERIFY_ROWS || min_match < 3 || min_match > window) return false;
     const auto &history = eng->token_history;
     if (history.size() < size_t(min_match + count)) return false;
 

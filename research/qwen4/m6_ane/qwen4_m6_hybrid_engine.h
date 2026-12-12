@@ -316,6 +316,8 @@ void    q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int
 void    q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens);
 // True only when the retrieval preset prepared a compact draft head for this turn.
 bool    q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng);
+// Split T6 verification is currently enabled only for the single GDN layer at index 0.
+bool    q4h_m4_hybrid_split_verify(const q4h_engine_t *eng, int rows);
 void    q4h_m4_hybrid_end_decode(q4h_engine_t *eng);
 void    q4h_m4_profile_decode_boundary(bool begin);
 void    q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf);

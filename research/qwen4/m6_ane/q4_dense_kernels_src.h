@@ -1323,10 +1323,10 @@ INST_MM64X32(f16,    DeqMmF16)
 #ifdef Q4_HAS_TENSOR
 // ============================================================================
 // 1f-3. Metal 4 Hardware NAX (mpp::tensor_ops::matmul2d) 64x128 Dense MMA!
-//       128 tokens x 64 rows per TG, 4 KB shmem, zero sb copy -> ~4-6x faster on A20 Pro / M6!
+//       128 prompt tokens or 16 verification tokens x 64 rows per TG, 4 KB shmem.
 // ============================================================================
 
-template <typename DEQ>
+template <typename DEQ, int NRB>
 kernel void q4_mm_nax_t(
         device const uint8_t *w_base [[buffer(0)]],
         device const float   *X      [[buffer(1)]],
@@ -1338,7 +1338,6 @@ kernel void q4_mm_nax_t(
     using block_q = typename DEQ::block_t;
     constexpr short NL  = DEQ::NL;
     constexpr int   NRA = 64;
-    constexpr int   NRB = 128;
     constexpr int   NK  = 32;
 
     const int K = (int)a.K;
@@ -1367,7 +1366,7 @@ kernel void q4_mm_nax_t(
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<4>> mm;
 
-    auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+    auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     #pragma unroll
     for (uint i = 0; i < cT.get_capacity(); ++i) {
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
@@ -1410,7 +1409,9 @@ kernel void q4_mm_nax_t(
 }
 
 #define INST_MM_NAX(TAG, DEQ) \
-template [[host_name("q4_mm_nax_" #TAG)]] kernel void q4_mm_nax_t<DEQ>( \
+template [[host_name("q4_mm_nax_" #TAG)]] kernel void q4_mm_nax_t<DEQ,128>( \
+    device const uint8_t *, device const float *, device float *, constant DenseMMArgs &, threadgroup char *, uint2, ushort); \
+template [[host_name("q4_verify_nax_" #TAG)]] kernel void q4_mm_nax_t<DEQ,16>( \
     device const uint8_t *, device const float *, device float *, constant DenseMMArgs &, threadgroup char *, uint2, ushort);
 
 INST_MM_NAX(q5_K,   DeqMmQ5K)
@@ -3446,7 +3447,7 @@ kernel void ple_conv_add_kernel(
         device const float *normed   [[buffer(2)]], // [T, 8192]
         device const half  *w_conv   [[buffer(3)]], // [8192, 4] f16
         device       float *hist     [[buffer(4)]], // [9, 8192]
-        device       float *snap     [[buffer(5)]], // [17, 8192] (for T<=8 rollback!)
+        device       float *snap     [[buffer(5)]], // [9 + verification capacity, 8192]
         constant     PleArgs &a      [[buffer(6)]],
         uint gid                     [[thread_position_in_grid]]) {
     const uint c = gid;
@@ -3479,7 +3480,7 @@ kernel void ple_conv_add_kernel(
 
 // Grid: (8192 / 64, 1, 1), TG: (64, 1, 1)
 kernel void ple_hist_rollback_kernel(
-        device const float *snap [[buffer(0)]], // [17, 8192]
+        device const float *snap [[buffer(0)]], // [9 + verification capacity, 8192]
         device       float *hist [[buffer(1)]], // [9, 8192]
         constant     PleArgs &a  [[buffer(2)]],
         uint gid                 [[thread_position_in_grid]]) {
@@ -4806,7 +4807,16 @@ inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cac
                          device const float *g_in, device float *o_out, device float2 *ml,
                          constant QsaFullArgs &a, threadgroup char *shmem,
                          uint3 tgpig, int splits, ushort tiisg, ushort sgitg) {
-    constexpr int blocks = keys / 32, rows = 16 / groups;
+    // Each lane handles either one key or two keys. With two, QK and
+    // causal limits are unchanged. Normalize both halves together and
+    // rescale the accumulated numerator once for the entire tile.
+#ifdef Q4_QSA_NORM64
+    constexpr bool dual = keys == 64 && (Q4_QSA_NORM64 & (split ? 2 : 1));
+#else
+    constexpr bool dual = false;
+#endif
+    constexpr int stride = dual ? 64 : 32;
+    constexpr int blocks = keys / stride, rows = 16 / groups;
     const int kvh = int(tgpig.x);
     const float scale = 1.0f / 16.0f;
     const int t0 = int(tgpig.y) * (pairs * 2);
@@ -4838,7 +4848,7 @@ inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cac
     mpp::tensor_ops::matmul2d<desc_qk, execution_simdgroups<1>> mm_qk;
 
     constexpr auto desc_pv = mpp::tensor_ops::matmul2d_descriptor(
-        16, 64, 32, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        16, 64, stride, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc_pv, execution_simdgroups<1>> mm_pv;
 
     auto tK_base = tensor<device half, dextents<int32_t, 2>, tensor_inline>(k_cache, dextents<int32_t, 2>(512, max_seq_len));
@@ -4872,22 +4882,29 @@ inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cac
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tok0 < (int)a.T) {
-            // Batch QK across the full tile but retain the 32-key
-            // normalization and PV order. Each block has its own scale.
             // Prefill reuses a score column. Split decode sends the
             // unnormalized numerator and (max,sum) to the existing reducer.
             #pragma unroll
             for (int h = 0; h < blocks; ++h) {
-                const bool kv = j0 + h * 32 + (int)tiisg < seq_len;
+                const int j = j0 + h * stride + (int)tiisg;
+                const bool kv = j < seq_len;
+                const bool kv2 = dual && j + 32 < seq_len;
                 #pragma unroll
                 for (int i = 0; i < rows; ++i) {
                     int row = part * rows + i;
-                    int off = row * keys + h * 32 + tiisg;
+                    int off = row * keys + h * stride + tiisg;
                     float sc = kv ? sh_s_p[off] * scale : -1e30f;
-                    float m_new = max(m_row[i], simd_max(sc));
+                    float sc2 = kv2 ? sh_s_p[off + 32] * scale : -1e30f;
+                    float m_new = max(m_row[i], simd_max(dual ? max(sc, sc2) : sc));
                     float eo = (m_new > -1e29f) ? exp(m_row[i] - m_new) : 0.0f;
                     float w = kv ? exp(sc - m_new) : 0.0f;
-                    l_row[i] = l_row[i] * eo + simd_sum(w);
+                    if constexpr (dual) {
+                        float w2 = kv2 ? exp(sc2 - m_new) : 0.0f;
+                        sh_p_p[off + 32] = half(w2);
+                        l_row[i] = l_row[i] * eo + simd_sum(w + w2);
+                    } else {
+                        l_row[i] = l_row[i] * eo + simd_sum(w);
+                    }
                     m_row[i] = m_new;
                     sh_p_p[off] = half(w);
                     if (tiisg == 0) rescale[h * 16 + row] = eo;
@@ -4920,11 +4937,11 @@ inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cac
                         }
                     }
                 }
-                auto pHalf = tP_base.slice(h * 32, 0);
-                auto sV0 = tV_base.slice(kvh * 256 + d_off, j0 + h * 32);
+                auto pHalf = tP_base.slice(h * stride, 0);
+                auto sV0 = tV_base.slice(kvh * 256 + d_off, j0 + h * stride);
                 mm_pv.run(pHalf, sV0, cO0);
                 if (groups == 2) {
-                    auto sV1 = tV_base.slice(kvh * 256 + d_off + 64, j0 + h * 32);
+                    auto sV1 = tV_base.slice(kvh * 256 + d_off + 64, j0 + h * stride);
                     mm_pv.run(pHalf, sV1, cO1);
                 }
             }
@@ -4936,7 +4953,7 @@ inline void qsa_nax_tile(Query tQ_base, device half *k_cache, device half *v_cac
         if constexpr (!split) {
             #pragma unroll
             for (int r = 0; r < 16; ++r) {
-                float denom = sh_s_p[r * keys + (blocks - 1) * 32 + 1];
+                float denom = sh_s_p[r * keys + (blocks - 1) * stride + 1];
                 inv_l[r] = denom > 0.0f ? 1.0f / denom : 0.0f;
             }
         }

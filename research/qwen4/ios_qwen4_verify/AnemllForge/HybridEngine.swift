@@ -290,6 +290,36 @@ private final class LayerSlot: @unchecked Sendable {
     }
 }
 
+// Hold the original recurrent input and first block's replay data while
+// the tail writes a third state. References rotate, no state tensor copies.
+private final class SplitGdnCheckpoint {
+    private var conv, rec: HybridBuf
+    private var convAll, recAll, kh, vh, bg: HybridBuf?
+
+    init(layer: LayerSlot, dev: MTLDevice, eng: OpaquePointer) {
+        func spare(_ b: HybridBuf) -> HybridBuf {
+            HybridBuf(dev: dev, eng: eng, desc: b.d)
+        }
+        conv = spare(layer.convState[0])
+        rec = spare(layer.recState[0])
+        convAll = layer.convAll6.map(spare)
+        recAll = layer.recAll6.map(spare)
+        kh = layer.kh6.map(spare)
+        vh = layer.vh6.map(spare)
+        bg = layer.bg6.map(spare)
+    }
+
+    func exchange(_ layer: LayerSlot, index: Int) {
+        swap(&conv, &layer.convState[index])
+        swap(&rec, &layer.recState[index])
+        swap(&convAll, &layer.convAll6)
+        swap(&recAll, &layer.recAll6)
+        swap(&kh, &layer.kh6)
+        swap(&vh, &layer.vh6)
+        swap(&bg, &layer.bg6)
+    }
+}
+
 private final class BatchSurfs: @unchecked Sendable {
     let cur, out: HybridBuf
     let sh: HybridBuf?
@@ -753,7 +783,10 @@ actor Qwen4HybridSession {
     var lookupMode: (minimum: Int32, consensus: Bool) { (lookupMin, lookupConsensus) }
     var lookupDrafted = 0
     var lookupAccepted = 0
-    var mtpPosAcc: [Int] = [0, 0, 0, 0, 0]
+    var mtpPosAcc = [Int](repeating: 0, count: MTPDraftBudget.splitMax)
+    private var splitCheckpoint: SplitGdnCheckpoint?
+    private(set) var splitBlocks = 0
+    private(set) var splitTailRows = 0
 
     // Unfakeable live CoreAI ANE execution counters (incremented ONLY after InferenceFunction completes!)
     var aneCallsTotal: UInt64 = 0
@@ -1133,10 +1166,10 @@ actor Qwen4HybridSession {
 
     func resetConversation() {
         pos = 0
+        useRetrievalDrafts = false
         q4h_m4_reset(eng)
         q4h_qsa_reset(eng)
         for L in layers { L?.resetState() }
-        useRetrievalDrafts = false
         resetTimersAndStats()
     }
 
@@ -1218,6 +1251,7 @@ actor Qwen4HybridSession {
         q4h_qsa_reset(eng)
         unpackAneGdnStateBlob(aneBlob)
         pos = Int(outPos)
+        useRetrievalDrafts = false
         resetTimersAndStats()
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         return (true, pos, ms)
@@ -1232,7 +1266,7 @@ actor Qwen4HybridSession {
         let dir = docs.appendingPathComponent("q4_prefix_cache")
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let hash = Self.fnv1a64("v1|\(aneLayerMask)|\(cacheKey)|\(prefixText)")
+        let hash = Self.fnv1a64("v2|\(aneLayerMask)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
         let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
@@ -1269,7 +1303,10 @@ actor Qwen4HybridSession {
         msAneGdn = 0; msAneQsa = 0; msAneSh = 0; msAneHead = 0; msQsaMetal = 0; msArgmax = 0
         msMtpTotal = 0; msMtpHead = 0; msMtpCatchup = 0; msRollback = 0
         msGpuLayersWall = 0; msAnePreWall = 0; msAnePostWall = 0
-        mtpCycles = 0; mtpAcceptedTotal = 0; mtpDraftedTotal = 0; mtpPosAcc = [0, 0, 0, 0, 0]
+        mtpCycles = 0; mtpAcceptedTotal = 0; mtpDraftedTotal = 0
+        mtpPosAcc = [Int](repeating: 0, count: MTPDraftBudget.splitMax)
+        splitBlocks = 0
+        splitTailRows = 0
         finishTried = 0
         finishAccepted = 0
         lookupDrafted = 0
@@ -2289,9 +2326,28 @@ actor Qwen4HybridSession {
                         }
                     } else {
                         let tp0 = CFAbsoluteTimeGetCurrent()
-                        q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), false, 0, nil)
+                        q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), saveGdnRb, 0, nil)
                         msAnePreWall += (CFAbsoluteTimeGetCurrent() - tp0) * 1e3
-                        try await runAneLayerPrefill(L, T: T, pos0: pos)
+                        if snapshotSeq && saveGdnRb && !useSeqPf && MTPDraftBudget.splitModes.contains(T - 1) {
+                            precondition(il == 0 && !L.isQSA && gdnLayerIndices == [0])
+                            if splitCheckpoint == nil {
+                                splitCheckpoint = SplitGdnCheckpoint(layer: L, dev: mtlDev, eng: eng)
+                            }
+                            let original = L.stateCur
+                            try await runAneLayerPrefill(L, T: 6, pos0: pos)
+                            splitCheckpoint!.exchange(L, index: original)
+                            do {
+                                try await runAneLayerPrefill(L, T: T - 6, pos0: pos + 6, tOff: 6)
+                            } catch {
+                                splitCheckpoint!.exchange(L, index: original)
+                                L.stateCur = original
+                                throw error
+                            }
+                            splitBlocks += 1
+                            splitTailRows += T - 6
+                        } else {
+                            try await runAneLayerPrefill(L, T: T, pos0: pos)
+                        }
                         let tpo0 = CFAbsoluteTimeGetCurrent()
                         q4h_m4_hybrid_ane_post(eng, Int32(il), Int32(T), 0, nil, useSeqPf, false)
                         msAnePostWall += (CFAbsoluteTimeGetCurrent() - tpo0) * 1e3
@@ -2604,8 +2660,7 @@ actor Qwen4HybridSession {
         return nextTok
     }
 
-    // Dec 7 MTP4/5 Decode Cycle:
-    //   1. Draft up to five tokens on GPU blk.40 using the session's proposal vocabulary.
+    //   1. Draft up to five tokens (eleven with split verification) on GPU blk.40.
     //   2. Verify [lastTok, d0..d{k-1}] on Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX!
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
@@ -2613,7 +2668,12 @@ actor Qwen4HybridSession {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
         // draft work and the committed prefix within the remaining budget.
-        let budget = MTPDraftBudget(remaining: remaining, context: ctxLimit - pos, maxDrafts: maxDrafts)
+        let split = MTPDraftBudget.splitModes.contains(maxDrafts)
+        if split && (gdnLayerIndices != [0] || !q4h_m4_hybrid_split_verify(eng, Int32(maxDrafts + 1))) {
+            throw NSError(domain: "Qwen4Hybrid", code: 16, userInfo: [NSLocalizedDescriptionKey:
+                "Split verification requires ANE mask 0x1, GPU shared experts, NAX and enough routed expert slots."])
+        }
+        let budget = MTPDraftBudget(remaining: remaining, context: ctxLimit - pos, maxDrafts: maxDrafts, splitANE: split)
         let capDrafts = budget.limit
 
         let pos0 = pos
@@ -2700,7 +2760,23 @@ actor Qwen4HybridSession {
         lookupAccepted += max(0, nAcc - (nDrafts - copied))
 
         let nKeep = nAcc + 1
-        commitGdnT6(nAcc: nAcc)
+        if verifyBatch.count <= 6 {
+            commitGdnT6(nAcc: nAcc)
+        } else {
+            let layer = layers[0]!
+            switch SplitGdnCommit(rows: verifyBatch.count, keep: nKeep) {
+            case .full:
+                break
+            case .firstBlock:
+                layer.stateCur ^= 1
+            case .tailPrefix(let count):
+                layer.stateCur ^= 1
+                commitGdnT6(nAcc: count - 1)
+            case .firstPrefix(let count):
+                splitCheckpoint!.exchange(layer, index: layer.stateCur)
+                commitGdnT6(nAcc: count - 1)
+            }
+        }
         let trb0 = CFAbsoluteTimeGetCurrent()
         q4h_m4_hybrid_commit_gpu_gdn(eng, Int32(nKeep), nAcc == nDrafts)
         if nKeep < verifyBatch.count {
@@ -2781,7 +2857,6 @@ actor Qwen4HybridSession {
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> (text: String, summary: String, hitEog: Bool, stoppedByTag: Bool) {
         let rawToks = tokenize(promptText)
-        useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
         if maxAvail <= 0 {
             return ("", String(format: "Context limit (%d tok) reached — tap Reset to start a new turn.", ctxLimit), false, false)
@@ -3036,6 +3111,15 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     if mtpSlots >= 32 { setenv("Q4H_MTP_SLOTS", "\(mtpSlots)", 1) }
     if args.contains("-debug_layers") { setenv("Q4H_DEBUG_LAYERS", "1", 1) }
     if args.contains("-debug_mem") { setenv("Q4H_DEBUG_MEM", "1", 1) }
+    if mtpMode > MTPDraftBudget.splitMax {
+        emit("ERROR: unsupported draft cap")
+        return
+    }
+    if mtpMode > 7 {
+        // The cache is partitioned at session creation. A control may request
+        // the same floor explicitly even when its own batches are smaller.
+        setenv("Q4H_VERIFY_ROWS", String(mtpMode + 1), 1)
+    }
     let enableMtp   = (mtpMode > 0)
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
@@ -3161,7 +3245,22 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         } else {
             promptStr = String(cString: q4h_get_code_prompt())
         }
+        #if Q4H_ROUTE_TRACE
+        // Fixed public examples only. Never use a chat transcript for training.
+        let trainingPrompts = [
+            "trace_math": "Explain why the sum of the first n odd numbers is n squared. Give a geometric proof and an algebraic proof with examples.",
+            "trace_travel": "Plan a week of car-free travel through northern Italy for a visitor who enjoys gardens and architecture. Explain your choices.",
+            "trace_data": "Give a CSV example with twelve fictional museum exhibits, their opening years, countries, themes and daily visitor counts. Then group by theme.",
+            "trace_story": "Tell a short original story about two friends restoring an abandoned garden. Use dialogue and a surprising ending.",
+            "trace_science": "Explain in Spanish why a rainbow forms, how dispersion works and why a secondary rainbow has reversed colors.",
+            "trace_sql": "Design a small library database in SQL. Include tables, constraints, sample data and a query for overdue loans."
+        ]
+        let example = args.contains("-route_capture") ? trainingPrompts[promptKind] : nil
+        let input = example.map { "<|im_start|>user\n\($0)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)" } ?? promptStr
+        let ptoks = await sess.tokenize(input)
+        #else
         let ptoks = await sess.tokenize(promptStr)
+        #endif
         emit("PROMPT_TOKENS: count=\(ptoks.count) (first4=\(ptoks.prefix(4).map(String.init).joined(separator: ",")) last4=\(ptoks.suffix(4).map(String.init).joined(separator: ",")))")
 
         let followup = args.contains("-followup")
@@ -3313,6 +3412,15 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                         hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic()))
             if enableMtp && cycs > 0 {
                 let c = Double(cycs)
+                if MTPDraftBudget.splitModes.contains(mtpMode) {
+                    let blocks = await sess.splitBlocks
+                    let tail = await sess.splitTailRows
+                    if mtpMode > 7 {
+                        let more = pAcc[7..<mtpMode].map(String.init).joined(separator: ",")
+                        emit("[\(tag)] MTP_WIDE accepted8_onward=\(more)")
+                    }
+                    emit("[\(tag)] MTP_SPLIT blocks=\(blocks) tail_rows=\(tail) accepted6=\(pAcc[5]) accepted7=\(pAcc[6])")
+                }
                 if let finish = await sess.finishStats {
                     emit("[\(tag)] MTP_FINISH tried=\(finish.tried) accepted=\(finish.accepted)")
                 }

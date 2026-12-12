@@ -1114,6 +1114,25 @@ inline device const uint8_t *moe_slot_base(device const uint8_t *slab,
     return slab + a.slab_off + (size_t)slot * a.slot_bytes;
 }
 
+// An indirect table with no fixed up offset carries three arrays of
+// 256 independent projection addresses from the retained prefill layer.
+inline device const uint8_t *moe_up_base(device const uint8_t *slab,
+                                         constant MoeArgs &a, int slot,
+                                         device const uint8_t *base) {
+#ifdef Q4_HAS_TENSOR
+    if (!a.slot_bytes && !a.off_up) return moe_slot_base(slab, a, slot + 256);
+#endif
+    return base + a.off_up;
+}
+
+inline device const uint8_t *moe_down_base(device const uint8_t *slab,
+                                           constant MoeArgs &a, int slot) {
+#ifdef Q4_HAS_TENSOR
+    if (!a.slot_bytes && !a.off_up) return moe_slot_base(slab, a, slot + 512);
+#endif
+    return moe_slot_base(slab, a, slot) + a.off_down;
+}
+
 // 1. Direct Fused Gate + Up + SwiGLU for T == 1 (or small T):
 //    Vectorized half4 dequant + post-dot dl + preloaded X[t] in half4 registers + half act_out!
 //    Grid: (512 / 8 = 64, 8, T), TG: (32, 4, 1) -> 4 SGs x 2 rows = 8 rows/TG!
@@ -1150,7 +1169,7 @@ kernel void moe_gate_up_swiglu_t(
     const int32_t slot = slot_ids[t * 8 + k];
     device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate);
-    device const block_t *Wu = (device const block_t *)(exp_base + a.off_up);
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base);
 
     for (uint r = 0; r < 2; r++) {
         uint row = row0 + r;
@@ -1239,7 +1258,7 @@ kernel void moe_gate_up_swiglu_grouped_t(
     const int32_t slot = act_slots[ai];
     device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
-    device const block_t *Wu = (device const block_t *)(exp_base + a.off_up)   + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
 
     switch (cnt) {
         case 1: moe_gu_simd<block_t, deq_fn, 1>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
@@ -1283,7 +1302,7 @@ kernel void moe_gate_up_swiglu_grouped8_t(
     const int32_t slot = act_slots[ai];
     device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
     device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
-    device const block_t *Wu = (device const block_t *)(exp_base + a.off_up)   + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
 
     threadgroup half4 shX[8][128];
     threadgroup uint  sh_tk[8];
@@ -1382,7 +1401,7 @@ kernel void moe_down_reduce_t(
 
     const int32_t slot = slot_ids[t * 8 + k];
     const float   wt   = wts[t * 8 + k];
-    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
+    device const block_t *Wd = (device const block_t *)moe_down_base(slab, a, slot);
 
     threadgroup float sh[8][4];
     for (uint r = 0; r < 4; r++) {
@@ -1450,7 +1469,7 @@ kernel void moe_down_grouped_t(
     if (cnt == 0 || cnt > 4) return;
 
     const int32_t slot = act_slots[ai];
-    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
+    device const block_t *Wd = (device const block_t *)moe_down_base(slab, a, slot);
 
     switch (cnt) {
         case 1: moe_down_simd<block_t, deq_fn, 1>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
@@ -1493,7 +1512,7 @@ kernel void moe_down_grouped8_t(
     const uint l4 = ib * 64 + il * 4;
 
     const int32_t slot = act_slots[ai];
-    device const block_t *Wd = (device const block_t *)(moe_slot_base(slab, a, slot) + a.off_down);
+    device const block_t *Wd = (device const block_t *)moe_down_base(slab, a, slot);
 
     threadgroup half4 shA[8][128];
     threadgroup uint  sh_tk[8];
