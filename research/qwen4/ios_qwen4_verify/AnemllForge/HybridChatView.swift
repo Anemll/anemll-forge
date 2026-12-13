@@ -208,7 +208,7 @@ final class HybridChatViewModel: ObservableObject {
         return await HTMLSmokeTester.test(html: html)
     }
 
-    static func extractLastHTMLBlock(from text: String) -> String? {
+    nonisolated static func extractLastHTMLBlock(from text: String) -> String? {
         let lines = text.components(separatedBy: "\n")
         var inFence = false
         var fenceLang = ""
@@ -705,6 +705,7 @@ final class HybridChatViewModel: ObservableObject {
             var summary = ""
             var prefixNote = ""
             var caughtCoreAiErr: String? = nil
+            var preservedVerifiedHTML: String? = nil
             do {
                 var currentTurnPrompt: String
                 let curPos = await sess.currentPos
@@ -768,6 +769,7 @@ final class HybridChatViewModel: ObservableObject {
 
                 let maxRounds = isAgent ? 5 : 1
                 var seenToolSignatures = Set<String>()
+                var htmlTestRuns = 0
                 var hadAnyToolCall = false
                 var forceFinalNextRound = false
                 var lastRawText = ""
@@ -796,18 +798,19 @@ final class HybridChatViewModel: ObservableObject {
 
                     if round > 0 {
                         reply.clearText()
+                        let keepHTML = preservedVerifiedHTML
                         await MainActor.run {
                             guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
                             vm.trickleTask?.cancel()
                             vm.trickleTask = nil
                             vm.pendingStreamText = ""
-                            vm.messages[assistantIdx].text = ""
+                            vm.messages[assistantIdx].text = keepHTML.map { $0 + "\n\n" } ?? ""
                             vm.messages[assistantIdx].expectsThinking = roundExpectsThinking
                         }
                     }
 
                     let posBefore = await sess.currentPos
-                    let runawayToolGuard = OSAllocatedUnfairLock(initialState: (chars: 0, buf: "", aborted: false))
+                    let runawayToolGuard = OSAllocatedUnfairLock(initialState: (inTool: false, tail: "", toolChars: 0, toolBuf: "", aborted: false))
                     let res = try await sess.generateTurnWithResult(
                         promptText: currentTurnPrompt,
                         maxNewTokens: maxOut,
@@ -840,14 +843,27 @@ final class HybridChatViewModel: ObservableObject {
                         onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
                             if isAgent && !isFinalRound {
                                 runawayToolGuard.withLock { st in
-                                    st.chars += piece.count
-                                    if st.buf.count < 900 { st.buf.append(piece) }
-                                    if st.chars > 380 && st.buf.contains("<tool_call>") {
-                                        let lc = st.buf.lowercased()
-                                        if lc.contains("data:text/html") || lc.contains("%3c!doctype")
-                                            || lc.contains("<!doctype html") || lc.contains("<html")
-                                            || lc.contains(".html") || st.chars > 1400 {
-                                            st.aborted = true
+                                    if !st.inTool {
+                                        st.tail.append(piece)
+                                        if st.tail.count > 48 {
+                                            st.tail.removeFirst(st.tail.count - 48)
+                                        }
+                                        if let r = st.tail.range(of: "<tool_call>") {
+                                            st.inTool = true
+                                            let after = String(st.tail[r.lowerBound...])
+                                            st.toolChars = after.count
+                                            st.toolBuf = after
+                                        }
+                                    } else {
+                                        st.toolChars += piece.count
+                                        if st.toolBuf.count < 900 { st.toolBuf.append(piece) }
+                                        if st.toolChars > 380 {
+                                            let lc = st.toolBuf.lowercased()
+                                            if lc.contains("data:text/html") || lc.contains("%3c!doctype")
+                                                || lc.contains("<!doctype html") || lc.contains("<html")
+                                                || lc.contains(".html") || st.toolChars > 1400 {
+                                                st.aborted = true
+                                            }
                                         }
                                     }
                                 }
@@ -878,8 +894,8 @@ final class HybridChatViewModel: ObservableObject {
 
                     // Flush stream buffer cleanly and strip raw <tool_call> XML before showing tool cards
                     let flushedPreTool = reply.take(publishMetrics: true)
-                    await MainActor.run {
-                        guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                    let preToolVisibleText: String = await MainActor.run {
+                        guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return "" }
                         vm.trickleTask?.cancel()
                         vm.trickleTask = nil
                         vm.publish(flushedPreTool.metrics)
@@ -890,18 +906,31 @@ final class HybridChatViewModel: ObservableObject {
                             vm.messages[assistantIdx].text.append(vm.pendingStreamText)
                             vm.pendingStreamText = ""
                         }
-                        vm.messages[assistantIdx].text = Qwen4ToolCallParser.stripToolCalls(from: vm.messages[assistantIdx].text)
+                        let stripped = Qwen4ToolCallParser.stripToolCalls(from: vm.messages[assistantIdx].text)
+                        vm.messages[assistantIdx].text = stripped
+                        return Qwen4ToolCallParser.extractVisibleAnswer(from: stripped, expectsThinking: roundExpectsThinking)
                     }
 
                     var toolResults: [String] = []
+                    var htmlTestPassedThisRound = false
                     for call in calls {
+                        let isHtmlTest = (call.name == "html_test")
+                            || (call.name == "ios" && (call.arguments["action"] ?? "").lowercased() == "test_html")
                         let sig = "\(call.name)|\(call.shortSummary.lowercased())"
-                        if seenToolSignatures.contains(sig) {
+                        if isHtmlTest {
+                            htmlTestRuns += 1
+                            if htmlTestRuns > 2 {
+                                turnLog.append("  [dup-skip] \(call.shortSummary) (limit 2)")
+                                toolResults.append("html_test already ran twice this turn. Present your final answer now.")
+                                continue
+                            }
+                        } else if seenToolSignatures.contains(sig) {
                             turnLog.append("  [dup-skip] \(call.shortSummary)")
                             toolResults.append("Already fetched \(call.shortSummary) earlier in this turn. Do not call it again; synthesize the final answer for the user now.")
                             continue
+                        } else {
+                            seenToolSignatures.insert(sig)
                         }
-                        seenToolSignatures.insert(sig)
 
                         let initialStatus: AgentToolEventStatus = call.requiresUserConfirmation ? .awaitingApproval : .running
                         let event = AgentToolEvent(call: call, status: initialStatus)
@@ -942,6 +971,16 @@ final class HybridChatViewModel: ObservableObject {
                             toolLinks = execRes.links
                             finalStatus = execRes.ok ? .done : .failed
                         }
+                        if isHtmlTest {
+                            if toolOut.hasPrefix("PASS:") {
+                                htmlTestPassedThisRound = true
+                                if Self.extractLastHTMLBlock(from: preToolVisibleText) != nil {
+                                    preservedVerifiedHTML = preToolVisibleText
+                                }
+                            } else if toolOut.hasPrefix("FAIL:") {
+                                preservedVerifiedHTML = nil
+                            }
+                        }
                         let toolMs = (CFAbsoluteTimeGetCurrent() - tTool0) * 1e3
                         turnLog.append("  [tool] \(call.shortSummary) status=\(finalStatus) ms=\(Int(toolMs)) chars=\(toolOut.count) links=\(toolLinks.count)")
                         toolResults.append(toolOut)
@@ -962,11 +1001,16 @@ final class HybridChatViewModel: ObservableObject {
                     let maxToolChars = remToks < 2400 ? 1500 : 3800
                     let combinedToolOut = String(toolResults.joined(separator: "\n\n").prefix(maxToolChars))
                     let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
-                    let nextIsFinal = (round + 2 >= maxRounds) || (remToks < 1800)
+                    let nextIsFinal = htmlTestPassedThisRound || (round + 2 >= maxRounds) || (remToks < 1800)
                     forceFinalNextRound = nextIsFinal
-                    let finishHint = nextIsFinal
-                        ? "\n[FINAL ANSWER REQUIRED: Do NOT call any more tools. Write the complete, direct Markdown answer for the user now using the gathered results above, with clickable [title](url) links.]"
-                        : "\n[If the results above already answer the user's request, write the complete Markdown answer directly now instead of calling more tools.]"
+                    let finishHint: String
+                    if htmlTestPassedThisRound {
+                        finishHint = "\n[HTML CHECK PASSED: Do NOT repeat the HTML code block (it is already shown above). Reply in 1 short sentence confirming the check passed and the game is ready to tap Run HTML.]"
+                    } else if nextIsFinal {
+                        finishHint = "\n[FINAL ANSWER REQUIRED: Do NOT call any more tools. Write the complete, direct Markdown answer for the user now using the gathered results above, with clickable [title](url) links.]"
+                    } else {
+                        finishHint = "\n[If the results above already answer the user's request, write the complete Markdown answer directly now instead of calling more tools.]"
+                    }
                     let nextThinkPrefix = nextIsFinal ? "<think>\n</think>\n" : activeThinking.assistantThinkPrefix
                     currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(nextThinkPrefix)"
                     if nextIsFinal && round + 2 < maxRounds {
@@ -1037,6 +1081,7 @@ final class HybridChatViewModel: ObservableObject {
             }
             let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
+            let finalVerifiedHTML = preservedVerifiedHTML
             let finalPos = await sess.currentPos
             await MainActor.run {
                 if let vm = box.vm, vm.activeReply === reply {
@@ -1054,6 +1099,11 @@ final class HybridChatViewModel: ObservableObject {
                         }
                         if !last.text.isEmpty {
                             message.text.append(last.text)
+                        }
+                        if let verifiedHTML = finalVerifiedHTML,
+                           Self.extractLastHTMLBlock(from: message.text) == nil {
+                            let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
                         }
                         message.statsLine = finalSummary
                     }
@@ -1280,7 +1330,7 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
                     self.finish(report: "PASS: 0 JS errors after load+350ms\(note). \(domSummary).", ok: true)
                 } else {
                     let list = self.errors.map { "- \($0)" }.joined(separator: "\n")
-                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).", ok: true)
+                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\nFix the bug and output the corrected complete ```html block, then call html_test() again.", ok: true)
                 }
             }
         }
@@ -1589,12 +1639,13 @@ struct HybridChatView: View {
     }
 
     private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right)."
+    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right). After writing the ```html block, call html_test() and fix any JS errors."
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
         ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
         ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
-        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisPrompt, nil),
+        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisAgentPrompt, nil),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
 
@@ -2327,6 +2378,7 @@ private struct AssistantBubbleView: View {
         switch name {
         case "web": return "globe"
         case "ios": return "iphone"
+        case "html_test": return "checkmark.shield"
         case "note": return "doc.text"
         case "skill": return "book"
         default: return "wrench.and.screwdriver"

@@ -20,7 +20,10 @@ enum Qwen4AgentPromptBuilder {
         }
 
         tools.append("""
-        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, launch the latest generated HTML block in the built-in browser (open_html), or smoke-test the latest HTML block for JS runtime errors (test_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html", "test_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info, open_html, test_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
+        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch the latest generated HTML block in the built-in browser (open_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info and open_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
+        """)
+        tools.append("""
+        {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on the latest ```html code block for JS runtime errors and viewport fit. Takes no arguments.", "parameters": {"type": "object", "properties": {}}}}
         """)
         tools.append("""
         {"type": "function", "function": {"name": "note", "description": "List, read, or write short personal preferences in USER.md or MEMORY.md only (never write source code or HTML files).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write"]}, "path": {"type": "string", "description": "Short note filename such as USER.md or MEMORY.md"}, "content": {"type": "string", "description": "Short Markdown note when op=write"}}, "required": ["op"]}}}
@@ -45,7 +48,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, or skill docs. NEVER call web, ios, or note when asked to write code, HTML, CSS, JavaScript, games, math, or prose — output the complete answer directly in Markdown (e.g. a ```html code block) with NO tool call. Only call ios(action="open_html") or ios(action="test_html") in a follow-up turn when the user asks to open, run, play, or test/debug an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, HTML verification, or skill docs. NEVER put HTML or source code inside tool arguments — always write code or ```html blocks directly in Markdown first. If the user asks to test or verify an HTML block, call html_test() AFTER closing the ```html block, and fix any reported JS errors. Only call ios(action="open_html") when asked to open or run an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
 
         # Tools
 
@@ -72,7 +75,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v6|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v7|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 
@@ -128,8 +131,9 @@ enum Qwen4ToolCallParser {
         // 1. Native Qwen4 XML format: <function=NAME> <parameter=KEY>VAL</parameter> </function>
         if let fnStart = body.range(of: "<function="),
            let fnEnd = body.range(of: ">", range: fnStart.upperBound..<body.endIndex) {
-            let fnName = String(body[fnStart.upperBound..<fnEnd.lowerBound])
+            var fnName = String(body[fnStart.upperBound..<fnEnd.lowerBound])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if fnName.hasSuffix("/") { fnName.removeLast() }
             let fnBodyEnd = body.range(of: "</function>", range: fnEnd.upperBound..<body.endIndex)?.lowerBound ?? body.endIndex
             let paramsRegion = String(body[fnEnd.upperBound..<fnBodyEnd])
 
@@ -258,13 +262,21 @@ enum Qwen4AgentToolExecutor {
             let r = executeNoteOp(op: op, path: path, content: content)
             return (r.0, r.1, [])
 
+        case "html_test":
+            let handler = await MainActor.run { Self.testLatestHTMLHandler }
+            guard let handler else {
+                return ("Headless HTML tester is unavailable in this session.", false, [])
+            }
+            let r = await handler()
+            return (r.0, r.1, [])
+
         case "skill":
             let name = (call.arguments["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let r = loadSkill(name: name)
             return (r.0, r.1, [])
 
         default:
-            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, note, skill.", false, [])
+            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, html_test, note, skill.", false, [])
         }
     }
 
