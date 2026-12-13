@@ -76,10 +76,12 @@ final class HybridChatViewModel: ObservableObject {
         if [5120, 8192, 16384, 32768, 49152, 65536].contains(saved) { return saved }
         return 16384 // Lazy mmap QSA KV (22 MiB/1K only when filled; 0 MB extra on short chats!)
     }()
+    /// `0` = Auto (scales dynamically with Context Window and Thinking Level); otherwise explicit token cap (128...16384).
     @Published var maxOutputTokens: Int = {
+        guard UserDefaults.standard.object(forKey: "q4_ane_max_out_tokens") != nil else { return 0 }
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_out_tokens")
-        if saved >= 128 && saved <= 16384 { return saved }
-        return 2048
+        if saved == 0 || (saved >= 128 && saved <= 16384) { return saved }
+        return 0
     }()
     @Published var thinkingLevel: Qwen4ThinkingLevel = {
         if let raw = UserDefaults.standard.string(forKey: "q4_ane_thinking_level"),
@@ -434,6 +436,53 @@ final class HybridChatViewModel: ObservableObject {
         maxContextTokens >= 1024 ? "\(maxContextTokens / 1024)K" : "\(maxContextTokens)"
     }
 
+    /// Resolves `maxOutputTokens` (`0` = Auto based on Context Window & Thinking Level).
+    nonisolated static func resolvedMaxOutputTokens(
+        setting: Int,
+        maxCtx: Int,
+        thinking: Qwen4ThinkingLevel
+    ) -> Int {
+        if setting > 0 {
+            return max(128, min(maxCtx, setting))
+        }
+        let base: Int
+        switch maxCtx {
+        case ..<12288: // 5K-8K
+            switch thinking {
+            case .off:   base = 3072
+            case .low:   base = 4096
+            case .high:  base = 5120
+            case .xhigh: base = 6144
+            }
+        case ..<24576: // 16K
+            switch thinking {
+            case .off:   base = 4096
+            case .low:   base = 6144
+            case .high:  base = 8192
+            case .xhigh: base = 10240
+            }
+        case ..<40960: // 32K
+            switch thinking {
+            case .off:   base = 8192
+            case .low:   base = 10240
+            case .high:  base = 12288
+            case .xhigh: base = 16384
+            }
+        default: // 48K-64K
+            switch thinking {
+            case .off:   base = 8192
+            case .low:   base = 12288
+            case .high:  base = 16384
+            case .xhigh: base = 16384
+            }
+        }
+        return min(maxCtx, base)
+    }
+
+    var effectiveMaxOutputTokens: Int {
+        Self.resolvedMaxOutputTokens(setting: maxOutputTokens, maxCtx: maxContextTokens, thinking: thinkingLevel)
+    }
+
     func applyEngineSettings(
         ramGB newTargetGB: Double,
         maxCtx newMaxCtx: Int,
@@ -446,7 +495,7 @@ final class HybridChatViewModel: ObservableObject {
     ) {
         let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
         let validCtx = [5120, 8192, 16384, 32768, 49152, 65536].contains(newMaxCtx) ? newMaxCtx : 16384
-        let clampedOut = max(128, min(validCtx, newMaxOut))
+        let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
@@ -815,8 +864,8 @@ final class HybridChatViewModel: ObservableObject {
         activeReply = reply
 
         let activeThinking = thinkingLevel
-        let maxOut = maxOutputTokens
         let maxCtx = maxContextTokens
+        let maxOut = Self.resolvedMaxOutputTokens(setting: maxOutputTokens, maxCtx: maxCtx, thinking: activeThinking)
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
         let codingTools = agentCodingTools
@@ -847,6 +896,7 @@ final class HybridChatViewModel: ObservableObject {
             var prefixNote = ""
             var caughtCoreAiErr: String? = nil
             var preservedVerifiedHTML: String? = nil
+            var endedOnTokenLimit = false
             do {
                 var currentTurnPrompt: String
                 let curPos = await sess.currentPos
@@ -912,11 +962,13 @@ final class HybridChatViewModel: ObservableObject {
                     currentTurnPrompt = normalPromptTurn
                 }
 
-                let maxRounds = isAgent ? 8 : 1
+                let maxRounds = isAgent ? 8 : 2
                 var seenToolSignatures = Set<String>()
                 var htmlTestRuns = 0
                 var hadAnyToolCall = false
                 var forceFinalNextRound = false
+                var continueInPlaceNextRound = false
+                var autoContinueCount = 0
                 var lastRawText = ""
                 var lastHitEog = true
                 var lastExpectsThinking = (activeThinking != .off)
@@ -938,18 +990,27 @@ final class HybridChatViewModel: ObservableObject {
                     }
 
                     let isFinalRound = (round + 1 >= maxRounds) || forceFinalNextRound
-                    let roundExpectsThinking = (isFinalRound && hadAnyToolCall) ? false : (activeThinking != .off)
+                    let roundExpectsThinking = (continueInPlaceNextRound || (isFinalRound && hadAnyToolCall)) ? false : (activeThinking != .off)
                     lastExpectsThinking = roundExpectsThinking
 
                     if round > 0 {
+                        let keepInPlace = continueInPlaceNextRound
+                        continueInPlaceNextRound = false
                         reply.clearText()
                         let keepHTML = preservedVerifiedHTML
                         await MainActor.run {
                             guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
                             vm.trickleTask?.cancel()
                             vm.trickleTask = nil
-                            vm.pendingStreamText = ""
-                            vm.messages[assistantIdx].text = keepHTML.map { $0 + "\n\n" } ?? ""
+                            if keepInPlace {
+                                if !vm.pendingStreamText.isEmpty {
+                                    vm.messages[assistantIdx].text.append(vm.pendingStreamText)
+                                    vm.pendingStreamText = ""
+                                }
+                            } else {
+                                vm.pendingStreamText = ""
+                                vm.messages[assistantIdx].text = keepHTML.map { $0 + "\n\n" } ?? ""
+                            }
                             vm.messages[assistantIdx].expectsThinking = roundExpectsThinking
                         }
                     }
@@ -1036,7 +1097,48 @@ final class HybridChatViewModel: ObservableObject {
                     await MainActor.run { box.vm?.currentCtxPos = posAfter }
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
                     let calls = (isAgent && !abortedRunawayTool) ? Qwen4ToolCallParser.parse(res.text) : []
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
+                    let hitMaxTokens = !res.hitEog && !res.stoppedByTag && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
+
+                    // Harness-level max_tokens recovery (zero system-prompt overhead):
+                    // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
+                    // 2) If cut off mid-code-fence or mid-<tool_call> in Agent Mode with headroom, auto-continue once.
+                    if hitMaxTokens && calls.isEmpty {
+                        let remHeadroom = max(0, maxCtx - posAfter)
+                        let cutInThink = roundExpectsThinking && !res.text.contains("</think>")
+                        let fenceCount = res.text.components(separatedBy: "```").count - 1
+                        let cutMidArtifact = isAgent && ((fenceCount % 2 == 1) || (res.text.contains("<tool_call>") && !res.text.contains("</tool_call>")))
+                        if cutInThink && autoContinueCount < 1 && remHeadroom >= 512 && (round + 1 < maxRounds) {
+                            autoContinueCount += 1
+                            continueInPlaceNextRound = true
+                            turnLog.append("  [auto-continue] closed </think> after hitting maxOut=\(maxOut) (rem=\(remHeadroom))")
+                            await MainActor.run {
+                                guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                let fl = reply.take(publishMetrics: true)
+                                if !fl.text.isEmpty { vm.pendingStreamText.append(fl.text) }
+                                if !vm.pendingStreamText.isEmpty {
+                                    vm.messages[assistantIdx].text.append(vm.pendingStreamText)
+                                    vm.pendingStreamText = ""
+                                }
+                                vm.messages[assistantIdx].text.append("\n</think>\n")
+                                vm.statusText = "Thinking cap reached — writing answer..."
+                            }
+                            currentTurnPrompt = "\n</think>\n"
+                            continue
+                        } else if cutMidArtifact && autoContinueCount < 1 && remHeadroom >= 768 && (round + 1 < maxRounds) {
+                            autoContinueCount += 1
+                            continueInPlaceNextRound = true
+                            turnLog.append("  [auto-continue] resuming mid-artifact after hitting maxOut=\(maxOut) (rem=\(remHeadroom))")
+                            await MainActor.run {
+                                guard let vm = box.vm, vm.activeReply === reply else { return }
+                                vm.statusText = "Continuing truncated output..."
+                            }
+                            currentTurnPrompt = "<|im_end|>\n<|im_start|>user\nContinue seamlessly right where you left off without repeating earlier text.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                            continue
+                        } else {
+                            endedOnTokenLimit = true
+                        }
+                    }
 
                     guard isAgent else { break }
                     if abortedRunawayTool {
@@ -1245,6 +1347,7 @@ final class HybridChatViewModel: ObservableObject {
             let finalSummary = summary
             let finalCoreAiErr = caughtCoreAiErr
             let finalVerifiedHTML = preservedVerifiedHTML
+            let finalEndedOnTokenLimit = endedOnTokenLimit
             let finalPos = await sess.currentPos
             await MainActor.run {
                 if let vm = box.vm, vm.activeReply === reply {
@@ -1272,7 +1375,8 @@ final class HybridChatViewModel: ObservableObject {
                         if let finalHTML = Self.extractLastHTMLBlock(from: message.text) {
                             _ = Qwen4AgentToolExecutor.saveHTMLFile(finalHTML, relativePath: "latest.html")
                         }
-                        message.statsLine = finalSummary
+                        let finalStats = finalEndedOnTokenLimit ? "\(finalSummary) | ⚠️ Max tokens (\(maxOut))" : finalSummary
+                        message.statsLine = finalStats
                     }
                     vm.statusText = idleStatusText
                     if let errStr = finalCoreAiErr {
@@ -2378,8 +2482,27 @@ struct HybridChatView: View {
                                     if !msg.statsLine.isEmpty {
                                         Text(msg.statsLine)
                                             .font(.system(size: 10, design: .monospaced))
-                                            .foregroundColor(.gray)
+                                            .foregroundColor(msg.statsLine.contains("Max tokens") ? .orange : .gray)
                                             .padding(.horizontal, 4)
+                                    }
+                                    if !msg.isUser && msg.id == vm.messages.last?.id && !vm.isGenerating && msg.statsLine.contains("Max tokens") {
+                                        Button(action: {
+                                            vm.send(
+                                                "Continue right where you left off without repeating earlier text.",
+                                                displayText: "Continue"
+                                            )
+                                        }) {
+                                            Label("Continue (Max tokens reached)", systemImage: "arrow.right.circle.fill")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(Color.orange.opacity(0.22))
+                                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.65), lineWidth: 1))
+                                                .foregroundColor(.orange)
+                                                .cornerRadius(8)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .padding(.top, 2)
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: msg.isUser ? .trailing : .leading)
@@ -3408,7 +3531,7 @@ private struct RamBudgetSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draftTotalGB: Double = 5.75
     @State private var draftMaxCtx: Int = 16384
-    @State private var draftMaxOut: Int = 2048
+    @State private var draftMaxOut: Int = 0
     @State private var draftLongPrefill: HybridLongPrefill = .automatic
     @State private var draftGpuDecodeShared = false
     @State private var draftPinExpertCache = true
@@ -3560,7 +3683,7 @@ private struct RamBudgetSheet: View {
                         ForEach([8192, 16384, 32768, 49152, 65536], id: \.self) { ctx in
                             Button("\(ctx / 1024)K") {
                                 draftMaxCtx = ctx
-                                if draftMaxOut > ctx { draftMaxOut = ctx }
+                                if draftMaxOut > 0 && draftMaxOut > ctx { draftMaxOut = ctx }
                             }
                             .buttonStyle(.bordered)
                             .tint(draftMaxCtx == ctx ? .cyan : .gray)
@@ -3617,13 +3740,20 @@ private struct RamBudgetSheet: View {
                 }
 
                 Section {
-                    HStack(spacing: 8) {
-                        ForEach([512, 1024, 2048, 4096, 8192].filter { $0 <= draftMaxCtx }, id: \.self) { nOut in
-                            Button(nOut >= 1024 ? "\(nOut / 1024)K" : "\(nOut)") {
+                    let outChoices = [0, 1024, 2048, 4096, 8192, 16384].filter { $0 == 0 || $0 <= draftMaxCtx }
+                    let resolvedOut = HybridChatViewModel.resolvedMaxOutputTokens(
+                        setting: draftMaxOut,
+                        maxCtx: draftMaxCtx,
+                        thinking: draftThinking
+                    )
+                    HStack(spacing: 6) {
+                        ForEach(outChoices, id: \.self) { nOut in
+                            Button(nOut == 0 ? "Auto" : "\(nOut / 1024)K") {
                                 draftMaxOut = nOut
                             }
                             .buttonStyle(.bordered)
                             .tint(draftMaxOut == nOut ? .mint : .gray)
+                            .font(.system(size: 12, weight: .semibold))
                             .frame(maxWidth: .infinity)
                         }
                     }
@@ -3631,14 +3761,14 @@ private struct RamBudgetSheet: View {
                         Text("Max Tokens Per Turn")
                             .font(.subheadline).foregroundColor(.secondary)
                         Spacer()
-                        Text("\(draftMaxOut) tokens")
+                        Text(draftMaxOut == 0 ? "Auto · \(resolvedOut) tok" : "\(resolvedOut) tokens")
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .foregroundColor(.mint)
                     }
                 } header: {
                     Text("Max Output Tokens")
                 } footer: {
-                    Text("Applies immediately without reloading the engine. Use 4K–8K when Thinking Level is High/XHigh so reasoning + final answer aren't cut short.")
+                    Text("Applies immediately without reloading the engine. Auto scales with Context Window and Thinking Level (3K–16K). If a reply hits the cap mid-thought or mid-code, the harness auto-continues once or offers a 1-tap Continue button.")
                 }
 
                 Section {
