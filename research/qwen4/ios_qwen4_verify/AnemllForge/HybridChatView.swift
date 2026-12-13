@@ -132,6 +132,10 @@ final class HybridChatViewModel: ObservableObject {
     private var activeHTMLMessageText: String? = nil
 
     private static var chatPersistURL: URL {
+        Qwen4AgentToolExecutor.activeSessionDir.appendingPathComponent("chat.json")
+    }
+
+    private static var legacyChatPersistURL: URL {
         Qwen4AgentToolExecutor.workspaceDir.appendingPathComponent("last_chat.json")
     }
 
@@ -378,7 +382,9 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     private func loadPersistedChat() {
-        guard let data = try? Data(contentsOf: Self.chatPersistURL),
+        let data = (try? Data(contentsOf: Self.chatPersistURL))
+            ?? (try? Data(contentsOf: Self.legacyChatPersistURL))
+        guard let data,
               let restored = try? JSONDecoder().decode([PersistedChatMessage].self, from: data),
               !restored.isEmpty else { return }
         messages = restored.map { $0.toChatMessage() }
@@ -1280,6 +1286,9 @@ final class HybridChatViewModel: ObservableObject {
         trickleTask?.cancel()
         trickleTask = nil
         pendingStreamText = ""
+        activeHTMLMessageText = nil
+        // Archive previous session artifacts + chat.json under Documents/agent/sessions/<old-id>/ and start a fresh folder.
+        _ = Qwen4AgentToolExecutor.startNewSession()
         messages.removeAll()
         needsRestoredContextCarry = false
         savePersistedChat()
@@ -1545,12 +1554,19 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
         navigationController?.navigationBar.scrollEdgeAppearance = navAppearance
         navigationController?.navigationBar.tintColor = .systemCyan
 
-        navigationItem.leftBarButtonItem = UIBarButtonItem(
+        let reloadBtn = UIBarButtonItem(
             image: UIImage(systemName: "arrow.clockwise"),
             style: .plain,
             target: self,
             action: #selector(reloadHTML)
         )
+        let shareBtn = UIBarButtonItem(
+            image: UIImage(systemName: "square.and.arrow.up"),
+            style: .plain,
+            target: self,
+            action: #selector(shareHTML)
+        )
+        navigationItem.leftBarButtonItems = [reloadBtn, shareBtn]
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .done,
             target: self,
@@ -1678,6 +1694,11 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
         webView?.loadHTMLString(htmlString, baseURL: nil)
     }
 
+    @objc private func shareHTML() {
+        let name = (title?.lowercased().hasSuffix(".html") == true) ? title : nil
+        InAppHTMLSharePresenter.share(html: htmlString, suggestedFilename: name, from: self)
+    }
+
     @objc private func closePreview() {
         teardownWebView()
         dismiss(animated: true)
@@ -1726,6 +1747,80 @@ private enum InAppHTMLPreviewPresenter {
         let nav = UINavigationController(rootViewController: vc)
         nav.modalPresentationStyle = .fullScreen
         top.present(nav, animated: true)
+    }
+}
+
+/// Shares generated HTML as a real `.html` file via the native iOS Share Sheet (AirDrop, Files, Messages, Safari, etc.).
+@MainActor
+private enum InAppHTMLSharePresenter {
+    static func share(html: String, suggestedFilename: String? = nil, from presenter: UIViewController? = nil) {
+        let filename = resolvedFilename(html: html, suggested: suggestedFilename)
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        do {
+            try Data(html.utf8).write(to: fileURL, options: .atomic)
+        } catch {
+            return
+        }
+
+        let targetVC: UIViewController? = {
+            if let presenter { return presenter }
+            guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+                  let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                    ?? scene.windows.first?.rootViewController else {
+                return nil
+            }
+            var top = root
+            while let next = top.presentedViewController {
+                top = next
+            }
+            return top
+        }()
+
+        guard let vc = targetVC else { return }
+        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let pop = activity.popoverPresentationController {
+            pop.sourceView = vc.view
+            pop.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.midY, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        vc.present(activity, animated: true)
+    }
+
+    private static func resolvedFilename(html: String, suggested: String?) -> String {
+        if let s = suggested?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            let clean = slug(s.replacingOccurrences(of: ".html", with: "", options: .caseInsensitive)
+                .replacingOccurrences(of: ".htm", with: "", options: .caseInsensitive))
+            if !clean.isEmpty { return "\(clean).html" }
+        }
+        if let re = try? NSRegularExpression(pattern: #"<title[^>]*>([^<]{1,48})</title>"#, options: [.caseInsensitive]) {
+            let ns = html as NSString
+            if let m = re.firstMatch(in: html, range: NSRange(location: 0, length: min(ns.length, 2048))) {
+                let rawTitle = ns.substring(with: m.range(at: 1))
+                let clean = slug(rawTitle)
+                if !clean.isEmpty { return "\(clean).html" }
+            }
+        }
+        return "anemll-forge.html"
+    }
+
+    private static func slug(_ raw: String) -> String {
+        let lower = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = ""
+        var prevDash = false
+        for ch in lower {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                out.append(ch)
+                prevDash = false
+            } else if !prevDash && !out.isEmpty {
+                out.append("-")
+                prevDash = true
+            }
+            if out.count >= 36 { break }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out
     }
 }
 
@@ -2650,6 +2745,21 @@ private struct AssistantBubbleView: View {
                                             .cornerRadius(6)
                                     }
                                     .buttonStyle(.plain)
+                                    Button(action: {
+                                        let target = (runPath?.isEmpty == false) ? runPath! : "latest.html"
+                                        if let html = Qwen4AgentToolExecutor.readSavedFile(relativePath: target) {
+                                            InAppHTMLSharePresenter.share(html: html, suggestedFilename: target == "latest.html" ? nil : target)
+                                        }
+                                    }) {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(Color.white.opacity(0.10))
+                                            .foregroundColor(.cyan)
+                                            .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                                 .padding(.top, 2)
                             }
@@ -3193,6 +3303,20 @@ private struct MarkdownAnswerView: View {
                                             .padding(.vertical, 5)
                                             .background(isStreaming ? Color.green.opacity(0.18) : Color.green.opacity(0.88))
                                             .foregroundColor(isStreaming ? .gray : .black)
+                                            .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isStreaming)
+
+                                    Button(action: {
+                                        InAppHTMLSharePresenter.share(html: content)
+                                    }) {
+                                        Label("Share", systemImage: "square.and.arrow.up")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(isStreaming ? Color.white.opacity(0.04) : Color.cyan.opacity(0.16))
+                                            .foregroundColor(isStreaming ? .gray : .cyan)
                                             .cornerRadius(6)
                                     }
                                     .buttonStyle(.plain)

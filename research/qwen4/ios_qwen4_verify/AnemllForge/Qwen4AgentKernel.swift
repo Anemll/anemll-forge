@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import os
 
 // MARK: - Local Qwen4 Agentic Kernel (Pi-style Minimal Core + Progressive Disclosure + Zero-Bloat Swift Tools)
 // Note: Qwen4ToolCall, AgentToolEventStatus, AgentSourceLink, and AgentToolEvent live in ChatStream.swift
@@ -179,6 +180,8 @@ enum Qwen4AgentToolExecutor {
     private static let maxSearchChars = 4200
     private static let maxNoteBytes = 128 * 1024
     private static let maxReadReturnChars = 7500
+    private static let maxArchivedSessions = 20
+    private static let sessionIdLock = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     /// Registered by the UI layer to open a saved HTML file (or the latest generated HTML block) in the built-in full-screen WKWebView.
     @MainActor
@@ -193,9 +196,11 @@ enum Qwen4AgentToolExecutor {
     static var onSavedHTMLUpdated: ((_ relativePath: String, _ newHTML: String) -> Void)? = nil
 
     static func writeTurnLog(_ lines: [String]) {
-        let url = workspaceDir.appendingPathComponent("last_turn.log")
         let body = String(lines.joined(separator: "\n").prefix(16 * 1024))
-        try? body.write(to: url, atomically: true, encoding: .utf8)
+        let sessionLog = activeSessionDir.appendingPathComponent("last_turn.log")
+        try? body.write(to: sessionLog, atomically: true, encoding: .utf8)
+        let rootLog = workspaceDir.appendingPathComponent("last_turn.log")
+        try? body.write(to: rootLog, atomically: true, encoding: .utf8)
     }
 
     static var workspaceDir: URL {
@@ -203,6 +208,83 @@ enum Qwen4AgentToolExecutor {
         let dir = docs.appendingPathComponent("agent")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    static var sessionsRootDir: URL {
+        let dir = workspaceDir.appendingPathComponent("sessions")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static var currentSessionPointerURL: URL {
+        workspaceDir.appendingPathComponent("current_session.txt")
+    }
+
+    private static func makeNewSessionId() -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd-HHmmss"
+        let suffix = String(UUID().uuidString.prefix(4)).lowercased()
+        return "\(df.string(from: Date()))-\(suffix)"
+    }
+
+    static var currentSessionId: String {
+        sessionIdLock.withLock { cached in
+            if let existing = cached, !existing.isEmpty { return existing }
+            if let saved = try? String(contentsOf: currentSessionPointerURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !saved.isEmpty,
+               sanitizeRelativePath(saved) != nil {
+                cached = saved
+                return saved
+            }
+            let fresh = makeNewSessionId()
+            try? fresh.write(to: currentSessionPointerURL, atomically: true, encoding: .utf8)
+            cached = fresh
+            return fresh
+        }
+    }
+
+    static var activeSessionDir: URL {
+        let dir = sessionsRootDir.appendingPathComponent(currentSessionId)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Starts a fresh isolated session folder (`Documents/agent/sessions/<id>/`) while preserving archived sessions and shared notes.
+    @discardableResult
+    static func startNewSession() -> String {
+        let fresh = makeNewSessionId()
+        sessionIdLock.withLock { cached in
+            cached = fresh
+        }
+        try? fresh.write(to: currentSessionPointerURL, atomically: true, encoding: .utf8)
+        let dir = sessionsRootDir.appendingPathComponent(fresh)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        pruneOldSessions()
+        return fresh
+    }
+
+    private static func pruneOldSessions() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: sessionsRootDir.path) else { return }
+        let sorted = entries.filter { !$0.hasPrefix(".") }.sorted()
+        guard sorted.count > maxArchivedSessions else { return }
+        for old in sorted.prefix(sorted.count - maxArchivedSessions) {
+            try? fm.removeItem(at: sessionsRootDir.appendingPathComponent(old))
+        }
+    }
+
+    /// Shared personal memory & skills live at Documents/agent/; session artifacts & HTML files live in Documents/agent/sessions/<id>/.
+    static func isSharedWorkspacePath(_ rel: String) -> Bool {
+        let lower = rel.lowercased()
+        return lower == "memory.md" || lower == "user.md" || lower.hasPrefix("skills/")
+    }
+
+    static func resolveFileURL(relativePath: String) -> URL? {
+        guard let rel = sanitizeRelativePath(relativePath) else { return nil }
+        let base = isSharedWorkspacePath(rel) ? workspaceDir : activeSessionDir
+        return base.appendingPathComponent(rel)
     }
 
     static var skillsDir: URL {
@@ -1279,11 +1361,10 @@ enum Qwen4AgentToolExecutor {
         return trimmed
     }
 
-    /// Saves a generated HTML file atomically into Documents/agent/<relativePath> (default `latest.html`).
+    /// Saves a generated HTML file atomically into the active session folder (`Documents/agent/sessions/<id>/<relativePath>`, default `latest.html`).
     @discardableResult
     static func saveHTMLFile(_ html: String, relativePath: String = "latest.html") -> Bool {
-        guard let rel = sanitizeRelativePath(relativePath) else { return false }
-        let fileURL = workspaceDir.appendingPathComponent(rel)
+        guard let fileURL = resolveFileURL(relativePath: relativePath) else { return false }
         try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = Data(html.utf8.prefix(maxNoteBytes))
         do {
@@ -1294,10 +1375,9 @@ enum Qwen4AgentToolExecutor {
         }
     }
 
-    /// Reads a saved UTF-8 text/HTML file from Documents/agent/<relativePath>.
+    /// Reads a saved UTF-8 text/HTML file from the active session folder (or shared workspace for USER.md / MEMORY.md / skills/).
     static func readSavedFile(relativePath: String) -> String? {
-        guard let rel = sanitizeRelativePath(relativePath) else { return nil }
-        let fileURL = workspaceDir.appendingPathComponent(rel)
+        guard let fileURL = resolveFileURL(relativePath: relativePath) else { return nil }
         guard let data = try? Data(contentsOf: fileURL) else { return nil }
         return String(data: data.prefix(maxNoteBytes), encoding: .utf8)
     }
@@ -1346,31 +1426,44 @@ enum Qwen4AgentToolExecutor {
         let fm = FileManager.default
         switch op {
         case "ls":
-            guard let items = try? fm.contentsOfDirectory(atPath: workspaceDir.path) else {
-                return ("Workspace is empty.", true)
-            }
-            let visible = items.filter { !$0.hasPrefix(".") && $0 != "last_chat.json" && $0 != "last_turn.log" }.sorted()
-            if visible.isEmpty {
-                return ("Documents/agent/ is empty.", true)
-            }
-            let formatted = visible.map { name -> String in
-                let url = workspaceDir.appendingPathComponent(name)
-                if let attrs = try? fm.attributesOfItem(atPath: url.path),
-                   let sz = attrs[.size] as? Int {
-                    return "\(name) (\(sz) bytes)"
+            let sessItems = ((try? fm.contentsOfDirectory(atPath: activeSessionDir.path)) ?? [])
+                .filter { !$0.hasPrefix(".") && $0 != "chat.json" && $0 != "last_turn.log" }
+                .sorted()
+            let sharedItems = ((try? fm.contentsOfDirectory(atPath: workspaceDir.path)) ?? [])
+                .filter {
+                    let lc = $0.lowercased()
+                    return lc == "memory.md" || lc == "user.md"
                 }
-                return name
+                .sorted()
+            if sessItems.isEmpty && sharedItems.isEmpty {
+                return ("Session \(currentSessionId) workspace is empty.", true)
             }
-            return ("Documents/agent/ files:\n" + formatted.joined(separator: "\n"), true)
+            var lines: [String] = []
+            if !sessItems.isEmpty {
+                lines.append("Session files (sessions/\(currentSessionId)/):")
+                for name in sessItems {
+                    let url = activeSessionDir.appendingPathComponent(name)
+                    let sz = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                    lines.append("  \(name) (\(sz) bytes)")
+                }
+            }
+            if !sharedItems.isEmpty {
+                lines.append("Shared notes (Documents/agent/):")
+                for name in sharedItems {
+                    let url = workspaceDir.appendingPathComponent(name)
+                    let sz = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                    lines.append("  \(name) (\(sz) bytes)")
+                }
+            }
+            return (lines.joined(separator: "\n"), true)
 
         case "read":
-            guard let rel = sanitizeRelativePath(path) else {
+            guard let rel = sanitizeRelativePath(path), let fileURL = resolveFileURL(relativePath: rel) else {
                 return ("Error: invalid relative file path.", false)
             }
-            let fileURL = workspaceDir.appendingPathComponent(rel)
             guard let data = try? Data(contentsOf: fileURL),
                   let text = String(data: data.prefix(maxNoteBytes), encoding: .utf8) else {
-                return ("File '\(rel)' does not exist yet.", false)
+                return ("File '\(rel)' does not exist in this session yet.", false)
             }
             let lines = text.components(separatedBy: "\n")
             let total = lines.count
@@ -1389,11 +1482,11 @@ enum Qwen4AgentToolExecutor {
                 charBudget += entry.count + 1
                 lastShown = idx
             }
-            let header = "File Documents/agent/\(rel) (lines \(lo)-\(lastShown) of \(total)):"
+            let header = "File \(rel) (lines \(lo)-\(lastShown) of \(total)):"
             return (header + "\n" + numbered.joined(separator: "\n"), true)
 
         case "write":
-            guard let rel = sanitizeRelativePath(path) else {
+            guard let rel = sanitizeRelativePath(path), let fileURL = resolveFileURL(relativePath: rel) else {
                 return ("Error: invalid relative file path.", false)
             }
             var payload = content
@@ -1403,11 +1496,10 @@ enum Qwen4AgentToolExecutor {
                 if let latest = readSavedFile(relativePath: "latest.html") {
                     payload = latest
                 } else {
-                    return ("Error: 'content' is empty and Documents/agent/latest.html does not exist yet.", false)
+                    return ("Error: 'content' is empty and latest.html does not exist in this session yet.", false)
                 }
             }
             let data = Data(payload.utf8.prefix(maxNoteBytes))
-            let fileURL = workspaceDir.appendingPathComponent(rel)
             try? fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             do {
                 try data.write(to: fileURL, options: .atomic)
@@ -1420,17 +1512,17 @@ enum Qwen4AgentToolExecutor {
                         Self.onSavedHTMLUpdated?(rel, savedPayload)
                     }
                 }
-                return ("Saved \(data.count) bytes to Documents/agent/\(rel).", true)
+                return ("Saved \(data.count) bytes to \(rel).", true)
             } catch {
                 return ("Failed to write '\(rel)': \(error.localizedDescription)", false)
             }
 
         case "edit":
-            guard let rel = sanitizeRelativePath(path) else {
+            guard let rel = sanitizeRelativePath(path), let fileURL = resolveFileURL(relativePath: rel) else {
                 return ("Error: invalid relative file path.", false)
             }
             guard let existing = readSavedFile(relativePath: rel) else {
-                return ("Error: Documents/agent/\(rel) does not exist yet.", false)
+                return ("Error: '\(rel)' does not exist in this session yet.", false)
             }
             var hunks: [(find: String, replace: String)] = []
             let trimmedEdits = editsJson.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1467,10 +1559,9 @@ enum Qwen4AgentToolExecutor {
                 }
             }
             guard applied > 0 else {
-                return ("Edit failed: none of the \(hunks.count) 'find' snippet(s) matched Documents/agent/\(rel). Verify exact lines and retry op=edit.", false)
+                return ("Edit failed: none of the \(hunks.count) 'find' snippet(s) matched \(rel). Verify exact lines and retry op=edit.", false)
             }
 
-            let fileURL = workspaceDir.appendingPathComponent(rel)
             do {
                 try Data(current.utf8.prefix(maxNoteBytes)).write(to: fileURL, options: .atomic)
                 let lowerRel = rel.lowercased()
@@ -1486,7 +1577,7 @@ enum Qwen4AgentToolExecutor {
                 }
                 let oldLines = existing.components(separatedBy: "\n").count
                 let newLines = current.components(separatedBy: "\n").count
-                var msg = "Edited Documents/agent/\(rel) (\(applied)/\(hunks.count) hunks applied, \(oldLines) -> \(newLines) lines)."
+                var msg = "Edited \(rel) (\(applied)/\(hunks.count) hunks applied, \(oldLines) -> \(newLines) lines)."
                 if !failedIdx.isEmpty {
                     msg += " Missed hunk(s): \(failedIdx.map(String.init).joined(separator: ", "))."
                 }
