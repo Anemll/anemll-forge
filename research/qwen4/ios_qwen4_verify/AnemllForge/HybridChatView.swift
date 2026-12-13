@@ -1308,16 +1308,19 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
+    private static let iPhoneTetrisPrompt = "Make a complete, playable Tetris game in a single self-contained HTML5 file optimized for iPhone portrait screens (100dvh, overflow: hidden, touch-action: manipulation, user-select: none). Spread large, thumb-friendly touch buttons across the full viewport width at the bottom: place Left and Right spaced comfortably on the left side, and Rotate, Soft Drop, and Hard Drop on the right side (with generous touch hit targets and gaps). Include Score, Level, Lines, Next Piece preview, Start/Pause, and keyboard controls."
+
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
         ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
         ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
+        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisPrompt, "Make a playable iPhone Tetris game in HTML"),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
-        ("Tetris HTML", hybridTetrisShortcut, nil),
+        ("Tetris HTML", HybridChatView.iPhoneTetrisPrompt, "Make a playable iPhone Tetris game in HTML"),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
         ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
         ("8K Prefill", HybridChatView.build8KPrefillPrompt(), "[8K Prefill Test (~8,100 tokens)] Recall hidden passkey FORGE-NAX-8192 from Section 14 across 2×4K chunks."),
@@ -2620,6 +2623,44 @@ private struct MarkdownAnswerView: View {
                                 .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
                                 .modifier(ConditionalTextSelection(enabled: !isStreaming))
                                 .padding(9)
+                        }
+
+                        if isRunnableHTML || content.count > 360 {
+                            Divider().background(Color.white.opacity(0.10))
+                            HStack(spacing: 10) {
+                                if isRunnableHTML {
+                                    Button(action: {
+                                        InAppHTMLPreviewPresenter.present(html: content)
+                                    }) {
+                                        Label("Run HTML", systemImage: "play.fill")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(isStreaming ? Color.green.opacity(0.18) : Color.green.opacity(0.88))
+                                            .foregroundColor(isStreaming ? .gray : .black)
+                                            .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isStreaming)
+                                }
+                                Spacer()
+                                Button(action: {
+                                    UIPasteboard.general.string = content
+                                    copiedBlockId = bid
+                                }) {
+                                    Label(copiedBlockId == bid ? "Copied" : "Copy", systemImage: copiedBlockId == bid ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color.white.opacity(0.08))
+                                        .foregroundColor(copiedBlockId == bid ? .green : .white.opacity(0.85))
+                                        .cornerRadius(6)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.05))
                         }
                     }
                     .background(Color.black.opacity(0.45))
