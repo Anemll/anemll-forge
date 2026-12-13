@@ -880,7 +880,7 @@ final class HybridChatViewModel: ObservableObject {
                     currentTurnPrompt = normalPromptTurn
                 }
 
-                let maxRounds = isAgent ? 5 : 1
+                let maxRounds = isAgent ? 8 : 1
                 var seenToolSignatures = Set<String>()
                 var htmlTestRuns = 0
                 var hadAnyToolCall = false
@@ -978,9 +978,9 @@ final class HybridChatViewModel: ObservableObject {
                                                 st.aborted = true
                                             } else if !isFileWrite && (lc.contains("<!doctype html") || lc.contains("<html")) {
                                                 st.aborted = true
-                                            } else if isFileEdit && st.toolChars > 2400 {
+                                            } else if isFileEdit && st.toolChars > 6000 {
                                                 st.aborted = true
-                                            } else if isFileWrite && st.toolChars > 4500 {
+                                            } else if isFileWrite && st.toolChars > 6000 {
                                                 st.aborted = true
                                             } else if !isFileWrite && !isFileEdit && st.toolChars > 1800 {
                                                 st.aborted = true
@@ -1127,7 +1127,7 @@ final class HybridChatViewModel: ObservableObject {
                     // Keep tool payload safely inside remaining context headroom so final synthesis never starves
                     let curPosNow = await sess.currentPos
                     let remToks = max(0, maxCtx - curPosNow)
-                    let maxToolChars = remToks < 2400 ? 1500 : 3800
+                    let maxToolChars = remToks < 2400 ? 1500 : (remToks >= 4800 ? 6000 : 3800)
                     let combinedToolOut = String(toolResults.joined(separator: "\n\n").prefix(maxToolChars))
                     let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
                     let nextIsFinal = htmlTestPassedThisRound || (round + 2 >= maxRounds) || (remToks < 1800)
@@ -2464,6 +2464,8 @@ private struct PulsingThinkingIndicator: View {
             Text(label)
                 .font(.system(size: 13.5, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(pulse ? 0.92 : 0.48))
+                .contentTransition(.identity)
+                .animation(nil, value: label)
             HStack(spacing: 3) {
                 ForEach(0..<3, id: \.self) { idx in
                     Circle()
@@ -2630,8 +2632,9 @@ private struct AssistantBubbleView: View {
                             }()
                             if isPassingHtmlTest || editedHtmlPath != nil {
                                 let runPath = editedHtmlPath ?? ev.call.arguments["path"]
+                                let autoPassed = isPassingHtmlTest || ev.outputPreview.contains("PASS:")
                                 HStack(spacing: 8) {
-                                    Text(isPassingHtmlTest ? "0 JS errors" : "Saved \(editedHtmlPath ?? "HTML")")
+                                    Text(autoPassed ? "0 JS errors" : "Saved \(editedHtmlPath ?? "HTML")")
                                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                         .foregroundColor(.green.opacity(0.95))
                                     Spacer()

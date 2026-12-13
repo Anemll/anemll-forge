@@ -23,7 +23,7 @@ enum Qwen4AgentPromptBuilder {
         {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch a saved/latest HTML file in the built-in browser (open_html; optional arg=filename in Documents/agent/).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name, external https:// URL (never data: URIs), or optional .html filename for open_html"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "file", "description": "Local sandboxed storage in Documents/agent/ (USER.md, MEMORY.md, latest.html, etc.): ls, read (numbered lines), write (save file; omit content with a .html path to copy latest.html), or edit (surgical find+replace without rewriting the whole file).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write", "edit"]}, "path": {"type": "string", "description": "Relative filename in Documents/agent/, e.g. MEMORY.md, latest.html, tetris.html"}, "content": {"type": "string", "description": "File text for op=write (omit for .html to copy latest.html)"}, "find": {"type": "string", "description": "Exact verbatim snippet to replace for op=edit"}, "replace": {"type": "string", "description": "Replacement snippet for op=edit"}, "start_line": {"type": "integer", "description": "Optional 1-based start line for op=read"}, "end_line": {"type": "integer", "description": "Optional 1-based end line for op=read"}}, "required": ["op"]}}}
+        {"type": "function", "function": {"name": "file", "description": "Local sandboxed storage in Documents/agent/ (USER.md, MEMORY.md, latest.html, etc.): ls, read (numbered lines), write (save file; omit content with a .html path to copy latest.html), or edit (surgical find+replace; supports single find+replace OR multi-hunk edits JSON array [{\"find\":\"...\",\"replace\":\"...\"}]). Editing an .html file automatically runs a headless JS smoke test.", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write", "edit"]}, "path": {"type": "string", "description": "Relative filename in Documents/agent/, e.g. MEMORY.md, latest.html, tetris.html"}, "content": {"type": "string", "description": "File text for op=write (omit for .html to copy latest.html)"}, "find": {"type": "string", "description": "Exact verbatim snippet to replace for single-hunk op=edit"}, "replace": {"type": "string", "description": "Replacement snippet for single-hunk op=edit"}, "edits": {"type": "string", "description": "JSON array of {\"find\":\"...\",\"replace\":\"...\"} objects to apply multiple hunks in one op=edit call"}, "start_line": {"type": "integer", "description": "Optional 1-based start line for op=read"}, "end_line": {"type": "integer", "description": "Optional 1-based end line for op=read"}}, "required": ["op"]}}}
         """)
         tools.append("""
         {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on Documents/agent/latest.html (or path) for JS runtime errors and viewport fit. Optional find+replace patches the file in-place and re-tests.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Optional .html filename in Documents/agent/ (defaults to latest.html)"}, "find": {"type": "string", "description": "Optional exact verbatim snippet to patch before re-testing"}, "replace": {"type": "string", "description": "Replacement snippet when find is provided"}}}}}
@@ -48,7 +48,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local files in Documents/agent/, HTML testing, or skill docs. For new HTML apps/games, write the ```html block directly in Markdown first (it auto-saves to Documents/agent/latest.html) — never stuff a full HTML page into tool arguments. To test or fix saved HTML, call html_test() and use file(op="edit", path="latest.html", find="...", replace="...") (or html_test(find, replace)) to patch only the buggy lines instead of rewriting the whole file. Use ios(action="open_html") when asked to open or play a saved HTML file. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local files in Documents/agent/, HTML testing, or skill docs. For new HTML apps/games, write the ```html block directly in Markdown first (it auto-saves to Documents/agent/latest.html) — never stuff a full HTML page into tool arguments. When asked to modify or fix a file you ALREADY wrote earlier in this same chat, DO NOT call file(op="read") to re-read it and DO NOT print Find/Replace diffs in prose — call file(op="edit", path="latest.html", edits=[{"find":"...","replace":"..."}, ...]) directly in 1 call (for 1 hunk, find+replace works too). Editing an .html file automatically runs a headless JS smoke test. Use ios(action="open_html") when asked to open or play a saved HTML file. Never fabricate tool results.
 
         # Tools
 
@@ -75,7 +75,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v9|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v10|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 
@@ -178,7 +178,7 @@ enum Qwen4AgentToolExecutor {
     private static let maxFetchChars = 3200
     private static let maxSearchChars = 4200
     private static let maxNoteBytes = 128 * 1024
-    private static let maxReadReturnChars = 4000
+    private static let maxReadReturnChars = 7500
 
     /// Registered by the UI layer to open a saved HTML file (or the latest generated HTML block) in the built-in full-screen WKWebView.
     @MainActor
@@ -266,11 +266,12 @@ enum Qwen4AgentToolExecutor {
             let content = call.arguments["content"] ?? ""
             let findStr = call.arguments["find"] ?? ""
             let replaceStr = call.arguments["replace"] ?? ""
+            let editsJson = call.arguments["edits"] ?? ""
             let startLine = Int(call.arguments["start_line"] ?? "")
             let endLine = Int(call.arguments["end_line"] ?? "")
             let r = await executeFileOp(
                 op: op, path: path, content: content,
-                find: findStr, replace: replaceStr,
+                find: findStr, replace: replaceStr, editsJson: editsJson,
                 startLine: startLine, endLine: endLine
             )
             return (r.0, r.1, [])
@@ -1338,6 +1339,7 @@ enum Qwen4AgentToolExecutor {
         content: String,
         find: String,
         replace: String,
+        editsJson: String,
         startLine: Int?,
         endLine: Int?
     ) async -> (String, Bool) {
@@ -1373,7 +1375,7 @@ enum Qwen4AgentToolExecutor {
             let lines = text.components(separatedBy: "\n")
             let total = lines.count
             let lo = max(1, startLine ?? 1)
-            let defaultEnd = min(total, lo + 119)
+            let defaultEnd = min(total, lo + 239)
             let hi = min(total, max(lo, endLine ?? defaultEnd))
             var numbered: [String] = []
             var charBudget = 0
@@ -1427,31 +1429,72 @@ enum Qwen4AgentToolExecutor {
             guard let rel = sanitizeRelativePath(path) else {
                 return ("Error: invalid relative file path.", false)
             }
-            let trimmedFind = find.trimmingCharacters(in: .newlines)
-            guard !trimmedFind.isEmpty else {
-                return ("Error: provide a non-empty verbatim 'find' snippet for op=edit.", false)
-            }
             guard let existing = readSavedFile(relativePath: rel) else {
                 return ("Error: Documents/agent/\(rel) does not exist yet.", false)
             }
-            guard let patched = patchSnippet(in: existing, find: trimmedFind, replace: replace) else {
-                return ("Edit failed: 'find' snippet was not found in Documents/agent/\(rel). Call file(op=\"read\", path=\"\(rel)\", start_line=...) to inspect exact lines, then retry op=edit.", false)
+            var hunks: [(find: String, replace: String)] = []
+            let trimmedEdits = editsJson.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedEdits.isEmpty,
+               let data = trimmedEdits.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                for obj in arr {
+                    if let f = obj["find"] as? String {
+                        let cleanF = f.trimmingCharacters(in: .newlines)
+                        if !cleanF.isEmpty {
+                            let rep = (obj["replace"] as? String) ?? ""
+                            hunks.append((cleanF, rep))
+                        }
+                    }
+                }
             }
+            if hunks.isEmpty {
+                let trimmedFind = find.trimmingCharacters(in: .newlines)
+                guard !trimmedFind.isEmpty else {
+                    return ("Error: provide 'find'+'replace' or a JSON array in 'edits' for op=edit.", false)
+                }
+                hunks.append((trimmedFind, replace))
+            }
+
+            var current = existing
+            var applied = 0
+            var failedIdx: [Int] = []
+            for (idx, h) in hunks.enumerated() {
+                if let next = patchSnippet(in: current, find: h.find, replace: h.replace) {
+                    current = next
+                    applied += 1
+                } else {
+                    failedIdx.append(idx + 1)
+                }
+            }
+            guard applied > 0 else {
+                return ("Edit failed: none of the \(hunks.count) 'find' snippet(s) matched Documents/agent/\(rel). Verify exact lines and retry op=edit.", false)
+            }
+
             let fileURL = workspaceDir.appendingPathComponent(rel)
             do {
-                try Data(patched.utf8.prefix(maxNoteBytes)).write(to: fileURL, options: .atomic)
+                try Data(current.utf8.prefix(maxNoteBytes)).write(to: fileURL, options: .atomic)
                 let lowerRel = rel.lowercased()
-                if lowerRel.hasSuffix(".html") || lowerRel.hasSuffix(".htm") {
+                let isHTML = lowerRel.hasSuffix(".html") || lowerRel.hasSuffix(".htm")
+                if isHTML {
                     if rel != "latest.html" {
-                        _ = saveHTMLFile(patched, relativePath: "latest.html")
+                        _ = saveHTMLFile(current, relativePath: "latest.html")
                     }
+                    let savedCurrent = current
                     await MainActor.run {
-                        Self.onSavedHTMLUpdated?(rel, patched)
+                        Self.onSavedHTMLUpdated?(rel, savedCurrent)
                     }
                 }
                 let oldLines = existing.components(separatedBy: "\n").count
-                let newLines = patched.components(separatedBy: "\n").count
-                return ("Edited Documents/agent/\(rel) (\(oldLines) -> \(newLines) lines). Call html_test(path=\"\(rel)\") to verify if this is an HTML app.", true)
+                let newLines = current.components(separatedBy: "\n").count
+                var msg = "Edited Documents/agent/\(rel) (\(applied)/\(hunks.count) hunks applied, \(oldLines) -> \(newLines) lines)."
+                if !failedIdx.isEmpty {
+                    msg += " Missed hunk(s): \(failedIdx.map(String.init).joined(separator: ", "))."
+                }
+                if isHTML, let tester = await MainActor.run(body: { Self.testLatestHTMLHandler }) {
+                    let (testReport, _) = await tester(rel, nil, nil)
+                    msg += "\nAuto html_test: \(testReport)"
+                }
+                return (msg, failedIdx.isEmpty)
             } catch {
                 return ("Failed to save edit to '\(rel)': \(error.localizedDescription)", false)
             }
