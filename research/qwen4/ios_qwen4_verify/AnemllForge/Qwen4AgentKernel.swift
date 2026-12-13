@@ -29,7 +29,7 @@ enum Qwen4AgentPromptBuilder {
         {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on Documents/agent/latest.html (or path) for JS runtime errors and viewport fit. Optional find+replace patches the file in-place and re-tests.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Optional .html filename in Documents/agent/ (defaults to latest.html)"}, "find": {"type": "string", "description": "Optional exact verbatim snippet to patch before re-testing"}, "replace": {"type": "string", "description": "Replacement snippet when find is provided"}}}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "skill", "description": "Load on-demand instructions for a skill listed in the skill index.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Skill name"}}, "required": ["name"]}}}
+        {"type": "function", "function": {"name": "skill", "description": "Load on-demand docs ONLY for an exact skill name explicitly listed under Available skills below (never guess unlisted skill names).", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name from Available skills"}}, "required": ["name"]}}}
         """)
 
         skills.append("- ios_controls: triggering Apple Shortcuts (HomeKit, timers, Focus, apps) and safe iOS URL schemes")
@@ -75,7 +75,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v10|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v11|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 

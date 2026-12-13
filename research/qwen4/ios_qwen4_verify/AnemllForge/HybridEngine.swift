@@ -1845,9 +1845,14 @@ actor Qwen4HybridSession {
     }
 
     private func runAneGdnTileZeroCopy(_ L: LayerSlot, T: Int, tOff: Int) async throws {
+        guard let fnP64 = L.fnGdnP128 else {
+            // T6-only resident layer (fnGdnP128 released to save RAM) — fall back safely to T6 prefill.
+            try await runAneLayerPrefill(L, T: T, pos0: 0, tOff: tOff)
+            return
+        }
         var sc = L.stateCur
         try await runAneGdnTileZeroCopyCore(
-            fnP64: L.fnGdnP128!, fnP32: L.fnGdnP32, fnT6: L.fnGdnT6, hasRecNext: L.hasRecNext,
+            fnP64: fnP64, fnP32: L.fnGdnP32, fnT6: L.fnGdnT6, hasRecNext: L.hasRecNext,
             convState: L.convState, recState: L.recState,
             convAll6: L.convAll6, recAll6: L.recAll6, kh6: L.kh6, vh6: L.vh6, bg6: L.bg6,
             stateCur: &sc, T: T, tOff: tOff
@@ -2266,8 +2271,9 @@ actor Qwen4HybridSession {
             if !isAneLayer(il) {
                 var end = il + 1
                 while end < 40 && !isAneLayer(end) { end += 1 }
+                let nextSupportsZC = useStreamGdn30 || (end < 40 && layers[end]?.fnGdnP128 != nil)
                 let canHandoffToAne = useSeqPf && T >= 1024 && pfUseCross &&
-                    end >= 2 && end < 40 && isAneGdnLayer(end)
+                    end >= 2 && end < 40 && isAneGdnLayer(end) && nextSupportsZC
                 let tg0 = CFAbsoluteTimeGetCurrent()
                 if canHandoffToAne {
                     if end - 1 > il {
@@ -2349,7 +2355,7 @@ actor Qwen4HybridSession {
                 } else {
                     if useSeqPf && T >= 1024 && !L.isQSA {
                         let tiles = Self.makePrefillTiles(T: T, mode: pfTileMode, headTok: pfHeadTok, midMax: pfMidMax, step: pfStep)
-                        let useZC = pfUseZC && pfCurP64.count >= (T / pfStep)
+                        let useZC = pfUseZC && (L.fnGdnP128 != nil) && pfCurP64.count >= (T / pfStep)
                         if prevTileCommitted == nil {
                             let tp0 = CFAbsoluteTimeGetCurrent()
                             if useZC {
@@ -2374,8 +2380,9 @@ actor Qwen4HybridSession {
                             prevTileCommitted = nil
                         } else {
                             // Decoupled 3-Engine Zero-Copy Wavefront: ANE (stream) || GPU MoE (gpuPostQueue -> eng->queue) || NVMe (early_pf on tile 0)!
+                            let nextSupportsZC = useStreamGdn30 || ((il + 1) < 40 && layers[il + 1]?.fnGdnP128 != nil)
                             let canFuseNextPerTile = pfUseCross && tiles.count >= 2 && tiles.count <= 16 &&
-                                (il + 1) >= 2 && (il + 1) < 40 && isAneGdnLayer(il + 1)
+                                (il + 1) >= 2 && (il + 1) < 40 && isAneGdnLayer(il + 1) && (!useZC || nextSupportsZC)
                             let curSems: [DispatchSemaphore]? = canFuseNextPerTile
                                 ? (0..<tiles.count).map { _ in DispatchSemaphore(value: 0) } : nil
                             let curIl = Int32(il)
