@@ -34,7 +34,7 @@ class PlacementChecks(unittest.TestCase):
         self.path.write_bytes(plistlib.dumps({"Package Version": {"7.1.2": package}}))
 
     def test_valid(self):
-        for arch, mode in (("h17g", 1), ("h18g", 2), ("h19p", 2)):
+        for arch, mode in (("h17g", 1), ("h18p", 1), ("h18g", 2), ("h19p", 2)):
             self.write(arch=arch, mode=mode)
             self.assertEqual(verify_manifest(self.path, arch, 2), (2, 4))
 

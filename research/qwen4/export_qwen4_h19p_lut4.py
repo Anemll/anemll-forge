@@ -506,9 +506,29 @@ class LMHeadDraftShared(nn.Module):
 
 def compile_h19p(src: Path, dst: Path, expected_fns: int, platform: str = "iOS", arch: str = "h19p") -> tuple[float, int, int]:
     shutil.rmtree(dst, ignore_errors=True)
-    # CRITICAL for A20 Pro (h19p) / M6 (h18g) dual-ANE: MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 compiles ONLY the
-    # bonded dual-ANE procedure variant (mode 0 compiles BOTH bonded + non-bonded -> ~2x wired RAM!).
-    bonded_mode = "1" if arch.startswith("h17") else "2"
+    if os.environ.get("QWEN4_PACKAGE_ONLY") == "1":
+        pkg_dst = dst.with_suffix(".aimodel") if dst.suffix == ".aimodelc" else dst
+        pkg_tmp_stem = dst.with_name(dst.stem + "_pkg_tmp")
+        pkg_tmp = pkg_tmp_stem.with_suffix(".aimodel")
+        shutil.rmtree(pkg_tmp, ignore_errors=True)
+        cmd = [
+            "xcrun", os.environ.get("QWEN4_COREAI_BUILD", "coreai-build"), "package", str(src),
+            "--platform", platform,
+            "--min-deployment-version", "27.0",
+            "--output", str(pkg_tmp_stem),
+        ]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        if p.returncode != 0 or not pkg_tmp.exists():
+            lines = [l for l in (p.stdout + p.stderr).splitlines() if not l.startswith("objc[")]
+            raise RuntimeError(f"coreai-build package failed for {src.name}: " + "\n".join(lines[-25:]))
+        shutil.rmtree(src, ignore_errors=True)
+        shutil.rmtree(pkg_dst, ignore_errors=True)
+        pkg_tmp.rename(pkg_dst)
+        sz = sum(f.stat().st_size for f in pkg_dst.rglob("*") if f.is_file()) / 1e6
+        return sz, expected_fns, expected_fns
+    # CRITICAL: A20 Pro (h19p) / M6 (h18g/h18c/h18d) dual-ANE require Mode 2 (bonded only, 1x RAM);
+    # A19 Pro (h18p) / M5 (h17*) single-ANE require Mode 1 (non-bonded only, 1x RAM). Never Mode 0 (~2x RAM!).
+    bonded_mode = "1" if (arch.startswith("h17") or arch == "h18p") else "2"
     env = {**os.environ, "MPSGRAPH_ANE_BONDED_COMPILE_MODE": bonded_mode}
     cmd = [
         "xcrun", os.environ.get("QWEN4_COREAI_BUILD", "coreai-build"), "compile", str(src),

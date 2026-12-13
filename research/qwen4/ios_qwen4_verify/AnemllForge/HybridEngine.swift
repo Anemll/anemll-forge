@@ -464,7 +464,7 @@ private final class AneShExpRunner: @unchecked Sendable {
     var waitMs: Double = 0
 
     init(url: URL, dev: MTLDevice, eng: OpaquePointer, prefillRows: Int? = nil) async throws {
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let env = ProcessInfo.processInfo.environment
         let worker = env["Q4H_ANE_SH_WORKER"] == "1"
         let queueDecode = prefillRows == nil && !worker && env["Q4H_ANE_SH_QUEUE"] == "1"
@@ -765,8 +765,17 @@ private struct SendableBox<T>: @unchecked Sendable {
 }
 
 actor Qwen4HybridSession {
-    static let defaultAneLayers = 6 // 2 t6-only INT8 Mode-2 GDN chunks (L00..02, L16..18) + 40L ANE ShExp (46 ANE calls/cyc, 536 MB wired, 741+ t/s 4K, 43+ t/s C11!)
-    static let expectedBundles = 3 // 2 t6-only INT8 GDN chunks + 1 40L INT8 ShExp bundle
+    /// Optimal default ANE GDN decode layer count per Apple Silicon generation:
+    /// - Single-ANE A19 Pro (h18p, Mode 1): 0L ANE GDN + 40L ANE ShExp || 40L Metal 4 NAX
+    ///   (456 t/s 4K prefill, 396 t/s 8K prefill, 85.9 ms/cyc warm decode, 2.4× less prefill energy, +1.5 GB RAM).
+    /// - Dual-ANE A20 / A20 Pro (h19p, Mode 2): 6L t6-only ANE GDN (L00..02, L16..18) + 40L ANE ShExp + 30L p128 prefill
+    ///   (791 t/s 4K prefill, 42+ t/s warm decode).
+    static var defaultAneLayers: Int {
+        ModelWeightsManager.isSingleAneChip ? 0 : 6
+    }
+    static var expectedBundles: Int {
+        ModelWeightsManager.isSingleAneChip ? 1 : 3
+    }
     static let draftVocabSize = 73728
 
     static func interleavedChunkIndices(aneLayers: Int) -> [Int] {
@@ -928,19 +937,20 @@ actor Qwen4HybridSession {
         onProgress: @escaping @Sendable (String) -> Void
     ) async throws -> ([AIModel], [LayerSlot?]) {
         let t0 = CFAbsoluteTimeGetCurrent()
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let aneOpts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
-        let names = chunkIndices.map { String(format: "chunk_%02d_%02d.aimodelc", $0 * 4, $0 * 4 + 3) }
+        let stems = chunkIndices.map { String(format: "chunk_%02d_%02d", $0 * 4, $0 * 4 + 3) }
         let arch = AIModel.deviceArchitectureName
         let maskLayers = aneMask.nonzeroBitCount
-        onProgress("Loading \(names.count) INT8 Mode-2 ANE chunks (\(maskLayers)/40L, \(arch))...")
+        onProgress("Loading \(stems.count) INT8 Mode-\(ModelWeightsManager.aneBondedMode) ANE chunks (\(maskLayers)/40L, \(arch))...")
 
         // Serialize AIModel specialization to avoid spawning concurrent libODIECompiler
         // thread pools during first-run CoreAI ANE compilation.
         var chunks: [AIModel] = []
-        chunks.reserveCapacity(names.count)
-        for (i, n) in names.enumerated() {
-            let u = aneDir.appendingPathComponent(n)
+        chunks.reserveCapacity(stems.count)
+        for (i, stem) in stems.enumerated() {
+            let u = ModelWeightsManager.resolveBundleURL(in: aneDir, stem: stem)
+            let n = u.lastPathComponent
             let tb0 = CFAbsoluteTimeGetCurrent()
             let m = try await AIModel(contentsOf: u, options: aneOpts)
             let bSec = CFAbsoluteTimeGetCurrent() - tb0
@@ -953,8 +963,8 @@ actor Qwen4HybridSession {
             )
             let verb = bSec > 3.0 ? "Compiled" : "Loaded"
             onProgress(String(format: "%@ ANE %d/%d: %@ (%.1fs) | fp=%.0f MB",
-                              verb, i + 1, names.count,
-                              n.replacingOccurrences(of: ".aimodelc", with: ""),
+                              verb, i + 1, stems.count,
+                              stem,
                               CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic()))
         }
         let modeStr = getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE").map { String(cString: $0) } ?? "unset"
@@ -994,7 +1004,7 @@ actor Qwen4HybridSession {
         // Explicit Q4H_SPIN_US env or CLI -spin_us still overrides.
         setenv("Q4H_SPIN_US", "0", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
@@ -1007,22 +1017,23 @@ actor Qwen4HybridSession {
             if let i = procArgs.firstIndex(of: "-ane_t6_decode"), i + 1 < procArgs.count, let v = Int(procArgs[i + 1]) { return v != 0 }
             return true
         }()
-        let p128Dir = docs.appendingPathComponent("ane_h19p_m2_p128_int8")
-        let t6Dir   = docs.appendingPathComponent("ane_h19p_m2_t6_int8")
-        let hasP128Bundle = !forceP64 && fm.fileExists(atPath: p128Dir.appendingPathComponent("chunk_00_03.aimodelc").path)
+        let p128Dir = ModelWeightsManager.activeP128Dir()
+        let t6Dir   = ModelWeightsManager.activeT6Dir()
+        let hasP128Bundle = !forceP64 && ModelWeightsManager.hasBundle(in: p128Dir, stem: "chunk_00_03")
         let smallDir: URL = {
             for cand in [
-                docs.appendingPathComponent("ane_h19p_m2_p64_int8"),
-                p128Dir,
-                docs.appendingPathComponent("ane_h19p_chunks4"),
                 docs,
+                p128Dir,
+                docs.appendingPathComponent(ModelWeightsManager.aneSubdir),
+                docs.appendingPathComponent("ane_h19p_m2_p64_int8"),
+                docs.appendingPathComponent("ane_h19p_chunks4"),
             ] {
                 if fm.fileExists(atPath: cand.appendingPathComponent("small_weights.bin").path) &&
                    fm.fileExists(atPath: cand.appendingPathComponent("small_weights_manifest.json").path) {
                     return cand
                 }
             }
-            return docs.appendingPathComponent("ane_h19p_m2_p64_int8")
+            return docs
         }()
         let ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
         let plePath  = docs.appendingPathComponent("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file").path
@@ -1060,22 +1071,22 @@ actor Qwen4HybridSession {
         }
         let maskHasQsa = (mask & 0x8888888888) != 0
         let allT6Present = !maskHasQsa && !chunkIndices.isEmpty && chunkIndices.allSatisfy { c in
-            fm.fileExists(atPath: t6Dir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc/metadata.json", c * 4, c * 4 + 3)).path)
+            ModelWeightsManager.hasBundle(in: t6Dir, stem: String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3))
         }
         let useT6DecodeDir = wantT6Decode && (aneQuant != "lut4") && allT6Present
         let decodeAneDir: URL
         let prefillAneDir: URL
         if aneQuant == "lut4" {
-            decodeAneDir = docs.appendingPathComponent("ane_h19p_m2_p64_lut4")
+            decodeAneDir = docs.appendingPathComponent("ane_\(ModelWeightsManager.aneArchTag)_m2_p64_lut4")
             prefillAneDir = decodeAneDir
         } else if useT6DecodeDir {
             decodeAneDir = t6Dir
-            prefillAneDir = hasP128Bundle ? p128Dir : docs.appendingPathComponent("ane_h19p_m2_p64_int8")
+            prefillAneDir = hasP128Bundle ? p128Dir : docs.appendingPathComponent(ModelWeightsManager.aneSubdir)
         } else if hasP128Bundle && !maskHasQsa {
             decodeAneDir = p128Dir
             prefillAneDir = p128Dir
         } else {
-            decodeAneDir = docs.appendingPathComponent("ane_h19p_m2_p64_int8")
+            decodeAneDir = docs.appendingPathComponent(ModelWeightsManager.aneSubdir)
             prefillAneDir = decodeAneDir
         }
         let aneDir = decodeAneDir
@@ -1093,7 +1104,13 @@ actor Qwen4HybridSession {
         let settings = ProcessInfo.processInfo.environment
         let wantsLong = settings["Q4H_DUO_LONG"].map { $0 == "1" } ?? (longPrefill != .automatic)
         let reducedT6 = wantsLong && maxCtx > 16384 && (mask == 0x7 || mask == 0x1)
-        let duo = AIModel.deviceArchitectureName == "h19p" && useT6DecodeDir && hasP128Bundle &&
+        let archLower = AIModel.deviceArchitectureName.lowercased()
+        // On single-ANE A19 Pro (h18p) 0L+40Sh mode, enable Metal 4 decode layer views without turning on
+        // dual-ANE Duo defaults (Accelerate PLE hurt A19 Pro decode & 4K prefill due to DRAM contention).
+        if ModelWeightsManager.isSingleAneChip && mask == 0 && settings["Q4H_DECODE_LAYER_VIEWS"] == nil {
+            setenv("Q4H_DECODE_LAYER_VIEWS", "1", 0)
+        }
+        let duo = (archLower.hasPrefix("h19") || archLower.hasPrefix("h18")) && useT6DecodeDir && hasP128Bundle &&
             (mask == 0x70007 || reducedT6) && settings["Q4H_DUO_AUTO"] != "0"
         guard q4h_m4_init_hybrid_configured(e, Int32(maxCtx), mask, duo, longPrefill.profile) else {
             q4h_free(e)
@@ -1101,14 +1118,30 @@ actor Qwen4HybridSession {
         }
         if pinExpertCache {
             // Mode 17 = pin prefill seeds (bit 1) + pin decode fill slots (bit 16),
-            // safely capped at <= 78% of SLRU and paused automatically when avail < 1024 MiB.
-            q4h_m4_set_lock_slab(e, 17, 3400)
+            // strictly capped at <= 1,600 MiB and paused automatically when avail < 1,400 MiB or system wired > 56%.
+            q4h_m4_set_lock_slab(e, 17, 1600)
         }
         let dev = Unmanaged<MTLDevice>.fromOpaque(q4h_get_metal_device(e)!).takeUnretainedValue()
         let queue = Unmanaged<MTLCommandQueue>.fromOpaque(q4h_get_metal_queue(e)!).takeUnretainedValue()
         // Dedicated independent MTLCommandQueue for CoreAI ComputeStream so ANE executes 100% concurrently with Metal GPU MoE!
         let aneQueue = dev.makeCommandQueue() ?? queue
         let cs = ComputeStream(commandQueue: aneQueue)
+
+        // Hard pre-CoreAI safety guard: never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+)
+        // bundles into CoreAI on iOS 27.0 / 27.1 (prevents CoreAICompiler SIGSEGV).
+        if !ModelWeightsManager.isIOS27_2OrLater {
+            let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
+            if !incompatible.isEmpty {
+                let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
+                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                q4h_free(e)
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 27,
+                    userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                )
+            }
+        }
 
         // Proactive versioned CoreAI cache audit: automatically purges older cache and alerts user whenever recompile is needed.
         let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
@@ -1144,7 +1177,8 @@ actor Qwen4HybridSession {
                 fflush(stdout)
                 onProgress("Recompiling \(chunkIndices.count) ANE decode chunk(s)...")
                 for c in chunkIndices {
-                    let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", c * 4, c * 4 + 3))
+                    let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
+                    let u = ModelWeightsManager.resolveBundleURL(in: aneDir, stem: stem)
                     try? AIModelCache.default.deleteEntries(for: u)
                 }
                 do {
@@ -1169,14 +1203,15 @@ actor Qwen4HybridSession {
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
             return !gpuDecodeShared
         }()
-        let shURL = docs.appendingPathComponent("ane_h19p_m2_shexp40_int8/shexp_all40_t6.aimodelc")
+        let shDir = ModelWeightsManager.activeShExp40Dir()
+        let shURL = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_t6")
         var shRunner: AneShExpRunner? = nil
         if wantAneShExp && fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
             do {
-                onProgress("Compiling / loading 40/40L ANE Shared Expert (Mode-2 INT8)...")
+                onProgress("Compiling / loading 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
                 let r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
                 await CoreAICacheLedger.shared.record(
-                    bundleName: "shexp_all40_t6.aimodelc",
+                    bundleName: shURL.lastPathComponent,
                     modelURL: shURL,
                     bookmarkData: r.model.bookmarkData,
                     deviceArch: AIModel.deviceArchitectureName
@@ -1188,7 +1223,7 @@ actor Qwen4HybridSession {
                     UnsafeRawPointer(r.outBuf.baseAddress), Int32(r.outBuf.strideElems(1))
                 )
                 shRunner = r
-                onProgress(String(format: "Loaded 40/40L INT8 Mode-2 ANE Shared Expert (ShExp || GPU MoE) | fp=%.0f MB", hybridPhysFootprintMBPublic()))
+                onProgress(String(format: "Loaded 40/40L INT8 Mode-%@ ANE Shared Expert (ShExp || GPU MoE) | fp=%.0f MB", ModelWeightsManager.aneBondedMode, hybridPhysFootprintMBPublic()))
             } catch {
                 onProgress("ShExp40 ANE load skipped: \(error)")
             }
@@ -1200,7 +1235,7 @@ actor Qwen4HybridSession {
         if duo && (sharedMode == "1" || sharedMode == "2") {
             let block = settings["Q4H_ANE_PF_SH_BLOCK"] ?? (longDuo ? "3072" : "512")
             let rows = block == "3072" ? 3072 : 512
-            let url = shURL.deletingLastPathComponent().appendingPathComponent("shexp_all40_p\(rows).aimodelc")
+            let url = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_p\(rows)")
             do {
                 let runner = try await AneShExpRunner(url: url, dev: dev, eng: e, prefillRows: rows)
                 guard runner.bindPrefill(e, includeQSA: sharedMode == "2") else { throw NSError(domain: "Qwen4Hybrid", code: 15) }
@@ -1225,8 +1260,10 @@ actor Qwen4HybridSession {
         self.aneDirURL = prefillAneDir
         var all10 = true
         for c in 0..<10 {
-            let u = prefillAneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", c * 4, c * 4 + 3))
-            if !fm.fileExists(atPath: u.path) { all10 = false; break }
+            if !ModelWeightsManager.hasBundle(in: prefillAneDir, stem: String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)) {
+                all10 = false
+                break
+            }
         }
         self.hasAll10AneChunks = all10
         self.aneLayerIndices = ls.compactMap { $0?.index }
@@ -1258,9 +1295,17 @@ actor Qwen4HybridSession {
         }
 
         let t6Tag = useT6DecodeDir ? "t6-only+" : ""
-        onProgress(String(format: "Ready: %d/40L INT8 Mode-2 ANE (%@p%d) + %d/40L Metal 4 NAX in %.2fs | fp=%.0f MB | avail=%.0f MB",
-                          self.aneLayerCount, t6Tag, self.anePfStep, 40 - self.aneLayerCount,
-                          CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
+        let modeStr = ModelWeightsManager.aneBondedMode
+        let readySummary: String
+        if self.aneLayerCount == 0 && self.aneShExpRunner != nil {
+            readySummary = String(format: "Ready: 40/40L Metal 4 NAX + 40/40L INT8 Mode-%@ ANE ShExp in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                                  modeStr, CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
+        } else {
+            readySummary = String(format: "Ready: %d/40L INT8 Mode-%@ ANE (%@p%d) + %d/40L Metal 4 NAX in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                                  self.aneLayerCount, modeStr, t6Tag, self.anePfStep, 40 - self.aneLayerCount,
+                                  CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
+        }
+        onProgress(readySummary)
     }
 
     deinit {
@@ -1287,7 +1332,7 @@ actor Qwen4HybridSession {
 
     /// Toggles expert-cache mlock pinning live without reloading the engine (env Q4H_LOCK_SLAB still overrides).
     func setPinExpertCache(_ enabled: Bool) {
-        q4h_m4_set_lock_slab(eng, enabled ? 17 : 0, 3400)
+        q4h_m4_set_lock_slab(eng, enabled ? 17 : 0, 1600)
     }
 
     /// Trims only the coldest CRF SLRU tail via `MADV_FREE_REUSABLE` while keeping full SLRU capacity untouched.
@@ -1661,10 +1706,11 @@ actor Qwen4HybridSession {
     #endif
 
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
-        let bundleName = String(format: "chunk_%02d_%02d.aimodelc", chunkId * 4, chunkId * 4 + 3)
-        let u = aneDir.appendingPathComponent(bundleName)
+        let stem = String(format: "chunk_%02d_%02d", chunkId * 4, chunkId * 4 + 3)
+        let u = ModelWeightsManager.resolveBundleURL(in: aneDir, stem: stem)
+        let bundleName = u.lastPathComponent
         let arch = AIModel.deviceArchitectureName
 
         let tb0 = CFAbsoluteTimeGetCurrent()

@@ -8,7 +8,7 @@ import re
 
 def verify_manifest(path: Path, arch: str, expected: int) -> tuple[int, int]:
     """Return the verified function count and mode fields including duplicate records."""
-    mode = 1 if arch.startswith("h17") else 2
+    mode = 1 if (arch.startswith("h17") or arch == "h18p") else 2
     data = path.read_bytes()
     # Check every copy, including the keys for optimized resources. Looking
     # at counts alone would miss a missing descriptor in a single function.

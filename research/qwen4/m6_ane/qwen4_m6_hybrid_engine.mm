@@ -48,19 +48,34 @@ static inline id<MTLCommandBuffer> q4h_new_cb(id<MTLCommandQueue> queue) {
     return cb;
 }
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
-// CRITICAL for Apple A20 Pro (h19p) / M6 (h18g) dual-ANE:
+// CRITICAL for Apple A20 Pro (h19p) / M6 (h18g) dual-ANE vs A19 Pro (h18p) / M5 (h17) single-ANE:
 // Must run BEFORE main() and BEFORE CoreAI/MPSGraph initializes any global state.
 // Mode 2 compiles & loads ONLY the bonded dual-ANE variant (~1.0x wired memory, full dual-ANE speed);
-// mode 0 loads BOTH bonded + non-bonded (~2.0x wired memory!).
+// Mode 1 compiles & loads ONLY the non-bonded single-ANE variant (~1.0x wired memory, required on A19 Pro h18p);
+// Mode 0 loads BOTH bonded + non-bonded (~2.0x wired memory — never use!).
 __attribute__((constructor))
 static void q4h_force_ane_bonded_mode2(void) {
     if (!getenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE")) {
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1);
+        const char *mode = "2";
+#if TARGET_OS_IPHONE
+        char machine[64] = {0};
+        size_t sz = sizeof(machine) - 1;
+        if (sysctlbyname("hw.machine", machine, &sz, nullptr, 0) == 0) {
+            // iPhone18,* = iPhone 17 / 17 Pro / 17 Pro Max (A19 / A19 Pro, h18p single-ANE -> Mode 1)
+            // iPhone17,* = iPhone 16 / 16 Pro (A18 / A18 Pro, h17p single-ANE -> Mode 1)
+            // iPhone19,*+ = iPhone 18 Pro / Max / Duo (A20 / A20 Pro, h19p dual-ANE -> Mode 2)
+            if (strncmp(machine, "iPhone18,", 9) == 0 || strncmp(machine, "iPhone17,", 9) == 0) {
+                mode = "1";
+            }
+        }
+#endif
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", mode, 1);
     }
 }
 

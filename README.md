@@ -1,31 +1,47 @@
-# Anemll Forge (`v0.1.3-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A20 Pro)
+# Anemll Forge (`v0.1.4-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A19 Pro & A20 Pro)
 
 ![Anemll Forge v0.1.3-alpha: 56.4B Qwen4-35B-A3B on Apple A20 Pro (iOS 27.2+) — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: Research Preview (`v0.1.3`, branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 18 Pro / iPhone 18 Pro Max / Duo (Apple A20 Pro, `h19p`, iOS 27.2+)** across **CoreAI ANE (Mode-2 INT8)**, **Metal 4 NAX GPU**, **CPU Accelerate**, and **8-lane NVMe SSD streaming** — now with an opt-in **on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, inline-approved iOS actions, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
+> **Status: Research Preview (`v0.1.4`, branch `qwen4-35B`).**
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 17 Pro / 17 Pro Max (Apple A19 Pro, `h18p`)** and **iPhone 18 Pro / 18 Pro Max / Duo (Apple A20 Pro, `h19p`)** running **iOS 27.0–27.3+** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming** — with an opt-in **Pi-inspired on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, local file tools, 1-tap full-screen HTML5 runner + headless `html_test()`, iOS Files app workspace, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
 >
-> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on **iPhone 18 Pro / 18 Pro Max / Duo (iOS 27.2+)** without Xcode, or build from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo (iOS 27.0+)** without Xcode, or build from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
-| Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`753 tok/s`) |
+| Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`791 tok/s` A20 / `456 tok/s` A19) |
 | :---: | :---: |
 | ![Qwen4-35B-A3B Fast On-Device Decode Overview](docs/images/qwen4_decode_simple.jpg) | ![4K Prefill Three Engines in Parallel Overview](docs/images/qwen4_prefill_simple.jpg) |
 
 ---
 
-## What's New in `v0.1.3`
+## What's New in `v0.1.4`
 
 See [`HISTORY.md`](HISTORY.md), the [iOS settings & reproduction guide](research/qwen4/ios_qwen4_verify/README.md), and the [complete optimization log since `0.1.2`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) for full details.
 
-### 1. Local Agentic Mode (100% On-Device Qwen4-35B-A3B)
+### 1. Universal CoreAI `.aimodel` Bundles (iOS `27.0–27.3+`) & Apple A19 Pro (`h18p`) Support
+- **Zero OS-Version Lock-In (`iOS 27.0+`):** Shipped universal source `.aimodel` packages (`coreai-build package --platform iOS --min-deployment-version 27.0`) on [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (`main`), replacing OS-locked precompiled `.aimodelc` binaries that broke across `MPSGraph 7.0.63 / 7.1.2 / 7.3.5`. Each iPhone compiles natively once into `AIModelCache` (`0.25–0.31s` warm load thereafter). Devices on iOS `27.0`/`27.1` automatically purge legacy `.aimodelc` + CoreAI/Metal caches; devices on `27.2`/`27.3` get a 1-tap upgrade prompt in **Weights**.
+- **Chip-Tuned ANE + Metal 4 NAX Profiles (Empirical Hardware Sweep):**
+  - **Apple A20 / A20 Pro (`h19p`, Dual Bonded ANE `Mode-2`):** `6L ANE GDN (t6) + 40L ANE ShExp + 30L Streamed ANE p128 Prefill + CPU SME2 Accelerate` → **`791.14 tok/s`** 4K prefill (`5.14s`, `PASSKEY PASS`), **`42.10 tok/s`** warm C11 decode (`39.96 tok/s` at 32K, `73.0 ms` med cycle).
+  - **Apple A19 Pro (`h18p`, Single Non-Bonded ANE `Mode-1`, iPhone 17 Pro / 17 Pro Max):** Profiled `0L–15L` ANE GDN, ANE vs GPU Shared Experts, and SME2 Accelerate on physical iPhone 17 Pro — **`0L ANE GDN + 40L ANE ShExp (Mode-1) ‖ 40L Metal 4 NAX`** (`Q4H_DECODE_LAYER_VIEWS=1`) won across every metric: **`431–456 tok/s`** 4K prefill (`8.92–9.44s`, **`+24.5%` faster** & **`2.4×` less energy** than 30L single-ANE), **`395.92 tok/s`** 8K prefill (`20.29s`, `-44%` energy), **`33.0–36.7 tok/s`** warm decode (`85.9–93.4 ms` cycle, `+17.3%` faster than pure GPU via concurrent 40L ANE ShExp), **`+1.5–2.3 GB` more free RAM**, and only a **`126 MB`** ANE download (`~15s` one-time boot compile, **`0s`** first-4K compile!).
+
+### 2. Pi-Style Local Agentic Mode, Coding Tools & Local HTML5 Runner
+- **Lean File-Driven Tool Kernel (`464 tok` General / `717 tok` Coding & HTML Mode):** Slimmed the static system prompt by ~60% (mimicking Pi terminal tool conventions) with progressive-disclosure `AGENTS.md` / `skills/` via `read`, per-session `Documents/agent/sessions/<id>/` storage exposed in the iOS **Files** app by default (with a private-storage toggle in Settings).
+- **Local Coding & Single-Turn HTML5 Write → Test → Fix Loop:** Added `ls`, `read`, `write`, multi-hunk non-overlapping `edit`, auto-saved `latest.html`, **1-tap full-screen local `WKWebView` HTML5 runner** + native **Share** buttons on HTML code cards, and zero-arg **`html_test()`** headless JS error & viewport verifier.
+- **Auto / 16K Output Tokens & Thinking Guard:** Added `Auto` (scales by context window & thinking effort) and `16K` max output tokens, per-effort `<think>` char budgets (`low ≈ 1.5K`, `high ≈ 3K`, `xhigh ≈ 6K` tok) so reasoning cleanly closes `</think>` into the answer, plus mid-artifact auto-continue and a 1-tap **Continue** button.
+
+### 3. Silky-Smooth 60 Hz Streaming, Responsive Portrait UI & Duo Memory Safety
+- **Zero-Stagger Adaptive 60 Hz Character Pacer (`StreamTextPacer`):** Replaced biased `E[count/interval]` 30 Hz draining with an unbiased `emaBurstChars / emaInterval` reservoir pacer (`0/431` starved frames under simulated A19 Pro jitter, `0 ms` TTFT penalty) and stopped caching the growing tail line in `inlineMarkdownCache` (eliminating ~10 s full-message Markdown re-parse stutters).
+- **Responsive Portrait iPhone UI & Dynamic Type:** Compact 2-row header (`Context · ANE · Weights · Reset` + `⚙️`), single-row scrollable telemetry strip (`Decode · Prefill · Ctx · Temp · RAM · Cache · MTP5 · ANE`) with live `Ctx` in K, Settings toggles to hide stats/shortcuts, keyboard-aware chrome auto-hide, and `@ScaledMetric` Dynamic Type across all chat text.
+- **System-Wide Wired-RAM Jetsam Defense (`host_statistics64`):** Fixed repeated `vm-pageshortage` Jetsam kills on 32K Duo sessions (`9.5 GB / 12 GB` system wired) by defaulting `pinExpertCache` to `false` (`q4_pin_expert_cache_v2`), capping opt-in `mlock` at `1,600 MiB` (`<= 56%` system wired), and triggering cold SLRU trimming under memory pressure whenever system wired exceeds `66%`.
+
+### 4. Local Agentic Mode & Core `v0.1.3` Foundation
 Tap the **`Agent`** button next to the composer to switch into a lean, Pi-inspired local agent loop running entirely on your iPhone's Qwen4-35B-A3B engine:
-- **Zero-bloat 4-tool Swift kernel ([`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift)):**
+- **Zero-bloat Swift kernel ([`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift)):**
   - **`web`:** Live **AI Tech News** aggregator (**Hacker News** front-page AI/ML stories + **Hugging Face Trending Models & Daily Papers**, `~0.6 s`, zero API key/captcha), **arXiv Papers API**, **Open-Meteo Weather**, and **GitHub Public REST API** smart-fetch (branch list, fuzzy branch resolution, raw README & recent commits).
-  - **`ios`:** Local time/battery/thermal/RAM inspection, plus **Shortcuts** and **URL opening** gated by inline user approval.
-  - **`note` & `skill`:** Persistent local `Documents/agent/MEMORY.md` notes and progressive-disclosure tool docs.
-- **Invariant `.q4state` Prefix Snapshot & Restore (`~8–15 ms`):** Snapshots full GPU GDN/QSA KV/PLE + ANE GDN states after the static system prefix so subsequent turns and auto-compacts skip re-prefilling ~600 prefix tokens (**`7.6 ms` vs `4,747.5 ms` cold = `625×` faster** on iPhone 18 Pro Max).
-- **Fast Auto-Compact (80% context) & Guaranteed Synthesis:** Extractive rolling compaction restores the `.q4state` prefix in milliseconds; a duplicate tool-call guard and forced final-answer pass prevent empty replies.
-- **Native Streaming Markdown & Session Persistence:** Live headings, bold/italic, lists, tables, fenced code blocks with Copy, clickable source pills opened via native UIKit modal `SFSafariViewController` (no lingering background audio on dismiss), and persistent chat restore across app backgrounding.
+  - **`ios`:** Local time/battery/thermal/RAM inspection, plus **Shortcuts**, **URL opening** (gated by inline user approval), and **full-screen local HTML5 launch**.
+  - **`ls / read / write / edit / html_test` & `note`:** Persistent per-session files under `Documents/agent/sessions/<id>/` (accessible via iOS **Files** app), `MEMORY.md`, and progressive-disclosure tool docs.
+- **Invariant `.q4state` Prefix Snapshot & Restore (`~8–49 ms`):** Snapshots full GPU GDN/QSA KV/PLE + ANE GDN states after the static system prefix so subsequent turns and auto-compacts skip re-prefilling the prefix (`464–717 tok`).
+- **Fast Auto-Compact (80% context) & Guaranteed Synthesis:** Extractive rolling compaction restores the `.q4state` prefix in milliseconds; a duplicate tool-call guard, runaway-tool circuit breaker, and forced final-answer pass prevent empty replies.
+- **Native Streaming Markdown & Session Persistence:** Live headings, bold/italic, lists, tables, fenced code blocks with Copy/Run HTML/Share, clickable source pills opened via native UIKit modal `SFSafariViewController` (no lingering background audio on dismiss), and persistent chat restore across app backgrounding.
 
 ### 2. Engine & Long-Context Optimizations Since `0.1.2`
 
@@ -58,14 +74,14 @@ For warm interactive chat on **iPhone 18 Pro Max**, try **Engine Settings → De
 ## Quick Start: Install via Public TestFlight (or Build in Xcode)
 
 ### Option 1 — Install via Public TestFlight (Recommended, No Mac Needed)
-1. On your **iPhone 18 Pro / 18 Pro Max / Duo** running **iOS 27.2+** (with at least **~32 GB free**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/Z9vasyqk**.
-2. Tap **Accept → Install**, open **Anemll Forge**, and follow **Step 5** below to download the ~28.4 GB open-source model weights directly on device.
+1. On your **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo** running **iOS 27.0+** (with at least **~32 GB free**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/Z9vasyqk**.
+2. Tap **Accept → Install**, open **Anemll Forge**, and follow **Step 5** below to download the open-source model weights directly on device (`~27.0 GB` on iPhone 17 Pro A19 Pro; `~28.4 GB` on iPhone 18 Pro / Duo A20 Pro).
 
 ### Option 2 — Build & Run from Source in Xcode
 
 #### What You Need
-- **iPhone:** **iPhone 18 Pro / 18 Pro Max / Duo** (**Apple A20 Pro, `h19p`**) on **iOS 27.2+** *(earlier iPhones and iOS `< 27.2` are intentionally gated in the UI)*.
-- **Free Storage on iPhone:** At least **~32 GB free** (~28.4 GB open-source model download + ~1.5 GB on-device CoreAI compile cache).
+- **iPhone:** **iPhone 17 Pro / 17 Pro Max (Apple A19 Pro, `h18p`)** or **iPhone 18 Pro / 18 Pro Max / Duo (Apple A20 Pro, `h19p`)** on **iOS 27.0+** *(earlier iPhones and iOS `< 27.0` are gated in the UI)*.
+- **Free Storage on iPhone:** At least **~32 GB free** (~27.0–28.4 GB open-source model download + ~0.5–1.5 GB on-device CoreAI compile cache).
 - **Mac:** Apple Silicon Mac with **Xcode 27.2 (`27B52`) or Xcode 27.3+** (iOS 27 CoreAI SDK).
 - **Apple Developer Program Account:** Required to sign the iOS high-memory entitlements (`increased-memory-limit` and `extended-virtual-addressing`) onto your iPhone.
 
@@ -98,12 +114,14 @@ open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
 
 ### Step 5 — Download Model Weights & First-Run Compile (On Device)
 1. Open **Anemll Forge** on your iPhone.
-2. Tap **Download Weights** to fetch the ~28.4 GB bundle directly from public Hugging Face repo **[`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)** (no HF account or token needed):
+2. Tap **Download Weights** to fetch the universal `.aimodel` + GGUF bundle directly from public Hugging Face repo **[`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)** (no HF account or token needed):
    - Runs **6× parallel workers** for CoreAI ANE bundle files and **6× parallel resumable HTTP `Range` streams** for large GGUFs.
    - Safe to pause or relaunch—downloads automatically resume where they left off.
-3. Keep the app open for **~15–30 seconds** after download finishes while CoreAI compiles the Mode-2 INT8 ANE binaries (`chunk_00_03`, `chunk_16_19`, `shexp_all40_t6`). Subsequent app launches load in **`< 3 seconds`**.
-4. Wait for the green **`ANE h19p 6L+40Sh`** badge and **`Ready`** status, then tap **C Ring**, **Tetris HTML**, **2K Prefill**, or **4K Prefill**—or type any prompt (**100% offline**, even in Airplane Mode).
-   - *Note:* Your very first **2K** or **4K Prefill** compiles the 10 streamed `p128` ANE prefill chunks once (~30–60s); every 2K/4K prefill after that runs at full speed (`575–753 tok/s`).
+   - **iPhone 17 Pro / 17 Pro Max (`h18p`):** Automatically fetches only the `126 MB` `shexp_all40_t6.aimodel` ANE bundle alongside shared GGUF/PLE/MTP weights (`~27.0 GB` total).
+   - **iPhone 18 Pro / 18 Pro Max / Duo (`h19p`):** Fetches `p128` + `t6` + `shexp40` universal `.aimodel` bundles (`~28.4 GB` total).
+3. Keep the app open for **~15–25 seconds** after download finishes while CoreAI compiles natively for your iPhone's chip and iOS version (`Mode-1` on A19 Pro; `Mode-2` on A20 Pro). Subsequent app launches load in **`< 1–3 seconds`**.
+4. Wait for the green **`ANE h18p 40Sh`** (17 Pro) or **`ANE h19p 6L+40Sh`** (18 Pro / Duo) badge and **`Ready`** status, then tap **C11 SPSC Ring**, **Tetris HTML**, **2K/4K/8K Prefill**, or **Agent**—or type any prompt (**100% offline**, even in Airplane Mode).
+   - *Note (A20 Pro `h19p`):* Your very first **2K** or **4K Prefill** compiles the 10 streamed `p128` ANE prefill chunks once (~90–120s); every 2K/4K prefill after that runs at full speed (`647–791 tok/s`). On **A19 Pro `h18p`**, 4K/8K prefill runs on Metal 4 NAX with **`0s`** extra compile (`431–456 tok/s` 4K, `396 tok/s` 8K).
 
 > **Important — Clean Uninstall (Remove CoreAI Cache Before Deleting the App):**
 > Before uninstalling **Anemll Forge** from your iPhone, open **Weights** in the app and tap **`Wipe All Weights & CoreAI Cache (Before Uninstall)`** (or **`Purge CoreAI Cache Only`** if you only want to clear compiled ANE binaries). CoreAI caches ~1–2 GB of compiled ANE binaries in `AIModelCache` keyed to the app's source bookmarks; wiping inside the app first deletes those entries cleanly while the bookmarks are still resolvable so iOS immediately reclaims 100% of storage.
@@ -230,19 +248,31 @@ First introduced and documented in our Flash-MoE fork **[`Anemll/anemll-flash-ll
 
 ---
 
-## Verified Performance (iPhone 18 Pro / Apple A20 Pro `h19p`)
+## Verified Performance (Apple A20 Pro `h19p` & Apple A19 Pro `h18p`, Universal `.aimodel`)
 
-Measured on physical **iPhone 18 Pro (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3)** (`4,800 MiB` SLRU, `6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `COREAI_SYMS=82`, all bundles audited `aneBondedCompileMode=2`):
+### Apple A20 Pro (`h19p`, iPhone 18 Pro / 18 Pro Max / Duo, Mode-2 Bonded ANE, iOS 27.3)
+
+Measured on physical **iPhone 18 Pro / Duo (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3)** (`6L t6 GDN + 40L ANE ShExp` = `46 ANE calls/cyc`, `aneBondedCompileMode=2`):
 
 | Workload | Cold / Warm Speed | Cycle / Telemetry Notes |
 | --- | ---: | --- |
-| **C11 Code (`n=128`)** | **43.08 / 54.06 tok/s** | `70.6 ms` median cycle, `SLRU=96.5%`, `avail=1,036 MB`, exact tokens |
-| **C11 Code (`n=256`)** | **42.96 / 49.52 tok/s** | `76.5 ms` median cycle, `SLRU=95.0%`, `3.84 tok/cyc` MTP5 |
+| **C11 Code (`n=128`, 16K ctx)** | **43.08 / 54.06 tok/s** | `70.6 ms` median cycle, `SLRU=96.5%`, `avail=1,036 MB`, exact tokens |
+| **C11 Code (`n=64`, 32K ctx, `v0.1.4`)** | **30.00 / 39.96 tok/s** | `73.0 ms` median cycle, `avail=1,140 MB`, `pinExpertCache=off` (zero Jetsam) |
 | **Tetris HTML5 (`n=256`)** | **54.52 / 64.64 tok/s** | `77.4 ms/cyc`, `87.7%` MTP5 accept (`5.06 tok/cyc`), exact HTML5 |
 | **Technical Prose (`n=128`)** | **34.17 / 42.57 tok/s** | `71.0 ms/cyc`, `SLRU=96.9%`, `HeadWall=6.1 ms` |
-| **4K Prefill (`4,067 tok`)** | **752.93 / 683.28 tok/s** | `5.40 s`, `1,050` ANE calls, exact `FORGE-NAX-4096` passkey recall |
+| **4K Prefill (`4,067 tok`, Universal `.aimodel`)** | **791.14 tok/s** | `5.14 s`, `1,050` ANE calls, `thermal=nominal`, exact `FORGE-NAX-4096` (`b8c6325995af528a`) |
 
-*(Also verified on iPhone 18 Pro Max `iPhone19,3` running iOS 27.2: **`646.61` cold / `662.75 tok/s` warm 4K prefill** in `v0.1.3` — up from `575.2` / `589.1 tok/s` in `v0.1.2` — `1,050` ANE calls, `thermal=nominal`, exact `FORGE-NAX-4096`; offline Agent `.q4state` 598-tok prefix restore in **`7.6 ms`**.)*
+*(Also verified on iPhone 18 Pro Max `iPhone19,3` running iOS 27.2: **`646.61` cold / `662.75 tok/s` warm 4K prefill**, `thermal=nominal`, exact `FORGE-NAX-4096`; offline Agent `.q4state` prefix restore in **`7.6–29 ms`**.)*
+
+### Apple A19 Pro (`h18p`, iPhone 17 Pro / 17 Pro Max, Mode-1 ANE, iOS 27.2)
+
+Measured on physical **iPhone 17 Pro (`iPhone18,1`, A19 Pro `h18p`, iOS 27.2)** with the `v0.1.4` optimal A19 Pro split (**`0L ANE GDN + 40L Mode-1 ANE ShExp ‖ 40L Metal 4 NAX`**, `Q4H_DECODE_LAYER_VIEWS=1`, `0.25s` warm boot, `339 MB` wired / `6,104 MB` avail):
+
+| Workload (`iPhone 17 Pro`, A19 Pro `h18p`) | Speed | Cycle / Telemetry Notes |
+| --- | ---: | --- |
+| **C11 Code (`n=64–128`, Cold / Warm)** | **19.4–24.3 / 33.0–36.7 tok/s** | `85.9–104.6 ms` warm cycle (`+17.3%` vs pure GPU via 40L ANE ShExp), `avail=973–1,010 MB` |
+| **4K Prefill (`4,067 tok`, `16K ctx`)** | **430.7–455.9 tok/s** | `8.92–9.44 s`, `2.4×` lower energy vs 30L single-ANE, `avail=3.65–4.47 GB`, exact `FORGE-NAX-4096` |
+| **8K Prefill (`8,034 tok`, `16K ctx`)** | **395.92 tok/s** | `20.29 s`, `-44%` energy vs 30L single-ANE, exact `FORGE-NAX-8192` (`0cc060cb111dddd5`) |
 
 ### Key Project & Research Files
 - **Xcode Project:** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
@@ -256,8 +286,8 @@ Measured on physical **iPhone 18 Pro (`iPhone19,4`, A20 Pro `h19p`, iOS 27.3)** 
 
 ## Known Alpha (`v0.1.x`) Limitations
 
-- **A20 Pro (`h19p`) & iOS `27.2+` Gate:** Restricted to Apple A20 / A20 Pro (`h19p`) iPhones on **iOS 27.2 or later** (`IPHONEOS_DEPLOYMENT_TARGET = 27.2` + in-app OS check). The precompiled `MPSGraph 7.1.2` / `aneBondedCompileMode = 2` CoreAI bundles require the iOS `27.2+` runtime (`27.0.1`/`27.1` crash inside `CoreAICompiler`).
-- **Download Footprint (~28.4 GB):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, and `1.89 GB` CoreAI ANE + meta weights. Planned `0.2.x` work targets ~20–21 GB by extracting `small_weights` directly from the GGUF and evaluating `IQ2_S` Engram/MTP quantizations.
+- **Supported iPhones & iOS (`27.0+`):** Supports **Apple A19 Pro (`h18p`, iPhone 17 Pro / 17 Pro Max)** and **Apple A20 / A20 Pro (`h19p`, iPhone 18 Pro / 18 Pro Max / Duo)** on **iOS 27.0 or later** (`IPHONEOS_DEPLOYMENT_TARGET = 27.0`) using universal `.aimodel` bundles compiled natively on-device. Earlier iPhones without Metal 4 NAX / CoreAI are gated in the UI.
+- **Download Footprint (`~27.0–28.4 GB`):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, `0.51 GB` `small_weights.bin`, and `0.13 GB` (`h18p`) or `1.54 GB` (`h19p`) of universal CoreAI ANE `.aimodel` bundles. Planned `0.2.x` work targets ~20–21 GB by extracting `small_weights` directly from the GGUF and evaluating `IQ2_S` Engram/MTP quantizations.
 - **Research Preview Stability:** Sustained 80 tok/s cold decode after very long prompts and thermal throttling under back-to-back long prefills remain active areas of optimization.
 
 ---

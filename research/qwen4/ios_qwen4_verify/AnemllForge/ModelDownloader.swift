@@ -113,17 +113,20 @@ actor CoreAICacheLedger {
     private static func computeBundleFingerprint(docs: URL) -> String {
         let fm = FileManager.default
         let roots = [
-            "ane_h19p_m2_t6_int8",
-            "ane_h19p_m2_shexp40_int8",
-            "ane_h19p_m2_p128_int8",
+            ModelWeightsManager.universalAneSubdirT6,
+            ModelWeightsManager.universalAneSubdirShExp40,
+            ModelWeightsManager.universalAneSubdirP128,
+            ModelWeightsManager.aneSubdirT6,
+            ModelWeightsManager.aneSubdirShExp40,
+            ModelWeightsManager.aneSubdirP128,
         ]
         var parts: [String] = []
         for sub in roots {
             let dir = docs.appendingPathComponent(sub)
             guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
-            for name in items.sorted() where name.hasSuffix(".aimodelc") {
+            for name in items.sorted() where name.hasSuffix(".aimodel") || name.hasSuffix(".aimodelc") {
                 let bundle = dir.appendingPathComponent(name)
-                for leaf in ["manifest.plist", "metadata.json"] {
+                for leaf in ["manifest.plist", "metadata.json", "main.hash"] {
                     let f = bundle.appendingPathComponent(leaf)
                     if let attrs = try? fm.attributesOfItem(atPath: f.path) {
                         let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -336,13 +339,23 @@ actor CoreAICacheLedger {
 
         // Also delete any known current or legacy bundle paths even if not in ledger
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        for sub in [ModelWeightsManager.aneSubdirP128, "ane_h19p_m2_t6_int8", ModelWeightsManager.aneSubdir, "ane_h19p_m2_p32", "ane_h19p_m2", "ane_h19p_t6_p128", "ane_h19p_p128", "ane_h19p_lut4"] {
+        for sub in [
+            ModelWeightsManager.universalAneSubdirP128, ModelWeightsManager.universalAneSubdirT6,
+            ModelWeightsManager.aneSubdirP128, ModelWeightsManager.aneSubdirT6, ModelWeightsManager.aneSubdir,
+            "ane_h19p_m2_t6_int8", "ane_h19p_m2_p32", "ane_h19p_m2", "ane_h19p_t6_p128", "ane_h19p_p128", "ane_h19p_lut4"
+        ] {
             let d = docs.appendingPathComponent(sub)
-            for name in ModelWeightsManager.aneBundles {
-                try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent(name))
+            for stem in ModelWeightsManager.aneBundleStems {
+                try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent("\(stem).aimodel"))
+                try? AIModelCache.default.deleteEntries(for: d.appendingPathComponent("\(stem).aimodelc"))
             }
         }
-        try? AIModelCache.default.deleteEntries(for: docs.appendingPathComponent("ane_h19p_m2_shexp40_int8/shexp_all40_t6.aimodelc"))
+        for shDirName in [ModelWeightsManager.universalAneSubdirShExp40, ModelWeightsManager.aneSubdirShExp40] {
+            for shStem in ["shexp_all40_t6", "shexp_all40_p512", "shexp_all40_p3072"] {
+                try? AIModelCache.default.deleteEntries(for: docs.appendingPathComponent("\(shDirName)/\(shStem).aimodel"))
+                try? AIModelCache.default.deleteEntries(for: docs.appendingPathComponent("\(shDirName)/\(shStem).aimodelc"))
+            }
+        }
         let legacyDir = docs.appendingPathComponent("ane_h19p_chunks4")
         for name in ["chunk_00_09.aimodelc", "chunk_10_19.aimodelc", "chunk_20_29.aimodelc", "chunk_30_39.aimodelc", "lm_head_int8.aimodelc"] {
             try? AIModelCache.default.deleteEntries(for: legacyDir.appendingPathComponent(name))
@@ -354,6 +367,8 @@ actor CoreAICacheLedger {
             errs.append("deleteAll: \(error.localizedDescription)")
         }
 
+        let metalPurged = Self.purgeMetalShaderCaches()
+
         let prevCount = entries.count
         entries.removeAll()
         stamp = nil
@@ -361,10 +376,41 @@ actor CoreAICacheLedger {
         try? FileManager.default.removeItem(at: Self.stampURL)
 
         let msg = errs.isEmpty
-            ? "Purged CoreAI cache (\(prevCount) logged entries, \(bookmarkDeleted) bookmarks, \(urlDeleted) URLs + deleteAll OK)"
-            : "CoreAI cache purge finished with warnings: \(errs.joined(separator: "; "))"
+            ? "Purged CoreAI & Metal caches (\(prevCount) logged entries, \(bookmarkDeleted) bookmarks, \(urlDeleted) URLs, \(metalPurged) Metal/shader caches + deleteAll OK)"
+            : "CoreAI & Metal cache purge finished with warnings: \(errs.joined(separator: "; "))"
         print("[CoreAICache] \(msg)")
         return msg
+    }
+
+    /// Removes app-owned Metal / MPSGraph / CoreAI shader and binary caches from Library/Caches and tmp.
+    static func purgeMetalShaderCaches() -> Int {
+        let fm = FileManager.default
+        var removed = 0
+        var searchDirs: [URL] = []
+        if let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            searchDirs.append(cachesDir)
+        }
+        searchDirs.append(fm.temporaryDirectory)
+
+        let keywords = ["metal", "mpsgraph", "coreai", "ane", "shader", "binaryarchive"]
+        for root in searchDirs {
+            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
+            for item in items {
+                let lower = item.lastPathComponent.lowercased()
+                if keywords.contains(where: { lower.contains($0) }) {
+                    do {
+                        try fm.removeItem(at: item)
+                        removed += 1
+                    } catch {
+                        // Best-effort cleanup; ignore locked OS files
+                    }
+                }
+            }
+        }
+        if removed > 0 {
+            print("[CoreAICache] Removed \(removed) Metal / MPSGraph / CoreAI cache item(s)")
+        }
+        return removed
     }
 }
 
@@ -1058,44 +1104,229 @@ private final class ParallelRangeFileDownloader: @unchecked Sendable {
 
 @MainActor
 final class ModelWeightsManager: ObservableObject {
-    nonisolated static let aneSubdir = "ane_h19p_m2_p64_int8"
-    nonisolated static let aneSubdirP128 = "ane_h19p_m2_p128_int8"
-    nonisolated static let aneSubdirT6 = "ane_h19p_m2_t6_int8"
-    nonisolated static let aneSubdirShExp40 = "ane_h19p_m2_shexp40_int8"
+    nonisolated static var aneArchTag: String {
+        let arch = AIModel.deviceArchitectureName.lowercased()
+        if arch.hasPrefix("h18") { return "h18p" }
+        return "h19p"
+    }
+    /// Single-ANE A19 Pro (h18p) / M5 (h17*) use Mode 1 (non-bonded, 1x RAM);
+    /// Dual-ANE A20 / A20 Pro (h19*) / M6 (h18g) use Mode 2 (bonded, 1x RAM). Never Mode 0!
+    nonisolated static var aneBondedMode: String {
+        let arch = AIModel.deviceArchitectureName.lowercased()
+        if arch == "h18p" || arch.hasPrefix("h17") { return "1" }
+        return "2"
+    }
+    /// True on single-ANE chips (A19 Pro h18p / M5 h17*), where Metal 4 NAX 40L + ANE 40L ShExp
+    /// outperforms serial ANE GDN on both decode and 4K/8K prefill while saving ~1.4 GB download & ~3.5 min compile.
+    nonisolated static var isSingleAneChip: Bool {
+        aneBondedMode == "1"
+    }
+    /// Universal OS- & chip-independent CoreAI `.aimodel` source packages (preferred on HF `main`).
+    nonisolated static let universalAneSubdirP128 = "ane_universal_p128_int8"
+    nonisolated static let universalAneSubdirT6 = "ane_universal_t6_int8"
+    nonisolated static let universalAneSubdirShExp40 = "ane_universal_shexp40_int8"
+
+    /// Legacy precompiled per-chip `.aimodelc` directories (kept as seamless fallback for existing installs).
+    nonisolated static var aneSubdir: String { "ane_\(aneArchTag)_m\(aneBondedMode)_p64_int8" }
+    nonisolated static var aneSubdirP128: String { "ane_\(aneArchTag)_m\(aneBondedMode)_p128_int8" }
+    nonisolated static var aneSubdirT6: String { "ane_\(aneArchTag)_m\(aneBondedMode)_t6_int8" }
+    nonisolated static var aneSubdirShExp40: String { "ane_\(aneArchTag)_m\(aneBondedMode)_shexp40_int8" }
     nonisolated static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
     nonisolated static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     nonisolated static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
-    nonisolated static let aneBundles   = [
-        "chunk_00_03.aimodelc",
-        "chunk_04_07.aimodelc",
-        "chunk_08_11.aimodelc",
-        "chunk_12_15.aimodelc",
-        "chunk_16_19.aimodelc",
-        "chunk_20_23.aimodelc",
-        "chunk_24_27.aimodelc",
-        "chunk_28_31.aimodelc",
-        "chunk_32_35.aimodelc",
-        "chunk_36_39.aimodelc",
+    nonisolated static let aneBundleStems = [
+        "chunk_00_03",
+        "chunk_04_07",
+        "chunk_08_11",
+        "chunk_12_15",
+        "chunk_16_19",
+        "chunk_20_23",
+        "chunk_24_27",
+        "chunk_28_31",
+        "chunk_32_35",
+        "chunk_36_39",
     ]
-    nonisolated static let aneT6DecodeBundles = [
-        "chunk_00_03.aimodelc",
-        "chunk_16_19.aimodelc",
+    nonisolated static let aneT6DecodeStems = [
+        "chunk_00_03",
+        "chunk_16_19",
     ]
+    nonisolated static let aneBundles = aneBundleStems.map { "\($0).aimodel" }
+    nonisolated static let aneT6DecodeBundles = aneT6DecodeStems.map { "\($0).aimodel" }
+    nonisolated static let legacyAneT6DecodeBundles = aneT6DecodeStems.map { "\($0).aimodelc" }
+
+    /// Resolves a CoreAI bundle by stem inside `dir`, preferring universal `.aimodel` over legacy `.aimodelc`.
+    nonisolated static func resolveBundleURL(in dir: URL, stem: String) -> URL {
+        let fm = FileManager.default
+        let uni = dir.appendingPathComponent("\(stem).aimodel")
+        if fm.fileExists(atPath: uni.appendingPathComponent("metadata.json").path) {
+            return uni
+        }
+        let compiled = dir.appendingPathComponent("\(stem).aimodelc")
+        if fm.fileExists(atPath: compiled.appendingPathComponent("metadata.json").path) {
+            return compiled
+        }
+        return uni
+    }
+
+    nonisolated static func hasBundle(in dir: URL, stem: String) -> Bool {
+        let u = resolveBundleURL(in: dir, stem: stem)
+        return FileManager.default.fileExists(atPath: u.appendingPathComponent("metadata.json").path)
+    }
+
+    nonisolated static func hasUniversalBundle(in dir: URL, stem: String) -> Bool {
+        let uni = dir.appendingPathComponent("\(stem).aimodel/metadata.json")
+        return FileManager.default.fileExists(atPath: uni.path)
+    }
+
+    nonisolated static func hasAllUniversalAneBundles() -> Bool {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let sh   = docs.appendingPathComponent(universalAneSubdirShExp40)
+        if isSingleAneChip {
+            return hasUniversalBundle(in: sh, stem: "shexp_all40_t6")
+        }
+        let p128 = docs.appendingPathComponent(universalAneSubdirP128)
+        let t6   = docs.appendingPathComponent(universalAneSubdirT6)
+        guard aneBundleStems.allSatisfy({ hasUniversalBundle(in: p128, stem: $0) }) else { return false }
+        guard aneT6DecodeStems.allSatisfy({ hasUniversalBundle(in: t6, stem: $0) }) else { return false }
+        return hasUniversalBundle(in: sh, stem: "shexp_all40_t6")
+    }
+
+    nonisolated static func activeP128Dir() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let uni = docs.appendingPathComponent(universalAneSubdirP128)
+        if !isIOS27_2OrLater { return uni }
+        if hasBundle(in: uni, stem: "chunk_00_03") { return uni }
+        let leg = docs.appendingPathComponent(aneSubdirP128)
+        if hasBundle(in: leg, stem: "chunk_00_03") { return leg }
+        let p64 = docs.appendingPathComponent(aneSubdir)
+        if hasBundle(in: p64, stem: "chunk_00_03") { return p64 }
+        return uni
+    }
+
+    nonisolated static func activeT6Dir() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let uni = docs.appendingPathComponent(universalAneSubdirT6)
+        if !isIOS27_2OrLater { return uni }
+        if hasBundle(in: uni, stem: "chunk_00_03") { return uni }
+        let leg = docs.appendingPathComponent(aneSubdirT6)
+        if hasBundle(in: leg, stem: "chunk_00_03") { return leg }
+        return uni
+    }
+
+    nonisolated static func activeShExp40Dir() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let uni = docs.appendingPathComponent(universalAneSubdirShExp40)
+        if !isIOS27_2OrLater { return uni }
+        if hasBundle(in: uni, stem: "shexp_all40_t6") { return uni }
+        let leg = docs.appendingPathComponent(aneSubdirShExp40)
+        if hasBundle(in: leg, stem: "shexp_all40_t6") { return leg }
+        return uni
+    }
 
     static var detectedDeviceArch: String {
         AIModel.deviceArchitectureName
     }
 
-    // For iPhone, allow Apple A20 / A20 Pro (h19p) only for now
-    static var isSupportedIphoneA20: Bool {
+    static var detectedChipDisplayName: String {
         let arch = detectedDeviceArch.lowercased()
-        return arch.hasPrefix("h19")
+        if arch.hasPrefix("h19") { return "Apple A20" }
+        if arch.hasPrefix("h18") { return "Apple A19 Pro" }
+        return "Apple Silicon"
     }
 
-    // CoreAI MPSGraph 7.1.2 / Mode-2 ANE bundles crash CoreAICompiler on iOS 27.0 / 27.1.
-    static let minimumSupportedIOS = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+    // Supported iPhone chips: Apple A19 Pro (h18p) and Apple A20 / A20 Pro (h19p)
+    static var isSupportedIphoneChip: Bool {
+        let arch = detectedDeviceArch.lowercased()
+        return arch.hasPrefix("h19") || arch.hasPrefix("h18")
+    }
 
-    static var detectedIOSVersion: String {
+    static var isSupportedIphoneA20: Bool {
+        isSupportedIphoneChip
+    }
+
+    // iOS 27.0+ is supported: iOS 27.0/27.1 use the '27.0' HF branch (MPSGraph 7.0.x); iOS 27.2+ can run both 27.0 and 27.2 bundles.
+    static var minimumSupportedIOS: OperatingSystemVersion {
+        OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+    }
+
+    nonisolated static var isIOS27_2OrLater: Bool {
+        ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+        )
+    }
+
+    static var recommendedAneHFBranch: String {
+        "main"
+    }
+
+    static var minimumSupportedIOSLabel: String {
+        let v = minimumSupportedIOS
+        return "\(v.majorVersion).\(v.minorVersion)"
+    }
+
+    /// Inspects a single `.aimodelc` bundle and returns a reason string if it was compiled with
+    /// macOS 27.2+ CoreAI (`coreai-build-3605+` / MPSGraph Package Version `7.1+`), which crashes on iOS 27.0 / 27.1.
+    nonisolated static func bundleRequiresIOS27_2(at bundleURL: URL) -> String? {
+        let fm = FileManager.default
+        let metaURL = bundleURL.appendingPathComponent("metadata.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let producer = obj["producer"] as? String,
+           let range = producer.range(of: "coreai-build-") {
+            let verPart = producer[range.upperBound...]
+            let majorStr = verPart.split(separator: ".").first.map(String.init) ?? ""
+            if let major = Int(majorStr), major >= 3605 {
+                return "\(producer)"
+            }
+        }
+
+        if let entries = try? fm.contentsOfDirectory(at: bundleURL, includingPropertiesForKeys: nil) {
+            for child in entries where child.lastPathComponent.hasPrefix("main-") && child.lastPathComponent.hasSuffix("-delegates") {
+                let manifestURL = child.appendingPathComponent("MPSGraph/mpsExecutable.mpsgraphpackage/manifest.plist")
+                if let data = try? Data(contentsOf: manifestURL),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                   let pkgVersions = plist["Package Version"] as? [String: Any] {
+                    for verKey in pkgVersions.keys {
+                        let nums = verKey.split(separator: ".").compactMap { Int($0) }
+                        if nums.count >= 2 && (nums[0] > 7 || (nums[0] == 7 && nums[1] >= 1)) {
+                            return "MPSGraph \(verKey)"
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// On iOS 27.0 / 27.1, flags ANY legacy precompiled `.aimodelc` bundle on disk so old OS-locked bundles are purged
+    /// and universal `.aimodel` bundles are downloaded and compiled natively on-device instead.
+    nonisolated static func findIncompatible27_2Bundles() -> [(dirName: String, bundleName: String, detail: String)] {
+        guard !isIOS27_2OrLater else {
+            return []
+        }
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let candidateDirs = Array(Set([
+            aneSubdirP128, aneSubdirT6, aneSubdirShExp40, aneSubdir,
+            "ane_h19p_m2_p128_int8", "ane_h19p_m2_t6_int8", "ane_h19p_m2_shexp40_int8", "ane_h19p_m2_p64_int8",
+            "ane_h18p_m1_p128_int8", "ane_h18p_m1_t6_int8", "ane_h18p_m1_shexp40_int8", "ane_h18p_m1_p64_int8",
+            "ane_h18p_m2_p128_int8", "ane_h18p_m2_t6_int8", "ane_h18p_m2_shexp40_int8", "ane_h18p_m2_p64_int8",
+            "ane_h19p_chunks4",
+        ])).sorted()
+        var found: [(dirName: String, bundleName: String, detail: String)] = []
+        for dirName in candidateDirs {
+            let dir = docs.appendingPathComponent(dirName)
+            guard let items = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+            for item in items.sorted() where item.hasSuffix(".aimodelc") {
+                let bundleURL = dir.appendingPathComponent(item)
+                let detail = bundleRequiresIOS27_2(at: bundleURL) ?? "legacy precompiled .aimodelc"
+                found.append((dirName: dirName, bundleName: item, detail: detail))
+            }
+        }
+        return found
+    }
+
+    nonisolated static var detectedIOSVersion: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return v.patchVersion > 0
             ? "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
@@ -1107,34 +1338,34 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     static func activeAneDir() -> URL {
-        let docs = documentsDir
-        let p128 = docs.appendingPathComponent(aneSubdirP128)
-        if FileManager.default.fileExists(atPath: p128.appendingPathComponent("chunk_00_03.aimodelc/metadata.json").path) {
-            return p128
-        }
-        return docs.appendingPathComponent(aneSubdir)
+        activeP128Dir()
     }
 
     static func activeSmallWeightsDir() -> URL {
         let fm = FileManager.default
         let docs = documentsDir
         for cand in [
+            docs,
+            docs.appendingPathComponent(universalAneSubdirP128),
             docs.appendingPathComponent(aneSubdir),
             docs.appendingPathComponent(aneSubdirP128),
+            docs.appendingPathComponent("ane_h19p_m2_p64_int8"),
             docs.appendingPathComponent("ane_h19p_chunks4"),
-            docs,
         ] {
             if fm.fileExists(atPath: cand.appendingPathComponent("small_weights.bin").path) &&
                fm.fileExists(atPath: cand.appendingPathComponent("small_weights_manifest.json").path) {
                 return cand
             }
         }
-        return docs.appendingPathComponent(aneSubdir)
+        return docs
     }
 
     // Configurable Hugging Face repos (persisted in UserDefaults)
     @Published var coreAIRepo: String {
         didSet { UserDefaults.standard.set(coreAIRepo, forKey: "q4_hf_coreai_repo") }
+    }
+    @Published var aneHFBranch: String {
+        didSet { UserDefaults.standard.set(aneHFBranch, forKey: "q4_hf_ane_branch") }
     }
     @Published var useSingleRepo: Bool {
         didSet { UserDefaults.standard.set(useSingleRepo, forKey: "q4_hf_single_repo") }
@@ -1168,6 +1399,8 @@ final class ModelWeightsManager: ObservableObject {
     @Published var totalExpectedBytes: Int64 = 0
     @Published var speedMBps: Double = 0
     @Published var errorMessage: String? = nil
+    @Published var incompatibleBundleNotice: String? = nil
+    @Published var hasUniversalAneInstalled: Bool = false
     @Published var freeDiskGB: Double = 0
 
     private var downloadTask: Task<Void, Never>?
@@ -1181,6 +1414,12 @@ final class ModelWeightsManager: ObservableObject {
     init() {
         let ud = UserDefaults.standard
         self.coreAIRepo = ud.string(forKey: "q4_hf_coreai_repo") ?? "anemll/Qwen4-35B-A3B-CoreAI-ANE"
+        let savedBranch = ud.string(forKey: "q4_hf_ane_branch")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let b = savedBranch, !b.isEmpty, b != "27.0" {
+            self.aneHFBranch = b
+        } else {
+            self.aneHFBranch = Self.recommendedAneHFBranch
+        }
         self.useSingleRepo = (ud.object(forKey: "q4_hf_single_repo") as? Bool) ?? true
         self.ggufURLString = ud.string(forKey: "q4_hf_gguf_url")
             ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.ggufFileName)"
@@ -1194,23 +1433,23 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     static func hasAllRequiredWeights() -> Bool {
+        if !isIOS27_2OrLater && !findIncompatible27_2Bundles().isEmpty {
+            return false
+        }
         let fm = FileManager.default
         let docs = documentsDir
-        let aneDir = activeAneDir()
-        let t6Dir = docs.appendingPathComponent(aneSubdirT6)
-        let shDir = docs.appendingPathComponent(aneSubdirShExp40)
+        let aneDir = activeP128Dir()
+        let t6Dir = activeT6Dir()
+        let shDir = activeShExp40Dir()
         let smallDir = activeSmallWeightsDir()
 
-        for bundle in aneBundles {
-            let meta = aneDir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
-            if !fm.fileExists(atPath: meta.path) { return false }
+        for stem in aneBundleStems {
+            if !hasBundle(in: aneDir, stem: stem) { return false }
         }
-        for bundle in aneT6DecodeBundles {
-            let meta = t6Dir.appendingPathComponent(bundle).appendingPathComponent("metadata.json")
-            if !fm.fileExists(atPath: meta.path) { return false }
+        for stem in aneT6DecodeStems {
+            if !hasBundle(in: t6Dir, stem: stem) { return false }
         }
-        let shMeta = shDir.appendingPathComponent("shexp_all40_t6.aimodelc/metadata.json")
-        if !fm.fileExists(atPath: shMeta.path) { return false }
+        if !hasBundle(in: shDir, stem: "shexp_all40_t6") { return false }
 
         let smallBin = smallDir.appendingPathComponent("small_weights.bin")
         let smallMan = smallDir.appendingPathComponent("small_weights_manifest.json")
@@ -1225,6 +1464,56 @@ final class ModelWeightsManager: ObservableObject {
 
     var allRequiredReady: Bool {
         Self.hasAllRequiredWeights()
+    }
+
+    /// Guards iOS 27.0 / 27.1 devices: requires universal `.aimodel` bundles and removes any legacy precompiled `.aimodelc`
+    /// folders + old CoreAI & Metal caches (preserving the ~26 GB shared GGUF/PLE/MTP/small_weights files).
+    /// Returns `true` when universal `.aimodel` download is required after cleanup.
+    func checkAndPurgeIncompatible27_2BundlesIfNeeded() async -> Bool {
+        guard !Self.isIOS27_2OrLater else { return false }
+        let bad = Self.findIncompatible27_2Bundles()
+        let hasUniversal = Self.hasAllUniversalAneBundles()
+        guard !bad.isEmpty else { return false }
+
+        let fm = FileManager.default
+        let docs = Self.documentsDir
+        let sample = bad.first.map { "\($0.bundleName): \($0.detail)" } ?? "precompiled .aimodelc"
+        let badDirs = Array(Set(bad.map(\.dirName))).sorted()
+
+        // 1. Preserve small_weights.bin + manifest if stored inside a folder about to be removed.
+        for dirName in badDirs {
+            let dir = docs.appendingPathComponent(dirName)
+            for fname in ["small_weights.bin", "small_weights_manifest.json"] {
+                let src = dir.appendingPathComponent(fname)
+                let dst = docs.appendingPathComponent(fname)
+                if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                    try? fm.moveItem(at: src, to: dst)
+                }
+            }
+        }
+
+        // 2. If universal `.aimodel` is not installed yet, purge CoreAI AIModelCache AND Metal/MPSGraph shader caches.
+        let purgeSummary = hasUniversal ? "Removed leftover precompiled .aimodelc folders" : await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+
+        // 3. Remove legacy precompiled `.aimodelc` folders (keeping GGUF/PLE/MTP/small_weights intact).
+        for dirName in badDirs {
+            try? fm.removeItem(at: docs.appendingPathComponent(dirName))
+        }
+
+        self.aneHFBranch = "main"
+        if !hasUniversal {
+            let sizeHint = Self.isSingleAneChip ? "~126 MB" : "~1.54 GB"
+            let msg = "iOS \(Self.detectedIOSVersion) requires universal .aimodel bundles (found \(sample)). Cleared old CoreAI & Metal caches and removed \(bad.count) precompiled .aimodelc bundle(s) while keeping your shared GGUF/PLE/MTP weights. Tap Download Weights to fetch the \(sizeHint) universal .aimodel bundle(s)."
+            self.incompatibleBundleNotice = msg
+            self.cacheStatusNote = purgeSummary
+            self.statusLine = "Old .aimodelc cleared for iOS \(Self.detectedIOSVersion) — tap Download Weights for universal .aimodel."
+            print("[CoreAICache] \(msg)")
+        } else {
+            self.cacheStatusNote = purgeSummary
+            print("[CoreAICache] Cleaned \(bad.count) leftover .aimodelc bundle(s) on iOS \(Self.detectedIOSVersion) (universal .aimodel already present)")
+        }
+        self.refreshLocalStatus()
+        return !hasUniversal
     }
 
     private static func fileSize(_ url: URL) -> Int64 {
@@ -1246,9 +1535,9 @@ final class ModelWeightsManager: ObservableObject {
     func refreshLocalStatus() {
         let fm = FileManager.default
         let docs = Self.documentsDir
-        let aneDir = Self.activeAneDir()
-        let t6Dir = docs.appendingPathComponent(Self.aneSubdirT6)
-        let shDir = docs.appendingPathComponent(Self.aneSubdirShExp40)
+        let aneDir = Self.activeP128Dir()
+        let t6Dir = Self.activeT6Dir()
+        let shDir = Self.activeShExp40Dir()
         let smallDir = Self.activeSmallWeightsDir()
 
         // Check free disk space
@@ -1257,20 +1546,25 @@ final class ModelWeightsManager: ObservableObject {
             freeDiskGB = Double(free) / 1e9
         }
 
-        // 1. CoreAI ANE prefill bundles (10 p128 INT8 Mode-2 .aimodelc)
-        let bundlesOK = Self.aneBundles.allSatisfy {
-            fm.fileExists(atPath: aneDir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
-        }
-        let bundlesBytes = Self.aneBundles.reduce(Int64(0)) { $0 + Self.directorySize(aneDir.appendingPathComponent($1)) }
+        // 1. CoreAI ANE prefill bundles (10 p128 INT8 .aimodel / legacy .aimodelc)
+        let bundlesOK = Self.aneBundleStems.allSatisfy { Self.hasBundle(in: aneDir, stem: $0) }
+        let bundlesBytes = Self.aneBundleStems.reduce(Int64(0)) { $0 + Self.directorySize(Self.resolveBundleURL(in: aneDir, stem: $1)) }
 
         // 1b. CoreAI ANE decode bundles (6L t6-only INT8 GDN + 40L INT8 ShExp)
-        let t6OK = Self.aneT6DecodeBundles.allSatisfy {
-            fm.fileExists(atPath: t6Dir.appendingPathComponent($0).appendingPathComponent("metadata.json").path)
-        }
-        let shOK = fm.fileExists(atPath: shDir.appendingPathComponent("shexp_all40_t6.aimodelc/metadata.json").path)
-        let decodeAneOK = t6OK && shOK
-        let decodeAneBytes = Self.aneT6DecodeBundles.reduce(Int64(0)) { $0 + Self.directorySize(t6Dir.appendingPathComponent($1)) }
-            + Self.directorySize(shDir.appendingPathComponent("shexp_all40_t6.aimodelc"))
+        let t6OK = Self.aneT6DecodeStems.allSatisfy { Self.hasBundle(in: t6Dir, stem: $0) }
+        let shOK = Self.hasBundle(in: shDir, stem: "shexp_all40_t6")
+        let shBytes = Self.directorySize(Self.resolveBundleURL(in: shDir, stem: "shexp_all40_t6"))
+        let decodeAneOK = Self.isSingleAneChip ? shOK : (t6OK && shOK)
+        let decodeAneBytes = Self.isSingleAneChip
+            ? shBytes
+            : (Self.aneT6DecodeStems.reduce(Int64(0)) { $0 + Self.directorySize(Self.resolveBundleURL(in: t6Dir, stem: $1)) } + shBytes)
+
+        let universalOK = Self.hasAllUniversalAneBundles()
+        hasUniversalAneInstalled = universalOK
+        let p128IsUni = aneDir.lastPathComponent == Self.universalAneSubdirP128 && bundlesOK
+        let decodeIsUni = Self.isSingleAneChip
+            ? (shDir.lastPathComponent == Self.universalAneSubdirShExp40 && shOK)
+            : (t6Dir.lastPathComponent == Self.universalAneSubdirT6 && shDir.lastPathComponent == Self.universalAneSubdirShExp40 && decodeAneOK)
 
         // 2. Metal 4 small_weights.bin + manifest
         let smallBinBytes = Self.fileSize(smallDir.appendingPathComponent("small_weights.bin"))
@@ -1289,25 +1583,38 @@ final class ModelWeightsManager: ObservableObject {
         let mtpBytes = Self.fileSize(docs.appendingPathComponent(Self.mtpFileName))
         let mtpOK = mtpBytes > 1_000_000_000
 
-        components = [
-            WeightComponentStatus(
+        var list: [WeightComponentStatus] = []
+        if Self.isSingleAneChip {
+            list.append(WeightComponentStatus(
+                id: "ane_decode",
+                title: decodeIsUni ? "CoreAI ANE Shared Experts (Universal .aimodel)" : (shOK ? "CoreAI ANE Shared Experts (Legacy .aimodelc)" : "CoreAI ANE Shared Experts (Universal .aimodel)"),
+                subtitle: "40L INT8 ShExp || Metal 4 NAX 40L (A19 Pro optimal)",
+                approxGB: 0.13,
+                isOptional: false,
+                isInstalled: shOK,
+                localBytes: shBytes
+            ))
+        } else {
+            list.append(WeightComponentStatus(
                 id: "ane_p128",
-                title: "CoreAI ANE Prefill (A20 Mode-2 INT8)",
-                subtitle: "10× GDN p128+p32 bundles (30L wavefront prefill)",
-                approxGB: 1.04,
+                title: p128IsUni ? "CoreAI ANE Prefill (Universal .aimodel)" : (bundlesOK ? "CoreAI ANE Prefill (Legacy .aimodelc)" : "CoreAI ANE Prefill (Universal .aimodel)"),
+                subtitle: "10× GDN p128+p32 bundles (30L prefill)",
+                approxGB: 0.98,
                 isOptional: false,
                 isInstalled: bundlesOK,
                 localBytes: bundlesBytes
-            ),
-            WeightComponentStatus(
+            ))
+            list.append(WeightComponentStatus(
                 id: "ane_decode",
-                title: "CoreAI ANE Decode (6L GDN + 40L ShExp)",
+                title: decodeIsUni ? "CoreAI ANE Decode (Universal .aimodel)" : (decodeAneOK ? "CoreAI ANE Decode (Legacy .aimodelc)" : "CoreAI ANE Decode (Universal .aimodel)"),
                 subtitle: "2× t6 GDN chunks + 40L Shared Expert (46 ANE/cyc)",
-                approxGB: 0.33,
+                approxGB: 0.56,
                 isOptional: false,
                 isInstalled: decodeAneOK,
                 localBytes: decodeAneBytes
-            ),
+            ))
+        }
+        list.append(contentsOf: [
             WeightComponentStatus(
                 id: "small",
                 title: "Metal 4 Meta Weights",
@@ -1344,10 +1651,13 @@ final class ModelWeightsManager: ObservableObject {
                 isInstalled: mtpOK,
                 localBytes: mtpBytes
             ),
-        ]
+        ])
+        components = list
 
         if allRequiredReady {
-            statusLine = "All required weights installed and ready."
+            statusLine = universalOK
+                ? "All universal .aimodel weights installed and ready."
+                : "Ready (legacy .aimodelc installed — universal .aimodel upgrade recommended)."
         } else {
             let missingGB = components.filter { !$0.isInstalled && (!$0.isOptional || includeMtpWeights) }
                 .reduce(0.0) { $0 + $1.approxGB }
@@ -1362,23 +1672,74 @@ final class ModelWeightsManager: ObservableObject {
         }
     }
 
+    /// Downloads the universal `.aimodel` bundles (reusing existing 25 GB GGUF/PLE/MTP/small_weights),
+    /// removes legacy `.aimodelc` folders once complete, purges CoreAI & Metal caches, and triggers a clean recompile.
+    func upgradeToUniversalAndRecompile(onBeforeUpgrade: @escaping () -> Void, onComplete: @escaping () -> Void) {
+        guard !isDownloading else { return }
+        onBeforeUpgrade()
+        startDownload { [weak self] in
+            guard let self else { return }
+            Task {
+                if Self.hasAllUniversalAneBundles() {
+                    let fm = FileManager.default
+                    let docs = Self.documentsDir
+                    let legacyDirs = [
+                        Self.aneSubdir, Self.aneSubdirP128, Self.aneSubdirT6, Self.aneSubdirShExp40,
+                        "ane_h19p_m2_p64_int8", "ane_h19p_m2_p128_int8", "ane_h19p_m2_t6_int8", "ane_h19p_m2_shexp40_int8",
+                        "ane_h18p_m1_p128_int8", "ane_h18p_m1_t6_int8", "ane_h18p_m1_shexp40_int8",
+                        "ane_h18p_m2_p128_int8", "ane_h18p_m2_t6_int8", "ane_h18p_m2_shexp40_int8",
+                        "ane_h19p_chunks4",
+                    ]
+                    for dirName in Set(legacyDirs) {
+                        let dir = docs.appendingPathComponent(dirName)
+                        for fname in ["small_weights.bin", "small_weights_manifest.json"] {
+                            let src = dir.appendingPathComponent(fname)
+                            let dst = docs.appendingPathComponent(fname)
+                            if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                                try? fm.moveItem(at: src, to: dst)
+                            }
+                        }
+                    }
+                    let summary = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                    for dirName in Set(legacyDirs) {
+                        try? fm.removeItem(at: docs.appendingPathComponent(dirName))
+                    }
+                    await MainActor.run {
+                        self.cacheStatusNote = "\(summary) · Removed legacy .aimodelc bundles — compiling universal .aimodel."
+                        self.refreshLocalStatus()
+                        onComplete()
+                    }
+                } else {
+                    await MainActor.run {
+                        self.refreshLocalStatus()
+                        onComplete()
+                    }
+                }
+            }
+        }
+    }
+
     func startDownload(onComplete: @escaping () -> Void) {
         guard !isDownloading else { return }
-        guard Self.isSupportedIphoneA20 else {
-            errorMessage = "Unsupported iPhone chip (\(Self.detectedDeviceArch)). Anemll Forge requires Apple A20 / A20 Pro (h19p) for CoreAI ANE Mode-2."
-            statusLine = "Apple A20 (h19p) required."
+        guard Self.isSupportedIphoneChip else {
+            errorMessage = "Unsupported iPhone chip (\(Self.detectedDeviceArch)). Anemll Forge requires Apple A19 Pro (h18p) or A20 / A20 Pro (h19p) for CoreAI ANE Mode-2."
+            statusLine = "Apple A19 Pro (h18p) or A20 (h19p) required."
             return
         }
         guard Self.isSupportedIOSVersion else {
-            errorMessage = "Unsupported iOS version (iOS \(Self.detectedIOSVersion)). Anemll Forge requires iOS 27.2 or later for CoreAI ANE Mode-2 bundles. Please update iOS in Settings."
-            statusLine = "iOS 27.2 or later required."
+            errorMessage = "Unsupported iOS version (iOS \(Self.detectedIOSVersion)). Anemll Forge requires iOS \(Self.minimumSupportedIOSLabel) or later for CoreAI ANE Mode-2 bundles. Please update iOS in Settings."
+            statusLine = "iOS \(Self.minimumSupportedIOSLabel) or later required."
             return
         }
         errorMessage = nil
+        incompatibleBundleNotice = nil
         isDownloading = true
         UIApplication.shared.isIdleTimerDisabled = true
 
         let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBranch = aneHFBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let aneBranch = rawBranch.isEmpty ? Self.recommendedAneHFBranch : rawBranch
+        let encodedAneBranch = aneBranch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? aneBranch
         let singleRepo = useSingleRepo
         let token = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let ggufURL = ggufURLString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1402,26 +1763,23 @@ final class ModelWeightsManager: ObservableObject {
             }
 
             do {
-                self.statusLine = "Querying Hugging Face file tree for \(repo)..."
+                self.statusLine = "Querying Hugging Face file tree for \(repo) (branch: \(aneBranch))..."
                 var plan: [PlannedDownload] = []
 
-                // 1. Enumerate A20 Mode-2 INT8 ANE folders via HF API
-                //    - ane_h19p_m2_p128_int8 (10 chunks for 30L wavefront prefill)
-                //    - ane_h19p_m2_t6_int8 (chunk_00_03 + chunk_16_19 for 6L decode GDN)
-                //    - ane_h19p_m2_shexp40_int8 (shexp_all40_t6.aimodelc for 40L ANE ShExp)
+                // 1. Enumerate Mode-2 INT8 ANE folders via HF API on `aneBranch` ('27.0' for iOS 27.0/27.1 & h18p; 'main' for h19p on iOS 27.2+)
                 var hasSmallBinInPlan = false
                 var hasSmallManInPlan = false
                 let docsDir = Self.documentsDir
 
                 func enqueueTree(_ subpath: String, filterPrefix: [String]? = nil) async throws {
-                    let entries = try await self.fetchHFTree(repo: repo, subpath: subpath, token: token)
+                    let entries = try await self.fetchHFTree(repo: repo, branch: aneBranch, subpath: subpath, token: token)
                     for entry in entries where entry.type == "file" {
                         if let prefixes = filterPrefix {
                             let ok = prefixes.contains { entry.path.hasPrefix("\(subpath)/\($0)/") || entry.path == "\(subpath)/\($0)" }
                             if !ok { continue }
                         }
                         let encodedPath = entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path
-                        guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)") else { continue }
+                        guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/\(encodedAneBranch)/\(encodedPath)") else { continue }
                         if entry.path.hasSuffix("/small_weights.bin") || entry.path == "small_weights.bin" { hasSmallBinInPlan = true }
                         if entry.path.hasSuffix("/small_weights_manifest.json") || entry.path == "small_weights_manifest.json" { hasSmallManInPlan = true }
                         let dest = docsDir.appendingPathComponent(entry.path)
@@ -1434,38 +1792,58 @@ final class ModelWeightsManager: ObservableObject {
                     }
                 }
 
-                try await enqueueTree(Self.aneSubdirP128)
-                try await enqueueTree(Self.aneSubdirT6, filterPrefix: Self.aneT6DecodeBundles)
-                try await enqueueTree(Self.aneSubdirShExp40)
+                // Prefer universal `.aimodel` bundles (works on all chips + iOS 27.0–27.3+);
+                // On single-ANE A19 Pro (h18p), only `shexp_all40_t6.aimodel` (~126 MB) is needed because
+                // Metal 4 NAX 40L + ANE 40L ShExp beats serial ANE GDN on both decode and 4K/8K prefill.
+                // Gracefully fall back to legacy precompiled `ane_h19p_m2_*` on h19p + iOS 27.2+ if universal folders are not uploaded yet.
+                if Self.isSingleAneChip {
+                    try await enqueueTree(Self.universalAneSubdirShExp40, filterPrefix: ["shexp_all40_t6.aimodel"])
+                } else {
+                    do {
+                        try await enqueueTree(Self.universalAneSubdirP128)
+                        try await enqueueTree(Self.universalAneSubdirT6, filterPrefix: Self.aneT6DecodeBundles)
+                        try await enqueueTree(Self.universalAneSubdirShExp40)
+                    } catch let uniErr as NSError where uniErr.code == 404 && Self.isIOS27_2OrLater && Self.aneArchTag == "h19p" {
+                        plan.removeAll()
+                        try await enqueueTree(Self.aneSubdirP128)
+                        try await enqueueTree(Self.aneSubdirT6, filterPrefix: Self.legacyAneT6DecodeBundles)
+                        try await enqueueTree(Self.aneSubdirShExp40)
+                    }
+                }
 
-                // Ensure small_weights.bin + manifest are fetched (fallback to ane_h19p_chunks4/ or root if not inside ane_h19p_m2_p128_int8/)
+                // Ensure small_weights.bin + manifest are fetched (check active ANE branch first, then fallback to 'main')
                 if !hasSmallBinInPlan || !hasSmallManInPlan {
-                    let smallDestDir = Self.documentsDir.appendingPathComponent(Self.aneSubdir)
-                    let candidates = [
-                        "\(Self.aneSubdirP128)/small_weights.bin",
-                        "small_weights.bin",
-                        "ane_h19p_chunks4/small_weights.bin",
+                    let smallDestDir = Self.documentsDir
+                    let branchCandidates: [(branch: String, path: String)] = [
+                        (encodedAneBranch, "\(Self.aneSubdirP128)/small_weights.bin"),
+                        (encodedAneBranch, "small_weights.bin"),
+                        ("main", "small_weights.bin"),
+                        ("main", "ane_h19p_m2_p128_int8/small_weights.bin"),
+                        ("main", "ane_h19p_m2_p64_int8/small_weights.bin"),
+                        ("main", "ane_h19p_chunks4/small_weights.bin"),
                     ]
+                    var resolvedBranch: String? = nil
                     var resolvedPrefix: String? = nil
-                    for cand in candidates {
-                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(cand)"),
+                    for cand in branchCandidates {
+                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/\(cand.branch)/\(cand.path)"),
                            let sz = try? await self.headContentLength(url: u, token: token),
                            sz > 400_000_000 {
-                            resolvedPrefix = cand.replacingOccurrences(of: "small_weights.bin", with: "")
+                            resolvedBranch = cand.branch
+                            resolvedPrefix = cand.path.replacingOccurrences(of: "small_weights.bin", with: "")
                             if !hasSmallBinInPlan {
                                 plan.append(PlannedDownload(
                                     url: u,
                                     destination: smallDestDir.appendingPathComponent("small_weights.bin"),
-                                    displayName: cand,
+                                    displayName: cand.path,
                                     expectedBytes: sz
                                 ))
                             }
                             break
                         }
                     }
-                    if !hasSmallManInPlan, let pfx = resolvedPrefix {
+                    if !hasSmallManInPlan, let br = resolvedBranch, let pfx = resolvedPrefix {
                         let manPath = "\(pfx)small_weights_manifest.json"
-                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(manPath)") {
+                        if let u = URL(string: "https://huggingface.co/\(repo)/resolve/\(br)/\(manPath)") {
                             let sz = (try? await self.headContentLength(url: u, token: token)) ?? 50_707
                             plan.append(PlannedDownload(
                                 url: u,
@@ -1659,6 +2037,9 @@ final class ModelWeightsManager: ObservableObject {
             let fm = FileManager.default
             let docs = Self.documentsDir
             let targets = [
+                docs.appendingPathComponent(Self.universalAneSubdirP128),
+                docs.appendingPathComponent(Self.universalAneSubdirT6),
+                docs.appendingPathComponent(Self.universalAneSubdirShExp40),
                 docs.appendingPathComponent(Self.aneSubdir),
                 docs.appendingPathComponent(Self.aneSubdirP128),
                 docs.appendingPathComponent(Self.aneSubdirT6),
@@ -1688,10 +2069,11 @@ final class ModelWeightsManager: ObservableObject {
         }
     }
 
-    private func fetchHFTree(repo: String, subpath: String, token: String) async throws -> [HFTreeEntry] {
-        let urlStr = "https://huggingface.co/api/models/\(repo)/tree/main/\(subpath)?recursive=true"
+    private func fetchHFTree(repo: String, branch: String, subpath: String, token: String) async throws -> [HFTreeEntry] {
+        let encodedBranch = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
+        let urlStr = "https://huggingface.co/api/models/\(repo)/tree/\(encodedBranch)/\(subpath)?recursive=true"
         guard let url = URL(string: urlStr) else {
-            throw NSError(domain: "HFDownloader", code: -4, userInfo: [NSLocalizedDescriptionKey: "Invalid HF repo: \(repo)"])
+            throw NSError(domain: "HFDownloader", code: -4, userInfo: [NSLocalizedDescriptionKey: "Invalid HF repo/branch: \(repo) (\(branch))"])
         }
         var req = URLRequest(url: url)
         if !token.isEmpty {
@@ -1703,8 +2085,8 @@ final class ModelWeightsManager: ObservableObject {
         }
         guard http.statusCode == 200 else {
             let hint = http.statusCode == 404
-                ? "Folder '\(subpath)' not found in HF repo '\(repo)'. Upload A20 Mode-2 bundles (\(Self.aneSubdirP128)/, \(Self.aneSubdirT6)/, \(Self.aneSubdirShExp40)/) or check repo name."
-                : "HF API returned HTTP \(http.statusCode) for \(repo)."
+                ? "Folder '\(subpath)' not found in HF repo '\(repo)' on branch '\(branch)'. Upload \(Self.aneArchTag) Mode-2 bundles (\(Self.aneSubdirP128)/, \(Self.aneSubdirT6)/, \(Self.aneSubdirShExp40)/) to branch '\(branch)' or update iOS to 27.2+."
+                : "HF API returned HTTP \(http.statusCode) for \(repo) (branch '\(branch)')."
             throw NSError(domain: "HFDownloader", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: hint])
         }
         return try JSONDecoder().decode([HFTreeEntry].self, from: data)
@@ -1784,6 +2166,60 @@ struct ModelDownloaderSheet: View {
                             }
                         }
 
+                        if let notice = mgr.incompatibleBundleNotice {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                    .padding(.top, 2)
+                                Text(notice)
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.orange)
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.14))
+                            .cornerRadius(8)
+                        } else if mgr.allRequiredReady && !mgr.hasUniversalAneInstalled && !mgr.isDownloading {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "sparkles")
+                                        .foregroundColor(.cyan)
+                                        .padding(.top, 2)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Universal .aimodel Recommended (\(ModelWeightsManager.isSingleAneChip ? "~126 MB" : "~1.54 GB"))")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundColor(.cyan)
+                                        Text("You are using legacy precompiled .aimodelc bundles. Download universal .aimodel and recompile on-device for best speed and full iOS 27.0–27.3+ compatibility (keeps your 25 GB GGUF/PLE/MTP weights).")
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(.white.opacity(0.85))
+                                    }
+                                }
+                                Button(action: {
+                                    mgr.upgradeToUniversalAndRecompile(
+                                        onBeforeUpgrade: { onUnloadEngine() },
+                                        onComplete: {
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    )
+                                }) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                        Text("Download .aimodel & Recompile")
+                                    }
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .buttonBorderShape(.roundedRectangle(radius: 9))
+                                .tint(.cyan)
+                                .foregroundColor(.black)
+                            }
+                            .padding(10)
+                            .background(Color.cyan.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.35), lineWidth: 1))
+                            .cornerRadius(10)
+                        }
+
                         if let err = mgr.errorMessage {
                             Text(err)
                                 .font(.system(size: 12))
@@ -1792,13 +2228,19 @@ struct ModelDownloaderSheet: View {
                     }
                     .padding(.vertical, 4)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         if mgr.isDownloading {
                             Button(action: { mgr.pauseDownload() }) {
-                                Label("Pause", systemImage: "pause.fill")
-                                    .frame(maxWidth: .infinity)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "pause.fill")
+                                    Text("Pause")
+                                }
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 22)
                             }
                             .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.roundedRectangle(radius: 11))
                             .tint(.orange)
                         } else {
                             Button(action: {
@@ -1807,24 +2249,42 @@ struct ModelDownloaderSheet: View {
                                     dismiss()
                                 }
                             }) {
-                                Label(mgr.allRequiredReady ? "Verify / Resume Missing" : "Download Weights", systemImage: "arrow.down.circle.fill")
-                                    .frame(maxWidth: .infinity)
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                    Text(mgr.allRequiredReady ? "Verify Files" : "Download Weights")
+                                }
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity, minHeight: 22)
                             }
                             .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.roundedRectangle(radius: 11))
                             .tint(.blue)
                         }
 
                         if mgr.allRequiredReady && !mgr.isDownloading {
-                            Button("Load Model") {
+                            Button(action: {
                                 onReadyToBoot()
                                 dismiss()
+                            }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "play.fill")
+                                    Text("Load Model")
+                                }
+                                .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity, minHeight: 22)
                             }
                             .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.roundedRectangle(radius: 11))
                             .tint(.green)
                         }
                     }
+                    .padding(.vertical, 2)
                 } header: {
-                    Text("Anemll Forge · Qwen4-35B-A3B (A20 Pro \(ModelWeightsManager.detectedDeviceArch))")
+                    Text("Anemll Forge · Qwen4-35B-A3B (\(ModelWeightsManager.detectedChipDisplayName) \(ModelWeightsManager.detectedDeviceArch))")
                 }
 
                 Section("On-Device Components") {
@@ -1866,6 +2326,22 @@ struct ModelDownloaderSheet: View {
                             .font(.caption)
                             .foregroundColor(.gray)
                         TextField("anemll/Qwen4-35B-A3B-CoreAI-ANE", text: $mgr.coreAIRepo)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 13, design: .monospaced))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("CoreAI ANE HF Branch")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                            Spacer()
+                            Text("Auto: \(ModelWeightsManager.recommendedAneHFBranch) · iOS \(ModelWeightsManager.detectedIOSVersion)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.cyan)
+                        }
+                        TextField("27.0 or main", text: $mgr.aneHFBranch)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.system(size: 13, design: .monospaced))
@@ -1986,7 +2462,12 @@ struct ModelDownloaderSheet: View {
             } message: {
                 Text("Purges all logged CoreAI ANE cache entries first, then deletes ANE bundles, small_weights.bin, GGUF, PLE, and MTP files so the iPhone is 100% clean before uninstalling.")
             }
-            .onAppear { mgr.refreshLocalStatus() }
+            .onAppear {
+                Task { @MainActor in
+                    _ = await mgr.checkAndPurgeIncompatible27_2BundlesIfNeeded()
+                    mgr.refreshLocalStatus()
+                }
+            }
         }
         .preferredColorScheme(.dark)
     }

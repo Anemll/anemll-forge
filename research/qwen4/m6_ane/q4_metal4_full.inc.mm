@@ -1574,11 +1574,29 @@ struct q4_m4_state {
     bool           lock_paused = false;
     std::atomic<bool> lock_active{false};
     int            lock_slots[40] = {};       // slots already pinned per layer (bit 16)
-    size_t         lock_cap = 3200ULL << 20;  // most cache bytes pinning may wire
-    size_t         lock_min_avail = 1150ULL << 20; // stop pinning before iOS hits wired limit / starves mmap LM head
+    size_t         lock_cap = 1600ULL << 20;  // most cache bytes pinning may wire (safe on 12 GB iOS)
+    size_t         lock_min_avail = 1400ULL << 20; // stop pinning before iOS hits wired limit / starves mmap LM head
     uint64_t       lock_bytes = 0, lock_fail = 0;
     int            lock_last_errno = 0;
     double         lock_ms = 0;
+    static bool system_wired_exceeds(double max_frac, size_t *out_wired = nullptr, size_t *out_total = nullptr) {
+#if TARGET_OS_IOS
+        const uint64_t total = [NSProcessInfo processInfo].physicalMemory;
+        if (out_total) *out_total = (size_t)total;
+        if (total == 0) return false;
+        vm_statistics64_data_t vm = {};
+        mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) {
+            return false;
+        }
+        const size_t wired = (size_t)vm.wire_count * (size_t)vm_page_size;
+        if (out_wired) *out_wired = wired;
+        return (double)wired > (double)total * max_frac;
+#else
+        (void)max_frac; (void)out_wired; (void)out_total;
+        return false;
+#endif
+    }
     bool lock_range(void *ptr, size_t len) {
         // A prefill that borrows cache memory as scratch is already short
         // of memory and later hands that range back to the kernel. Pin
@@ -1587,7 +1605,7 @@ struct q4_m4_state {
         if (!lock_slab || !ptr || !len || lock_fail >= 2 || lock_paused) return false;
 #if TARGET_OS_IOS
         const size_t avail = os_proc_available_memory();
-        if (avail > 0 && avail < lock_min_avail) {
+        if ((avail > 0 && avail < lock_min_avail) || system_wired_exceeds(0.56)) {
             lock_paused = true;
             return false;
         }
@@ -7022,7 +7040,9 @@ static double m4_slru_trim_cold_core(
     m4_unlock_slab_now(eng, (q4_m4_state *)eng->m4_state, /*pause_until_prefill=*/true);
 
     size_t avail_now = m4_avail_memory_bytes();
-    if (avail_now >= target_avail_bytes) return 0.0;
+    size_t sys_wired = 0, sys_total = 0;
+    const bool sys_wired_high = q4_m4_state::system_wired_exceeds(0.66, &sys_wired, &sys_total);
+    if (avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
 
     size_t filled_bytes = 0;
     for (int il = 0; il < 40; il++) {
@@ -7033,7 +7053,13 @@ static double m4_slru_trim_cold_core(
     }
     if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return 0.0;
 
-    size_t deficit = target_avail_bytes - avail_now;
+    size_t deficit = (avail_now < target_avail_bytes) ? (target_avail_bytes - avail_now) : 0;
+    if (sys_wired_high && sys_total > 0) {
+        const size_t target_wired = (size_t)((double)sys_total * 0.58);
+        if (sys_wired > target_wired) {
+            deficit = std::max(deficit, sys_wired - target_wired);
+        }
+    }
     double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
     if (keep_frac < min_keep_frac) keep_frac = min_keep_frac;
     if (keep_frac > 0.92) return 0.0;
@@ -7184,11 +7210,10 @@ void q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib) {
     }
     s->lock_slab = mode;
     if (!getenv("Q4H_LOCK_CAP_MIB") && cap_mib > 0) {
-        // Leave headroom for MAP_SHARED LM head (410 MiB) + dense weights:
-        // larger SLRU slabs (> 4.4 GiB) cap pins lower (2,600 MiB) to avoid file-cache starvation.
-        const size_t slru_mib = eng->slru_bytes >> 20;
-        const size_t safe_cap_mib = (slru_mib > 4400) ? 2600 : 3200;
-        const size_t max_by_slru = (size_t)((double)eng->slru_bytes * 0.78);
+        // Keep mlock strictly bounded on 12 GB iOS so kernel wired RAM never approaches
+        // system-wide vm-pageshortage (Metal + CoreAI ANE + iOS base already wire ~5-6 GB).
+        const size_t safe_cap_mib = 1600;
+        const size_t max_by_slru = (size_t)((double)eng->slru_bytes * 0.50);
         const size_t req = std::min<size_t>(size_t(cap_mib), safe_cap_mib) << 20;
         s->lock_cap = max_by_slru > 0 ? std::min(req, max_by_slru) : req;
     }

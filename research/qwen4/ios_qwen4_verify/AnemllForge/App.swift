@@ -9,14 +9,14 @@ import UIKit
 @main
 struct Qwen4PhoneVerifyApp: App {
     init() {
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
     }
 
     private var isBenchMode: Bool {
         let args = ProcessInfo.processInfo.arguments
         return args.contains("-autoexit") || args.contains("-hybrid_full") || args.contains("-hybrid_bench")
             || args.contains("-qsa_blk3_ane") || args.contains("-real_gdn_only_ane")
-            || args.contains("-real_blk0_ane") || args.contains("-ane_probe")
+            || args.contains("-real_blk0_ane") || args.contains("-ane_probe") || args.contains("-test_ane_bundle")
             || args.contains("-prompt") || args.contains("-ple_io_bench") || args.contains("-singlepass_prefill_bench")
     }
     var body: some Scene {
@@ -62,7 +62,43 @@ struct VerifyView: View {
             let qsaBlk3 = args.contains("-qsa_blk3_ane")
             let hybridFull = args.contains("-hybrid_full")
 
-            if hybridFull {
+            if let idx = args.firstIndex(of: "-test_ane_bundle"), idx + 1 < args.count {
+                let relPath = args[idx + 1]
+                let modeOverride: String? = {
+                    if let m = args.firstIndex(of: "-ane_mode"), m + 1 < args.count { return args[m + 1] }
+                    return nil
+                }()
+                let purgeFirst = args.contains("-purge_first")
+                Task.detached(priority: .userInitiated) {
+                    let emit: @Sendable (String) -> Void = { line in
+                        print(line)
+                        fflush(stdout)
+                        DispatchQueue.main.async { text += line + "\n" }
+                    }
+                    let mode = modeOverride ?? ModelWeightsManager.aneBondedMode
+                    setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", mode, 1)
+                    if purgeFirst {
+                        let msg = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                        emit("[test_ane_bundle] \(msg)")
+                    }
+                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    let url = docs.appendingPathComponent(relPath)
+                    let fp0 = hybridPhysFootprintMBPublic()
+                    emit("[test_ane_bundle] OS=\(ProcessInfo.processInfo.operatingSystemVersionString) arch=\(AIModel.deviceArchitectureName) mode=\(mode) path=\(relPath) start_fp=\(String(format: "%.1f", fp0)) MB")
+                    do {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+                        let model = try await AIModel(contentsOf: url, options: opts)
+                        let dt = CFAbsoluteTimeGetCurrent() - t0
+                        let fp1 = hybridPhysFootprintMBPublic()
+                        emit("[test_ane_bundle] SUCCESS in \(String(format: "%.2f", dt))s | fp=\(String(format: "%.1f", fp1)) MB (delta +\(String(format: "%.1f", fp1 - fp0)) MB) | bm=\(model.bookmarkData.count)B")
+                    } catch {
+                        emit("[test_ane_bundle] FAILED: \(error)")
+                    }
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    exit(0)
+                }
+            } else if hybridFull {
                 Task.detached(priority: .userInitiated) {
                     await runFullHybridQwen4Engine { line in
                         print(line)

@@ -33,6 +33,17 @@ enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     var assistantThinkPrefix: String {
         self == .off ? "<think></think>" : "<think>"
     }
+
+    /// Character cap (~4 chars/tok) for unclosed `<think>` scratchpad before cleanly closing `</think>`
+    /// and continuing directly into the visible answer so `low`/`high` never loop endlessly in reasoning.
+    var thinkingCharBudget: Int {
+        switch self {
+        case .off:   return 0
+        case .low:   return 6144   // ~1.5K-1.8K tokens
+        case .high:  return 12288  // ~3K-3.6K tokens
+        case .xhigh: return 24576  // ~6K-7K tokens
+        }
+    }
 }
 
 private final class WeakVMBox: @unchecked Sendable {
@@ -65,11 +76,14 @@ final class HybridChatViewModel: ObservableObject {
         && UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared")
     @Published var pinExpertCache: Bool = {
         guard ModelWeightsManager.isSupportedIphoneA20,
+              !ModelWeightsManager.isSingleAneChip,
               ProcessInfo.processInfo.physicalMemory >= 10_000_000_000 else { return false }
-        if UserDefaults.standard.object(forKey: "q4_pin_expert_cache") != nil {
-            return UserDefaults.standard.bool(forKey: "q4_pin_expert_cache")
+        // Default OFF on iOS 27.x: mlock()ing 3+ GB of SLRU slabs pushed system-wide wired RAM
+        // past 9.5 GB / 12 GB on Duo (vm-pageshortage Jetsam). Opt-in uses safe 1.6 GB + wired-RAM guard.
+        if UserDefaults.standard.object(forKey: "q4_pin_expert_cache_v2") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_pin_expert_cache_v2")
         }
-        return true
+        return false
     }()
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
@@ -106,6 +120,18 @@ final class HybridChatViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "q4_ane_auto_compact") == nil { return true }
         return UserDefaults.standard.bool(forKey: "q4_ane_auto_compact")
     }()
+    @Published var showTelemetryBar: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_show_telemetry_bar") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "q4_show_telemetry_bar")
+    }() {
+        didSet { UserDefaults.standard.set(showTelemetryBar, forKey: "q4_show_telemetry_bar") }
+    }
+    @Published var showQuickPrompts: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_show_quick_prompts") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "q4_show_quick_prompts")
+    }() {
+        didSet { UserDefaults.standard.set(showQuickPrompts, forKey: "q4_show_quick_prompts") }
+    }
     @Published var currentCtxPos: Int = 0
     @Published var pendingToolApprovalId: UUID? = nil
     @Published var decodeTps: Double = 0.0
@@ -211,7 +237,7 @@ final class HybridChatViewModel: ObservableObject {
             return html
         }
         for msg in messages.reversed() where !msg.isUser {
-            if let html = Self.extractLastHTMLBlock(from: msg.text) {
+            if let html = Self.extractLastHTMLBlock(from: msg.text, expectsThinking: msg.expectsThinking) {
                 return html
             }
         }
@@ -226,7 +252,7 @@ final class HybridChatViewModel: ObservableObject {
             activeHTMLMessageText = updatedDraft
         }
         for msg in messages.reversed() where !msg.isUser {
-            if Self.extractLastHTMLBlock(from: msg.text) != nil,
+            if Self.extractLastHTMLBlock(from: msg.text, expectsThinking: msg.expectsThinking) != nil,
                let updated = Self.replaceLastHTMLBlock(in: msg.text, with: newHTML) {
                 msg.text = updated
                 savePersistedChat()
@@ -331,8 +357,16 @@ final class HybridChatViewModel: ObservableObject {
         return out.joined(separator: "\n")
     }
 
-    nonisolated static func extractLastHTMLBlock(from text: String) -> String? {
-        let lines = text.components(separatedBy: "\n")
+    nonisolated static func extractLastHTMLBlock(from text: String, expectsThinking: Bool = false) -> String? {
+        let scanText: String
+        if let endThink = text.range(of: "</think>") {
+            scanText = String(text[endThink.upperBound...])
+        } else if expectsThinking || text.hasPrefix("<think>") {
+            return nil
+        } else {
+            scanText = text
+        }
+        let lines = scanText.components(separatedBy: "\n")
         var inFence = false
         var fenceLang = ""
         var buf: [String] = []
@@ -517,7 +551,7 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
         UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared")
-        UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache")
+        UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
@@ -562,12 +596,17 @@ final class HybridChatViewModel: ObservableObject {
             }
         }
         guard session == nil, !isLoading else { return }
-        guard ModelWeightsManager.isSupportedIphoneA20 else {
-            statusText = "Apple A20 (h19p) required — detected \(ModelWeightsManager.detectedDeviceArch)"
+        guard ModelWeightsManager.isSupportedIphoneChip else {
+            statusText = "Apple A19 Pro (h18p) or A20 (h19p) required — detected \(ModelWeightsManager.detectedDeviceArch)"
             return
         }
         guard ModelWeightsManager.isSupportedIOSVersion else {
-            statusText = "iOS 27.2 or later required — detected iOS \(ModelWeightsManager.detectedIOSVersion)"
+            statusText = "iOS \(ModelWeightsManager.minimumSupportedIOSLabel) or later required — detected iOS \(ModelWeightsManager.detectedIOSVersion)"
+            return
+        }
+        if !ModelWeightsManager.isIOS27_2OrLater && !ModelWeightsManager.findIncompatible27_2Bundles().isEmpty {
+            statusText = "Incompatible iOS 27.2 ANE bundles detected on iOS \(ModelWeightsManager.detectedIOSVersion) — clearing caches and prompting '27.0' branch download..."
+            showWeightsSheet = true
             return
         }
         if !ModelWeightsManager.hasAllRequiredWeights() {
@@ -622,7 +661,14 @@ final class HybridChatViewModel: ObservableObject {
                     vm.cacheSchemaVersion = cacheInfo.schema
                     vm.cacheOsVersion = cacheInfo.osVersion
                     vm.cacheEntryCount = cacheInfo.entryCount
-                    let aneDesc = tel.shExpActive ? "\(tel.gdnLayers)L GDN+40L ShExp" : "\(tel.gdnLayers)/40L"
+                    let aneDesc: String
+                    if tel.gdnLayers == 0 && tel.shExpActive {
+                        aneDesc = "40L ShExp + Metal 4 NAX"
+                    } else if tel.shExpActive {
+                        aneDesc = "\(tel.gdnLayers)L GDN+40L ShExp"
+                    } else {
+                        aneDesc = "\(tel.gdnLayers)/40L"
+                    }
                     vm.statusText = String(format: "Ready · ANE %@ %@ · %dK ctx · MTP5", tel.arch, aneDesc, tel.ctxLimit / 1024)
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
@@ -709,22 +755,19 @@ final class HybridChatViewModel: ObservableObject {
         if sample.aneMs > 0 { aneMsPerCyc = sample.aneMs }
     }
 
-    // Silky-smooth 30 Hz EMA constant-velocity character pacer.
-    // Mutates ONLY `@Observable message.text` (isolating redraws to the single active bubble)
+    // Silky-smooth 60 Hz adaptive jitter-buffer character pacer (`StreamTextPacer`).
+    // Mutates ONLY `@Observable message.text` when chars are ready (isolating redraws to the single active bubble)
     // and refreshes global HUD metrics at most 4x/sec (zero GPU/ANE stalls!).
     private func startStreaming(_ reply: ChatReplyBuffer, into message: ChatMessage) {
         trickleTask?.cancel()
         trickleTask = Task { @MainActor [weak self] in
             var lastTick = CFAbsoluteTimeGetCurrent()
-            var lastBurst = lastTick
             var lastMetrics = 0.0
-            var emaCharsPerSec = 140.0
-            var emaBurstChars = 18.0
-            var budget = 0.0
+            var pacer = StreamTextPacer()
             while !Task.isCancelled {
                 guard let self, self.activeReply === reply else { return }
                 let now = CFAbsoluteTimeGetCurrent()
-                let dt = min(0.08, max(0, now - lastTick))
+                let dt = now - lastTick
                 lastTick = now
                 let update = reply.take(publishMetrics: now - lastMetrics >= 0.25)
                 if let sample = update.metrics {
@@ -732,30 +775,20 @@ final class HybridChatViewModel: ObservableObject {
                     lastMetrics = now
                 }
                 if !update.text.isEmpty {
-                    let interval = now - lastBurst
-                    lastBurst = now
-                    let count = Double(update.text.count)
-                    emaBurstChars = 0.75 * emaBurstChars + 0.25 * count
-                    if interval > 0.02 && interval < 2.0 {
-                        let rate = min(650.0, max(35.0, count / interval))
-                        emaCharsPerSec = 0.75 * emaCharsPerSec + 0.25 * rate
-                    }
+                    pacer.noteBurst(charCount: update.text.count, at: now)
                     self.pendingStreamText.append(update.text)
                 }
                 let available = self.pendingStreamText.count
                 if available > 0 {
-                    let ratio = Double(available) / max(18.0, emaBurstChars * 1.25)
-                    budget += emaCharsPerSec * min(2.4, max(0.55, 0.55 + 0.45 * ratio)) * dt
-                    let take = min(available, Int(budget))
+                    let take = pacer.nextTakeCount(available: available, dt: dt)
                     if take > 0 {
-                        budget -= Double(take)
                         message.text.append(contentsOf: self.pendingStreamText.prefix(take))
                         self.pendingStreamText.removeFirst(take)
                     }
                 } else {
-                    budget = min(budget, 1.0)
+                    _ = pacer.nextTakeCount(available: 0, dt: dt)
                 }
-                try? await Task.sleep(nanoseconds: 33_000_000) // ~30 Hz fluid character reveal
+                try? await Task.sleep(nanoseconds: 16_666_667) // ~60 Hz fluid ProMotion reveal
             }
         }
     }
@@ -1016,14 +1049,18 @@ final class HybridChatViewModel: ObservableObject {
                     }
 
                     let posBefore = await sess.currentPos
+                    let thinkCharLimit = roundExpectsThinking ? activeThinking.thinkingCharBudget : 0
                     let runawayToolGuard = OSAllocatedUnfairLock(initialState: (inTool: false, tail: "", toolChars: 0, toolBuf: "", aborted: false))
+                    let thinkCapGuard = OSAllocatedUnfairLock(initialState: (closed: !roundExpectsThinking, tail: "", chars: 0, capped: false))
                     let res = try await sess.generateTurnWithResult(
                         promptText: currentTurnPrompt,
                         maxNewTokens: maxOut,
                         enableMtp: true,
                         stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
                         shouldStop: {
-                            reply.stopped || Task.isCancelled || runawayToolGuard.withLock { $0.aborted }
+                            reply.stopped || Task.isCancelled
+                                || runawayToolGuard.withLock { $0.aborted }
+                                || thinkCapGuard.withLock { $0.capped }
                         },
                         onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                             Task { @MainActor in
@@ -1048,6 +1085,22 @@ final class HybridChatViewModel: ObservableObject {
                             }
                         },
                         onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
+                            if thinkCharLimit > 0 {
+                                thinkCapGuard.withLock { st in
+                                    if !st.closed {
+                                        st.chars += piece.count
+                                        st.tail.append(piece)
+                                        if st.tail.count > 24 {
+                                            st.tail.removeFirst(st.tail.count - 24)
+                                        }
+                                        if st.tail.contains("</think>") {
+                                            st.closed = true
+                                        } else if st.chars >= thinkCharLimit {
+                                            st.capped = true
+                                        }
+                                    }
+                                }
+                            }
                             if isAgent && !isFinalRound {
                                 runawayToolGuard.withLock { st in
                                     if !st.inTool {
@@ -1090,20 +1143,21 @@ final class HybridChatViewModel: ObservableObject {
                         }
                     )
                     let abortedRunawayTool = runawayToolGuard.withLock { $0.aborted }
+                    let cappedThinkBudget = thinkCapGuard.withLock { $0.capped }
                     summary = prefixNote + res.summary
                     lastRawText = res.text
                     lastHitEog = res.hitEog
                     let posAfter = await sess.currentPos
                     await MainActor.run { box.vm?.currentCtxPos = posAfter }
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
-                    let calls = (isAgent && !abortedRunawayTool) ? Qwen4ToolCallParser.parse(res.text) : []
+                    let calls = (isAgent && !abortedRunawayTool && !cappedThinkBudget) ? Qwen4ToolCallParser.parse(res.text) : []
                     let hitMaxTokens = !res.hitEog && !res.stoppedByTag && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
 
-                    // Harness-level max_tokens recovery (zero system-prompt overhead):
+                    // Harness-level max_tokens / thinking-budget recovery (zero system-prompt overhead):
                     // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
                     // 2) If cut off mid-code-fence or mid-<tool_call> in Agent Mode with headroom, auto-continue once.
-                    if hitMaxTokens && calls.isEmpty {
+                    if (hitMaxTokens || cappedThinkBudget) && calls.isEmpty {
                         let remHeadroom = max(0, maxCtx - posAfter)
                         let cutInThink = roundExpectsThinking && !res.text.contains("</think>")
                         let fenceCount = res.text.components(separatedBy: "```").count - 1
@@ -1111,7 +1165,7 @@ final class HybridChatViewModel: ObservableObject {
                         if cutInThink && autoContinueCount < 1 && remHeadroom >= 512 && (round + 1 < maxRounds) {
                             autoContinueCount += 1
                             continueInPlaceNextRound = true
-                            turnLog.append("  [auto-continue] closed </think> after hitting maxOut=\(maxOut) (rem=\(remHeadroom))")
+                            turnLog.append("  [auto-continue] closed </think> after \(cappedThinkBudget ? "thinkCap=\(thinkCharLimit)ch" : "maxOut=\(maxOut)") (rem=\(remHeadroom))")
                             await MainActor.run {
                                 guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
                                 let fl = reply.take(publishMetrics: true)
@@ -1368,15 +1422,22 @@ final class HybridChatViewModel: ObservableObject {
                             message.text.append(last.text)
                         }
                         if let verifiedHTML = finalVerifiedHTML,
-                           Self.extractLastHTMLBlock(from: message.text) == nil {
+                           Self.extractLastHTMLBlock(from: message.text, expectsThinking: message.expectsThinking) == nil {
                             let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                             message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
                         }
-                        if let finalHTML = Self.extractLastHTMLBlock(from: message.text) {
+                        if let finalHTML = Self.extractLastHTMLBlock(from: message.text, expectsThinking: message.expectsThinking) {
                             _ = Qwen4AgentToolExecutor.saveHTMLFile(finalHTML, relativePath: "latest.html")
                         }
-                        let finalStats = finalEndedOnTokenLimit ? "\(finalSummary) | ⚠️ Max tokens (\(maxOut))" : finalSummary
-                        message.statsLine = finalStats
+                        let stopSuffix: String
+                        if reply.stopped {
+                            stopSuffix = " | Stopped"
+                        } else if finalEndedOnTokenLimit {
+                            stopSuffix = " | ⚠️ Max tokens (\(maxOut))"
+                        } else {
+                            stopSuffix = ""
+                        }
+                        message.statsLine = finalSummary + stopSuffix
                     }
                     vm.statusText = idleStatusText
                     if let errStr = finalCoreAiErr {
@@ -1960,11 +2021,18 @@ struct HybridChatView: View {
     @StateObject private var vm = HybridChatViewModel()
     @StateObject private var weightsMgr = ModelWeightsManager()
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isInputFocused: Bool
     @State private var userScrolledUp: Bool = false
+    @ScaledMetric(relativeTo: .body) private var compactUserFont: CGFloat = 15
+    @ScaledMetric(relativeTo: .body) private var wideUserFont: CGFloat = 18
+    @ScaledMetric(relativeTo: .body) private var compactInputFont: CGFloat = 16
+    @ScaledMetric(relativeTo: .body) private var wideInputFont: CGFloat = 20
 
     private var isLandscape: Bool { verticalSizeClass == .compact }
+    private var isCompactPortrait: Bool { horizontalSizeClass == .compact && !isLandscape }
+    private var hideChromeForKeyboard: Bool { isInputFocused && (isCompactPortrait || isLandscape) }
 
     private static func build2KPrefillPrompt() -> String {
         var sections: [String] = []
@@ -2026,8 +2094,8 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
-    private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right)."
-    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right). After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
+    private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview."
+    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview. After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
 
     private var activeAgentPresets: [(title: String, prompt: String, display: String?)] {
         var list: [(title: String, prompt: String, display: String?)] = [
@@ -2053,7 +2121,7 @@ struct HybridChatView: View {
     ]
 
     var body: some View {
-        if !ModelWeightsManager.isSupportedIphoneA20 {
+        if !ModelWeightsManager.isSupportedIphoneChip {
             VStack(spacing: 18) {
                 Image(systemName: "cpu")
                     .font(.system(size: 52))
@@ -2061,10 +2129,10 @@ struct HybridChatView: View {
                 Text("Anemll Forge")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundColor(.white)
-                Text("Apple A20 (iPhone 18 Pro) Required")
+                Text("Apple A19 Pro or A20 Required")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.orange)
-                Text("This build uses h19p Mode-2 CoreAI ANE bundles optimized for Apple A20 silicon.\n\nDetected chip: \(ModelWeightsManager.detectedDeviceArch)")
+                Text("This build uses h18p / h19p Mode-2 CoreAI ANE bundles optimized for Apple A19 Pro & A20 silicon.\n\nDetected chip: \(ModelWeightsManager.detectedDeviceArch)")
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(.gray)
                     .multilineTextAlignment(.center)
@@ -2081,10 +2149,10 @@ struct HybridChatView: View {
                 Text("Anemll Forge")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundColor(.white)
-                Text("iOS 27.2 or Later Required")
+                Text("iOS \(ModelWeightsManager.minimumSupportedIOSLabel) or Later Required")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.orange)
-                Text("CoreAI ANE Mode-2 bundles require iOS 27.2 or later.\nEarlier iOS 27.0 / 27.1 runtimes crash during on-device ANE compilation.\n\nDetected: iOS \(ModelWeightsManager.detectedIOSVersion) · \(ModelWeightsManager.detectedDeviceArch)\n\nPlease update in Settings → General → Software Update.")
+                Text("CoreAI ANE Mode-2 bundles require iOS \(ModelWeightsManager.minimumSupportedIOSLabel) or later on \(ModelWeightsManager.detectedDeviceArch).\nEarlier runtimes may fail during on-device ANE compilation.\n\nDetected: iOS \(ModelWeightsManager.detectedIOSVersion) · \(ModelWeightsManager.detectedDeviceArch)\n\nPlease update in Settings → General → Software Update.")
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(.gray)
                     .multilineTextAlignment(.center)
@@ -2095,202 +2163,451 @@ struct HybridChatView: View {
             .preferredColorScheme(.dark)
         } else {
         VStack(spacing: 0) {
-            // Top HUD Header
-            VStack(alignment: .leading, spacing: isLandscape ? 4 : 6) {
-                HStack(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Button(action: {
-                                isInputFocused = false
-                                vm.showAboutSheet = true
-                            }) {
-                                HStack(spacing: 4) {
-                                    Text("Anemll Forge")
-                                        .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Image(systemName: "info.circle")
-                                        .font(.system(size: isLandscape ? 10 : 11, weight: .semibold))
-                                        .foregroundColor(.cyan.opacity(0.85))
-                                }
-                                .contentShape(Rectangle())
+            // Top HUD Header (slides away cleanly while typing on compact portrait / short landscape so chat gets full height)
+            if !hideChromeForKeyboard {
+            VStack(alignment: .leading, spacing: (isLandscape || isCompactPortrait) ? 5 : 6) {
+                let aneActive = vm.aneBundlesLoaded > 0 || vm.aneShExpActive
+                let aneBadgeDetail: String = {
+                    if vm.aneGdnLayers > 0 {
+                        return vm.aneShExpActive ? "\(vm.aneGdnLayers)L+40Sh" : "\(vm.aneGdnLayers)L"
+                    }
+                    return "40Sh"
+                }()
+                let aneBadgeText = vm.isLoading
+                    ? "ANE COMPILE"
+                    : (aneActive
+                       ? "ANE \(vm.aneArch) \(aneBadgeDetail)"
+                       : "ANE OFF")
+                let aneBadgeBg: Color = vm.isLoading
+                    ? Color.yellow.opacity(0.25)
+                    : (aneActive ? Color.green.opacity(0.28) : Color.red.opacity(0.32))
+                let aneBadgeFg: Color = vm.isLoading ? .yellow : (aneActive ? .green : .red)
+
+                if isCompactPortrait {
+                    // Portrait iPhone (17 Pro / 18 Pro Max):
+                    // Row 1 = Anemll Forge ⓘ
+                    // Row 2 = Context · ANE · Weights · Reset (one-by-one) ... ⚙️ at the end
+                    // Row 3 = Status line
+                    HStack(spacing: 6) {
+                        Button(action: {
+                            isInputFocused = false
+                            vm.showAboutSheet = true
+                        }) {
+                            HStack(spacing: 4) {
+                                Text("Anemll Forge")
+                                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Image(systemName: "info.circle")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.cyan.opacity(0.9))
                             }
-                            .buttonStyle(.plain)
-                            Text(vm.isLoading
-                                 ? "ANE COMPILE"
-                                 : (vm.aneBundlesLoaded > 0
-                                    ? "ANE \(vm.aneArch) \(vm.aneShExpActive ? "\(vm.aneGdnLayers)L+40Sh" : "\(vm.aneGdnLayers)L")"
-                                    : "ANE OFF"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(vm.isLoading
-                                            ? Color.yellow.opacity(0.25)
-                                            : (vm.aneBundlesLoaded > 0
-                                               ? Color.green.opacity(0.28)
-                                               : Color.red.opacity(0.32)))
-                                .foregroundColor(vm.isLoading
-                                                 ? .yellow
-                                                 : (vm.aneBundlesLoaded > 0 ? .green : .red))
-                                .cornerRadius(5)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 5) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.showRamSheet = true
+                                }) {
+                                    let badge = "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge) ▾"
+                                    Label(badge, systemImage: "slider.horizontal.3")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 27)
+                                        .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.28) : Color.indigo.opacity(0.48))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(vm.thinkingLevel == .off ? Color.orange.opacity(0.55) : Color.cyan.opacity(0.5), lineWidth: 0.8)
+                                        )
+                                        .foregroundColor(vm.thinkingLevel == .off ? Color(red: 1.0, green: 0.72, blue: 0.30) : .cyan)
+                                        .cornerRadius(8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isGenerating)
+
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.showRamSheet = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(aneBadgeFg)
+                                            .frame(width: 5.5, height: 5.5)
+                                        Text(aneBadgeText)
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 27)
+                                    .background(aneBadgeBg)
+                                    .foregroundColor(aneBadgeFg)
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(aneBadgeFg.opacity(0.42), lineWidth: 0.8))
+                                    .cornerRadius(8)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isGenerating)
+
+                                Button(action: {
+                                    isInputFocused = false
+                                    weightsMgr.refreshLocalStatus()
+                                    vm.showWeightsSheet = true
+                                }) {
+                                    Label("Weights", systemImage: weightsMgr.allRequiredReady ? "checkmark.icloud" : "icloud.and.arrow.down")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 27)
+                                        .background(weightsMgr.allRequiredReady ? Color.white.opacity(0.16) : Color.blue.opacity(0.75))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                                        )
+                                        .foregroundColor(.white)
+                                        .cornerRadius(8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isGenerating)
+
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.resetChat()
+                                }) {
+                                    Label("Reset", systemImage: "arrow.counterclockwise")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 27)
+                                        .background(Color.white.opacity(0.16))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                                        )
+                                        .foregroundColor(.white)
+                                        .cornerRadius(8)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isGenerating || !vm.isLoaded)
+                            }
+                        }
+
                         Button(action: {
                             isInputFocused = false
                             vm.showRamSheet = true
                         }) {
-                            HStack(spacing: 5) {
-                                if vm.isLoading {
-                                    ProgressView()
-                                        .progressViewStyle(.circular)
-                                        .tint(.yellow)
-                                        .scaleEffect(0.65)
-                                        .frame(width: 12, height: 12)
-                                }
-                                Text(vm.statusText)
-                                    .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
-                                    .foregroundColor(vm.isLoaded ? .green : .yellow)
-                                    .lineLimit(1)
-                            }
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.9))
+                                .frame(width: 27, height: 27)
+                                .background(Color.white.opacity(0.14))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.22), lineWidth: 0.8))
+                                .cornerRadius(8)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Settings")
                         .disabled(vm.isGenerating)
                     }
-                    Spacer(minLength: 4)
+
                     Button(action: {
                         isInputFocused = false
                         vm.showRamSheet = true
                     }) {
-                        let badge = "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge) ▾"
-                        Label(badge, systemImage: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, isLandscape ? 7 : 8)
-                            .padding(.vertical, isLandscape ? 5 : 6)
-                            .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.24) : Color.indigo.opacity(0.42))
-                            .foregroundColor(vm.thinkingLevel == .off ? .orange : .cyan)
-                            .cornerRadius(8)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 4) {
+                            if vm.isLoading {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(.yellow)
+                                    .scaleEffect(0.65)
+                                    .frame(width: 12, height: 12)
+                            }
+                            Text(vm.statusText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                        }
                     }
                     .buttonStyle(.plain)
                     .disabled(vm.isGenerating)
+                } else {
+                    HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.showAboutSheet = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Text("Anemll Forge")
+                                            .font(.system(size: isLandscape ? 13 : 15, weight: .bold, design: .rounded))
+                                            .foregroundColor(.white)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Image(systemName: "info.circle")
+                                            .font(.system(size: isLandscape ? 10 : 11, weight: .semibold))
+                                            .foregroundColor(.cyan.opacity(0.85))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.showRamSheet = true
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(aneBadgeFg)
+                                            .frame(width: 5.5, height: 5.5)
+                                        Text(aneBadgeText)
+                                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 22)
+                                    .background(aneBadgeBg)
+                                    .foregroundColor(aneBadgeFg)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(aneBadgeFg.opacity(0.42), lineWidth: 0.7))
+                                    .cornerRadius(6)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isGenerating)
+                                Button(action: {
+                                    isInputFocused = false
+                                    vm.showRamSheet = true
+                                }) {
+                                    Image(systemName: "gearshape.fill")
+                                        .font(.system(size: isLandscape ? 11 : 12, weight: .semibold))
+                                        .foregroundColor(.white.opacity(0.88))
+                                        .frame(width: 22, height: 22)
+                                        .background(Color.white.opacity(0.12))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                                        .cornerRadius(6)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Settings")
+                                .disabled(vm.isGenerating)
+                            }
+                            Button(action: {
+                                isInputFocused = false
+                                vm.showRamSheet = true
+                            }) {
+                                HStack(spacing: 5) {
+                                    if vm.isLoading {
+                                        ProgressView()
+                                            .progressViewStyle(.circular)
+                                            .tint(.yellow)
+                                            .scaleEffect(0.65)
+                                            .frame(width: 12, height: 12)
+                                    }
+                                    Text(vm.statusText)
+                                        .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
+                                        .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(vm.isGenerating)
+                        }
+                        Spacer(minLength: 4)
+                        Button(action: {
+                            isInputFocused = false
+                            vm.showRamSheet = true
+                        }) {
+                            let badge = "\(vm.maxContextLabel)·\(vm.thinkingLevel.shortBadge) ▾"
+                            Label(badge, systemImage: "slider.horizontal.3")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, isLandscape ? 7 : 8)
+                                .padding(.vertical, isLandscape ? 5 : 6)
+                                .background(vm.thinkingLevel == .off ? Color.orange.opacity(0.24) : Color.indigo.opacity(0.42))
+                                .foregroundColor(vm.thinkingLevel == .off ? .orange : .cyan)
+                                .cornerRadius(8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isGenerating)
 
-                    Button(action: {
-                        isInputFocused = false
-                        weightsMgr.refreshLocalStatus()
-                        vm.showWeightsSheet = true
-                    }) {
-                        Label("Weights", systemImage: weightsMgr.allRequiredReady ? "checkmark.icloud" : "icloud.and.arrow.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, isLandscape ? 8 : 9)
-                            .padding(.vertical, isLandscape ? 5 : 6)
-                            .background(weightsMgr.allRequiredReady ? Color.white.opacity(0.12) : Color.blue.opacity(0.65))
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isGenerating)
+                        Button(action: {
+                            isInputFocused = false
+                            weightsMgr.refreshLocalStatus()
+                            vm.showWeightsSheet = true
+                        }) {
+                            Label("Weights", systemImage: weightsMgr.allRequiredReady ? "checkmark.icloud" : "icloud.and.arrow.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, isLandscape ? 8 : 9)
+                                .padding(.vertical, isLandscape ? 5 : 6)
+                                .background(weightsMgr.allRequiredReady ? Color.white.opacity(0.12) : Color.blue.opacity(0.65))
+                                .foregroundColor(.white)
+                                .cornerRadius(8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isGenerating)
 
-                    Button(action: {
-                        isInputFocused = false
-                        vm.resetChat()
-                    }) {
-                        Label("Reset", systemImage: "arrow.counterclockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, isLandscape ? 8 : 9)
-                            .padding(.vertical, isLandscape ? 5 : 6)
-                            .background(Color.white.opacity(0.12))
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
-                            .contentShape(Rectangle())
+                        Button(action: {
+                            isInputFocused = false
+                            vm.resetChat()
+                        }) {
+                            Label("Reset", systemImage: "arrow.counterclockwise")
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, isLandscape ? 8 : 9)
+                                .padding(.vertical, isLandscape ? 5 : 6)
+                                .background(Color.white.opacity(0.12))
+                                .foregroundColor(.white)
+                                .cornerRadius(8)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isGenerating || !vm.isLoaded)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isGenerating || !vm.isLoaded)
                 }
 
-                // Live Telemetry Strip (single line; compact in landscape so chat stays generous)
-                HStack(spacing: 3) {
+                // Live Telemetry Strip (toggleable in Settings; tight single scrollable row on narrow portrait iPhone)
+                if vm.showTelemetryBar {
+                let valSz: CGFloat = isLandscape ? 14 : (isCompactPortrait ? 14 : 17)
+                let valSzSm: CGFloat = isLandscape ? 14 : (isCompactPortrait ? 14 : 16)
+                let lblSz: CGFloat = (isLandscape || isCompactPortrait) ? 9.5 : 10
+                let thermValSz: CGFloat = isLandscape ? 11 : (isCompactPortrait ? 12.5 : 13)
+                let decodeTile = metricPill(
+                    vm.isGenerating || vm.decodeTps == 0 ? "Decode" : "Avg t/s",
+                    String(format: "%.1f", vm.decodeTps),
+                    .cyan,
+                    valSize: valSz,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let prefillTile = metricPill(
+                    "Prefill",
+                    vm.prefillTps >= 100
+                        ? String(format: "%.0f", vm.prefillTps)
+                        : String(format: "%.1f", vm.prefillTps),
+                    vm.prefillTps > 0 ? .yellow : .gray,
+                    valSize: valSzSm,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let ctxTile = metricPill(
+                    "Ctx",
+                    vm.currentCtxPos >= 1000
+                        ? String(format: "%.1fK", Double(vm.currentCtxPos) / 1000.0)
+                        : "\(vm.currentCtxPos)",
+                    vm.currentCtxPos == 0
+                        ? .gray
+                        : (Double(vm.currentCtxPos) >= Double(vm.maxContextTokens) * 0.80 ? .orange : .teal),
+                    valSize: valSzSm,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let thermTile = metricPill(
+                    "Temp",
+                    vm.thermal,
+                    vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
+                    valSize: thermValSz,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let ramTile = Button(action: { vm.showRamSheet = true }) {
                     metricPill(
-                        vm.isGenerating || vm.decodeTps == 0 ? "Decode" : "Avg t/s",
-                        String(format: "%.1f", vm.decodeTps),
-                        .cyan,
-                        valSize: isLandscape ? 14 : 17,
-                        labelSize: isLandscape ? 9 : 10
+                        "RAM ▾",
+                        String(format: "%.2f", vm.ramGB),
+                        .orange,
+                        valSize: valSz,
+                        labelSize: lblSz,
+                        scrollable: isCompactPortrait
                     )
-                    metricPill(
-                        "Prefill",
-                        vm.prefillTps >= 100
-                            ? String(format: "%.0f", vm.prefillTps)
-                            : String(format: "%.1f", vm.prefillTps),
-                        vm.prefillTps > 0 ? .yellow : .gray,
-                        valSize: isLandscape ? 14 : 16,
-                        labelSize: isLandscape ? 9 : 10
-                    )
-                    metricPill(
-                        "Ctx",
-                        vm.currentCtxPos >= 1000
-                            ? String(format: "%.1fK", Double(vm.currentCtxPos) / 1000.0)
-                            : "\(vm.currentCtxPos)",
-                        vm.currentCtxPos == 0
-                            ? .gray
-                            : (Double(vm.currentCtxPos) >= Double(vm.maxContextTokens) * 0.80 ? .orange : .teal),
-                        valSize: isLandscape ? 14 : 16,
-                        labelSize: isLandscape ? 9 : 10
-                    )
-                    metricPill(
-                        "ANE",
-                        vm.aneCalls >= 1000
-                            ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
-                            : "\(vm.aneCalls)",
-                        vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
-                        valSize: isLandscape ? 14 : 16,
-                        labelSize: isLandscape ? 9 : 10
-                    )
-                    metricPill(
-                        "MTP5",
-                        String(format: "%.2f", vm.mtpTokPerCyc),
-                        .mint,
-                        valSize: isLandscape ? 14 : 17,
-                        labelSize: isLandscape ? 9 : 10
-                    )
-                    Button(action: { vm.showRamSheet = true }) {
-                        metricPill(
-                            "RAM ▾",
-                            String(format: "%.2f", vm.ramGB),
-                            .orange,
-                            valSize: isLandscape ? 14 : 17,
-                            labelSize: isLandscape ? 9 : 10
-                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isGenerating)
+                let cacheTile = metricPill(
+                    "Cache",
+                    String(format: "%.0f%%", vm.slruHitPct),
+                    .purple,
+                    valSize: isLandscape ? 13 : (isCompactPortrait ? 14 : 16),
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let mtpTile = metricPill(
+                    "MTP5",
+                    String(format: "%.2f", vm.mtpTokPerCyc),
+                    .mint,
+                    valSize: valSz,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+                let aneTile = metricPill(
+                    "ANE",
+                    vm.aneCalls >= 1000
+                        ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
+                        : "\(vm.aneCalls)",
+                    vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
+                    valSize: valSzSm,
+                    labelSize: lblSz,
+                    scrollable: isCompactPortrait
+                )
+
+                if isCompactPortrait {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            decodeTile
+                            prefillTile
+                            ctxTile
+                            thermTile
+                            ramTile
+                            cacheTile
+                            mtpTile
+                            aneTile
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isGenerating)
-                    metricPill(
-                        "Cache",
-                        String(format: "%.0f%%", vm.slruHitPct),
-                        .purple,
-                        valSize: isLandscape ? 13 : 16,
-                        labelSize: isLandscape ? 9 : 10
-                    )
-                    metricPill(
-                        "Therm",
-                        vm.thermal,
-                        vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
-                        valSize: isLandscape ? 11 : 13,
-                        labelSize: isLandscape ? 9 : 10
-                    )
+                } else {
+                    HStack(spacing: 3) {
+                        decodeTile
+                        prefillTile
+                        ctxTile
+                        thermTile
+                        ramTile
+                        cacheTile
+                        mtpTile
+                        aneTile
+                    }
+                }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, isLandscape ? 5 : 10)
+            .padding(.horizontal, isCompactPortrait ? 10 : 12)
+            .padding(.vertical, isLandscape ? 5 : (isCompactPortrait ? 7 : 10))
             .background(
                 Color(red: 0.08, green: 0.09, blue: 0.12)
                     .onTapGesture { isInputFocused = false }
             )
+            .transition(.move(edge: .top).combined(with: .opacity))
 
             Divider().background(Color.white.opacity(0.15))
+            }
 
             if let recompileMsg = vm.coreAiRecompileNotice {
                 HStack(spacing: 10) {
@@ -2354,20 +2671,22 @@ struct HybridChatView: View {
                 .background(Color.orange.opacity(0.16))
             }
 
-            // Preset Demo Chips (Agent quick chips appear first when Agent Mode is active)
+            // Preset Demo Chips (Agent quick chips appear first when Agent Mode is active; toggleable in Settings & hidden while typing on compact screens)
+            if vm.showQuickPrompts && !hideChromeForKeyboard {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: isLandscape ? 8 : 10) {
+                let chipCompact = isLandscape || isCompactPortrait
+                HStack(spacing: chipCompact ? 8 : 10) {
                     if vm.agentModeEnabled {
                         ForEach(activeAgentPresets, id: \.title) { preset in
                             Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
                                 Text(preset.title)
-                                    .font(.system(size: isLandscape ? 14 : 18, weight: .semibold))
-                                    .padding(.horizontal, isLandscape ? 12 : 16)
-                                    .padding(.vertical, isLandscape ? 6 : 11)
+                                    .font(.system(size: chipCompact ? 14 : 18, weight: .semibold))
+                                    .padding(.horizontal, chipCompact ? 12 : 16)
+                                    .padding(.vertical, chipCompact ? 7 : 11)
                                     .background(Color.purple.opacity(0.36))
-                                    .overlay(RoundedRectangle(cornerRadius: isLandscape ? 14 : 20).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                                    .overlay(RoundedRectangle(cornerRadius: chipCompact ? 15 : 20).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
                                     .foregroundColor(.white)
-                                    .cornerRadius(isLandscape ? 14 : 20)
+                                    .cornerRadius(chipCompact ? 15 : 20)
                             }
                             .disabled(!vm.isLoaded || vm.isGenerating)
                         }
@@ -2375,20 +2694,22 @@ struct HybridChatView: View {
                     ForEach(presets, id: \.title) { preset in
                         Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
                             Text(preset.title)
-                                .font(.system(size: isLandscape ? 14 : 20, weight: .semibold))
-                                .padding(.horizontal, isLandscape ? 12 : 18)
-                                .padding(.vertical, isLandscape ? 6 : 12)
+                                .font(.system(size: chipCompact ? 14 : 20, weight: .semibold))
+                                .padding(.horizontal, chipCompact ? 12 : 18)
+                                .padding(.vertical, chipCompact ? 7 : 12)
                                 .background(Color.blue.opacity(0.28))
                                 .foregroundColor(.white)
-                                .cornerRadius(isLandscape ? 14 : 20)
+                                .cornerRadius(chipCompact ? 15 : 20)
                         }
                         .disabled(!vm.isLoaded || vm.isGenerating)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, isLandscape ? 5 : 10)
+                .padding(.horizontal, chipCompact ? 10 : 12)
+                .padding(.vertical, isLandscape ? 5 : (isCompactPortrait ? 7 : 10))
             }
             .background(Color(red: 0.06, green: 0.07, blue: 0.09))
+            .transition(.move(edge: .top).combined(with: .opacity))
+            }
 
             // Chat Transcript (smooth auto-scroll + effortless manual scroll-up!)
             ScrollViewReader { proxy in
@@ -2400,7 +2721,7 @@ struct HybridChatView: View {
                                     Text("Anemll Forge · Qwen4-35B-A3B")
                                         .font(.system(size: 17, weight: .bold, design: .rounded))
                                         .foregroundColor(.white)
-                                    Text("CoreAI ANE Mode-2 INT8 · Metal 4 NAX MoE · \(vm.maxContextLabel) QSA · SSD Engram\nDecode shared experts on \(vm.decodeSharedLabel)")
+                                    Text("CoreAI ANE Mode-\(ModelWeightsManager.aneBondedMode) INT8 · Metal 4 NAX MoE · \(vm.maxContextLabel) QSA · SSD Engram\nDecode shared experts on \(vm.decodeSharedLabel)")
                                         .font(.system(size: 12))
                                         .foregroundColor(.gray)
                                         .multilineTextAlignment(.center)
@@ -2418,7 +2739,7 @@ struct HybridChatView: View {
                                                 .font(.system(size: 12, design: .monospaced))
                                                 .foregroundColor(.white.opacity(0.9))
                                                 .multilineTextAlignment(.center)
-                                            Text("First-time ANE compilation caches binaries on A20 Pro (~30–60s). Please keep Anemll Forge open — future launches take < 0.5s.")
+                                            Text("First-time ANE compilation caches binaries on \(ModelWeightsManager.detectedChipDisplayName) (~30–60s). Please keep Anemll Forge open — future launches take < 0.5s.")
                                                 .font(.system(size: 11))
                                                 .foregroundColor(.gray)
                                                 .multilineTextAlignment(.center)
@@ -2443,7 +2764,7 @@ struct HybridChatView: View {
                                         .padding(.top, 12)
                                     } else if !weightsMgr.allRequiredReady {
                                         VStack(spacing: 8) {
-                                            Text("Apple A20 (\(ModelWeightsManager.detectedDeviceArch)) Verified · Ready to Download")
+                                            Text("\(ModelWeightsManager.detectedChipDisplayName) (\(ModelWeightsManager.detectedDeviceArch)) Verified · Ready to Download")
                                                 .font(.system(size: 12, weight: .medium, design: .monospaced))
                                                 .foregroundColor(.green)
                                             Button(action: { vm.showWeightsSheet = true }) {
@@ -2467,12 +2788,13 @@ struct HybridChatView: View {
                                 VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 4) {
                                     if msg.isUser {
                                         Text(msg.text)
-                                            .font(.system(size: 19, weight: .medium))
+                                            .font(.system(size: isCompactPortrait ? compactUserFont : wideUserFont, weight: .medium))
                                             .foregroundColor(.white)
                                             .textSelection(.enabled)
-                                            .padding(14)
+                                            .padding(.horizontal, isCompactPortrait ? 12 : 14)
+                                            .padding(.vertical, isCompactPortrait ? 9 : 14)
                                             .background(Color.blue.opacity(0.45))
-                                            .cornerRadius(14)
+                                            .cornerRadius(isCompactPortrait ? 12 : 14)
                                     } else {
                                         let isMsgStreaming = vm.isGenerating && (msg.id == vm.messages.last?.id)
                                         AssistantBubbleView(msg: msg, isStreaming: isMsgStreaming, onApproveTool: { approved in
@@ -2513,7 +2835,7 @@ struct HybridChatView: View {
                                 .id("chatBottom")
                                 .onAppear { userScrolledUp = false }
                         }
-                        .padding(12)
+                        .padding(isCompactPortrait ? 10 : 12)
                     }
                     .background(Color.black)
                     .scrollDismissesKeyboard(.interactively)
@@ -2566,17 +2888,21 @@ struct HybridChatView: View {
 
             Divider().background(Color.white.opacity(0.15))
 
-            // Input Bar (2x larger prompt entry & buttons in portrait; compact in landscape)
-            HStack(spacing: isLandscape ? 8 : 10) {
+            // Input Bar (generous typing field on compact portrait iPhones; wide layout on Duo & landscape)
+            let compactBar = isLandscape || isCompactPortrait
+            let iconOnlyAgent = isCompactPortrait && isInputFocused
+            HStack(spacing: compactBar ? 7 : 10) {
                 if isInputFocused {
                     Button(action: { isInputFocused = false }) {
                         Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: isLandscape ? 20 : 28))
+                            .font(.system(size: compactBar ? 18 : 28))
                             .foregroundColor(.gray)
-                            .padding(isLandscape ? 7 : 10)
+                            .frame(width: compactBar ? 34 : nil, height: compactBar ? 34 : nil)
+                            .padding(compactBar ? 2 : 10)
                             .background(Color.white.opacity(0.08))
                             .cornerRadius(10)
                     }
+                    .buttonStyle(.plain)
                 }
 
                 Button(action: {
@@ -2584,37 +2910,46 @@ struct HybridChatView: View {
                     vm.toggleAgentMode()
                 }) {
                     HStack(spacing: 4) {
-                        Image(systemName: vm.agentModeEnabled ? "sparkles" : "sparkles")
-                            .font(.system(size: isLandscape ? 13 : 16, weight: .bold))
-                        Text("Agent")
-                            .font(.system(size: isLandscape ? 12 : 14, weight: .bold, design: .rounded))
-                            .lineLimit(1)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: compactBar ? 14 : 16, weight: .bold))
+                        if !iconOnlyAgent {
+                            Text("Agent")
+                                .font(.system(size: compactBar ? 12 : 14, weight: .bold, design: .rounded))
+                                .lineLimit(1)
+                        }
                     }
-                    .padding(.horizontal, isLandscape ? 9 : 11)
-                    .padding(.vertical, isLandscape ? 8 : 12)
+                    .padding(.horizontal, iconOnlyAgent ? 10 : (compactBar ? 9 : 11))
+                    .padding(.vertical, compactBar ? 9 : 12)
                     .background(vm.agentModeEnabled ? Color.purple.opacity(0.55) : Color.white.opacity(0.08))
                     .overlay(
-                        RoundedRectangle(cornerRadius: isLandscape ? 10 : 12)
+                        RoundedRectangle(cornerRadius: compactBar ? 10 : 12)
                             .stroke(vm.agentModeEnabled ? Color.cyan.opacity(0.8) : Color.white.opacity(0.15), lineWidth: 1)
                     )
                     .foregroundColor(vm.agentModeEnabled ? .cyan : .gray)
-                    .cornerRadius(isLandscape ? 10 : 12)
+                    .cornerRadius(compactBar ? 10 : 12)
                     .fixedSize(horizontal: true, vertical: false)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .layoutPriority(1)
                 .disabled(vm.isGenerating)
 
-                TextField(vm.agentModeEnabled ? "Ask Qwen4 Agent (web, iOS, notes)..." : "Ask Qwen4-35B-A3B...", text: $vm.inputText, axis: .vertical)
+                TextField(
+                    isCompactPortrait
+                        ? (vm.agentModeEnabled ? "Ask Qwen4 Agent..." : "Ask Qwen4...")
+                        : (vm.agentModeEnabled ? "Ask Qwen4 Agent (web, iOS, notes)..." : "Ask Qwen4-35B-A3B..."),
+                    text: $vm.inputText,
+                    axis: .vertical
+                )
                     .focused($isInputFocused)
                     .lineLimit(1...(isLandscape ? 2 : 4))
-                    .font(.system(size: isLandscape ? 16 : 22))
+                    .font(.system(size: min(compactBar ? compactInputFont : wideInputFont, 26)))
                     .foregroundColor(.white)
-                    .padding(.horizontal, isLandscape ? 12 : 14)
-                    .padding(.vertical, isLandscape ? 8 : 14)
+                    .padding(.horizontal, compactBar ? 11 : 14)
+                    .padding(.vertical, compactBar ? 9 : 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.white.opacity(0.10))
-                    .cornerRadius(isLandscape ? 11 : 14)
+                    .cornerRadius(compactBar ? 11 : 14)
+                    .layoutPriority(1)
                     .disabled(!vm.isLoaded || vm.isGenerating)
                     .onTapGesture {
                         if vm.isLoaded && !vm.isGenerating { isInputFocused = true }
@@ -2623,7 +2958,7 @@ struct HybridChatView: View {
                 if vm.isGenerating {
                     Button(action: { vm.stop() }) {
                         Image(systemName: "stop.circle.fill")
-                            .font(.system(size: isLandscape ? 32 : 44))
+                            .font(.system(size: compactBar ? 34 : 44))
                             .foregroundColor(.red)
                     }
                 } else {
@@ -2632,15 +2967,17 @@ struct HybridChatView: View {
                         vm.send()
                     }) {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: isLandscape ? 32 : 44))
+                            .font(.system(size: compactBar ? 34 : 44))
                             .foregroundColor(vm.isLoaded && !vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? .blue : .gray)
                     }
                     .disabled(!vm.isLoaded || vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .padding(isLandscape ? 8 : 12)
+            .padding(.horizontal, compactBar ? 9 : 12)
+            .padding(.vertical, compactBar ? 8 : 12)
             .background(Color(red: 0.08, green: 0.09, blue: 0.12))
         }
+        .animation(.easeInOut(duration: 0.20), value: hideChromeForKeyboard)
         .preferredColorScheme(.dark)
         .environment(\.openURL, OpenURLAction { url in
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
@@ -2659,8 +2996,16 @@ struct HybridChatView: View {
             }
         }
         .onAppear {
-            weightsMgr.refreshLocalStatus()
-            vm.boot()
+            Task { @MainActor in
+                let purgedIncompatible = await weightsMgr.checkAndPurgeIncompatible27_2BundlesIfNeeded()
+                weightsMgr.refreshLocalStatus()
+                if purgedIncompatible {
+                    vm.statusText = "Cleared iOS 27.2 ANE bundles & CoreAI/Metal caches — download the '27.0' branch model"
+                    vm.showWeightsSheet = true
+                } else {
+                    vm.boot()
+                }
+            }
         }
         .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
             weightsMgr.refreshLocalStatus()
@@ -2683,8 +3028,8 @@ struct HybridChatView: View {
         }
     }
 
-    private func metricPill(_ label: String, _ val: String, _ color: Color, valSize: CGFloat = 20, labelSize: CGFloat = 11) -> some View {
-        VStack(alignment: .leading, spacing: isLandscape ? 1 : 2) {
+    private func metricPill(_ label: String, _ val: String, _ color: Color, valSize: CGFloat = 20, labelSize: CGFloat = 11, scrollable: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: (isLandscape || scrollable) ? 1 : 2) {
             Text(label)
                 .font(.system(size: labelSize, weight: .semibold))
                 .foregroundColor(.gray)
@@ -2696,11 +3041,12 @@ struct HybridChatView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, isLandscape ? 5 : 6)
-        .padding(.vertical, isLandscape ? 4 : 9)
+        .frame(minWidth: scrollable ? 56 : nil, maxWidth: scrollable ? nil : .infinity, alignment: .leading)
+        .fixedSize(horizontal: scrollable, vertical: false)
+        .padding(.horizontal, scrollable ? 7 : (isLandscape ? 5 : 6))
+        .padding(.vertical, (isLandscape || scrollable) ? 4 : 9)
         .background(Color.white.opacity(0.08))
-        .cornerRadius(9)
+        .cornerRadius(8)
     }
 }
 
@@ -2760,6 +3106,7 @@ private struct AssistantBubbleView: View {
     let onApproveTool: (Bool) -> Void
     @State private var showThought: Bool = true
     @State private var expandedToolIds: Set<UUID> = []
+    @ScaledMetric(relativeTo: .footnote) private var thoughtFontSize: CGFloat = 12
 
     /// Detects an in-progress `<tool_call>` block being streamed so we show what tool is being prepared.
     private var pendingToolCallName: String? {
@@ -2997,7 +3344,7 @@ private struct AssistantBubbleView: View {
 
                     if showThought {
                         Text(thought.isEmpty ? "▌" : thought)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: thoughtFontSize, design: .monospaced))
                             .italic()
                             .foregroundColor(.white.opacity(0.72))
                             .modifier(ConditionalTextSelection(enabled: !isStreaming))
@@ -3059,9 +3406,10 @@ private struct ConditionalTextSelection: ViewModifier {
 
 private struct CodeChunkView: View, Equatable {
     let text: String
+    let fontSize: CGFloat
     var body: some View {
         Text(text)
-            .font(.system(size: 12, design: .monospaced))
+            .font(.system(size: fontSize, design: .monospaced))
             .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
     }
 }
@@ -3093,6 +3441,13 @@ private struct MarkdownAnswerView: View {
     let text: String
     let isStreaming: Bool
     @State private var copiedBlockId: Int? = nil
+    @ScaledMetric(relativeTo: .body) private var bodyFontSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .title3) private var h1FontSize: CGFloat = 18
+    @ScaledMetric(relativeTo: .headline) private var h2FontSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .subheadline) private var h3FontSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .callout) private var quoteFontSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var codeFontSize: CGFloat = 12
+    @ScaledMetric(relativeTo: .caption) private var tableFontSize: CGFloat = 12
 
     private var blocks: [MarkdownBlock] {
         var result: [MarkdownBlock] = []
@@ -3287,29 +3642,34 @@ private struct MarkdownAnswerView: View {
     }
 
     @MainActor
-    private func inlineMarkdownText(_ raw: String) -> Text {
+    private func inlineMarkdownText(_ raw: String, cacheable: Bool = true) -> Text {
         if let cached = Self.inlineMarkdownCache[raw] {
             return Text(cached)
         }
         let linked = Self.autoLinkBareURLs(raw)
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         if let attr = try? AttributedString(markdown: linked, options: opts) {
-            if Self.inlineMarkdownCache.count > 320 {
-                Self.inlineMarkdownCache.removeAll(keepingCapacity: true)
+            if cacheable {
+                if Self.inlineMarkdownCache.count > 1024 {
+                    Self.inlineMarkdownCache.removeAll(keepingCapacity: true)
+                }
+                Self.inlineMarkdownCache[raw] = attr
             }
-            Self.inlineMarkdownCache[raw] = attr
             return Text(attr)
         }
         return Text(raw)
     }
 
     var body: some View {
+        let parsedBlocks = blocks
+        let lastBlockId = parsedBlocks.last?.id
         VStack(alignment: .leading, spacing: 7) {
-            ForEach(blocks) { block in
+            ForEach(parsedBlocks) { block in
+                let isLiveTailBlock = isStreaming && (block.id == lastBlockId)
                 switch block {
                 case .heading(_, let level, let content):
-                    inlineMarkdownText(content)
-                        .font(.system(size: level == 1 ? 18 : (level == 2 ? 16 : 15), weight: .bold, design: .rounded))
+                    inlineMarkdownText(content, cacheable: !isLiveTailBlock)
+                        .font(.system(size: level == 1 ? h1FontSize : (level == 2 ? h2FontSize : h3FontSize), weight: .bold, design: .rounded))
                         .foregroundColor(level <= 2 ? .white : .cyan.opacity(0.95))
                         .tint(.cyan)
                         .padding(.top, level == 1 ? 4 : 2)
@@ -3317,9 +3677,10 @@ private struct MarkdownAnswerView: View {
 
                 case .paragraph(_, let lines):
                     VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                            inlineMarkdownText(line)
-                                .font(.system(size: 15))
+                        ForEach(Array(lines.enumerated()), id: \.offset) { lineIdx, line in
+                            let isLiveLine = isLiveTailBlock && (lineIdx == lines.count - 1)
+                            inlineMarkdownText(line, cacheable: !isLiveLine)
+                                .font(.system(size: bodyFontSize))
                                 .foregroundColor(.white.opacity(0.95))
                                 .tint(.cyan)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -3330,11 +3691,11 @@ private struct MarkdownAnswerView: View {
                 case .bullet(_, let indent, let marker, let content):
                     HStack(alignment: .top, spacing: 6) {
                         Text(marker)
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .font(.system(size: max(12, bodyFontSize - 1), weight: .bold, design: .monospaced))
                             .foregroundColor(.cyan)
                             .frame(minWidth: marker == "•" ? 10 : 22, alignment: .trailing)
-                        inlineMarkdownText(content)
-                            .font(.system(size: 15))
+                        inlineMarkdownText(content, cacheable: !isLiveTailBlock)
+                            .font(.system(size: bodyFontSize))
                             .foregroundColor(.white.opacity(0.95))
                             .tint(.cyan)
                             .fixedSize(horizontal: false, vertical: true)
@@ -3347,8 +3708,8 @@ private struct MarkdownAnswerView: View {
                         RoundedRectangle(cornerRadius: 2)
                             .fill(Color.cyan.opacity(0.7))
                             .frame(width: 3)
-                        inlineMarkdownText(content)
-                            .font(.system(size: 14))
+                        inlineMarkdownText(content, cacheable: !isLiveTailBlock)
+                            .font(.system(size: quoteFontSize))
                             .italic()
                             .foregroundColor(.white.opacity(0.8))
                             .tint(.cyan)
@@ -3367,7 +3728,7 @@ private struct MarkdownAnswerView: View {
                                 HStack(alignment: .top, spacing: 12) {
                                     ForEach(Array(header.enumerated()), id: \.offset) { _, cell in
                                         inlineMarkdownText(cell)
-                                            .font(.system(size: 12, weight: .bold))
+                                            .font(.system(size: tableFontSize, weight: .bold))
                                             .foregroundColor(.cyan)
                                             .frame(minWidth: 72, alignment: .leading)
                                     }
@@ -3381,7 +3742,7 @@ private struct MarkdownAnswerView: View {
                                 HStack(alignment: .top, spacing: 12) {
                                     ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
                                         inlineMarkdownText(cell)
-                                            .font(.system(size: 12))
+                                            .font(.system(size: tableFontSize))
                                             .foregroundColor(.white.opacity(0.92))
                                             .tint(.cyan)
                                             .frame(minWidth: 72, alignment: .leading)
@@ -3449,14 +3810,14 @@ private struct MarkdownAnswerView: View {
                                     ForEach(0..<chunkCount, id: \.self) { cIdx in
                                         let lo = cIdx * chunkSize
                                         let hi = min(codeLines.count, lo + chunkSize)
-                                        CodeChunkView(text: codeLines[lo..<hi].joined(separator: "\n"))
+                                        CodeChunkView(text: codeLines[lo..<hi].joined(separator: "\n"), fontSize: codeFontSize)
                                             .equatable()
                                     }
                                 }
                                 .padding(9)
                             } else {
                                 Text(content)
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.system(size: codeFontSize, design: .monospaced))
                                     .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
                                     .modifier(ConditionalTextSelection(enabled: !isStreaming))
                                     .padding(9)
@@ -3612,6 +3973,11 @@ private struct RamBudgetSheet: View {
                         }
                         .disabled(vm.isGenerating || vm.isLoading)
                     }
+
+                    Toggle("Show Live Stats Bar", isOn: $vm.showTelemetryBar)
+                        .tint(.cyan)
+                    Toggle("Show Quick Shortcuts", isOn: $vm.showQuickPrompts)
+                        .tint(.cyan)
                 }
 
                 Section {
@@ -4008,7 +4374,7 @@ private struct AboutAnemllForgeSheet: View {
                         Text("Qwen4-35B-A3B (56.4B total params w/ Engram) · Alpha Research Preview")
                             .font(.caption)
                             .foregroundColor(.orange)
-                        Text("On-device CoreAI ANE (Mode-2 INT8) + Metal 4.0 NAX GPU + 8-Lane NVMe SSD Streaming + ANEMLL Dedup-MoE + Adaptive MTP5 Drafter on Apple A20 Pro.")
+                        Text("On-device CoreAI ANE (Mode-2 INT8) + Metal 4.0 NAX GPU + 8-Lane NVMe SSD Streaming + ANEMLL Dedup-MoE + Adaptive MTP5 Drafter on Apple A19 Pro / A20 Pro.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -4018,7 +4384,7 @@ private struct AboutAnemllForgeSheet: View {
                     HStack {
                         Text("Silicon / Arch")
                         Spacer()
-                        Text("Apple A20 (\(ModelWeightsManager.detectedDeviceArch))")
+                        Text("\(ModelWeightsManager.detectedChipDisplayName) (\(ModelWeightsManager.detectedDeviceArch))")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(.green)
                     }
