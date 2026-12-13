@@ -61,6 +61,14 @@ final class HybridChatViewModel: ObservableObject {
     ) ?? .automatic
     @Published var gpuDecodeShared = ModelWeightsManager.isSupportedIphoneA20
         && UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared")
+    @Published var pinExpertCache: Bool = {
+        guard ModelWeightsManager.isSupportedIphoneA20,
+              ProcessInfo.processInfo.physicalMemory >= 10_000_000_000 else { return false }
+        if UserDefaults.standard.object(forKey: "q4_pin_expert_cache") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_pin_expert_cache")
+        }
+        return true
+    }()
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
         if [5120, 8192, 16384, 32768, 49152, 65536].contains(saved) { return saved }
@@ -129,10 +137,13 @@ final class HybridChatViewModel: ObservableObject {
         let box = WeakVMBox(self)
         HybridMemoryPressureMonitor.shared.setHandler { level in
             Task { @MainActor in
-                guard let vm = box.vm, !vm.isGenerating, let sess = vm.session else { return }
+                guard let vm = box.vm, let sess = vm.session else { return }
+                let isGen = vm.isGenerating
                 let targetMB = level >= 2 ? 1800.0 : 1400.0
                 let minKeep = level >= 2 ? 0.55 : 0.75
                 Task.detached(priority: .userInitiated) {
+                    await sess.unlockSlab()
+                    guard !isGen else { return }
                     let rec = await sess.trimColdSlru(targetAvailMB: targetMB, minKeepFrac: minKeep)
                     if rec > 0 {
                         await MainActor.run {
@@ -144,10 +155,20 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func unlockPinnedCacheForExternalUI() {
+        guard let sess = session else { return }
+        Task.detached(priority: .userInitiated) {
+            await sess.unlockSlab()
+        }
+    }
+
     func trimColdCacheForBackground() {
-        guard !isGenerating, let sess = session else { return }
+        guard let sess = session else { return }
+        let isGen = isGenerating
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
+            await sess.unlockSlab()
+            guard !isGen else { return }
             let rec = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45)
             if rec > 0 {
                 await MainActor.run {
@@ -221,6 +242,7 @@ final class HybridChatViewModel: ObservableObject {
         thinking newThinking: Qwen4ThinkingLevel,
         longPrefill newPrefill: HybridLongPrefill,
         gpuDecodeShared newGpuDecodeShared: Bool,
+        pinExpertCache newPinExpertCache: Bool,
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
@@ -231,6 +253,7 @@ final class HybridChatViewModel: ObservableObject {
             || (validCtx > 16384 && newPrefill != longPrefill)
             || newGpuDecodeShared != gpuDecodeShared
         let thinkingChanged = (newThinking != thinkingLevel)
+        let pinChanged = (newPinExpertCache != pinExpertCache)
 
         targetTotalRamGB = clampedRam
         maxContextTokens = validCtx
@@ -238,6 +261,7 @@ final class HybridChatViewModel: ObservableObject {
         thinkingLevel = newThinking
         longPrefill = newPrefill
         gpuDecodeShared = newGpuDecodeShared
+        pinExpertCache = newPinExpertCache
 
         UserDefaults.standard.set(clampedRam, forKey: "q4_ane_target_total_ram_gb")
         UserDefaults.standard.set(validCtx, forKey: "q4_ane_max_ctx")
@@ -245,13 +269,21 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
         UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared")
+        UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
             boot()
-        } else if thinkingChanged && !messages.isEmpty {
-            // System prompt bakes `Reasoning effort is set to <level>.` at token 0
-            resetChat()
+        } else {
+            if pinChanged, let sess = session {
+                Task.detached(priority: .userInitiated) {
+                    await sess.setPinExpertCache(newPinExpertCache)
+                }
+            }
+            if thinkingChanged && !messages.isEmpty {
+                // System prompt bakes `Reasoning effort is set to <level>.` at token 0
+                resetChat()
+            }
         }
     }
 
@@ -263,6 +295,7 @@ final class HybridChatViewModel: ObservableObject {
             thinking: thinkingLevel,
             longPrefill: longPrefill,
             gpuDecodeShared: gpuDecodeShared,
+            pinExpertCache: pinExpertCache,
             reloadIfNeeded: reloadNow
         )
     }
@@ -302,6 +335,7 @@ final class HybridChatViewModel: ObservableObject {
         let ctxToks = maxContextTokens
         let prefill = longPrefill
         let gpuShared = gpuDecodeShared
+        let pinCache = pinExpertCache
         statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
@@ -311,6 +345,7 @@ final class HybridChatViewModel: ObservableObject {
                     maxCtx: ctxToks,
                     longPrefill: prefill,
                     gpuDecodeShared: gpuShared,
+                    pinExpertCache: pinCache,
                     onProgress: { progress in
                         Task { @MainActor in
                             box.vm?.statusText = progress
@@ -1663,6 +1698,7 @@ struct HybridChatView: View {
         .preferredColorScheme(.dark)
         .environment(\.openURL, OpenURLAction { url in
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                vm.unlockPinnedCacheForExternalUI()
                 InAppSafariPresenter.present(url)
                 return .handled
             }
@@ -2312,6 +2348,7 @@ private struct RamBudgetSheet: View {
     @State private var draftMaxOut: Int = 2048
     @State private var draftLongPrefill: HybridLongPrefill = .automatic
     @State private var draftGpuDecodeShared = false
+    @State private var draftPinExpertCache = true
     @State private var draftThinking: Qwen4ThinkingLevel = .off
 
     private var previewCacheMiB: Int {
@@ -2344,6 +2381,7 @@ private struct RamBudgetSheet: View {
         draftTotalGB = 5.50
         draftLongPrefill = profile
         draftGpuDecodeShared = profile == .duoRetrieval
+        draftPinExpertCache = true
     }
 
     private func applyAndDismiss() {
@@ -2354,6 +2392,7 @@ private struct RamBudgetSheet: View {
             thinking: draftThinking,
             longPrefill: draftLongPrefill,
             gpuDecodeShared: draftGpuDecodeShared,
+            pinExpertCache: draftPinExpertCache,
             reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
         )
         dismiss()
@@ -2476,8 +2515,10 @@ private struct RamBudgetSheet: View {
                             Text("GPU").tag(true)
                         }
                         .pickerStyle(.menu)
+                        Toggle("Pin hot experts in RAM", isOn: $draftPinExpertCache)
+                            .tint(.cyan)
                     } footer: {
-                        Text("GPU can reduce waiting during repeated replies. ANE still runs recurrent layers and eligible long-prompt work. Changing this setting reloads the engine and may change generated text.")
+                        Text("GPU shared experts can reduce waiting during repeated replies (reloads engine). Pinning hot experts keeps iOS from compressing the MoE cache during prefill and decode (~1.5–2.5× faster cold replies) and automatically unpins in background, Safari, or under memory pressure.")
                     }
                 }
 
@@ -2671,6 +2712,7 @@ private struct RamBudgetSheet: View {
                 draftThinking = vm.thinkingLevel
                 draftLongPrefill = vm.longPrefill
                 draftGpuDecodeShared = vm.gpuDecodeShared
+                draftPinExpertCache = vm.pinExpertCache
             }
         }
         .preferredColorScheme(.dark)

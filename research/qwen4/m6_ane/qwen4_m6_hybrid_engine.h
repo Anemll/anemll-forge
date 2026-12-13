@@ -447,6 +447,12 @@ bool    q4h_m4_load_prefix_state(
 // Returns reclaimed MiB (0.0 if available memory already >= target_avail_mb or nothing to trim).
 double  q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac);
 
+// Unconditionally releases any mlock'd SLRU expert cache pages back to XNU (safe on background, Safari, memory pressure, or teardown).
+void    q4h_m4_unlock_slab(q4h_engine_t *eng);
+
+// Configures expert-cache mlock pinning mode (bitmask: 1=prefill seeds, 16=decode fill; 0=off) and byte cap in MiB.
+void    q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib);
+
 #ifdef __cplusplus
 }
 #endif

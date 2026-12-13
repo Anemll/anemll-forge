@@ -183,7 +183,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Anemll Forge";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.3;
+				MARKETING_VERSION = 0.1.4;
 				OTHER_LDFLAGS = (
 					"-lc++",
 					"-framework",

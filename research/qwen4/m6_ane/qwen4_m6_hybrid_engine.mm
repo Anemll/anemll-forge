@@ -25,6 +25,28 @@
 #include <list>
 #include <string>
 #include <sys/mman.h>
+#include <mutex>
+#include <vector>
+#import <Metal/Metal.h>
+
+// Q4H_PROFILE_SITES=1 records the GPU interval of every command buffer so
+// prefill can report how long the GPU was actually busy (the union), not
+// just the per-stage sums.
+static std::mutex g_q4h_cb_mu;
+static std::vector<std::pair<double, double>> g_q4h_cb_iv;
+static const bool g_q4h_cb_prof = getenv("Q4H_PROFILE_SITES") != nullptr;
+static inline id<MTLCommandBuffer> q4h_new_cb(id<MTLCommandQueue> queue) {
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (g_q4h_cb_prof) {
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.GPUEndTime > done.GPUStartTime) {
+                std::lock_guard<std::mutex> hold(g_q4h_cb_mu);
+                g_q4h_cb_iv.emplace_back(done.GPUStartTime, done.GPUEndTime);
+            }
+        }];
+    }
+    return cb;
+}
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -3252,7 +3274,10 @@ void q4h_free(q4h_engine_t *eng) {
     eng->buf_small    = nil;
     eng->surf_buf_cache.clear();
     if (eng->mtp_slru_mem) ::free(eng->mtp_slru_mem);
-    if (eng->slru_mem) ::free(eng->slru_mem);
+    if (eng->slru_mem) {
+        if (eng->slru_bytes) ::munlock(eng->slru_mem, eng->slru_bytes);
+        ::free(eng->slru_mem);
+    }
     if (eng->small_mmap) ::munmap(eng->small_mmap, eng->small_mmap_len > 0 ? eng->small_mmap_len : eng->small_size);
     if (eng->ple_mmap) ::munmap(eng->ple_mmap, eng->ple_file_size);
     if (eng->small_fd >= 0) ::close(eng->small_fd);
@@ -3421,7 +3446,7 @@ void q4h_apply_ple_blk1(q4h_engine_t *eng, int T) {
     const auto &ep = g_extra_psos.at(eng);
     uint32_t uT = (uint32_t)T;
     {
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (T >= 16) {
             [enc setComputePipelineState:ep.pso_ple_kv_mma];
@@ -3552,7 +3577,7 @@ static void hc_mix_to_ane_impl(q4h_engine_t *eng, int il, bool is_ffn, int T, in
     uint32_t uT = (uint32_t)T, uStride = (uint32_t)ane_T_stride, uNOut = 260;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     // 1. Grouped RMSNorm -> xn
@@ -3676,7 +3701,7 @@ void q4h_post_attn_and_route(
     uint32_t uT = (uint32_t)T, uOutS = (uint32_t)ane_out_stride, uCurS = (uint32_t)ane_cur_stride, uNOut = 260;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     // 1. Combine ANE attn_out into res_hc
@@ -3814,7 +3839,7 @@ static void head_mix_impl(
     if (fallback) bufAne = [eng->dev newBufferWithLength:ane_bytes options:MTLResourceStorageModeShared];
 
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     [enc setComputePipelineState:ep.pso_norm];
@@ -3987,7 +4012,7 @@ void q4h_mtp_prep_input(q4h_engine_t *eng, int32_t tok, int h_src, int trunk_idx
 
     // 3. Dispatch mtp_eh_proj [2048, 4096] FP16 @ eh_in [1, 4, 4096] -> buf_res_hc[0] on Metal GPU!
     const auto &ep = g_extra_psos.at(eng);
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:ep.pso_mtp_eh];
     [enc setBuffer:eng->buf_mtp_eh_in offset:0 atIndex:0];
@@ -4052,7 +4077,7 @@ void q4h_mtp_prep_input_batch(q4h_engine_t *eng, const int32_t *toks, int T, boo
     else        dispatch_apply((size_t)T, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), do_prep);
 
     const auto &ep = g_extra_psos.at(eng);
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (T >= 4 && ep.pso_mtp_eh_mma) {
         uint32_t uRows = (uint32_t)(T * Q4_HC);
@@ -4161,7 +4186,7 @@ static void mtp_prep_and_hc_mix_impl(q4h_engine_t *eng, int32_t tok, int h_src, 
     uint32_t uT = 1, uStride = (uint32_t)ane_T_stride, uNOut = 260;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     [enc setComputePipelineState:ep.pso_mtp_eh];
@@ -4287,7 +4312,7 @@ static void mtp_prep_batch_and_hc_mix_impl(
     uint32_t uT = (uint32_t)T, uStride = (uint32_t)ane_T_stride, uNOut = 260;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     if (T >= 16 && ep.pso_mtp_eh_nax) {
@@ -4453,7 +4478,7 @@ void q4h_moe_combine_save_and_mtp_head(q4h_engine_t *eng, int sh_stride, const v
     uint32_t uT = 1, uShS = (uint32_t)sh_stride, uStride = (uint32_t)head_stride, uTOff = 0;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     [enc setComputePipelineState:ep.pso_moe_combine];
@@ -4617,7 +4642,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         if (!is_mtp) eng->stats.slru_hits += (uint64_t)n_pairs;
         else         eng->stats.mtp_hits  += (uint64_t)n_pairs;
         double tg0 = CFAbsoluteTimeGetCurrent();
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (use_grouped) {
             uint32_t n_act = build_grp_half(0, r_ids, Q4_N_EXP);
@@ -4695,7 +4720,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
         for (int i = 0; i < n_pairs; i++) hit_pair_slots[i] = exp_hit_slot[r_ids[i]];
         uint32_t n_act_h = build_grp_half(0, hit_pair_slots, n_pool_slots);
         if (n_act_h > 0) {
-            id<MTLCommandBuffer> cb_h = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb_h = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc_h = [cb_h computeCommandEncoder];
             encode_grp_pass(enc_h, slab_buf, (uint64_t)L.slab_byte_off, 0, n_act_h);
             [enc_h endEncoding];
@@ -4738,7 +4763,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
                 int32_t m_slots[Q4_MAX_T * Q4_TOP_K];
                 for (int i = 0; i < n_pairs; i++) m_slots[i] = exp_to_b[r_ids[i]];
                 uint32_t n_act_m = build_grp_half(1, m_slots, cnt);
-                id<MTLCommandBuffer> cb_m = [eng->queue commandBuffer];
+                id<MTLCommandBuffer> cb_m = q4h_new_cb(eng->queue);
                 id<MTLComputeCommandEncoder> enc_m = [cb_m computeCommandEncoder];
                 encode_grp_pass(enc_m, buf_bank, 0, 1, n_act_m);
                 if (m0 + cnt >= n_misses) {
@@ -4794,7 +4819,7 @@ void q4h_moe_fetch_and_run_metal(q4h_engine_t *eng, int il, int T) {
 
     // 3. Final GPU pass: MISSes (or all pairs if !split_overlap) + moe_reduce_8, committed ASYNC!
     double tg0 = CFAbsoluteTimeGetCurrent();
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (use_grouped) {
         if (split_overlap) {
@@ -4971,7 +4996,7 @@ void q4h_moe_start_fused(q4h_engine_t *eng, int il, int T) {
             for (int i = 0; i < n_pairs; i++) slot_ids[i] = fp.exp_hit_slot[r_ids[i]];
             MoeArgsHost a = { (uint64_t)L.slab_byte_off, (uint64_t)slot_bytes, (uint64_t)slot_off_gate,
                               (uint64_t)slot_off_up, (uint64_t)slot_off_down, (uint32_t)T, 0 };
-            id<MTLCommandBuffer> cb_h = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb_h = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc_h = [cb_h computeCommandEncoder];
             [enc_h setComputePipelineState:eng->pso_moe_gu[L.gate_type]];
             [enc_h setBuffer:slab_buf offset:0 atIndex:0]; [enc_h setBuffer:eng->buf_cur_f32 offset:0 atIndex:1];
@@ -5168,7 +5193,7 @@ static void moe_finish_fused_impl(
         if (next_fallback) bufNext = [eng->dev newBufferWithLength:next_bytes options:MTLResourceStorageModeShared];
     }
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     if (fp.hit_ev_val > 0 && eng->moe_ev) {
         [cb encodeWaitForEvent:eng->moe_ev value:fp.hit_ev_val];
     }
@@ -5448,7 +5473,7 @@ void q4h_moe_combine_and_next_hc(
     uint32_t uT = (uint32_t)T, uShS = (uint32_t)sh_out_stride, uCurS = (uint32_t)next_cur_stride, uNOut = 260;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     // 1. Combine fused MoE sum [T, 2048] + ANE ShExp into res_hc on GPU (zero CPU touch!)
@@ -5579,7 +5604,7 @@ void q4h_moe_combine_and_head_mix(
     uint32_t uTOff = last_only ? (uint32_t)(T - 1) : 0;
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     [enc setComputePipelineState:ep.pso_moe_combine];
@@ -6603,7 +6628,7 @@ void q4h_qsa_attend_async(
             (uint32_t)((end_pos + 1) / 4), (uint32_t)eng->qsa_max_blocks, (uint32_t)out_s0,
         };
 
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         [enc setComputePipelineState:eng->pso_qsa_pack];
@@ -6689,7 +6714,7 @@ void q4h_qsa_attend(
             (uint32_t)((end_pos + 1) / 4), (uint32_t)eng->qsa_max_blocks, (uint32_t)out_s0,
         };
 
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         [enc setComputePipelineState:eng->pso_qsa_pack];
@@ -6773,7 +6798,7 @@ void q4h_qsa_attend(
     if (out_fallback) bufAneOut = [eng->dev newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
 
     if (!use_sparse) {
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+        id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (T >= 16 && eng->pso_qsa_prefill) {
             if (eng->qsa_has_nax) {
@@ -6843,7 +6868,7 @@ void q4h_qsa_attend(
             }
         }
         {
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:eng->pso_qsa_score];
             [enc setBuffer:eng->qsa_buf_iq              offset:0 atIndex:0];
@@ -6894,7 +6919,7 @@ void q4h_qsa_attend(
 
         // 3c. Run sparse FlashAttention directly into ANE attn_o IOSurface (zero CPU transpose!)
         {
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:eng->pso_qsa_sparse];
             [enc setBuffer:eng->qsa_buf_q               offset:0 atIndex:0];
@@ -6997,7 +7022,7 @@ void q4h_qsa_attend_stream(
                 (uint32_t)pos0, (uint32_t)T, (uint32_t)eng->qsa_max_ctx,
                 (uint32_t)((end_pos + 1) / 4), (uint32_t)eng->qsa_max_blocks, (uint32_t)out_s0,
             };
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
             [enc setComputePipelineState:eng->pso_qsa_pack_dec];
@@ -7061,7 +7086,7 @@ void q4h_qsa_append_kv_only_stream(
                 (uint32_t)pos0, (uint32_t)T, (uint32_t)T,
                 0u, 0u, (uint32_t)k_s0, (uint32_t)k_s1, (uint32_t)v_s0, (uint32_t)v_s1,
             };
-            id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+            id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:eng->pso_qsa_pack_kv];
             [enc setBuffer:bufK                       offset:0 atIndex:0];
@@ -7534,7 +7559,7 @@ void q4h_moe_finish_and_gpu_head(
         if (!bufSh) bufSh = [eng->dev newBufferWithBytes:ane_shexp_fp16 length:sh_bytes options:MTLResourceStorageModeShared];
     }
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     if (fp.hit_ev_val > 0 && eng->moe_ev) {
         [cb encodeWaitForEvent:eng->moe_ev value:fp.hit_ev_val];
     }
@@ -7748,7 +7773,7 @@ void q4h_gpu_head_after_prefill(
     size_t lo_off = (size_t)Q4_MAX_T * Q4_HC_DIM * sizeof(float);
     uint32_t uT = 1u, uHStr = 8u, uTOff = 0u;
 
-    id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
+    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:ep.pso_norm];
     [enc setBuffer:eng->buf_res_hc     offset:0 atIndex:0];
@@ -7839,7 +7864,7 @@ void q4h_commit_gdn_rec_gpu(
                 (uint32_t)vh_s0,  (uint32_t)vh_s1,
                 (uint32_t)bg_s0,  (uint32_t)bg_s1,
             };
-            cb = [eng->queue commandBuffer];
+            cb = q4h_new_cb(eng->queue);
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             [enc setComputePipelineState:pso_commit];
             [enc setBytes:&a length:sizeof(a) atIndex:5];

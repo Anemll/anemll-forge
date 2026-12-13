@@ -12,6 +12,11 @@ from capture import BONDED, BUNDLE
 
 LEARNED = ("history", "wide", "history12", "wide12", "history_d2", "wide_d2")
 POLICIES = ("none", "margin", *LEARNED)
+# Q4H_CACHE_MIB overrides the expert cache size for sweeps (default 4160).
+CACHE_MIB = os.environ.get("Q4H_CACHE_MIB", "4160")
+# Q4H_N_GEN and Q4H_RUNS lengthen the reply or repeat it warm; the strict verifier only accepts the defaults.
+N_GEN = os.environ.get("Q4H_N_GEN", "48")
+RUNS = os.environ.get("Q4H_RUNS", "1")
 
 
 def settings(policy, verb_hint=False, nax_verify=False, match_slots=False, read_cap=3, distance=None,
@@ -138,15 +143,17 @@ def launch(device, policy, log, mtp=5, verb_hint=False, nax_verify=False, match_
         raise ValueError("The diverse cache requires MTP11")
     cmd = ["xcrun", "devicectl", "device", "process", "launch", "--device", device,
            "--terminate-existing", "--console", "--environment-variables",
-           json.dumps(settings(policy, verb_hint, nax_verify, match_slots, read_cap, distance,
+           # Q4H_EXTRA_ENV holds a JSON object of additional experiment switches.
+           json.dumps({**settings(policy, verb_hint, nax_verify, match_slots, read_cap, distance,
                                poll_lead_us, draft_miss_cap, vacant, resident_draft, retain_tail, projection_views,
                                parallel_demand, seed_limit, norm64, draft_drop_pct, diverse_slots, gpu_chain,
                                seed_lookahead, draft_prefix, draft_forms, fp_grid, read_window, demand_fence,
-                               hit_pages, verify_cols)),
-           "--timeout", "160", BUNDLE, "--", "-hybrid_full",
-           "-max_ctx", "32768", "-moe_cache_mib", "4160", "-prompt", "prefill18k",
-           "-n_gen", "48", "-runs", "1", "-long_prefill", "duoRetrieval",
-           "-ane_shexp", "0", "-ane_mask", "0x1", "-mtp", str(mtp), "-autoexit"]
+                               hit_pages, verify_cols), **json.loads(os.environ.get("Q4H_EXTRA_ENV", "{}"))}),
+           "--timeout", os.environ.get("Q4H_TIMEOUT", "160"), BUNDLE, "--", "-hybrid_full",
+           "-max_ctx", "32768", "-moe_cache_mib", CACHE_MIB, "-prompt", os.environ.get("Q4H_PROMPT", "prefill18k"),
+           "-n_gen", N_GEN, "-runs", RUNS, "-long_prefill", "duoRetrieval",
+           "-ane_shexp", "0", "-ane_mask", "0x1", "-mtp", str(mtp),
+           *os.environ.get("Q4H_EXTRA_ARGS", "").split(), "-autoexit"]
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("x") as stream:
         subprocess.run(cmd, env={**os.environ, **BONDED}, stdout=stream,
@@ -161,7 +168,7 @@ def verify(log, policy, require_target=False, mtp=5, verb_hint=False, nax_verify
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ios_qwen4_verify"))
     from verify_duo_benchmark import check
     text = log.read_text()
-    if ("moe_cache=4160 MiB max_ctx=32768" not in text or "Duo Accelerate tail profile" not in text
+    if (f"moe_cache={CACHE_MIB} MiB max_ctx=32768" not in text or "Duo Accelerate tail profile" not in text
             or "route trace batches=" in text
             or "proportional seed percent=" in text or "[q4h_m4] next hits " in text):
         raise ValueError("Wrong device profile or incompatible diagnostics")

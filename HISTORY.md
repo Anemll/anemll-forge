@@ -8,7 +8,18 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 ---
 
-## v0.1.3 (Build 1) — Unreleased
+## v0.1.4 (Build 1) — 2026-12-13
+
+December 13, 2026 · [Expert-cache pinning & zero-spin study](research/qwen4/ios_qwen4_verify/DUO_LOCK_SLAB.md)
+
+- **Adaptive expert-cache pinning (`Pin hot experts in RAM`, live toggle in Engine Settings):** Prevents iOS XNU from compressing freshly seeded/hot MoE SLRU expert slabs during prefill and decode, eliminating multi-second decompression stalls (`+63.8%` cold decode on 18K 32K-Compact on Duo: `18.08 → 29.62 tok/s` at 6L ANE, and up to `~50 tok/s` mean on experimental 1L MTP11; `C11` warm decode `45.24 tok/s`).
+  - Uses an SLRU-aware adaptive cap (`2,600 MiB` when SLRU `> 4.4 GiB` so the clean `MAP_SHARED` LM head never starves; `3,200 MiB` on `5.50 GB` / 32K presets) plus a proactive `1,150 MiB` `os_proc_available_memory()` headroom gate (`0` lock refusals).
+  - Unconditionally unlocks (`q4h_m4_unlock_slab`) on app backgrounding, opening in-app Safari links, iOS memory warnings, cold-SLRU trimming, borrowed-scratch prefill, and engine teardown (verified live on Duo: `1,642 MiB` reclaimed in `43.7 ms`, clean 2nd 18K long prefill).
+- **Zero-spin GPU waits (`Q4H_SPIN_US=0` default):** Cuts decode interrupt wakeups by `500–6,800×` (`~35K–183K → ~11–628`) and lowers the decode task energy counter by `8–62%` while maintaining or improving interactive decode speed (`32.72 / 45.24 tok/s` on C11).
+- **3-step targeted CoreAI ANE cache recovery:** Retries transient ANE decode-layer setup failures without purging, then recompiles only the failing decode chunk(s), falling back to a full cache wipe only as a last resort (eliminates accidental `~120 s` full 10-chunk prefill recompiles).
+- **GPU command-buffer site profiler & benchmark launcher overrides:** Opt-in `Q4H_PROFILE_SITES=1` reports per-stage prefill GPU busy time (`0` overhead when off); `benchmark.py` adds env/arg overrides for non-invasive sweeps.
+
+## v0.1.3 (Build 1) — 2026-12-12
 
 December 12, 2026 · [App settings and reproduction](research/qwen4/ios_qwen4_verify/README.md) · [All optimization studies since 0.1.2](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md)
 

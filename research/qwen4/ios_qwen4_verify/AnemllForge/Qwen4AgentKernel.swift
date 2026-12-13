@@ -365,7 +365,7 @@ enum Qwen4AgentToolExecutor {
     private static func makeJSONRequest(_ url: URL, timeout: TimeInterval = 6) -> URLRequest {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
-        req.setValue("AnemllForge/0.1.3 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AnemllForge/0.1.4 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         return req
     }
@@ -872,7 +872,7 @@ enum Qwen4AgentToolExecutor {
 
     private static func githubRequest(_ url: URL, raw: Bool = false) -> URLRequest {
         var req = URLRequest(url: url, timeoutInterval: 7.0)
-        req.setValue("AnemllForge/0.1.3 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AnemllForge/0.1.4 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue(raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", forHTTPHeaderField: "Accept")
         return req
     }

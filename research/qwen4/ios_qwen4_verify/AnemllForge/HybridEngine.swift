@@ -961,6 +961,13 @@ actor Qwen4HybridSession {
         print(String(format: "[ANE_MEM] mode=%@ | after %d INT8 AIModels (%d/40L mask=0x%llx): fp=%.1f MB | avail=%.1f MB",
                      modeStr, chunks.count, maskLayers, aneMask, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
 
+        #if DEBUG
+        // Test hook: Q4H_FAKE_SETUP_FAILS=N makes the first N setups fail.
+        if let v = ProcessInfo.processInfo.environment["Q4H_FAKE_SETUP_FAILS"], let n = Int(v), Self.fakeSetupFails < n {
+            Self.fakeSetupFails += 1
+            throw NSError(domain: "Qwen4Hybrid", code: 77, userInfo: [NSLocalizedDescriptionKey: "injected ANE setup failure \(Self.fakeSetupFails)"])
+        }
+        #endif
         var ls = [LayerSlot?](repeating: nil, count: 40)
         var nGdnLoaded = 0
         var nQsaLoaded = 0
@@ -982,9 +989,10 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = false, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
-        // Keep the interactive defaults in sync with the command-line benchmark.
-        setenv("Q4H_SPIN_US", "1500", 0)
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = false, pinExpertCache: Bool = false, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+        // Default to zero-spin GPU waits (~1400x fewer wakeups, ~7.8% lower decode energy counter for ~0.4% speed).
+        // Explicit Q4H_SPIN_US env or CLI -spin_us still overrides.
+        setenv("Q4H_SPIN_US", "0", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
         let fm = FileManager.default
@@ -1091,6 +1099,11 @@ actor Qwen4HybridSession {
             q4h_free(e)
             throw NSError(domain: "Qwen4Hybrid", code: 2, userInfo: [NSLocalizedDescriptionKey: "q4h_m4_init_hybrid failed"])
         }
+        if pinExpertCache {
+            // Mode 17 = pin prefill seeds (bit 1) + pin decode fill slots (bit 16),
+            // safely capped at <= 78% of SLRU and paused automatically when avail < 1024 MiB.
+            q4h_m4_set_lock_slab(e, 17, 3400)
+        }
         let dev = Unmanaged<MTLDevice>.fromOpaque(q4h_get_metal_device(e)!).takeUnretainedValue()
         let queue = Unmanaged<MTLCommandQueue>.fromOpaque(q4h_get_metal_queue(e)!).takeUnretainedValue()
         // Dedicated independent MTLCommandQueue for CoreAI ComputeStream so ANE executes 100% concurrently with Metal GPU MoE!
@@ -1114,15 +1127,41 @@ actor Qwen4HybridSession {
         let ls: [LayerSlot?]
         do {
             (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
-        } catch {
-            let notice = "CoreAI ANE cache invalidated by OS/SDK runtime (\(error.localizedDescription)). Removed older cache and recompiling automatically..."
-            print("[CoreAICache] FALLBACK RECOMPILE: \(notice)")
+        } catch let firstError {
+            // A failed ANE layer setup used to delete every cached program,
+            // which forced all ten long-prefill chunks to recompile (~100 s).
+            // Recover in steps: retry as is, then recompile only the decode
+            // chunks that failed, and clear everything only as a last resort.
+            var loaded: ([AIModel], [LayerSlot?])?
+            print("[CoreAICache] ANE setup failed (\(firstError)); retrying without purging")
             fflush(stdout)
-            onCacheRecompileNotice?(notice)
-            onProgress("Rebuilding CoreAI ANE cache after OS/app change...")
-            _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
-            _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: AIModel.deviceArchitectureName)
-            (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            do {
+                loaded = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
+                print("[CoreAICache] ANE setup recovered on retry, cache kept")
+            } catch let secondError {
+                print("[CoreAICache] ANE setup failed again (\(secondError)); recompiling \(chunkIndices.count) decode chunk(s) only")
+                fflush(stdout)
+                onProgress("Recompiling \(chunkIndices.count) ANE decode chunk(s)...")
+                for c in chunkIndices {
+                    let u = aneDir.appendingPathComponent(String(format: "chunk_%02d_%02d.aimodelc", c * 4, c * 4 + 3))
+                    try? AIModelCache.default.deleteEntries(for: u)
+                }
+                do {
+                    loaded = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
+                    print("[CoreAICache] ANE setup recovered after recompiling decode chunks, other entries kept")
+                } catch {
+                    let notice = "CoreAI ANE cache invalidated by OS/SDK runtime (\(error.localizedDescription)). Removed older cache and recompiling automatically..."
+                    print("[CoreAICache] FALLBACK RECOMPILE: \(notice)")
+                    fflush(stdout)
+                    onCacheRecompileNotice?(notice)
+                    onProgress("Rebuilding CoreAI ANE cache after OS/app change...")
+                    _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                    _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: AIModel.deviceArchitectureName)
+                    loaded = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
+                }
+            }
+            (chunks, ls) = loaded!
         }
 
         let shArgs = ProcessInfo.processInfo.arguments
@@ -1228,6 +1267,7 @@ actor Qwen4HybridSession {
         if aneShExpRunner != nil {
             q4h_m4_hybrid_set_ane_shexp(eng, nil, nil, nil, nil, 0, nil, 0)
         }
+        q4h_m4_unlock_slab(eng)
         q4h_free(eng)
     }
 
@@ -1238,6 +1278,16 @@ actor Qwen4HybridSession {
         q4h_qsa_reset(eng)
         for L in layers { L?.resetState() }
         resetTimersAndStats()
+    }
+
+    /// Unconditionally releases any mlock'd expert cache pages back to XNU (background, Safari, memory pressure).
+    func unlockSlab() {
+        q4h_m4_unlock_slab(eng)
+    }
+
+    /// Toggles expert-cache mlock pinning live without reloading the engine (env Q4H_LOCK_SLAB still overrides).
+    func setPinExpertCache(_ enabled: Bool) {
+        q4h_m4_set_lock_slab(eng, enabled ? 17 : 0, 3400)
     }
 
     /// Trims only the coldest CRF SLRU tail via `MADV_FREE_REUSABLE` while keeping full SLRU capacity untouched.
@@ -1605,6 +1655,10 @@ actor Qwen4HybridSession {
             pfStreamRecAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "rec_all"))
         }
     }
+
+    #if DEBUG
+    nonisolated(unsafe) private static var fakeSetupFails = 0
+    #endif
 
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2", 1)
@@ -3012,8 +3066,11 @@ actor Qwen4HybridSession {
             let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
             if pLvl >= 2 {
                 _ = trimColdSlru(targetAvailMB: 1700.0, minKeepFrac: 0.55)
-            } else if pLvl == 1 && hybridAvailMemMBPublic() < 1100.0 {
-                _ = trimColdSlru(targetAvailMB: 1500.0, minKeepFrac: 0.78)
+            } else if pLvl == 1 {
+                unlockSlab()
+                if hybridAvailMemMBPublic() < 1100.0 {
+                    _ = trimColdSlru(targetAvailMB: 1500.0, minKeepFrac: 0.78)
+                }
             } else if (decodeLoopIdx & 7) == 7 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 4.0) {
                 if hybridAvailMemMBPublic() < 750.0 {
                     _ = trimColdSlru(targetAvailMB: 1550.0, minKeepFrac: 0.72)
@@ -3219,7 +3276,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
 
     do {
         let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant,
-            longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic) { msg in
+            longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic,
+            pinExpertCache: args.contains("-pin_slab")) { msg in
             emit("  \(msg)")
         }
 
@@ -3571,6 +3629,13 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             }
             emit("[\(tag)] TOKEN_IDS_HEAD16: \(Array(genToks.prefix(16)))")
             emit("[\(tag)] TEXT:\n\(genText.prefix(400))")
+            if args.contains("-test_unlock_trim") && runIdx == 1 {
+                let availBefore = hybridAvailMemMBPublic()
+                await sess.unlockSlab()
+                let recMB = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45)
+                emit(String(format: "[UNLOCK_TRIM_TEST] reclaimed=%.1f MiB | avail: %.0f -> %.0f MiB",
+                            recMB, availBefore, hybridAvailMemMBPublic()))
+            }
             if followup && runIdx == 1 {
                 // The last prediction has not been passed back as an input.
                 // Include it once, then close the assistant turn if needed.
