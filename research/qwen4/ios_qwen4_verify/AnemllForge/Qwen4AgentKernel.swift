@@ -20,7 +20,7 @@ enum Qwen4AgentPromptBuilder {
         }
 
         tools.append("""
-        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch the latest generated HTML code block in the built-in browser (open_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info and open_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
+        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, launch the latest generated HTML block in the built-in browser (open_html), or smoke-test the latest HTML block for JS runtime errors (test_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html", "test_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info, open_html, test_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
         """)
         tools.append("""
         {"type": "function", "function": {"name": "note", "description": "List, read, or write short personal preferences in USER.md or MEMORY.md only (never write source code or HTML files).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write"]}, "path": {"type": "string", "description": "Short note filename such as USER.md or MEMORY.md"}, "content": {"type": "string", "description": "Short Markdown note when op=write"}}, "required": ["op"]}}}
@@ -45,7 +45,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, or skill docs. NEVER call web, ios, or note when asked to write code, HTML, CSS, JavaScript, games, math, or prose — output the complete answer directly in Markdown (e.g. a ```html code block) with NO tool call. Only call ios(action="open_html") in a follow-up turn when the user asks to open, run, or play an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, or skill docs. NEVER call web, ios, or note when asked to write code, HTML, CSS, JavaScript, games, math, or prose — output the complete answer directly in Markdown (e.g. a ```html code block) with NO tool call. Only call ios(action="open_html") or ios(action="test_html") in a follow-up turn when the user asks to open, run, play, or test/debug an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
 
         # Tools
 
@@ -72,7 +72,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v5|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v6|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 
@@ -178,6 +178,10 @@ enum Qwen4AgentToolExecutor {
     /// Registered by the UI layer to open the latest generated HTML fenced block in the built-in full-screen WKWebView.
     @MainActor
     static var openLatestHTMLHandler: (() -> Bool)? = nil
+
+    /// Registered by the UI layer to run a headless WKWebView JS/DOM smoke check on the latest generated HTML block.
+    @MainActor
+    static var testLatestHTMLHandler: (() async -> (String, Bool))? = nil
 
     static func writeTurnLog(_ lines: [String]) {
         let url = workspaceDir.appendingPathComponent("last_turn.log")
@@ -1221,8 +1225,15 @@ enum Qwen4AgentToolExecutor {
                 ? ("Opened the latest generated HTML page in the built-in full-screen browser.", true)
                 : ("No HTML code block was found in this chat yet. Generate an HTML block first, then ask to open it or tap Run.", false)
 
+        case "test_html":
+            let handler = await MainActor.run { Self.testLatestHTMLHandler }
+            guard let handler else {
+                return ("Headless HTML tester is unavailable in this session.", false)
+            }
+            return await handler()
+
         default:
-            return ("Unknown ios action '\(action)'. Allowed: device_info, shortcut, open_url, open_html.", false)
+            return ("Unknown ios action '\(action)'. Allowed: device_info, shortcut, open_url, open_html, test_html.", false)
         }
     }
 

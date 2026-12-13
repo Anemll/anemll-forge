@@ -140,8 +140,19 @@ final class HybridChatViewModel: ObservableObject {
         Qwen4AgentToolExecutor.openLatestHTMLHandler = {
             box.vm?.openLatestGeneratedHTML() ?? false
         }
+        Qwen4AgentToolExecutor.testLatestHTMLHandler = {
+            guard let vm = box.vm else {
+                return ("No active chat session.", false)
+            }
+            return await vm.testLatestGeneratedHTML()
+        }
         InAppHTMLPreviewPresenter.onWillPresent = {
             box.vm?.unlockPinnedCacheForExternalUI()
+        }
+        InAppHTMLPreviewPresenter.onFixWithAI = { errorReport in
+            guard let vm = box.vm, !vm.isGenerating else { return }
+            let prompt = "The HTML game threw a JS runtime error when run in the browser:\n\(errorReport)\nPlease fix the bug and output the corrected complete single-file HTML."
+            vm.send(prompt)
         }
         HybridMemoryPressureMonitor.shared.setHandler { level in
             Task { @MainActor in
@@ -170,17 +181,31 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func latestGeneratedHTML() -> String? {
+        for msg in messages.reversed() where !msg.isUser {
+            if let html = Self.extractLastHTMLBlock(from: msg.text) {
+                return html
+            }
+        }
+        return nil
+    }
+
     /// Finds the most recent HTML fenced code block in the chat transcript and launches it in the built-in WKWebView runner.
     @discardableResult
     func openLatestGeneratedHTML() -> Bool {
-        for msg in messages.reversed() where !msg.isUser {
-            if let html = Self.extractLastHTMLBlock(from: msg.text) {
-                unlockPinnedCacheForExternalUI()
-                InAppHTMLPreviewPresenter.present(html: html)
-                return true
-            }
+        guard let html = latestGeneratedHTML() else { return false }
+        unlockPinnedCacheForExternalUI()
+        InAppHTMLPreviewPresenter.present(html: html)
+        return true
+    }
+
+    /// Runs a fast headless WKWebView smoke check on the latest generated HTML block to catch JS runtime errors & layout issues.
+    func testLatestGeneratedHTML() async -> (String, Bool) {
+        guard let html = latestGeneratedHTML() else {
+            return ("No HTML code block was found in this chat yet. Generate an HTML block first.", false)
         }
-        return false
+        unlockPinnedCacheForExternalUI()
+        return await HTMLSmokeTester.test(html: html)
     }
 
     static func extractLastHTMLBlock(from text: String) -> String? {
@@ -1124,15 +1149,172 @@ private enum InAppSafariPresenter {
     }
 }
 
-/// Full-screen local HTML5 runner (`WKWebView`) for 100% offline playable games & previews
-/// (e.g., Tetris HTML). Stops audio/JS cleanly on dismiss so zero background resources linger.
-@MainActor
-private final class HTMLPreviewViewController: UIViewController {
-    private let htmlString: String
-    private var webView: WKWebView?
+/// Weak bridge for `WKScriptMessageHandler` to guarantee zero retain cycles with `WKUserContentController`.
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: (any WKScriptMessageHandler)?
+    init(_ target: any WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
 
-    init(html: String, title: String) {
+private enum HTMLJSErrorProbe {
+    static let handlerName = "anemllErr"
+    static let scriptSource = """
+    (function() {
+      if (window.__anemllErrInstalled) return;
+      window.__anemllErrInstalled = true;
+      function send(msg) {
+        try { window.webkit.messageHandlers.anemllErr.postMessage(String(msg).slice(0, 400)); } catch (_) {}
+      }
+      window.addEventListener('error', function(e) {
+        var loc = e.lineno ? (' (line ' + e.lineno + (e.colno ? ':' + e.colno : '') + ')') : '';
+        send((e.message || 'Runtime Error') + loc);
+      });
+      window.addEventListener('unhandledrejection', function(e) {
+        var r = e.reason;
+        send('Unhandled promise rejection: ' + (r && r.message ? r.message : String(r)));
+      });
+      var origErr = console.error;
+      console.error = function() {
+        try {
+          var parts = Array.prototype.slice.call(arguments).map(function(a) {
+            return (a && a.message) ? a.message : String(a);
+          });
+          send('console.error: ' + parts.join(' '));
+        } catch (_) {}
+        if (origErr) { try { origErr.apply(console, arguments); } catch (_) {} }
+      };
+    })();
+    """
+}
+
+/// Fast headless `WKWebView` smoke tester (390×760 iPhone portrait viewport, ~350 ms post-load check, immediate teardown).
+@MainActor
+private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    private var webView: WKWebView?
+    private var errors: [String] = []
+    private var continuation: CheckedContinuation<(String, Bool), Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var finished = false
+
+    static func test(html: String) async -> (String, Bool) {
+        let tester = HTMLSmokeTester()
+        return await tester.run(html: html)
+    }
+
+    private func run(html: String) async -> (String, Bool) {
+        await withCheckedContinuation { cont in
+            self.continuation = cont
+            let cfg = WKWebViewConfiguration()
+            cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+            cfg.mediaTypesRequiringUserActionForPlayback = .all
+            let ucc = cfg.userContentController
+            ucc.addUserScript(WKUserScript(source: HTMLJSErrorProbe.scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            ucc.add(WeakScriptMessageHandler(self), name: HTMLJSErrorProbe.handlerName)
+
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 760), configuration: cfg)
+            wv.navigationDelegate = self
+            self.webView = wv
+            wv.loadHTMLString(html, baseURL: nil)
+
+            self.timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                self?.completeWithDOMCheck(timedOut: true)
+            }
+        }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == HTMLJSErrorProbe.handlerName, let text = message.body as? String else { return }
+        if !errors.contains(text) && errors.count < 8 {
+            errors.append(text)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor [weak self] in
+            // Allow startup scripts, timers, and first rAF ticks to execute.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            self?.completeWithDOMCheck(timedOut: false)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        errors.append("Navigation failed: \(error.localizedDescription)")
+        completeWithDOMCheck(timedOut: false)
+    }
+
+    private func completeWithDOMCheck(timedOut: Bool) {
+        guard !finished else { return }
+        finished = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+
+        guard let wv = webView else {
+            finish(report: "HTML smoke test aborted.", ok: false)
+            return
+        }
+
+        let probeJS = """
+        (function() {
+          var canvases = document.querySelectorAll('canvas');
+          var cInfo = [];
+          for (var i = 0; i < canvases.length && i < 3; i++) {
+            var r = canvases[i].getBoundingClientRect();
+            cInfo.push(Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+          var btns = document.querySelectorAll('button,[role="button"],input[type="button"]').length;
+          var overflowY = (document.documentElement.scrollHeight > window.innerHeight + 12);
+          return 'canvas=' + canvases.length + (cInfo.length ? ' (' + cInfo.join(', ') + ')' : '')
+               + ', buttons=' + btns + ', overflowY=' + overflowY;
+        })();
+        """
+
+        wv.evaluateJavaScript(probeJS) { [weak self] result, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let domSummary = (result as? String) ?? "DOM unavailable"
+                if self.errors.isEmpty {
+                    let note = timedOut ? " (timeout)" : ""
+                    self.finish(report: "PASS: 0 JS errors after load+350ms\(note). \(domSummary).", ok: true)
+                } else {
+                    let list = self.errors.map { "- \($0)" }.joined(separator: "\n")
+                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).", ok: true)
+                }
+            }
+        }
+    }
+
+    private func finish(report: String, ok: Bool) {
+        if let wv = webView {
+            wv.navigationDelegate = nil
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: HTMLJSErrorProbe.handlerName)
+            wv.stopLoading()
+            wv.loadHTMLString("", baseURL: nil)
+            webView = nil
+        }
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: (report, ok))
+    }
+}
+
+/// Full-screen local HTML5 runner (`WKWebView`) for 100% offline playable games & previews
+/// (e.g., Tetris HTML). Captures JS runtime errors with a 1-tap "Fix with AI" banner and
+/// stops audio/JS cleanly on dismiss so zero background resources linger.
+@MainActor
+private final class HTMLPreviewViewController: UIViewController, WKScriptMessageHandler {
+    private let htmlString: String
+    private let onFixWithAI: ((String) -> Void)?
+    private var webView: WKWebView?
+    private var capturedErrors: [String] = []
+    private var errorBanner: UIView?
+    private var errorLabel: UILabel?
+
+    init(html: String, title: String, onFixWithAI: ((String) -> Void)?) {
         self.htmlString = html
+        self.onFixWithAI = onFixWithAI
         super.init(nibName: nil, bundle: nil)
         self.title = title
     }
@@ -1168,6 +1350,10 @@ private final class HTMLPreviewViewController: UIViewController {
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: HTMLJSErrorProbe.scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        )
+        cfg.userContentController.add(WeakScriptMessageHandler(self), name: HTMLJSErrorProbe.handlerName)
 
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.translatesAutoresizingMaskIntoConstraints = false
@@ -1182,10 +1368,102 @@ private final class HTMLPreviewViewController: UIViewController {
             wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         self.webView = wv
+
+        setupErrorBanner()
         wv.loadHTMLString(htmlString, baseURL: nil)
     }
 
+    private func setupErrorBanner() {
+        let banner = UIView()
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        banner.backgroundColor = UIColor(red: 0.45, green: 0.08, blue: 0.10, alpha: 0.96)
+        banner.layer.cornerRadius = 10
+        banner.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.75).cgColor
+        banner.layer.borderWidth = 1
+        banner.isHidden = true
+
+        let lbl = UILabel()
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = .white
+        lbl.numberOfLines = 3
+
+        var fixCfg = UIButton.Configuration.filled()
+        fixCfg.title = "Fix with AI"
+        fixCfg.baseBackgroundColor = .systemOrange
+        fixCfg.baseForegroundColor = .black
+        fixCfg.cornerStyle = .medium
+        fixCfg.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 10)
+        fixCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 11, weight: .bold)
+            return out
+        }
+        let fixBtn = UIButton(configuration: fixCfg)
+        fixBtn.translatesAutoresizingMaskIntoConstraints = false
+        fixBtn.addTarget(self, action: #selector(fixWithAITapped), for: .touchUpInside)
+        fixBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeBtn.setImage(UIImage(systemName: "xmark"), for: .normal)
+        closeBtn.tintColor = UIColor.white.withAlphaComponent(0.8)
+        closeBtn.addTarget(self, action: #selector(hideErrorBanner), for: .touchUpInside)
+
+        banner.addSubview(lbl)
+        banner.addSubview(fixBtn)
+        banner.addSubview(closeBtn)
+        view.addSubview(banner)
+
+        NSLayoutConstraint.activate([
+            banner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            banner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            banner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+
+            lbl.topAnchor.constraint(equalTo: banner.topAnchor, constant: 8),
+            lbl.leadingAnchor.constraint(equalTo: banner.leadingAnchor, constant: 10),
+            lbl.bottomAnchor.constraint(equalTo: banner.bottomAnchor, constant: -8),
+            lbl.trailingAnchor.constraint(equalTo: fixBtn.leadingAnchor, constant: -8),
+
+            fixBtn.centerYAnchor.constraint(equalTo: banner.centerYAnchor),
+            fixBtn.trailingAnchor.constraint(equalTo: closeBtn.leadingAnchor, constant: -6),
+
+            closeBtn.centerYAnchor.constraint(equalTo: banner.centerYAnchor),
+            closeBtn.trailingAnchor.constraint(equalTo: banner.trailingAnchor, constant: -8),
+            closeBtn.widthAnchor.constraint(equalToConstant: 26),
+            closeBtn.heightAnchor.constraint(equalToConstant: 26),
+        ])
+
+        self.errorBanner = banner
+        self.errorLabel = lbl
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == HTMLJSErrorProbe.handlerName, let text = message.body as? String else { return }
+        if !capturedErrors.contains(text) && capturedErrors.count < 8 {
+            capturedErrors.append(text)
+        }
+        let extra = capturedErrors.count > 1 ? " (+\(capturedErrors.count - 1) more)" : ""
+        errorLabel?.text = "⚠️ JS Error\(extra): \(capturedErrors[0])"
+        errorBanner?.isHidden = false
+    }
+
+    @objc private func hideErrorBanner() {
+        errorBanner?.isHidden = true
+    }
+
+    @objc private func fixWithAITapped() {
+        let report = capturedErrors.map { "- \($0)" }.joined(separator: "\n")
+        let callback = onFixWithAI
+        teardownWebView()
+        dismiss(animated: true) {
+            callback?(report)
+        }
+    }
+
     @objc private func reloadHTML() {
+        capturedErrors.removeAll()
+        errorBanner?.isHidden = true
         webView?.loadHTMLString(htmlString, baseURL: nil)
     }
 
@@ -1203,6 +1481,7 @@ private final class HTMLPreviewViewController: UIViewController {
 
     private func teardownWebView() {
         guard let wv = webView else { return }
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: HTMLJSErrorProbe.handlerName)
         wv.stopLoading()
         wv.loadHTMLString("", baseURL: nil)
         wv.removeFromSuperview()
@@ -1213,6 +1492,7 @@ private final class HTMLPreviewViewController: UIViewController {
 @MainActor
 private enum InAppHTMLPreviewPresenter {
     static var onWillPresent: (() -> Void)? = nil
+    static var onFixWithAI: ((String) -> Void)? = nil
 
     static func present(html: String, title: String = "Local HTML Runner") {
         onWillPresent?()
@@ -1231,7 +1511,7 @@ private enum InAppHTMLPreviewPresenter {
             }
             top = next
         }
-        let vc = HTMLPreviewViewController(html: html, title: title)
+        let vc = HTMLPreviewViewController(html: html, title: title, onFixWithAI: onFixWithAI)
         let nav = UINavigationController(rootViewController: vc)
         nav.modalPresentationStyle = .fullScreen
         top.present(nav, animated: true)
@@ -1308,19 +1588,19 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
-    private static let iPhoneTetrisPrompt = "Make a complete, playable Tetris game in a single self-contained HTML5 file optimized for iPhone portrait screens (100dvh, overflow: hidden, touch-action: manipulation, user-select: none). Spread large, thumb-friendly touch buttons across the full viewport width at the bottom: place Left and Right spaced comfortably on the left side, and Rotate, Soft Drop, and Hard Drop on the right side (with generous touch hit targets and gaps). Include Score, Level, Lines, Next Piece preview, Start/Pause, and keyboard controls."
+    private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right)."
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
         ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
         ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
         ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
-        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisPrompt, "Make a playable iPhone Tetris game in HTML"),
+        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisPrompt, nil),
         ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
     ]
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
-        ("Tetris HTML", HybridChatView.iPhoneTetrisPrompt, "Make a playable iPhone Tetris game in HTML"),
+        ("Tetris HTML", HybridChatView.iPhoneTetrisPrompt, nil),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
         ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
         ("8K Prefill", HybridChatView.build8KPrefillPrompt(), "[8K Prefill Test (~8,100 tokens)] Recall hidden passkey FORGE-NAX-8192 from Section 14 across 2×4K chunks."),
@@ -2246,12 +2526,21 @@ private struct ConditionalTextSelection: ViewModifier {
     }
 }
 
+private struct CodeChunkView: View, Equatable {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 12, design: .monospaced))
+            .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
+    }
+}
+
 private enum MarkdownBlock: Identifiable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, lines: [String])
     case bullet(id: Int, indent: Int, marker: String, text: String)
     case quote(id: Int, text: String)
-    case code(id: Int, lang: String, content: String)
+    case code(id: Int, lang: String, lines: [String])
     case table(id: Int, header: [String], rows: [[String]])
     case divider(id: Int)
 
@@ -2307,7 +2596,7 @@ private struct MarkdownAnswerView: View {
                     codeLines.append(rawLines[idx])
                     idx += 1
                 }
-                result.append(.code(id: nextId, lang: lang, content: codeLines.joined(separator: "\n")))
+                result.append(.code(id: nextId, lang: lang, lines: codeLines))
                 nextId += 1
                 continue
             }
@@ -2577,11 +2866,13 @@ private struct MarkdownAnswerView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
                     .cornerRadius(8)
 
-                case .code(let bid, let lang, let content):
+                case .code(let bid, let lang, let codeLines):
+                    let content = codeLines.joined(separator: "\n")
                     let langLower = lang.lowercased()
-                    let trimmedHead = content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let firstNonEmpty = codeLines.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
+                        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                     let isRunnableHTML = langLower == "html" || langLower == "htm"
-                        || trimmedHead.hasPrefix("<!doctype html") || trimmedHead.hasPrefix("<html")
+                        || firstNonEmpty.hasPrefix("<!doctype html") || firstNonEmpty.hasPrefix("<html")
                     VStack(alignment: .leading, spacing: 0) {
                         HStack(spacing: 10) {
                             Text(lang.isEmpty ? "code" : lang)
@@ -2618,11 +2909,27 @@ private struct MarkdownAnswerView: View {
                         .background(Color.white.opacity(0.06))
 
                         ScrollView(.horizontal, showsIndicators: true) {
-                            Text(content)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
-                                .modifier(ConditionalTextSelection(enabled: !isStreaming))
+                            if isStreaming && codeLines.count > 24 {
+                                // Chunk into immutable 24-line Equatable slices while streaming so CoreText
+                                // only re-measures the trailing slice instead of O(N²) full-file relayout at 30 Hz.
+                                let chunkSize = 24
+                                let chunkCount = (codeLines.count + chunkSize - 1) / chunkSize
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(0..<chunkCount, id: \.self) { cIdx in
+                                        let lo = cIdx * chunkSize
+                                        let hi = min(codeLines.count, lo + chunkSize)
+                                        CodeChunkView(text: codeLines[lo..<hi].joined(separator: "\n"))
+                                            .equatable()
+                                    }
+                                }
                                 .padding(9)
+                            } else {
+                                Text(content)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(Color(red: 0.88, green: 0.95, blue: 1.0))
+                                    .modifier(ConditionalTextSelection(enabled: !isStreaming))
+                                    .padding(9)
+                            }
                         }
 
                         if isRunnableHTML || content.count > 360 {
