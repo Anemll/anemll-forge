@@ -23,7 +23,7 @@ enum Qwen4AgentPromptBuilder {
         {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch the latest generated HTML code block in the built-in browser (open_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info and open_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "note", "description": "List, read, or write local markdown notes in Documents/agent/ (e.g. USER.md, MEMORY.md).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write"]}, "path": {"type": "string", "description": "Relative file name inside agent workspace"}, "content": {"type": "string", "description": "Markdown text when op=write"}}, "required": ["op"]}}}
+        {"type": "function", "function": {"name": "note", "description": "List, read, or write short personal preferences in USER.md or MEMORY.md only (never write source code or HTML files).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write"]}, "path": {"type": "string", "description": "Short note filename such as USER.md or MEMORY.md"}, "content": {"type": "string", "description": "Short Markdown note when op=write"}}, "required": ["op"]}}}
         """)
         tools.append("""
         {"type": "function", "function": {"name": "skill", "description": "Load on-demand instructions for a skill listed in the skill index.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Skill name"}}, "required": ["name"]}}}
@@ -45,7 +45,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local notes, or skill docs. For coding, HTML/CSS/JS, math, or writing tasks, answer directly in Markdown code blocks — do NOT call tools (and never put code or data: URIs in open_url). If the user asks to open, run, or play an HTML game/page already generated in this chat, call ios(action="open_html"). Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, or skill docs. NEVER call web, ios, or note when asked to write code, HTML, CSS, JavaScript, games, math, or prose — output the complete answer directly in Markdown (e.g. a ```html code block) with NO tool call. Only call ios(action="open_html") in a follow-up turn when the user asks to open, run, or play an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
 
         # Tools
 
@@ -72,7 +72,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v4|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v5|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 

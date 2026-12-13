@@ -1,6 +1,7 @@
 import SwiftUI
 import SafariServices
 import WebKit
+import os
 
 enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     case off   = "off"
@@ -781,13 +782,14 @@ final class HybridChatViewModel: ObservableObject {
                     }
 
                     let posBefore = await sess.currentPos
+                    let runawayToolGuard = OSAllocatedUnfairLock(initialState: (chars: 0, buf: "", aborted: false))
                     let res = try await sess.generateTurnWithResult(
                         promptText: currentTurnPrompt,
                         maxNewTokens: maxOut,
                         enableMtp: true,
                         stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
                         shouldStop: {
-                            reply.stopped || Task.isCancelled
+                            reply.stopped || Task.isCancelled || runawayToolGuard.withLock { $0.aborted }
                         },
                         onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
                             Task { @MainActor in
@@ -811,21 +813,40 @@ final class HybridChatViewModel: ObservableObject {
                             }
                         },
                         onToken: { piece, curTps, hitPct, tokPerCyc, aneCallsNow, aneMsCyc in
+                            if isAgent && !isFinalRound {
+                                runawayToolGuard.withLock { st in
+                                    st.chars += piece.count
+                                    if st.buf.count < 900 { st.buf.append(piece) }
+                                    if st.chars > 380 && st.buf.contains("<tool_call>") {
+                                        let lc = st.buf.lowercased()
+                                        if lc.contains("data:text/html") || lc.contains("%3c!doctype")
+                                            || lc.contains("<!doctype html") || lc.contains("<html")
+                                            || lc.contains(".html") || st.chars > 1400 {
+                                            st.aborted = true
+                                        }
+                                    }
+                                }
+                            }
                             reply.append(piece, metrics: .init(
                                 tps: curTps, hitPct: hitPct,
                                 tokensPerCycle: tokPerCyc, calls: aneCallsNow, aneMs: aneMsCyc
                             ))
                         }
                     )
+                    let abortedRunawayTool = runawayToolGuard.withLock { $0.aborted }
                     summary = prefixNote + res.summary
                     lastRawText = res.text
                     lastHitEog = res.hitEog
                     let posAfter = await sess.currentPos
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
-                    let calls = isAgent ? Qwen4ToolCallParser.parse(res.text) : []
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
+                    let calls = (isAgent && !abortedRunawayTool) ? Qwen4ToolCallParser.parse(res.text) : []
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
 
                     guard isAgent else { break }
+                    if abortedRunawayTool {
+                        // Model tried to stuff code/HTML inside a tool call; break straight to forced direct Markdown answer!
+                        break
+                    }
                     guard !calls.isEmpty, !isFinalRound else { break }
 
                     hadAnyToolCall = true
@@ -948,7 +969,10 @@ final class HybridChatViewModel: ObservableObject {
                             vm.statusText = "Synthesizing final answer from collected sources..."
                         }
                         let closePrev = lastHitEog ? "\n" : "<|im_end|>\n"
-                        let synthPrompt = "\(closePrev)<|im_start|>tool\n[Tool limit reached. Do NOT emit <tool_call>. Write the final Markdown answer directly for the user based on all tool results above, with clickable [title](url) links.]\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                        let synthHint = stalledInToolCall
+                            ? "[Do NOT emit <tool_call>. Answer the user directly in clean Markdown (use a fenced ```html code block for any HTML/CSS/JS).]"
+                            : "[Tool limit reached. Do NOT emit <tool_call>. Write the final Markdown answer directly for the user based on all tool results above, with clickable [title](url) links.]"
+                        let synthPrompt = "\(closePrev)<|im_start|>tool\n\(synthHint)\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
                         let synthRes = try await sess.generateTurnWithResult(
                             promptText: synthPrompt,
                             maxNewTokens: maxOut,
@@ -1987,6 +2011,14 @@ private struct AssistantBubbleView: View {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty { return name }
         }
+        if let nStart = msg.text.range(of: "\"name\"") {
+            let tail = msg.text[nStart.upperBound...]
+            if let q1 = tail.firstIndex(of: "\""),
+               let q2 = tail[tail.index(after: q1)...].firstIndex(of: "\"") {
+                let name = String(tail[tail.index(after: q1)..<q2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return name }
+            }
+        }
         return ""
     }
 
@@ -2167,7 +2199,8 @@ private struct AssistantBubbleView: View {
                 MarkdownAnswerView(text: p.answer, isStreaming: isStreaming)
             } else if isStreaming {
                 if let pendingName = pendingToolCallName {
-                    let lbl = pendingName.isEmpty ? "Preparing tool call" : "Preparing \(pendingName) tool"
+                    let base = pendingName.isEmpty ? "Preparing tool call" : "Preparing \(pendingName) tool"
+                    let lbl = msg.text.count > 200 ? String(format: "%@ (%.1f KB)", base, Double(msg.text.count) / 1024.0) : base
                     PulsingThinkingIndicator(label: lbl, tint: .purple)
                 } else if msg.toolEvents.contains(where: { $0.status == .running }) {
                     PulsingThinkingIndicator(label: "Running tool", tint: .cyan)
