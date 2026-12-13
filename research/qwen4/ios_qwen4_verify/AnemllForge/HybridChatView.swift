@@ -980,6 +980,7 @@ final class HybridChatViewModel: ObservableObject {
                                 vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                 vm.prefillTps = preTps
                                 vm.aneCalls = aneCallsNow
+                                vm.currentCtxPos = posBefore + nTok
                                 vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                                 vm.thermal = hybridThermalStrPublic()
                                 vm.statusText = String(format: "Decoding · Prefill %d tok @ %.0f t/s (%.0f ms)", nTok, preTps, preMs)
@@ -1032,6 +1033,7 @@ final class HybridChatViewModel: ObservableObject {
                     lastRawText = res.text
                     lastHitEog = res.hitEog
                     let posAfter = await sess.currentPos
+                    await MainActor.run { box.vm?.currentCtxPos = posAfter }
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
                     let calls = (isAgent && !abortedRunawayTool) ? Qwen4ToolCallParser.parse(res.text) : []
                     turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
@@ -2120,7 +2122,18 @@ struct HybridChatView: View {
                             ? String(format: "%.0f", vm.prefillTps)
                             : String(format: "%.1f", vm.prefillTps),
                         vm.prefillTps > 0 ? .yellow : .gray,
-                        valSize: isLandscape ? 14 : 17,
+                        valSize: isLandscape ? 14 : 16,
+                        labelSize: isLandscape ? 9 : 10
+                    )
+                    metricPill(
+                        "Ctx",
+                        vm.currentCtxPos >= 1000
+                            ? String(format: "%.1fK", Double(vm.currentCtxPos) / 1000.0)
+                            : "\(vm.currentCtxPos)",
+                        vm.currentCtxPos == 0
+                            ? .gray
+                            : (Double(vm.currentCtxPos) >= Double(vm.maxContextTokens) * 0.80 ? .orange : .teal),
+                        valSize: isLandscape ? 14 : 16,
                         labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
@@ -2129,7 +2142,7 @@ struct HybridChatView: View {
                             ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
                             : "\(vm.aneCalls)",
                         vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
-                        valSize: isLandscape ? 14 : 17,
+                        valSize: isLandscape ? 14 : 16,
                         labelSize: isLandscape ? 9 : 10
                     )
                     metricPill(
@@ -2561,7 +2574,7 @@ struct HybridChatView: View {
                 .minimumScaleFactor(0.6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, isLandscape ? 6 : 8)
+        .padding(.horizontal, isLandscape ? 5 : 6)
         .padding(.vertical, isLandscape ? 4 : 9)
         .background(Color.white.opacity(0.08))
         .cornerRadius(9)
