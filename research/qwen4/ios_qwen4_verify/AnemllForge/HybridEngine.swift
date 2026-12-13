@@ -3289,17 +3289,86 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         }
 
         if args.contains("-test_agent") {
-            let effort = args.contains("-think") ? thinkEffort : "low"
+            let effort = args.contains("-think") ? thinkEffort : "off"
             let allowWeb = !args.contains("-offline")
-            let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: effort, allowWeb: allowWeb)
-            let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: effort, allowWeb: allowWeb)
+            let isCodeTest = args.contains("-agent_code")
+            let enableCoding = isCodeTest || args.contains("-coding")
+            _ = Qwen4AgentToolExecutor.startNewSession()
+            let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: effort, allowWeb: allowWeb, enableCodingTools: enableCoding)
+            let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: effort, allowWeb: allowWeb, enableCodingTools: enableCoding)
             let thinkTag = (effort == "off") ? "<think></think>" : "<think>"
+
+            if isCodeTest {
+                emit("=== [AGENT_CODE_TEST] Pi-style Coding + Multi-Hunk Edit Session (session=\(Qwen4AgentToolExecutor.currentSessionId)) ===")
+                let p1 = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
+                emit(String(format: "  [PREFIX] key=%@ cached=%d tokens=%d ms=%.1f", cKey, p1.cached ? 1 : 0, p1.tokens, p1.ms))
+
+                // Turn 0: Write a compact HTML5 counter app directly in Markdown (auto-saved to latest.html)
+                let t0Prompt = "\n<|im_start|>user\nWrite a minimal single-file HTML5 counter app with a heading, count display starting at 0, and a +1 button inside a ```html code block.<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
+                let r0 = try await sess.generateTurnWithResult(
+                    promptText: t0Prompt,
+                    maxNewTokens: 1024,
+                    enableMtp: enableMtp,
+                    stopOnSubstrings: ["</tool_call>"],
+                    shouldStop: { false },
+                    onPrefillDone: { tps, ms, n, _ in emit(String(format: "  [T0_PF] %d tok in %.1f ms (%.1f t/s)", n, ms, tps)) },
+                    onToken: { _, _, _, _, _, _ in }
+                )
+                emit("  [T0_STATS] \(r0.summary) | chars=\(r0.text.count)")
+                if let html0 = HybridChatViewModel.extractLastHTMLBlock(from: r0.text) {
+                    _ = Qwen4AgentToolExecutor.saveHTMLFile(html0, relativePath: "latest.html")
+                    emit("  [T0_SAVED] latest.html bytes=\(html0.utf8.count) lines=\(html0.components(separatedBy: "\n").count)")
+                } else {
+                    emit("  [T0_WARN] no ```html block extracted! head=\(r0.text.prefix(200))")
+                }
+
+                // Turn 1: Ask for a multi-hunk edit using Pi-style edit(path, edits) without re-reading!
+                let closeT0 = r0.hitEog ? "\n" : "<|im_end|>\n"
+                let t1Prompt = "\(closeT0)<|im_start|>user\nAdd a -1 button and a Reset button to latest.html using edit().<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
+                var curPrompt = t1Prompt
+                var editSucceeded = false
+                for round in 0..<4 {
+                    let rr = try await sess.generateTurnWithResult(
+                        promptText: curPrompt,
+                        maxNewTokens: 768,
+                        enableMtp: enableMtp,
+                        stopOnSubstrings: ["</tool_call>"],
+                        shouldStop: { false },
+                        onPrefillDone: { tps, ms, n, _ in emit(String(format: "  [T1_R%d_PF] %d tok in %.1f ms (%.1f t/s)", round, n, ms, tps)) },
+                        onToken: { _, _, _, _, _, _ in }
+                    )
+                    let calls = Qwen4ToolCallParser.parse(rr.text)
+                    emit("  [T1_R\(round)] calls=\(calls.count) \(calls.map(\.shortSummary)) | \(rr.summary)")
+                    guard !calls.isEmpty else {
+                        emit("  [T1_FINAL] \(rr.text.prefix(320))")
+                        break
+                    }
+                    var outs: [String] = []
+                    for c in calls {
+                        let ex = await Qwen4AgentToolExecutor.execute(c, allowWeb: allowWeb)
+                        emit("    [EXEC] \(c.name) ok=\(ex.ok ? 1 : 0) out=\(ex.output.prefix(220))")
+                        if c.name == "edit" && ex.ok { editSucceeded = true }
+                        outs.append(ex.output)
+                    }
+                    let cPrev = rr.hitEog ? "\n" : "<|im_end|>\n"
+                    curPrompt = "\(cPrev)<|im_start|>tool\n\(outs.joined(separator: "\n"))\n<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
+                }
+                let finalDisk = Qwen4AgentToolExecutor.readSavedFile(relativePath: "latest.html") ?? ""
+                let hasMinus = finalDisk.contains("-1") || finalDisk.lowercased().contains("decrement")
+                let hasReset = finalDisk.lowercased().contains("reset")
+                emit("  [DISK_VERIFY] editOK=\(editSucceeded) bytes=\(finalDisk.utf8.count) hasMinus=\(hasMinus) hasReset=\(hasReset)")
+                emit(String(format: "=== AGENT_CODE_TEST DONE | fp=%.1f MB | avail=%.1f MB | thermal=%@ ===",
+                            hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic()))
+                fflush(stdout)
+                Darwin.exit(0)
+            }
+
             let userPrompt = args.contains("-agent_web")
                 ? "Search the web for Apple Silicon M5 release year and reply in 1 concise sentence."
                 : "Check my iPhone's current local time, battery level, and available memory using the ios tool, then reply in 1 concise sentence."
             let userTurn = "\n<|im_start|>user\n\(userPrompt)<|im_end|>\n<|im_start|>assistant\n\(thinkTag)"
 
-            emit("=== [AGENT_TEST 1] Cold full prefill (prefix + user turn) ===")
+            emit("=== [AGENT_TEST 1] Cold full prefill (prefix + user turn) | coding=\(enableCoding) ===")
             await sess.resetConversation()
             let rCold = try await sess.generateTurnWithResult(
                 promptText: prefixStr + userTurn,

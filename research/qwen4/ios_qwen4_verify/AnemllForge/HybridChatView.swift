@@ -95,6 +95,10 @@ final class HybridChatViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "q4_ane_agent_allow_web") == nil { return true }
         return UserDefaults.standard.bool(forKey: "q4_ane_agent_allow_web")
     }()
+    @Published var agentCodingTools: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_ane_agent_coding_tools") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "q4_ane_agent_coding_tools")
+    }()
     @Published var agentFilesInFilesApp: Bool = Qwen4AgentToolExecutor.exposeInFilesApp
     @Published var autoCompactEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "q4_ane_auto_compact") == nil { return true }
@@ -163,8 +167,8 @@ final class HybridChatViewModel: ObservableObject {
             let ctx = vm.latestGeneratedHTML().map { HTMLSmokeTester.extractErrorContext(html: $0, errorText: errorReport) } ?? ""
             let ctxPart = ctx.isEmpty ? "" : "\n\nCode around the error:\n\(ctx)"
             let prompt: String
-            if vm.agentModeEnabled {
-                prompt = "The HTML game in Documents/agent/latest.html threw a JS runtime error:\n\(errorReport)\(ctxPart)\nUse file(op=\"edit\", path=\"latest.html\", find=..., replace=...) (or html_test(find, replace)) to patch only the buggy lines, then verify with html_test()."
+            if vm.agentModeEnabled && vm.agentCodingTools {
+                prompt = "The HTML game in latest.html threw a JS runtime error:\n\(errorReport)\(ctxPart)\nCall edit(path=\"latest.html\", edits=[{\"oldText\":\"...\",\"newText\":\"...\"}]) to patch only the buggy lines (do NOT rewrite the whole file)."
             } else {
                 prompt = "The HTML game threw a JS runtime error when run in the browser:\n\(errorReport)\(ctxPart)\nPlease fix the bug and output the corrected complete single-file HTML."
             }
@@ -622,6 +626,15 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func setAgentCodingTools(_ enabled: Bool) {
+        guard enabled != agentCodingTools else { return }
+        agentCodingTools = enabled
+        UserDefaults.standard.set(enabled, forKey: "q4_ane_agent_coding_tools")
+        if agentModeEnabled && !messages.isEmpty {
+            resetChat()
+        }
+    }
+
     func resolveToolApproval(_ approved: Bool) {
         pendingToolApprovalId = nil
         if let cont = pendingToolApprovalCont {
@@ -749,6 +762,7 @@ final class HybridChatViewModel: ObservableObject {
         let prior = messages.map { (isUser: $0.isUser, text: $0.text) }
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
+        let codingTools = agentCodingTools
         let activeThinking = thinkingLevel
         let idleStatusText = statusText
         statusText = "⚡ Compacting context..."
@@ -759,8 +773,8 @@ final class HybridChatViewModel: ObservableObject {
             let digest = Self.buildFastCompactDigest(from: prior)
             do {
                 if isAgent {
-                    let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb)
-                    let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb)
+                    let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb, enableCodingTools: codingTools)
+                    let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb, enableCodingTools: codingTools)
                     _ = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                     if !digest.isEmpty {
                         let dToks = await sess.tokenize("\n<|im_start|>user\n[Compacted earlier conversation]\n\(digest)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)Understood. Continuing with compact context.<|im_end|>")
@@ -805,6 +819,7 @@ final class HybridChatViewModel: ObservableObject {
         let maxCtx = maxContextTokens
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
+        let codingTools = agentCodingTools
         let autoCompact = autoCompactEnabled
         let carryRestored = needsRestoredContextCarry
         needsRestoredContextCarry = false
@@ -848,11 +863,13 @@ final class HybridChatViewModel: ObservableObject {
                     if isAgent {
                         let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
                             thinkingEffort: activeThinking.rawValue,
-                            allowWeb: allowWeb
+                            allowWeb: allowWeb,
+                            enableCodingTools: codingTools
                         )
                         let cKey = Qwen4AgentPromptBuilder.cacheKey(
                             thinkingEffort: activeThinking.rawValue,
-                            allowWeb: allowWeb
+                            allowWeb: allowWeb,
+                            enableCodingTools: codingTools
                         )
                         let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                         let cmpMs = (CFAbsoluteTimeGetCurrent() - tCmp0) * 1e3
@@ -870,11 +887,13 @@ final class HybridChatViewModel: ObservableObject {
                     if isFirstTurn {
                         let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
                             thinkingEffort: activeThinking.rawValue,
-                            allowWeb: allowWeb
+                            allowWeb: allowWeb,
+                            enableCodingTools: codingTools
                         )
                         let cKey = Qwen4AgentPromptBuilder.cacheKey(
                             thinkingEffort: activeThinking.rawValue,
-                            allowWeb: allowWeb
+                            allowWeb: allowWeb,
+                            enableCodingTools: codingTools
                         )
                         let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                         prefixNote = prep.cached
@@ -985,8 +1004,8 @@ final class HybridChatViewModel: ObservableObject {
                                         if st.toolBuf.count < 900 { st.toolBuf.append(piece) }
                                         if st.toolChars > 380 {
                                             let lc = st.toolBuf.lowercased()
-                                            let isFileWrite = lc.contains("<function=file") && lc.contains("write")
-                                            let isFileEdit = (lc.contains("<function=file") && lc.contains("edit")) || lc.contains("<function=html_test")
+                                            let isFileWrite = lc.contains("<function=write") || (lc.contains("<function=file") && lc.contains("write"))
+                                            let isFileEdit = lc.contains("<function=edit") || (lc.contains("<function=file") && lc.contains("edit")) || lc.contains("<function=html_test")
                                             if lc.contains("data:text/html") || lc.contains("%3c!doctype") {
                                                 st.aborted = true
                                             } else if !isFileWrite && (lc.contains("<!doctype html") || lc.contains("<html")) {
@@ -1507,7 +1526,7 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
                     let list = self.errors.map { "- \($0)" }.joined(separator: "\n")
                     let ctx = Self.extractErrorContext(html: self.htmlSource, errorText: self.errors[0])
                     let ctxBlock = ctx.isEmpty ? "" : "\nCode around error:\n\(ctx)\n"
-                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\(ctxBlock)Patch only the buggy lines using file(op=\"edit\", path=\"latest.html\", find=..., replace=...) or html_test(find, replace) — do NOT rewrite the whole HTML file.", ok: true)
+                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\(ctxBlock)Patch only the buggy lines using edit(path=\"latest.html\", edits=[{\"oldText\":\"...\",\"newText\":\"...\"}]) — do NOT rewrite the whole HTML file.", ok: true)
                 }
             }
         }
@@ -1904,13 +1923,18 @@ struct HybridChatView: View {
     private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right)."
     private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right). After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
 
-    private let agentPresets: [(title: String, prompt: String, display: String?)] = [
-        ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
-        ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
-        ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
-        ("🎮 Tetris HTML", HybridChatView.iPhoneTetrisAgentPrompt, nil),
-        ("📝 Local Note", "Save a brief note in Documents/agent/MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil),
-    ]
+    private var activeAgentPresets: [(title: String, prompt: String, display: String?)] {
+        var list: [(title: String, prompt: String, display: String?)] = [
+            ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
+            ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
+            ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
+        ]
+        if vm.agentCodingTools {
+            list.append(("🎮 Tetris HTML", HybridChatView.iPhoneTetrisAgentPrompt, nil))
+        }
+        list.append(("📝 Local Note", "Save a brief note in MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil))
+        return list
+    }
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
@@ -2217,7 +2241,7 @@ struct HybridChatView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: isLandscape ? 8 : 10) {
                     if vm.agentModeEnabled {
-                        ForEach(agentPresets, id: \.title) { preset in
+                        ForEach(activeAgentPresets, id: \.title) { preset in
                             Button(action: { vm.send(preset.prompt, displayText: preset.display) }) {
                                 Text(preset.title)
                                     .font(.system(size: isLandscape ? 14 : 18, weight: .semibold))
@@ -2644,6 +2668,9 @@ private struct AssistantBubbleView: View {
         case "web": return "globe"
         case "ios": return "iphone"
         case "html_test": return "checkmark.shield"
+        case "read", "ls": return "doc.text.magnifyingglass"
+        case "write": return "square.and.pencil"
+        case "edit": return "pencil.and.outline"
         case "file", "note": return "doc.text"
         case "skill": return "book"
         default: return "wrench.and.screwdriver"
@@ -2725,12 +2752,15 @@ private struct AssistantBubbleView: View {
 
                             let isPassingHtmlTest = ev.call.name == "html_test" && ev.status == .done && ev.outputPreview.contains("PASS:")
                             let editedHtmlPath: String? = {
-                                guard ev.call.name == "file", ev.status == .done else { return nil }
-                                let op = (ev.call.arguments["op"] ?? "").lowercased()
+                                guard ev.status == .done else { return nil }
                                 let p = (ev.call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard (op == "edit" || op == "write"),
-                                      (p.lowercased().hasSuffix(".html") || p.lowercased().hasSuffix(".htm")) else { return nil }
-                                return p
+                                guard p.lowercased().hasSuffix(".html") || p.lowercased().hasSuffix(".htm") else { return nil }
+                                if ev.call.name == "edit" || ev.call.name == "write" { return p }
+                                if ev.call.name == "file" {
+                                    let op = (ev.call.arguments["op"] ?? "").lowercased()
+                                    if op == "edit" || op == "write" { return p }
+                                }
+                                return nil
                             }()
                             if isPassingHtmlTest || editedHtmlPath != nil {
                                 let runPath = editedHtmlPath ?? ev.call.arguments["path"]
@@ -3462,6 +3492,11 @@ private struct RamBudgetSheet: View {
                             set: { vm.setAgentAllowWeb($0) }
                         ))
                         .tint(.cyan)
+                        Toggle("Coding & HTML Tools (edit, html_test)", isOn: Binding(
+                            get: { vm.agentCodingTools },
+                            set: { vm.setAgentCodingTools($0) }
+                        ))
+                        .tint(.purple)
                     }
                     Toggle("Show Agent Files in iOS Files App", isOn: Binding(
                         get: { vm.agentFilesInFilesApp },
@@ -3491,7 +3526,7 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Local Qwen4 Agent Mode")
                 } footer: {
-                    Text("100% local on Qwen4-35B-A3B with Pi-style tools (web, ios, file, html_test, skill) and ~15 ms .q4state prefix cache. When Show Agent Files is on (default), sessions, saved HTML apps, notes, and skills are stored in Documents/agent/ (accessible in the iOS Files app); turn off to store agent files privately in Application Support.")
+                    Text("Pi-style minimal tools (web, ios, read, write; plus edit & html_test when Coding Tools is on) with ~20 ms .q4state prefix cache. Add optional AGENTS.md or skills/*.md in Files → Anemll Forge → agent/ to customize behavior without code changes.")
                 }
 
                 Section {

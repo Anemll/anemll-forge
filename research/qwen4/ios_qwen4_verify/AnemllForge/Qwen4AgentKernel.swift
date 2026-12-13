@@ -7,76 +7,110 @@ import os
 // so ChatStream.swift stays standalone for Swift 6 unit tests.
 
 enum Qwen4AgentPromptBuilder {
-    /// Strictly static, invariant system prefix for Qwen4-35B-A3B.
-    /// NEVER embeds dynamic timestamps/battery/location here so `.q4state` prefix snapshot hits 100% (~15 ms restore).
-    static func staticSystemPrefix(thinkingEffort: String, allowWeb: Bool) -> String {
+    private static let maxAgentsMdChars = 2000
+
+    /// Reads optional user-editable `AGENTS.md` from the active agent workspace (`Documents/agent/AGENTS.md`).
+    static func loadCustomAgentsInstructions() -> String? {
+        let url = Qwen4AgentToolExecutor.workspaceDir.appendingPathComponent("AGENTS.md")
+        guard let data = try? Data(contentsOf: url),
+              let raw = String(data: data.prefix(maxAgentsMdChars * 2), encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maxAgentsMdChars))
+    }
+
+    /// Pi-style minimal, modular static system prefix assembled ONLY from active tools and optional workspace files.
+    /// Zero hardcoded HTML/game slop in General mode; strictly invariant per cacheKey so `.q4state` hits 100% (~15-30 ms restore).
+    static func staticSystemPrefix(thinkingEffort: String, allowWeb: Bool, enableCodingTools: Bool = true) -> String {
         var tools: [String] = []
-        var skills: [String] = []
+        var rules: [String] = [
+            "- Use tools only when needed; never fabricate tool results.",
+            "- Shared notes: USER.md, MEMORY.md. Session files live in the current session folder.",
+        ]
 
         if allowWeb {
             tools.append("""
-            {"type": "function", "function": {"name": "web", "description": "Get live news, recent arXiv research papers, web search results, live weather for any city, or fetch a webpage as plain text.", "parameters": {"type": "object", "properties": {"mode": {"type": "string", "enum": ["search", "news", "papers", "weather", "fetch"]}, "target": {"type": "string", "description": "Search query, news topic, paper topic (for papers), city name (for weather), or https URL (for fetch)"}}, "required": ["mode", "target"]}}}
+            {"type":"function","function":{"name":"web","description":"Live news, arXiv papers, web search, weather, or webpage fetch.","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["search","news","papers","weather","fetch"]},"target":{"type":"string","description":"Query, city, or https URL"}},"required":["mode","target"]}}}
             """)
-            skills.append("- web_research: search query refinement, arXiv paper lookups, live news/weather, and clickable [title](url) citations")
+        }
+
+        if enableCodingTools {
+            tools.append("""
+            {"type":"function","function":{"name":"ios","description":"iPhone status (device_info), Apple Shortcut, external https URL, or open saved HTML (open_html).","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["device_info","shortcut","open_url","open_html"]},"arg":{"type":"string","description":"Shortcut name, https URL, or .html filename"},"input":{"type":"string","description":"Optional shortcut input"}},"required":["action"]}}}
+            """)
+        } else {
+            tools.append("""
+            {"type":"function","function":{"name":"ios","description":"iPhone status (device_info), Apple Shortcut, or open an external https URL.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["device_info","shortcut","open_url"]},"arg":{"type":"string","description":"Shortcut name or https URL"},"input":{"type":"string","description":"Optional shortcut input"}},"required":["action"]}}}
+            """)
         }
 
         tools.append("""
-        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch a saved/latest HTML file in the built-in browser (open_html; optional arg=filename in Documents/agent/).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name, external https:// URL (never data: URIs), or optional .html filename for open_html"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
+        {"type":"function","function":{"name":"read","description":"Read a file with line numbers, or list files when path is '.' (session files + shared USER.md/MEMORY.md).","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative path or '.'"},"offset":{"type":"integer","description":"1-based start line"},"limit":{"type":"integer","description":"Max lines"}},"required":["path"]}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "file", "description": "Local sandboxed storage in Documents/agent/ (USER.md, MEMORY.md, latest.html, etc.): ls, read (numbered lines), write (save file; omit content with a .html path to copy latest.html), or edit (surgical find+replace; supports single find+replace OR multi-hunk edits JSON array [{\"find\":\"...\",\"replace\":\"...\"}]). Editing an .html file automatically runs a headless JS smoke test.", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write", "edit"]}, "path": {"type": "string", "description": "Relative filename in Documents/agent/, e.g. MEMORY.md, latest.html, tetris.html"}, "content": {"type": "string", "description": "File text for op=write (omit for .html to copy latest.html)"}, "find": {"type": "string", "description": "Exact verbatim snippet to replace for single-hunk op=edit"}, "replace": {"type": "string", "description": "Replacement snippet for single-hunk op=edit"}, "edits": {"type": "string", "description": "JSON array of {\"find\":\"...\",\"replace\":\"...\"} objects to apply multiple hunks in one op=edit call"}, "start_line": {"type": "integer", "description": "Optional 1-based start line for op=read"}, "end_line": {"type": "integer", "description": "Optional 1-based end line for op=read"}}, "required": ["op"]}}}
-        """)
-        tools.append("""
-        {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on Documents/agent/latest.html (or path) for JS runtime errors and viewport fit. Optional find+replace patches the file in-place and re-tests.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Optional .html filename in Documents/agent/ (defaults to latest.html)"}, "find": {"type": "string", "description": "Optional exact verbatim snippet to patch before re-testing"}, "replace": {"type": "string", "description": "Replacement snippet when find is provided"}}}}}
-        """)
-        tools.append("""
-        {"type": "function", "function": {"name": "skill", "description": "Load on-demand docs ONLY for an exact skill name explicitly listed under Available skills below (never guess unlisted skill names).", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Exact skill name from Available skills"}}, "required": ["name"]}}}
+        {"type":"function","function":{"name":"write","description":"Create or overwrite a file (e.g. MEMORY.md, USER.md, or a session file).","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative path"},"content":{"type":"string","description":"File content"}},"required":["path","content"]}}}
         """)
 
-        skills.append("- ios_controls: triggering Apple Shortcuts (HomeKit, timers, Focus, apps) and safe iOS URL schemes")
-        skills.append("- memory_notes: organizing persistent USER.md and MEMORY.md notes locally")
+        if enableCodingTools {
+            tools.append("""
+            {"type":"function","function":{"name":"edit","description":"Apply non-overlapping exact text replacements in one call. Auto-runs a headless JS check on .html files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative path (e.g. latest.html)"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]},"description":"Exact replacements matched against the original file"}},"required":["path","edits"]}}}
+            """)
+            tools.append("""
+            {"type":"function","function":{"name":"html_test","description":"Headless browser check on latest.html (or path) for JS errors and viewport fit.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Optional .html path"}}}}}
+            """)
+            rules.append("- For new HTML pages/games, output a ```html block in Markdown first (auto-saved as latest.html) instead of passing full HTML to write().")
+            rules.append("- To modify a file already written in this chat, call edit(path, edits) directly without re-reading it or printing diffs in prose.")
+        }
 
-        // Include any user-added custom skills in Documents/agent/skills/*.md (Layer-1 name only!)
-        for custom in Qwen4AgentToolExecutor.listCustomSkillNames() {
-            skills.append("- \(custom): user skill in Documents/agent/skills/\(custom).md")
+        let customSkills = Qwen4AgentToolExecutor.listCustomSkillNames()
+        let skillsSection: String
+        if customSkills.isEmpty {
+            skillsSection = ""
+        } else {
+            let list = customSkills.map { "- \($0): skills/\($0).md" }.joined(separator: "\n")
+            skillsSection = "\n\n<skills>\nRead a skill file with read(path) only when relevant:\n\(list)\n</skills>"
+        }
+
+        let agentsSection: String
+        if let customAgents = loadCustomAgentsInstructions() {
+            agentsSection = "\n\n<agent_instructions>\n\(customAgents)\n</agent_instructions>"
+        } else {
+            agentsSection = ""
         }
 
         let toolsBlock = tools.joined(separator: "\n")
-        let skillsBlock = skills.joined(separator: "\n")
+        let rulesBlock = rules.joined(separator: "\n")
 
         return """
         <|im_start|>system
         Reasoning effort is set to \(thinkingEffort).
-        You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
-        Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local files in Documents/agent/, HTML testing, or skill docs. For new HTML apps/games, write the ```html block directly in Markdown first (it auto-saves to Documents/agent/latest.html) — never stuff a full HTML page into tool arguments. When asked to modify or fix a file you ALREADY wrote earlier in this same chat, DO NOT call file(op="read") to re-read it and DO NOT print Find/Replace diffs in prose — call file(op="edit", path="latest.html", edits=[{"find":"...","replace":"..."}, ...]) directly in 1 call (for 1 hunk, find+replace works too). Editing an .html file automatically runs a headless JS smoke test. Use ios(action="open_html") when asked to open or play a saved HTML file. Never fabricate tool results.
+        You are Anemll Forge, a concise personal iOS assistant running locally on Qwen4-35B-A3B. Use clean Markdown and clickable [title](url) links when citing sources.
+        \(rulesBlock)\(agentsSection)\(skillsSection)
 
-        # Tools
-
-        You may call one or more functions to assist with the user query.
-
-        You are provided with function signatures within <tools></tools> XML tags:
         <tools>
         \(toolsBlock)
         </tools>
 
-        Available skills (call skill(name) only when needed):
-        \(skillsBlock)
-
-        If you choose to call a function, use exactly this format:
+        Call a tool using:
         <tool_call>
-        <function={function-name}>
-        <parameter={parameter-name}>
-        {parameter-value}
+        <function={name}>
+        <parameter={key}>
+        {value}
         </parameter>
         </function>
         </tool_call><|im_end|>
         """
     }
 
-    static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
+    static func cacheKey(thinkingEffort: String, allowWeb: Bool, enableCodingTools: Bool = true) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v11|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        let agentsSig: String = {
+            guard let text = loadCustomAgentsInstructions() else { return "0" }
+            var h: UInt64 = 14695981039346656037
+            for b in text.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+            return "\(text.count)_\(String(h, radix: 16))"
+        }()
+        return "pi_v1|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|code=\(enableCodingTools ? 1 : 0)|ag=\(agentsSig)|sk=\(custom)"
     }
 }
 
@@ -164,7 +198,15 @@ enum Qwen4ToolCallParser {
             var args: [String: String] = [:]
             if let dict = obj["arguments"] as? [String: Any] {
                 for (k, v) in dict {
-                    args[k] = String(describing: v)
+                    if let s = v as? String {
+                        args[k] = s
+                    } else if JSONSerialization.isValidJSONObject(v),
+                              let jData = try? JSONSerialization.data(withJSONObject: v, options: []),
+                              let jStr = String(data: jData, encoding: .utf8) {
+                        args[k] = jStr
+                    } else {
+                        args[k] = String(describing: v)
+                    }
                 }
             }
             return Qwen4ToolCall(name: name, arguments: args)
@@ -294,10 +336,10 @@ enum Qwen4AgentToolExecutor {
         }
     }
 
-    /// Shared personal memory & skills live at Documents/agent/; session artifacts & HTML files live in Documents/agent/sessions/<id>/.
+    /// Shared personal memory, AGENTS.md, and skills live at workspace root; session artifacts live in sessions/<id>/.
     static func isSharedWorkspacePath(_ rel: String) -> Bool {
         let lower = rel.lowercased()
-        return lower == "memory.md" || lower == "user.md" || lower.hasPrefix("skills/")
+        return lower == "memory.md" || lower == "user.md" || lower == "agents.md" || lower.hasPrefix("skills/")
     }
 
     static func resolveFileURL(relativePath: String) -> URL? {
@@ -361,14 +403,56 @@ enum Qwen4AgentToolExecutor {
             let r = await executeIosAction(action: action, arg: arg, input: input)
             return (r.0, r.1, [])
 
+        case "read":
+            let rawPath = (call.arguments["path"] ?? ".").trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawPath.isEmpty || rawPath == "." || rawPath == "./" || rawPath == "/" {
+                let r = await executeFileOp(op: "ls", path: "", content: "", find: "", replace: "", editsJson: "", startLine: nil, endLine: nil)
+                return (r.0, r.1, [])
+            }
+            let offset = Int(call.arguments["offset"] ?? call.arguments["start_line"] ?? "")
+            let limit = Int(call.arguments["limit"] ?? "")
+            let endLine = Int(call.arguments["end_line"] ?? "") ?? (limit.map { (offset ?? 1) + max(1, $0) - 1 })
+            let r = await executeFileOp(
+                op: "read", path: rawPath, content: "",
+                find: "", replace: "", editsJson: "",
+                startLine: offset, endLine: endLine
+            )
+            return (r.0, r.1, [])
+
+        case "write":
+            let path = (call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let content = call.arguments["content"] ?? ""
+            let r = await executeFileOp(
+                op: "write", path: path, content: content,
+                find: "", replace: "", editsJson: "",
+                startLine: nil, endLine: nil
+            )
+            return (r.0, r.1, [])
+
+        case "edit":
+            let path = (call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let findStr = call.arguments["oldText"] ?? call.arguments["find"] ?? ""
+            let replaceStr = call.arguments["newText"] ?? call.arguments["replace"] ?? ""
+            let editsJson = call.arguments["edits"] ?? ""
+            let r = await executeFileOp(
+                op: "edit", path: path, content: "",
+                find: findStr, replace: replaceStr, editsJson: editsJson,
+                startLine: nil, endLine: nil
+            )
+            return (r.0, r.1, [])
+
+        case "ls":
+            let r = await executeFileOp(op: "ls", path: "", content: "", find: "", replace: "", editsJson: "", startLine: nil, endLine: nil)
+            return (r.0, r.1, [])
+
         case "file", "note":
             let op = (call.arguments["op"] ?? "ls").lowercased()
             let path = (call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let content = call.arguments["content"] ?? ""
-            let findStr = call.arguments["find"] ?? ""
-            let replaceStr = call.arguments["replace"] ?? ""
+            let findStr = call.arguments["oldText"] ?? call.arguments["find"] ?? ""
+            let replaceStr = call.arguments["newText"] ?? call.arguments["replace"] ?? ""
             let editsJson = call.arguments["edits"] ?? ""
-            let startLine = Int(call.arguments["start_line"] ?? "")
+            let startLine = Int(call.arguments["offset"] ?? call.arguments["start_line"] ?? "")
             let endLine = Int(call.arguments["end_line"] ?? "")
             let r = await executeFileOp(
                 op: op, path: path, content: content,
@@ -383,8 +467,8 @@ enum Qwen4AgentToolExecutor {
                 return ("Headless HTML tester is unavailable in this session.", false, [])
             }
             let pathArg = call.arguments["path"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let findStr = call.arguments["find"]
-            let replaceStr = call.arguments["replace"]
+            let findStr = call.arguments["oldText"] ?? call.arguments["find"]
+            let replaceStr = call.arguments["newText"] ?? call.arguments["replace"]
             let r = await handler(pathArg?.isEmpty == true ? nil : pathArg, findStr, replaceStr)
             return (r.0, r.1, [])
 
@@ -394,7 +478,7 @@ enum Qwen4AgentToolExecutor {
             return (r.0, r.1, [])
 
         default:
-            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, file, html_test, skill.", false, [])
+            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, read, write, edit, html_test.", false, [])
         }
     }
 
@@ -1401,35 +1485,78 @@ enum Qwen4AgentToolExecutor {
         return String(data: data.prefix(maxNoteBytes), encoding: .utf8)
     }
 
-    /// Exact substring replacement with indentation-tolerant line-sequence fallback.
-    static func patchSnippet(in text: String, find: String, replace: String) -> String? {
+    /// Finds exact substring range with indentation-tolerant line-sequence fallback.
+    static func findSnippetRange(in text: String, find: String) -> Range<String.Index>? {
         if let r = text.range(of: find) {
-            var out = text
-            out.replaceSubrange(r, with: replace)
-            return out
+            return r
         }
-        let srcLines = text.components(separatedBy: "\n")
         let findLines = find.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .drop(while: { $0.isEmpty })
         let trimmedFindLines = Array(findLines.reversed().drop(while: { $0.isEmpty }).reversed())
-        guard !trimmedFindLines.isEmpty, trimmedFindLines.count <= srcLines.count else { return nil }
-        for i in 0...(srcLines.count - trimmedFindLines.count) {
+        guard !trimmedFindLines.isEmpty else { return nil }
+
+        // Collect exact line start/end indices in `text`
+        var lineRanges: [(start: String.Index, end: String.Index, trimmed: String)] = []
+        var cur = text.startIndex
+        while cur <= text.endIndex {
+            let nl = text[cur...].firstIndex(of: "\n") ?? text.endIndex
+            let seg = String(text[cur..<nl]).trimmingCharacters(in: .whitespaces)
+            lineRanges.append((cur, nl, seg))
+            if nl == text.endIndex { break }
+            cur = text.index(after: nl)
+        }
+        guard trimmedFindLines.count <= lineRanges.count else { return nil }
+        for i in 0...(lineRanges.count - trimmedFindLines.count) {
             var matched = true
             for j in 0..<trimmedFindLines.count {
-                if srcLines[i + j].trimmingCharacters(in: .whitespaces) != trimmedFindLines[j] {
+                if lineRanges[i + j].trimmed != trimmedFindLines[j] {
                     matched = false
                     break
                 }
             }
             if matched {
-                var newLines = Array(srcLines[0..<i])
-                newLines.append(contentsOf: replace.components(separatedBy: "\n"))
-                newLines.append(contentsOf: srcLines[(i + trimmedFindLines.count)...])
-                return newLines.joined(separator: "\n")
+                return lineRanges[i].start..<lineRanges[i + trimmedFindLines.count - 1].end
             }
         }
         return nil
+    }
+
+    /// Exact substring replacement with indentation-tolerant line-sequence fallback.
+    static func patchSnippet(in text: String, find: String, replace: String) -> String? {
+        guard let r = findSnippetRange(in: text, find: find) else { return nil }
+        var out = text
+        out.replaceSubrange(r, with: replace)
+        return out
+    }
+
+    /// Pi 1.0.2-style batch non-overlapping replacement matched against the ORIGINAL text (reverse-offset apply).
+    static func applyBatchEdits(in original: String, hunks: [(find: String, replace: String)]) -> (text: String, applied: Int, failedIdx: [Int]) {
+        var resolved: [(idx: Int, range: Range<String.Index>, replace: String)] = []
+        var failed: [Int] = []
+        for (i, h) in hunks.enumerated() {
+            if let r = findSnippetRange(in: original, find: h.find) {
+                resolved.append((i + 1, r, h.replace))
+            } else {
+                failed.append(i + 1)
+            }
+        }
+        guard !resolved.isEmpty else { return (original, 0, failed) }
+        // Sort ascending by lowerBound to detect overlaps cleanly
+        resolved.sort { $0.range.lowerBound < $1.range.lowerBound }
+        var nonOverlapping: [(idx: Int, range: Range<String.Index>, replace: String)] = []
+        for item in resolved {
+            if let prev = nonOverlapping.last, item.range.lowerBound < prev.range.upperBound {
+                failed.append(item.idx)
+            } else {
+                nonOverlapping.append(item)
+            }
+        }
+        var out = original
+        for item in nonOverlapping.reversed() {
+            out.replaceSubrange(item.range, with: item.replace)
+        }
+        return (out, nonOverlapping.count, failed.sorted())
     }
 
     private static func executeFileOp(
@@ -1549,10 +1676,10 @@ enum Qwen4AgentToolExecutor {
                let data = trimmedEdits.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
                 for obj in arr {
-                    if let f = obj["find"] as? String {
+                    if let f = (obj["oldText"] as? String) ?? (obj["find"] as? String) {
                         let cleanF = f.trimmingCharacters(in: .newlines)
                         if !cleanF.isEmpty {
-                            let rep = (obj["replace"] as? String) ?? ""
+                            let rep = (obj["newText"] as? String) ?? (obj["replace"] as? String) ?? ""
                             hunks.append((cleanF, rep))
                         }
                     }
@@ -1561,24 +1688,17 @@ enum Qwen4AgentToolExecutor {
             if hunks.isEmpty {
                 let trimmedFind = find.trimmingCharacters(in: .newlines)
                 guard !trimmedFind.isEmpty else {
-                    return ("Error: provide 'find'+'replace' or a JSON array in 'edits' for op=edit.", false)
+                    return ("Error: provide edits=[{\"oldText\":\"...\",\"newText\":\"...\"}] (or oldText+newText).", false)
                 }
                 hunks.append((trimmedFind, replace))
             }
 
-            var current = existing
-            var applied = 0
-            var failedIdx: [Int] = []
-            for (idx, h) in hunks.enumerated() {
-                if let next = patchSnippet(in: current, find: h.find, replace: h.replace) {
-                    current = next
-                    applied += 1
-                } else {
-                    failedIdx.append(idx + 1)
-                }
-            }
+            let batch = applyBatchEdits(in: existing, hunks: hunks)
+            let current = batch.text
+            let applied = batch.applied
+            let failedIdx = batch.failedIdx
             guard applied > 0 else {
-                return ("Edit failed: none of the \(hunks.count) 'find' snippet(s) matched \(rel). Verify exact lines and retry op=edit.", false)
+                return ("Edit failed: none of the \(hunks.count) oldText snippet(s) matched \(rel). Call read(path=\"\(rel)\") to check exact lines and retry.", false)
             }
 
             do {
