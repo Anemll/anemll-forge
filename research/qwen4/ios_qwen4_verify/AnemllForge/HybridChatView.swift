@@ -1,5 +1,6 @@
 import SwiftUI
 import SafariServices
+import WebKit
 
 enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     case off   = "off"
@@ -135,6 +136,12 @@ final class HybridChatViewModel: ObservableObject {
     init() {
         loadPersistedChat()
         let box = WeakVMBox(self)
+        Qwen4AgentToolExecutor.openLatestHTMLHandler = {
+            box.vm?.openLatestGeneratedHTML() ?? false
+        }
+        InAppHTMLPreviewPresenter.onWillPresent = {
+            box.vm?.unlockPinnedCacheForExternalUI()
+        }
         HybridMemoryPressureMonitor.shared.setHandler { level in
             Task { @MainActor in
                 guard let vm = box.vm, let sess = vm.session else { return }
@@ -160,6 +167,49 @@ final class HybridChatViewModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             await sess.unlockSlab()
         }
+    }
+
+    /// Finds the most recent HTML fenced code block in the chat transcript and launches it in the built-in WKWebView runner.
+    @discardableResult
+    func openLatestGeneratedHTML() -> Bool {
+        for msg in messages.reversed() where !msg.isUser {
+            if let html = Self.extractLastHTMLBlock(from: msg.text) {
+                unlockPinnedCacheForExternalUI()
+                InAppHTMLPreviewPresenter.present(html: html)
+                return true
+            }
+        }
+        return false
+    }
+
+    static func extractLastHTMLBlock(from text: String) -> String? {
+        let lines = text.components(separatedBy: "\n")
+        var inFence = false
+        var fenceLang = ""
+        var buf: [String] = []
+        var latestHTML: String? = nil
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if !inFence {
+                    inFence = true
+                    fenceLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                    buf = []
+                } else {
+                    let code = buf.joined(separator: "\n")
+                    let lc = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if fenceLang == "html" || fenceLang == "htm" || lc.hasPrefix("<!doctype html") || lc.hasPrefix("<html") {
+                        latestHTML = code
+                    }
+                    inFence = false
+                    fenceLang = ""
+                    buf = []
+                }
+            } else if inFence {
+                buf.append(line)
+            }
+        }
+        return latestHTML
     }
 
     func trimColdCacheForBackground() {
@@ -1047,6 +1097,120 @@ private enum InAppSafariPresenter {
         vc.dismissButtonStyle = .done
         vc.modalPresentationStyle = .pageSheet
         top.present(vc, animated: true)
+    }
+}
+
+/// Full-screen local HTML5 runner (`WKWebView`) for 100% offline playable games & previews
+/// (e.g., Tetris HTML). Stops audio/JS cleanly on dismiss so zero background resources linger.
+@MainActor
+private final class HTMLPreviewViewController: UIViewController {
+    private let htmlString: String
+    private var webView: WKWebView?
+
+    init(html: String, title: String) {
+        self.htmlString = html
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 1.0)
+
+        let navAppearance = UINavigationBarAppearance()
+        navAppearance.configureWithOpaqueBackground()
+        navAppearance.backgroundColor = UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1.0)
+        navAppearance.titleTextAttributes = [.foregroundColor: UIColor.white]
+        navigationController?.navigationBar.standardAppearance = navAppearance
+        navigationController?.navigationBar.scrollEdgeAppearance = navAppearance
+        navigationController?.navigationBar.tintColor = .systemCyan
+
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            image: UIImage(systemName: "arrow.clockwise"),
+            style: .plain,
+            target: self,
+            action: #selector(reloadHTML)
+        )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            barButtonSystemItem: .done,
+            target: self,
+            action: #selector(closePreview)
+        )
+
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        wv.isOpaque = false
+        wv.backgroundColor = view.backgroundColor
+        wv.scrollView.backgroundColor = view.backgroundColor
+        view.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            wv.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            wv.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        self.webView = wv
+        wv.loadHTMLString(htmlString, baseURL: nil)
+    }
+
+    @objc private func reloadHTML() {
+        webView?.loadHTMLString(htmlString, baseURL: nil)
+    }
+
+    @objc private func closePreview() {
+        teardownWebView()
+        dismiss(animated: true)
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || navigationController?.isBeingDismissed == true {
+            teardownWebView()
+        }
+    }
+
+    private func teardownWebView() {
+        guard let wv = webView else { return }
+        wv.stopLoading()
+        wv.loadHTMLString("", baseURL: nil)
+        wv.removeFromSuperview()
+        webView = nil
+    }
+}
+
+@MainActor
+private enum InAppHTMLPreviewPresenter {
+    static var onWillPresent: (() -> Void)? = nil
+
+    static func present(html: String, title: String = "Local HTML Runner") {
+        onWillPresent?()
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }),
+              let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+                ?? scene.windows.first?.rootViewController else {
+            return
+        }
+        var top = root
+        while let next = top.presentedViewController {
+            if next is UINavigationController, (next as? UINavigationController)?.topViewController is HTMLPreviewViewController {
+                next.dismiss(animated: false)
+                break
+            }
+            top = next
+        }
+        let vc = HTMLPreviewViewController(html: html, title: title)
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .fullScreen
+        top.present(nav, animated: true)
     }
 }
 
@@ -2378,12 +2542,31 @@ private struct MarkdownAnswerView: View {
                     .cornerRadius(8)
 
                 case .code(let bid, let lang, let content):
+                    let langLower = lang.lowercased()
+                    let trimmedHead = content.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let isRunnableHTML = langLower == "html" || langLower == "htm"
+                        || trimmedHead.hasPrefix("<!doctype html") || trimmedHead.hasPrefix("<html")
                     VStack(alignment: .leading, spacing: 0) {
-                        HStack {
+                        HStack(spacing: 10) {
                             Text(lang.isEmpty ? "code" : lang)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundColor(.cyan.opacity(0.9))
                             Spacer()
+                            if isRunnableHTML {
+                                Button(action: {
+                                    InAppHTMLPreviewPresenter.present(html: content)
+                                }) {
+                                    Label("Run", systemImage: "play.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(isStreaming ? Color.green.opacity(0.18) : Color.green.opacity(0.85))
+                                        .foregroundColor(isStreaming ? .gray : .black)
+                                        .cornerRadius(5)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isStreaming)
+                            }
                             Button(action: {
                                 UIPasteboard.general.string = content
                                 copiedBlockId = bid
