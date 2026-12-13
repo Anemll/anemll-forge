@@ -95,6 +95,7 @@ final class HybridChatViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "q4_ane_agent_allow_web") == nil { return true }
         return UserDefaults.standard.bool(forKey: "q4_ane_agent_allow_web")
     }()
+    @Published var agentFilesInFilesApp: Bool = Qwen4AgentToolExecutor.exposeInFilesApp
     @Published var autoCompactEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "q4_ane_auto_compact") == nil { return true }
         return UserDefaults.standard.bool(forKey: "q4_ane_auto_compact")
@@ -700,6 +701,12 @@ final class HybridChatViewModel: ObservableObject {
     func setAutoCompact(_ enabled: Bool) {
         autoCompactEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "q4_ane_auto_compact")
+    }
+
+    func setAgentFilesInFilesApp(_ enabled: Bool) {
+        agentFilesInFilesApp = enabled
+        Qwen4AgentToolExecutor.exposeInFilesApp = enabled
+        savePersistedChat()
     }
 
     private nonisolated static func stripThinkAndTools(_ raw: String) -> String {
@@ -3456,6 +3463,11 @@ private struct RamBudgetSheet: View {
                         ))
                         .tint(.cyan)
                     }
+                    Toggle("Show Agent Files in iOS Files App", isOn: Binding(
+                        get: { vm.agentFilesInFilesApp },
+                        set: { vm.setAgentFilesInFilesApp($0) }
+                    ))
+                    .tint(.cyan)
                     Toggle("Fast Auto-Compact at 80% Context", isOn: Binding(
                         get: { vm.autoCompactEnabled },
                         set: { vm.setAutoCompact($0) }
@@ -3479,7 +3491,7 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Local Qwen4 Agent Mode")
                 } footer: {
-                    Text("100% local on Qwen4-35B-A3B with Pi-style 4-tool kernel (web, ios, note, skill) and ~15 ms .q4state prefix cache. Turn off Web for strict offline mode. Shortcuts & URLs always require 1-tap Allow confirmation.")
+                    Text("100% local on Qwen4-35B-A3B with Pi-style tools (web, ios, file, html_test, skill) and ~15 ms .q4state prefix cache. When Show Agent Files is on (default), sessions, saved HTML apps, notes, and skills are stored in Documents/agent/ (accessible in the iOS Files app); turn off to store agent files privately in Application Support.")
                 }
 
                 Section {

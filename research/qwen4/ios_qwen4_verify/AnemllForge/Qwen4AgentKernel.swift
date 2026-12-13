@@ -181,7 +181,21 @@ enum Qwen4AgentToolExecutor {
     private static let maxNoteBytes = 128 * 1024
     private static let maxReadReturnChars = 7500
     private static let maxArchivedSessions = 20
+    private static let filesAppPrefKey = "q4_agent_files_app_visible"
     private static let sessionIdLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    /// When true (default), agent files live in `Documents/agent/` (visible in the iOS Files app).
+    /// When false, agent files live privately in `Library/Application Support/agent/` (hidden from Files app).
+    static var exposeInFilesApp: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: filesAppPrefKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: filesAppPrefKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: filesAppPrefKey)
+            sessionIdLock.withLock { $0 = nil }
+        }
+    }
 
     /// Registered by the UI layer to open a saved HTML file (or the latest generated HTML block) in the built-in full-screen WKWebView.
     @MainActor
@@ -204,8 +218,13 @@ enum Qwen4AgentToolExecutor {
     }
 
     static var workspaceDir: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = docs.appendingPathComponent("agent")
+        let base: URL
+        if exposeInFilesApp {
+            base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        } else {
+            base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        }
+        let dir = base.appendingPathComponent("agent")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
