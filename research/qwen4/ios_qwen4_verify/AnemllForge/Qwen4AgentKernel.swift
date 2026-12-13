@@ -20,13 +20,13 @@ enum Qwen4AgentPromptBuilder {
         }
 
         tools.append("""
-        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch the latest generated HTML block in the built-in browser (open_html).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name or external https:// URL only (never data: URIs or code; omit for device_info and open_html)"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
+        {"type": "function", "function": {"name": "ios", "description": "Read local iPhone status (time, date, battery, thermal, RAM), run an Apple Shortcut, open an external https:// URL, or launch a saved/latest HTML file in the built-in browser (open_html; optional arg=filename in Documents/agent/).", "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["device_info", "shortcut", "open_url", "open_html"]}, "arg": {"type": "string", "description": "Shortcut name, external https:// URL (never data: URIs), or optional .html filename for open_html"}, "input": {"type": "string", "description": "Optional text input passed to shortcut"}}, "required": ["action"]}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on the latest ```html code block for JS runtime errors and viewport fit. Takes no arguments.", "parameters": {"type": "object", "properties": {}}}}
+        {"type": "function", "function": {"name": "file", "description": "Local sandboxed storage in Documents/agent/ (USER.md, MEMORY.md, latest.html, etc.): ls, read (numbered lines), write (save file; omit content with a .html path to copy latest.html), or edit (surgical find+replace without rewriting the whole file).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write", "edit"]}, "path": {"type": "string", "description": "Relative filename in Documents/agent/, e.g. MEMORY.md, latest.html, tetris.html"}, "content": {"type": "string", "description": "File text for op=write (omit for .html to copy latest.html)"}, "find": {"type": "string", "description": "Exact verbatim snippet to replace for op=edit"}, "replace": {"type": "string", "description": "Replacement snippet for op=edit"}, "start_line": {"type": "integer", "description": "Optional 1-based start line for op=read"}, "end_line": {"type": "integer", "description": "Optional 1-based end line for op=read"}}, "required": ["op"]}}}
         """)
         tools.append("""
-        {"type": "function", "function": {"name": "note", "description": "List, read, or write short personal preferences in USER.md or MEMORY.md only (never write source code or HTML files).", "parameters": {"type": "object", "properties": {"op": {"type": "string", "enum": ["ls", "read", "write"]}, "path": {"type": "string", "description": "Short note filename such as USER.md or MEMORY.md"}, "content": {"type": "string", "description": "Short Markdown note when op=write"}}, "required": ["op"]}}}
+        {"type": "function", "function": {"name": "html_test", "description": "Run a headless browser check on Documents/agent/latest.html (or path) for JS runtime errors and viewport fit. Optional find+replace patches the file in-place and re-tests.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Optional .html filename in Documents/agent/ (defaults to latest.html)"}, "find": {"type": "string", "description": "Optional exact verbatim snippet to patch before re-testing"}, "replace": {"type": "string", "description": "Replacement snippet when find is provided"}}}}}
         """)
         tools.append("""
         {"type": "function", "function": {"name": "skill", "description": "Load on-demand instructions for a skill listed in the skill index.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Skill name"}}, "required": ["name"]}}}
@@ -48,7 +48,7 @@ enum Qwen4AgentPromptBuilder {
         Reasoning effort is set to \(thinkingEffort).
         You are Anemll Forge, a sharp, helpful, no-fluff personal iOS assistant running locally on Qwen4-35B-A3B.
         Be direct, clear, and practical. Use clean Markdown (headings, bullets, bold, clickable [title](url) links when citing sources).
-        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, short personal notes, HTML verification, or skill docs. NEVER put HTML or source code inside tool arguments — always write code or ```html blocks directly in Markdown first. If the user asks to test or verify an HTML block, call html_test() AFTER closing the ```html block, and fix any reported JS errors. Only call ios(action="open_html") when asked to open or run an HTML block already written in the chat. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
+        Use tools only when needed for live news/papers/web info, current iPhone time/status, iOS actions, local files in Documents/agent/, HTML testing, or skill docs. For new HTML apps/games, write the ```html block directly in Markdown first (it auto-saves to Documents/agent/latest.html) — never stuff a full HTML page into tool arguments. To test or fix saved HTML, call html_test() and use file(op="edit", path="latest.html", find="...", replace="...") (or html_test(find, replace)) to patch only the buggy lines instead of rewriting the whole file. Use ios(action="open_html") when asked to open or play a saved HTML file. Gather what you need in 1-2 tool calls, then write a complete, direct Markdown answer. Never fabricate tool results.
 
         # Tools
 
@@ -75,7 +75,7 @@ enum Qwen4AgentPromptBuilder {
 
     static func cacheKey(thinkingEffort: String, allowWeb: Bool) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
-        return "agent_v7|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
+        return "agent_v9|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|skills=\(custom)"
     }
 }
 
@@ -177,15 +177,20 @@ enum Qwen4ToolCallParser {
 enum Qwen4AgentToolExecutor {
     private static let maxFetchChars = 3200
     private static let maxSearchChars = 4200
-    private static let maxNoteBytes = 32 * 1024
+    private static let maxNoteBytes = 128 * 1024
+    private static let maxReadReturnChars = 4000
 
-    /// Registered by the UI layer to open the latest generated HTML fenced block in the built-in full-screen WKWebView.
+    /// Registered by the UI layer to open a saved HTML file (or the latest generated HTML block) in the built-in full-screen WKWebView.
     @MainActor
-    static var openLatestHTMLHandler: (() -> Bool)? = nil
+    static var openLatestHTMLHandler: ((_ relativePath: String?) -> Bool)? = nil
 
-    /// Registered by the UI layer to run a headless WKWebView JS/DOM smoke check on the latest generated HTML block.
+    /// Registered by the UI layer to run a headless WKWebView JS/DOM smoke check (and optional in-place find/replace patch) on a saved/latest HTML file.
     @MainActor
-    static var testLatestHTMLHandler: (() async -> (String, Bool))? = nil
+    static var testLatestHTMLHandler: ((_ relativePath: String?, _ find: String?, _ replace: String?) async -> (String, Bool))? = nil
+
+    /// Registered by the UI layer so file(op="edit") on latest.html mirrors the patched HTML into the active chat card.
+    @MainActor
+    static var onSavedHTMLUpdated: ((_ relativePath: String, _ newHTML: String) -> Void)? = nil
 
     static func writeTurnLog(_ lines: [String]) {
         let url = workspaceDir.appendingPathComponent("last_turn.log")
@@ -255,11 +260,19 @@ enum Qwen4AgentToolExecutor {
             let r = await executeIosAction(action: action, arg: arg, input: input)
             return (r.0, r.1, [])
 
-        case "note":
+        case "file", "note":
             let op = (call.arguments["op"] ?? "ls").lowercased()
             let path = (call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let content = call.arguments["content"] ?? ""
-            let r = executeNoteOp(op: op, path: path, content: content)
+            let findStr = call.arguments["find"] ?? ""
+            let replaceStr = call.arguments["replace"] ?? ""
+            let startLine = Int(call.arguments["start_line"] ?? "")
+            let endLine = Int(call.arguments["end_line"] ?? "")
+            let r = await executeFileOp(
+                op: op, path: path, content: content,
+                find: findStr, replace: replaceStr,
+                startLine: startLine, endLine: endLine
+            )
             return (r.0, r.1, [])
 
         case "html_test":
@@ -267,7 +280,10 @@ enum Qwen4AgentToolExecutor {
             guard let handler else {
                 return ("Headless HTML tester is unavailable in this session.", false, [])
             }
-            let r = await handler()
+            let pathArg = call.arguments["path"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let findStr = call.arguments["find"]
+            let replaceStr = call.arguments["replace"]
+            let r = await handler(pathArg?.isEmpty == true ? nil : pathArg, findStr, replaceStr)
             return (r.0, r.1, [])
 
         case "skill":
@@ -276,7 +292,7 @@ enum Qwen4AgentToolExecutor {
             return (r.0, r.1, [])
 
         default:
-            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, html_test, note, skill.", false, [])
+            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, file, html_test, skill.", false, [])
         }
     }
 
@@ -1230,28 +1246,30 @@ enum Qwen4AgentToolExecutor {
             return opened ? ("Opened \(arg).", true) : ("Could not open \(arg).", false)
 
         case "open_html":
+            let targetPath = arg.isEmpty ? nil : arg
             let opened = await MainActor.run { () -> Bool in
-                Self.openLatestHTMLHandler?() ?? false
+                Self.openLatestHTMLHandler?(targetPath) ?? false
             }
             return opened
-                ? ("Opened the latest generated HTML page in the built-in full-screen browser.", true)
-                : ("No HTML code block was found in this chat yet. Generate an HTML block first, then ask to open it or tap Run.", false)
+                ? ("Opened \(targetPath ?? "latest.html") in the built-in full-screen browser.", true)
+                : ("No saved or generated HTML file was found for '\(targetPath ?? "latest.html")'. Generate an HTML block first, then ask to open it or tap Run.", false)
 
         case "test_html":
             let handler = await MainActor.run { Self.testLatestHTMLHandler }
             guard let handler else {
                 return ("Headless HTML tester is unavailable in this session.", false)
             }
-            return await handler()
+            let targetPath = arg.isEmpty ? nil : arg
+            return await handler(targetPath, nil, nil)
 
         default:
             return ("Unknown ios action '\(action)'. Allowed: device_info, shortcut, open_url, open_html, test_html.", false)
         }
     }
 
-    // MARK: Sandboxed Local Notes (Documents/agent/)
+    // MARK: Sandboxed Local File Storage & Surgical Edit (Documents/agent/)
 
-    private static func sanitizeRelativePath(_ raw: String) -> String? {
+    static func sanitizeRelativePath(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               !trimmed.hasPrefix("/"),
@@ -1260,45 +1278,186 @@ enum Qwen4AgentToolExecutor {
         return trimmed
     }
 
-    private static func executeNoteOp(op: String, path: String, content: String) -> (String, Bool) {
+    /// Saves a generated HTML file atomically into Documents/agent/<relativePath> (default `latest.html`).
+    @discardableResult
+    static func saveHTMLFile(_ html: String, relativePath: String = "latest.html") -> Bool {
+        guard let rel = sanitizeRelativePath(relativePath) else { return false }
+        let fileURL = workspaceDir.appendingPathComponent(rel)
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = Data(html.utf8.prefix(maxNoteBytes))
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Reads a saved UTF-8 text/HTML file from Documents/agent/<relativePath>.
+    static func readSavedFile(relativePath: String) -> String? {
+        guard let rel = sanitizeRelativePath(relativePath) else { return nil }
+        let fileURL = workspaceDir.appendingPathComponent(rel)
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        return String(data: data.prefix(maxNoteBytes), encoding: .utf8)
+    }
+
+    /// Exact substring replacement with indentation-tolerant line-sequence fallback.
+    static func patchSnippet(in text: String, find: String, replace: String) -> String? {
+        if let r = text.range(of: find) {
+            var out = text
+            out.replaceSubrange(r, with: replace)
+            return out
+        }
+        let srcLines = text.components(separatedBy: "\n")
+        let findLines = find.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .drop(while: { $0.isEmpty })
+        let trimmedFindLines = Array(findLines.reversed().drop(while: { $0.isEmpty }).reversed())
+        guard !trimmedFindLines.isEmpty, trimmedFindLines.count <= srcLines.count else { return nil }
+        for i in 0...(srcLines.count - trimmedFindLines.count) {
+            var matched = true
+            for j in 0..<trimmedFindLines.count {
+                if srcLines[i + j].trimmingCharacters(in: .whitespaces) != trimmedFindLines[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                var newLines = Array(srcLines[0..<i])
+                newLines.append(contentsOf: replace.components(separatedBy: "\n"))
+                newLines.append(contentsOf: srcLines[(i + trimmedFindLines.count)...])
+                return newLines.joined(separator: "\n")
+            }
+        }
+        return nil
+    }
+
+    private static func executeFileOp(
+        op: String,
+        path: String,
+        content: String,
+        find: String,
+        replace: String,
+        startLine: Int?,
+        endLine: Int?
+    ) async -> (String, Bool) {
         let fm = FileManager.default
         switch op {
         case "ls":
             guard let items = try? fm.contentsOfDirectory(atPath: workspaceDir.path) else {
                 return ("Workspace is empty.", true)
             }
-            let sorted = items.filter { !$0.hasPrefix(".") }.sorted()
-            return sorted.isEmpty
-                ? ("Documents/agent/ is empty.", true)
-                : ("Documents/agent/ files:\n" + sorted.joined(separator: "\n"), true)
+            let visible = items.filter { !$0.hasPrefix(".") && $0 != "last_chat.json" && $0 != "last_turn.log" }.sorted()
+            if visible.isEmpty {
+                return ("Documents/agent/ is empty.", true)
+            }
+            let formatted = visible.map { name -> String in
+                let url = workspaceDir.appendingPathComponent(name)
+                if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                   let sz = attrs[.size] as? Int {
+                    return "\(name) (\(sz) bytes)"
+                }
+                return name
+            }
+            return ("Documents/agent/ files:\n" + formatted.joined(separator: "\n"), true)
 
         case "read":
             guard let rel = sanitizeRelativePath(path) else {
-                return ("Error: invalid relative note path.", false)
+                return ("Error: invalid relative file path.", false)
             }
             let fileURL = workspaceDir.appendingPathComponent(rel)
             guard let data = try? Data(contentsOf: fileURL),
                   let text = String(data: data.prefix(maxNoteBytes), encoding: .utf8) else {
-                return ("Note '\(rel)' does not exist yet.", false)
+                return ("File '\(rel)' does not exist yet.", false)
             }
-            return (text, true)
+            let lines = text.components(separatedBy: "\n")
+            let total = lines.count
+            let lo = max(1, startLine ?? 1)
+            let defaultEnd = min(total, lo + 119)
+            let hi = min(total, max(lo, endLine ?? defaultEnd))
+            var numbered: [String] = []
+            var charBudget = 0
+            var lastShown = lo - 1
+            for idx in lo...hi {
+                let entry = "\(idx): \(lines[idx - 1])"
+                if charBudget + entry.count + 1 > maxReadReturnChars && !numbered.isEmpty {
+                    break
+                }
+                numbered.append(entry)
+                charBudget += entry.count + 1
+                lastShown = idx
+            }
+            let header = "File Documents/agent/\(rel) (lines \(lo)-\(lastShown) of \(total)):"
+            return (header + "\n" + numbered.joined(separator: "\n"), true)
 
         case "write":
             guard let rel = sanitizeRelativePath(path) else {
-                return ("Error: invalid relative note path.", false)
+                return ("Error: invalid relative file path.", false)
             }
-            let data = Data(content.utf8.prefix(maxNoteBytes))
+            var payload = content
+            let lowerRel = rel.lowercased()
+            if payload.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (lowerRel.hasSuffix(".html") || lowerRel.hasSuffix(".htm")) {
+                if let latest = readSavedFile(relativePath: "latest.html") {
+                    payload = latest
+                } else {
+                    return ("Error: 'content' is empty and Documents/agent/latest.html does not exist yet.", false)
+                }
+            }
+            let data = Data(payload.utf8.prefix(maxNoteBytes))
             let fileURL = workspaceDir.appendingPathComponent(rel)
             try? fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             do {
                 try data.write(to: fileURL, options: .atomic)
+                if lowerRel.hasSuffix(".html") || lowerRel.hasSuffix(".htm") {
+                    if rel != "latest.html" {
+                        _ = saveHTMLFile(payload, relativePath: "latest.html")
+                    }
+                    let savedPayload = payload
+                    await MainActor.run {
+                        Self.onSavedHTMLUpdated?(rel, savedPayload)
+                    }
+                }
                 return ("Saved \(data.count) bytes to Documents/agent/\(rel).", true)
             } catch {
                 return ("Failed to write '\(rel)': \(error.localizedDescription)", false)
             }
 
+        case "edit":
+            guard let rel = sanitizeRelativePath(path) else {
+                return ("Error: invalid relative file path.", false)
+            }
+            let trimmedFind = find.trimmingCharacters(in: .newlines)
+            guard !trimmedFind.isEmpty else {
+                return ("Error: provide a non-empty verbatim 'find' snippet for op=edit.", false)
+            }
+            guard let existing = readSavedFile(relativePath: rel) else {
+                return ("Error: Documents/agent/\(rel) does not exist yet.", false)
+            }
+            guard let patched = patchSnippet(in: existing, find: trimmedFind, replace: replace) else {
+                return ("Edit failed: 'find' snippet was not found in Documents/agent/\(rel). Call file(op=\"read\", path=\"\(rel)\", start_line=...) to inspect exact lines, then retry op=edit.", false)
+            }
+            let fileURL = workspaceDir.appendingPathComponent(rel)
+            do {
+                try Data(patched.utf8.prefix(maxNoteBytes)).write(to: fileURL, options: .atomic)
+                let lowerRel = rel.lowercased()
+                if lowerRel.hasSuffix(".html") || lowerRel.hasSuffix(".htm") {
+                    if rel != "latest.html" {
+                        _ = saveHTMLFile(patched, relativePath: "latest.html")
+                    }
+                    await MainActor.run {
+                        Self.onSavedHTMLUpdated?(rel, patched)
+                    }
+                }
+                let oldLines = existing.components(separatedBy: "\n").count
+                let newLines = patched.components(separatedBy: "\n").count
+                return ("Edited Documents/agent/\(rel) (\(oldLines) -> \(newLines) lines). Call html_test(path=\"\(rel)\") to verify if this is an HTML app.", true)
+            } catch {
+                return ("Failed to save edit to '\(rel)': \(error.localizedDescription)", false)
+            }
+
         default:
-            return ("Unknown note op '\(op)'. Allowed: ls, read, write.", false)
+            return ("Unknown file op '\(op)'. Allowed: ls, read, write, edit.", false)
         }
     }
 
@@ -1336,8 +1495,8 @@ enum Qwen4AgentToolExecutor {
             return ("""
             # Skill: memory_notes
             - Workspace path: Documents/agent/
-            - Store user preferences in USER.md and persistent facts in MEMORY.md.
-            - Use note(op="ls") to discover files, note(op="read", path="MEMORY.md") before updating, and note(op="write", path="MEMORY.md", content="...") to save concise markdown.
+            - Store user preferences in USER.md, persistent facts in MEMORY.md, and local HTML apps in latest.html or <name>.html.
+            - Use file(op="ls") to list files, file(op="read", path="...") to read numbered lines, file(op="write", path="...", content="...") to save, and file(op="edit", path="...", find="...", replace="...") for surgical in-place edits.
             """, true)
         default:
             return ("Skill '\(name)' not found. Built-in skills: web_research, ios_controls, memory_notes.", false)

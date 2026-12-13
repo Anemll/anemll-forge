@@ -129,6 +129,7 @@ final class HybridChatViewModel: ObservableObject {
     private var activeReply: ChatReplyBuffer?
     private var pendingToolApprovalCont: CheckedContinuation<Bool, Never>? = nil
     private var needsRestoredContextCarry: Bool = false
+    private var activeHTMLMessageText: String? = nil
 
     private static var chatPersistURL: URL {
         Qwen4AgentToolExecutor.workspaceDir.appendingPathComponent("last_chat.json")
@@ -137,21 +138,31 @@ final class HybridChatViewModel: ObservableObject {
     init() {
         loadPersistedChat()
         let box = WeakVMBox(self)
-        Qwen4AgentToolExecutor.openLatestHTMLHandler = {
-            box.vm?.openLatestGeneratedHTML() ?? false
+        Qwen4AgentToolExecutor.openLatestHTMLHandler = { relPath in
+            box.vm?.openLatestGeneratedHTML(relativePath: relPath) ?? false
         }
-        Qwen4AgentToolExecutor.testLatestHTMLHandler = {
+        Qwen4AgentToolExecutor.testLatestHTMLHandler = { relPath, find, replace in
             guard let vm = box.vm else {
                 return ("No active chat session.", false)
             }
-            return await vm.testLatestGeneratedHTML()
+            return await vm.testOrPatchLatestHTML(relativePath: relPath, find: find, replace: replace)
+        }
+        Qwen4AgentToolExecutor.onSavedHTMLUpdated = { _, newHTML in
+            box.vm?.syncSavedHTMLIntoChat(newHTML: newHTML)
         }
         InAppHTMLPreviewPresenter.onWillPresent = {
             box.vm?.unlockPinnedCacheForExternalUI()
         }
         InAppHTMLPreviewPresenter.onFixWithAI = { errorReport in
             guard let vm = box.vm, !vm.isGenerating else { return }
-            let prompt = "The HTML game threw a JS runtime error when run in the browser:\n\(errorReport)\nPlease fix the bug and output the corrected complete single-file HTML."
+            let ctx = vm.latestGeneratedHTML().map { HTMLSmokeTester.extractErrorContext(html: $0, errorText: errorReport) } ?? ""
+            let ctxPart = ctx.isEmpty ? "" : "\n\nCode around the error:\n\(ctx)"
+            let prompt: String
+            if vm.agentModeEnabled {
+                prompt = "The HTML game in Documents/agent/latest.html threw a JS runtime error:\n\(errorReport)\(ctxPart)\nUse file(op=\"edit\", path=\"latest.html\", find=..., replace=...) (or html_test(find, replace)) to patch only the buggy lines, then verify with html_test()."
+            } else {
+                prompt = "The HTML game threw a JS runtime error when run in the browser:\n\(errorReport)\(ctxPart)\nPlease fix the bug and output the corrected complete single-file HTML."
+            }
             vm.send(prompt)
         }
         HybridMemoryPressureMonitor.shared.setHandler { level in
@@ -181,31 +192,132 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
-    func latestGeneratedHTML() -> String? {
+    func latestGeneratedHTML(relativePath: String? = nil) -> String? {
+        if let rel = relativePath, !rel.isEmpty {
+            return Qwen4AgentToolExecutor.readSavedFile(relativePath: rel)
+        }
+        if let draft = activeHTMLMessageText, let html = Self.extractLastHTMLBlock(from: draft) {
+            return html
+        }
         for msg in messages.reversed() where !msg.isUser {
             if let html = Self.extractLastHTMLBlock(from: msg.text) {
                 return html
             }
         }
-        return nil
+        return Qwen4AgentToolExecutor.readSavedFile(relativePath: "latest.html")
     }
 
-    /// Finds the most recent HTML fenced code block in the chat transcript and launches it in the built-in WKWebView runner.
+    /// Mirrors an on-disk HTML edit (`Documents/agent/latest.html` or saved `.html`) back into the chat card so Copy / Run HTML stay in sync.
+    func syncSavedHTMLIntoChat(newHTML: String) {
+        if let draft = activeHTMLMessageText,
+           Self.extractLastHTMLBlock(from: draft) != nil,
+           let updatedDraft = Self.replaceLastHTMLBlock(in: draft, with: newHTML) {
+            activeHTMLMessageText = updatedDraft
+        }
+        for msg in messages.reversed() where !msg.isUser {
+            if Self.extractLastHTMLBlock(from: msg.text) != nil,
+               let updated = Self.replaceLastHTMLBlock(in: msg.text, with: newHTML) {
+                msg.text = updated
+                savePersistedChat()
+                break
+            }
+        }
+    }
+
+    /// Opens a saved HTML file from Documents/agent/ or the most recent HTML fenced code block in the built-in WKWebView runner.
     @discardableResult
-    func openLatestGeneratedHTML() -> Bool {
-        guard let html = latestGeneratedHTML() else { return false }
+    func openLatestGeneratedHTML(relativePath: String? = nil) -> Bool {
+        guard let html = latestGeneratedHTML(relativePath: relativePath) else { return false }
         unlockPinnedCacheForExternalUI()
-        InAppHTMLPreviewPresenter.present(html: html)
+        let title = (relativePath?.isEmpty == false) ? (relativePath ?? "Local HTML Runner") : "Local HTML Runner"
+        InAppHTMLPreviewPresenter.present(html: html, title: title)
         return true
     }
 
-    /// Runs a fast headless WKWebView smoke check on the latest generated HTML block to catch JS runtime errors & layout issues.
-    func testLatestGeneratedHTML() async -> (String, Bool) {
-        guard let html = latestGeneratedHTML() else {
-            return ("No HTML code block was found in this chat yet. Generate an HTML block first.", false)
+    /// Runs a fast headless WKWebView smoke check on Documents/agent/<path> (default latest.html).
+    /// When `find` is provided, patches only that snippet in-place on disk + in chat and immediately re-tests!
+    func testOrPatchLatestHTML(relativePath: String? = nil, find: String?, replace: String?) async -> (String, Bool) {
+        let targetFile = (relativePath?.isEmpty == false) ? relativePath! : "latest.html"
+        let trimmedFind = (find ?? "").trimmingCharacters(in: .newlines)
+        if !trimmedFind.isEmpty {
+            let replacement = replace ?? ""
+            guard let patchedHTML = applyInPlaceHTMLPatch(relativePath: targetFile, find: trimmedFind, replace: replacement) else {
+                let currentHTML = latestGeneratedHTML(relativePath: relativePath) ?? ""
+                let hint = currentHTML.isEmpty
+                    ? "No saved HTML file exists yet."
+                    : "Could not find exact 'find' snippet in Documents/agent/\(targetFile). Call file(op=\"read\", path=\"\(targetFile)\", start_line=...) to check exact lines, then retry."
+                return ("PATCH FAILED: \(hint)", false)
+            }
+            unlockPinnedCacheForExternalUI()
+            let (report, ok) = await HTMLSmokeTester.test(html: patchedHTML)
+            if report.hasPrefix("PASS:") {
+                return ("PATCHED & " + report, ok)
+            }
+            return ("PATCHED (still failing) — " + report, ok)
+        }
+
+        // Ensure latest chat HTML is persisted to Documents/agent/latest.html before running test
+        if relativePath == nil, let chatHTML = latestGeneratedHTML() {
+            _ = Qwen4AgentToolExecutor.saveHTMLFile(chatHTML, relativePath: "latest.html")
+        }
+        guard let html = latestGeneratedHTML(relativePath: relativePath) else {
+            return ("No HTML file found at Documents/agent/\(targetFile). Generate an HTML block first.", false)
         }
         unlockPinnedCacheForExternalUI()
         return await HTMLSmokeTester.test(html: html)
+    }
+
+    /// Applies an in-place snippet patch to Documents/agent/<relativePath> and mirrors into chat.
+    private func applyInPlaceHTMLPatch(relativePath: String, find: String, replace: String) -> String? {
+        let existing: String? = {
+            if relativePath != "latest.html" {
+                return Qwen4AgentToolExecutor.readSavedFile(relativePath: relativePath)
+            }
+            return latestGeneratedHTML()
+        }()
+        guard let oldHTML = existing,
+              let newHTML = Qwen4AgentToolExecutor.patchSnippet(in: oldHTML, find: find, replace: replace) else {
+            return nil
+        }
+        _ = Qwen4AgentToolExecutor.saveHTMLFile(newHTML, relativePath: relativePath)
+        if relativePath != "latest.html" {
+            _ = Qwen4AgentToolExecutor.saveHTMLFile(newHTML, relativePath: "latest.html")
+        }
+        syncSavedHTMLIntoChat(newHTML: newHTML)
+        return newHTML
+    }
+
+    /// Replaces the contents of the last fenced HTML block inside a Markdown string.
+    private nonisolated static func replaceLastHTMLBlock(in text: String, with newHTML: String) -> String? {
+        let lines = text.components(separatedBy: "\n")
+        var inFence = false
+        var fenceLang = ""
+        var startLine = -1
+        var lastRange: (start: Int, end: Int)? = nil
+        for (i, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if !inFence {
+                    inFence = true
+                    fenceLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                    startLine = i
+                } else {
+                    let body = lines[(startLine + 1)..<i].joined(separator: "\n")
+                    let lc = body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if fenceLang == "html" || fenceLang == "htm" || lc.hasPrefix("<!doctype html") || lc.hasPrefix("<html") {
+                        lastRange = (startLine, i)
+                    }
+                    inFence = false
+                    fenceLang = ""
+                }
+            }
+        }
+        guard let r = lastRange else { return nil }
+        var out: [String] = []
+        out.append(contentsOf: lines[0...r.start])
+        out.append(contentsOf: newHTML.components(separatedBy: "\n"))
+        out.append(contentsOf: lines[r.end...])
+        return out.joined(separator: "\n")
     }
 
     nonisolated static func extractLastHTMLBlock(from text: String) -> String? {
@@ -698,6 +810,7 @@ final class HybridChatViewModel: ObservableObject {
             : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
 
         self.pendingStreamText = ""
+        self.activeHTMLMessageText = nil
         trickleTask?.cancel()
 
         let box = WeakVMBox(self)
@@ -859,9 +972,17 @@ final class HybridChatViewModel: ObservableObject {
                                         if st.toolBuf.count < 900 { st.toolBuf.append(piece) }
                                         if st.toolChars > 380 {
                                             let lc = st.toolBuf.lowercased()
-                                            if lc.contains("data:text/html") || lc.contains("%3c!doctype")
-                                                || lc.contains("<!doctype html") || lc.contains("<html")
-                                                || lc.contains(".html") || st.toolChars > 1400 {
+                                            let isFileWrite = lc.contains("<function=file") && lc.contains("write")
+                                            let isFileEdit = (lc.contains("<function=file") && lc.contains("edit")) || lc.contains("<function=html_test")
+                                            if lc.contains("data:text/html") || lc.contains("%3c!doctype") {
+                                                st.aborted = true
+                                            } else if !isFileWrite && (lc.contains("<!doctype html") || lc.contains("<html")) {
+                                                st.aborted = true
+                                            } else if isFileEdit && st.toolChars > 2400 {
+                                                st.aborted = true
+                                            } else if isFileWrite && st.toolChars > 4500 {
+                                                st.aborted = true
+                                            } else if !isFileWrite && !isFileEdit && st.toolChars > 1800 {
                                                 st.aborted = true
                                             }
                                         }
@@ -908,7 +1029,12 @@ final class HybridChatViewModel: ObservableObject {
                         }
                         let stripped = Qwen4ToolCallParser.stripToolCalls(from: vm.messages[assistantIdx].text)
                         vm.messages[assistantIdx].text = stripped
-                        return Qwen4ToolCallParser.extractVisibleAnswer(from: stripped, expectsThinking: roundExpectsThinking)
+                        let vis = Qwen4ToolCallParser.extractVisibleAnswer(from: stripped, expectsThinking: roundExpectsThinking)
+                        if let html = Self.extractLastHTMLBlock(from: vis) {
+                            vm.activeHTMLMessageText = vis
+                            _ = Qwen4AgentToolExecutor.saveHTMLFile(html, relativePath: "latest.html")
+                        }
+                        return vis
                     }
 
                     var toolResults: [String] = []
@@ -919,9 +1045,9 @@ final class HybridChatViewModel: ObservableObject {
                         let sig = "\(call.name)|\(call.shortSummary.lowercased())"
                         if isHtmlTest {
                             htmlTestRuns += 1
-                            if htmlTestRuns > 2 {
-                                turnLog.append("  [dup-skip] \(call.shortSummary) (limit 2)")
-                                toolResults.append("html_test already ran twice this turn. Present your final answer now.")
+                            if htmlTestRuns > 3 {
+                                turnLog.append("  [dup-skip] \(call.shortSummary) (limit 3)")
+                                toolResults.append("html_test already ran 3 times this turn. Present your concise final summary now.")
                                 continue
                             }
                         } else if seenToolSignatures.contains(sig) {
@@ -972,12 +1098,15 @@ final class HybridChatViewModel: ObservableObject {
                             finalStatus = execRes.ok ? .done : .failed
                         }
                         if isHtmlTest {
-                            if toolOut.hasPrefix("PASS:") {
+                            if toolOut.contains("PASS:") {
                                 htmlTestPassedThisRound = true
-                                if Self.extractLastHTMLBlock(from: preToolVisibleText) != nil {
+                                let updatedDraft: String? = await MainActor.run { box.vm?.activeHTMLMessageText }
+                                if let draft = updatedDraft, Self.extractLastHTMLBlock(from: draft) != nil {
+                                    preservedVerifiedHTML = draft
+                                } else if Self.extractLastHTMLBlock(from: preToolVisibleText) != nil {
                                     preservedVerifiedHTML = preToolVisibleText
                                 }
-                            } else if toolOut.hasPrefix("FAIL:") {
+                            } else if toolOut.contains("FAIL:") {
                                 preservedVerifiedHTML = nil
                             }
                         }
@@ -1086,6 +1215,7 @@ final class HybridChatViewModel: ObservableObject {
             await MainActor.run {
                 if let vm = box.vm, vm.activeReply === reply {
                     vm.activeReply = nil
+                    vm.activeHTMLMessageText = nil
                     vm.trickleTask?.cancel()
                     vm.trickleTask = nil
                     let last = reply.take(publishMetrics: true)
@@ -1104,6 +1234,9 @@ final class HybridChatViewModel: ObservableObject {
                            Self.extractLastHTMLBlock(from: message.text) == nil {
                             let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                             message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
+                        }
+                        if let finalHTML = Self.extractLastHTMLBlock(from: message.text) {
+                            _ = Qwen4AgentToolExecutor.saveHTMLFile(finalHTML, relativePath: "latest.html")
                         }
                         message.statsLine = finalSummary
                     }
@@ -1243,6 +1376,7 @@ private enum HTMLJSErrorProbe {
 @MainActor
 private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var webView: WKWebView?
+    private var htmlSource: String = ""
     private var errors: [String] = []
     private var continuation: CheckedContinuation<(String, Bool), Never>?
     private var timeoutTask: Task<Void, Never>?
@@ -1253,8 +1387,33 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
         return await tester.run(html: html)
     }
 
+    /// Extracts a compact verbatim snippet around the JS error line so the model can call html_test(find, replace).
+    nonisolated static func extractErrorContext(html: String, errorText: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: #"line\s+(\d+)"#, options: [.caseInsensitive]) else { return "" }
+        let ns = errorText as NSString
+        guard let m = re.firstMatch(in: errorText, range: NSRange(location: 0, length: ns.length)),
+              let lineNo = Int(ns.substring(with: m.range(at: 1))), lineNo > 0 else { return "" }
+        let lines = html.components(separatedBy: "\n")
+        guard !lines.isEmpty else { return "" }
+
+        // WebKit loadHTMLString reports inline <script> error lines relative to the <script> tag (or document-absolute).
+        let scriptStart = lines.firstIndex(where: { $0.lowercased().contains("<script") }) ?? 0
+        var targetIdx = scriptStart + lineNo - 1
+        if targetIdx < 0 || targetIdx >= lines.count {
+            targetIdx = min(lines.count - 1, max(0, lineNo - 1))
+        }
+        let lo = max(0, targetIdx - 4)
+        let hi = min(lines.count - 1, targetIdx + 4)
+        var snippet = (lo...hi).map { lines[$0] }.joined(separator: "\n")
+        if snippet.count > 480 {
+            snippet = String(snippet.prefix(480))
+        }
+        return snippet
+    }
+
     private func run(html: String) async -> (String, Bool) {
-        await withCheckedContinuation { cont in
+        self.htmlSource = html
+        return await withCheckedContinuation { cont in
             self.continuation = cont
             let cfg = WKWebViewConfiguration()
             cfg.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -1330,7 +1489,9 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
                     self.finish(report: "PASS: 0 JS errors after load+350ms\(note). \(domSummary).", ok: true)
                 } else {
                     let list = self.errors.map { "- \($0)" }.joined(separator: "\n")
-                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\nFix the bug and output the corrected complete ```html block, then call html_test() again.", ok: true)
+                    let ctx = Self.extractErrorContext(html: self.htmlSource, errorText: self.errors[0])
+                    let ctxBlock = ctx.isEmpty ? "" : "\nCode around error:\n\(ctx)\n"
+                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\(ctxBlock)Patch only the buggy lines using file(op=\"edit\", path=\"latest.html\", find=..., replace=...) or html_test(find, replace) — do NOT rewrite the whole HTML file.", ok: true)
                 }
             }
         }
@@ -1639,7 +1800,7 @@ struct HybridChatView: View {
     }
 
     private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right)."
-    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right). After writing the ```html block, call html_test() and fix any JS errors."
+    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/Right on left, Rotate/Drop on right). After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
 
     private let agentPresets: [(title: String, prompt: String, display: String?)] = [
         ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
@@ -2379,7 +2540,7 @@ private struct AssistantBubbleView: View {
         case "web": return "globe"
         case "ios": return "iphone"
         case "html_test": return "checkmark.shield"
-        case "note": return "doc.text"
+        case "file", "note": return "doc.text"
         case "skill": return "book"
         default: return "wrench.and.screwdriver"
         }
@@ -2452,6 +2613,38 @@ private struct AssistantBubbleView: View {
                                             .background(Color.red.opacity(0.80))
                                             .foregroundColor(.white)
                                             .cornerRadius(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.top, 2)
+                            }
+
+                            let isPassingHtmlTest = ev.call.name == "html_test" && ev.status == .done && ev.outputPreview.contains("PASS:")
+                            let editedHtmlPath: String? = {
+                                guard ev.call.name == "file", ev.status == .done else { return nil }
+                                let op = (ev.call.arguments["op"] ?? "").lowercased()
+                                let p = (ev.call.arguments["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard (op == "edit" || op == "write"),
+                                      (p.lowercased().hasSuffix(".html") || p.lowercased().hasSuffix(".htm")) else { return nil }
+                                return p
+                            }()
+                            if isPassingHtmlTest || editedHtmlPath != nil {
+                                let runPath = editedHtmlPath ?? ev.call.arguments["path"]
+                                HStack(spacing: 8) {
+                                    Text(isPassingHtmlTest ? "0 JS errors" : "Saved \(editedHtmlPath ?? "HTML")")
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.green.opacity(0.95))
+                                    Spacer()
+                                    Button(action: {
+                                        _ = Qwen4AgentToolExecutor.openLatestHTMLHandler?(runPath?.isEmpty == true ? nil : runPath)
+                                    }) {
+                                        Label("Run HTML", systemImage: "play.fill")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(Color.green.opacity(0.88))
+                                            .foregroundColor(.black)
+                                            .cornerRadius(6)
                                     }
                                     .buttonStyle(.plain)
                                 }
