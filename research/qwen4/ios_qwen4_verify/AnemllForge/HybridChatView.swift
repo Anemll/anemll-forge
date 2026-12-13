@@ -878,11 +878,12 @@ final class HybridChatViewModel: ObservableObject {
                     }
                 }
 
-                // Safety net: if tools ran but final bubble has NO visible answer (e.g., model still tried <tool_call> or burned maxOut in <think>),
+                // Safety net: if tools ran (or model got stuck emitting an unclosed <tool_call>) and final bubble has NO visible answer,
                 // force one direct answer pass with <think></think> prefilled and NO tool-call stop tag.
                 let stoppedAfterLoop = reply.stopped || Task.isCancelled
                 let finalVisible = Qwen4ToolCallParser.extractVisibleAnswer(from: lastRawText, expectsThinking: lastExpectsThinking)
-                if isAgent && !stoppedAfterLoop && hadAnyToolCall && finalVisible.isEmpty {
+                let stalledInToolCall = !hadAnyToolCall && lastRawText.contains("<tool_call>")
+                if isAgent && !stoppedAfterLoop && (hadAnyToolCall || stalledInToolCall) && finalVisible.isEmpty {
                     let curPosSynth = await sess.currentPos
                     turnLog.append("[forced-synthesis] triggered! pos=\(curPosSynth)/\(maxCtx) prevRaw=\(lastRawText.count)")
                     if curPosSynth + 256 < maxCtx {
@@ -1758,6 +1759,52 @@ struct HybridChatView: View {
     }
 }
 
+// MARK: - ChatGPT-style Pulsing Thinking / Tool-Prep Indicator (Zero-Timer CoreAnimation)
+
+private struct PulsingThinkingIndicator: View {
+    let label: String
+    let tint: Color
+    @State private var pulse: Bool = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(pulse ? 0.35 : 0.10))
+                    .frame(width: 18, height: 18)
+                    .scaleEffect(pulse ? 1.25 : 0.80)
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulse ? 1.12 : 0.85)
+            }
+            Text(label)
+                .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(pulse ? 0.92 : 0.48))
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { idx in
+                    Circle()
+                        .fill(tint.opacity(pulse ? 0.9 : 0.28))
+                        .frame(width: 4, height: 4)
+                        .offset(y: pulse ? -2 : 2)
+                        .animation(
+                            .easeInOut(duration: 0.65)
+                                .repeatForever(autoreverses: true)
+                                .delay(Double(idx) * 0.16),
+                            value: pulse
+                        )
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
 // MARK: - Assistant Bubble (Renders Optional Qwen4 <think>...</think> Reasoning Cleanly)
 
 private struct AssistantBubbleView: View {
@@ -1766,6 +1813,18 @@ private struct AssistantBubbleView: View {
     let onApproveTool: (Bool) -> Void
     @State private var showThought: Bool = true
     @State private var expandedToolIds: Set<UUID> = []
+
+    /// Detects an in-progress `<tool_call>` block being streamed so we show what tool is being prepared.
+    private var pendingToolCallName: String? {
+        guard msg.text.contains("<tool_call>") else { return nil }
+        if let fStart = msg.text.range(of: "<function="),
+           let fEnd = msg.text.range(of: ">", range: fStart.upperBound..<msg.text.endIndex) {
+            let name = String(msg.text[fStart.upperBound..<fEnd.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        return ""
+    }
 
     private var parsed: (thinking: String?, answer: String, thinkingOpen: Bool) {
         let raw = Qwen4ToolCallParser.stripToolCalls(from: msg.text)
@@ -1940,14 +1999,32 @@ private struct AssistantBubbleView: View {
                 .cornerRadius(10)
             }
 
-            if !p.answer.isEmpty || (p.thinking == nil && msg.toolEvents.isEmpty) {
-                if p.answer.isEmpty {
-                    Text("▌")
-                        .font(.system(size: 15))
-                        .foregroundColor(.white)
-                } else {
-                    MarkdownAnswerView(text: p.answer, isStreaming: isStreaming)
+            if !p.answer.isEmpty {
+                MarkdownAnswerView(text: p.answer, isStreaming: isStreaming)
+            } else if isStreaming {
+                if let pendingName = pendingToolCallName {
+                    let lbl = pendingName.isEmpty ? "Preparing tool call" : "Preparing \(pendingName) tool"
+                    PulsingThinkingIndicator(label: lbl, tint: .purple)
+                } else if msg.toolEvents.contains(where: { $0.status == .running }) {
+                    PulsingThinkingIndicator(label: "Running tool", tint: .cyan)
+                } else if !msg.toolEvents.isEmpty {
+                    PulsingThinkingIndicator(label: "Synthesizing answer", tint: .cyan)
+                } else if p.thinking == nil {
+                    PulsingThinkingIndicator(label: "Thinking", tint: .cyan)
                 }
+            } else if p.thinking == nil && msg.toolEvents.isEmpty {
+                let stoppedNote: String = {
+                    if let pendingName = pendingToolCallName {
+                        return pendingName.isEmpty
+                            ? "Stopped while preparing a tool call."
+                            : "Stopped while preparing \(pendingName) tool call."
+                    }
+                    return "Stopped before reply text."
+                }()
+                Text(stoppedNote)
+                    .font(.system(size: 13))
+                    .italic()
+                    .foregroundColor(.gray)
             }
         }
         .padding(11)
