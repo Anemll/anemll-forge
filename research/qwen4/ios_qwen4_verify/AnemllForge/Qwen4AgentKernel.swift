@@ -585,17 +585,19 @@ enum Qwen4AgentToolExecutor {
     }
 
     private static func makeJSONRequest(_ url: URL, timeout: TimeInterval = 6) -> URLRequest {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        req.setValue("AnemllForge/0.1.4 (iOS)", forHTTPHeaderField: "User-Agent")
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue("AnemllForge/0.1.5 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         return req
     }
 
     private static func fetchHackerNewsAITech(limit: Int) async -> [SearchHit] {
         let nowSec = Int(Date().timeIntervalSince1970)
-        let since72h = nowSec - 72 * 3600
-        let fpURL = "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>\(since72h),points>30&hitsPerPage=50"
+        let since24h = nowSec - 24 * 3600
+        let since48h = nowSec - 48 * 3600
+        let liveFrontPageURL = "https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=30"
+        let recent24hURL = "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>\(since24h),points>15&hitsPerPage=40"
+        let recent48hURL = "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=created_at_i>\(since48h),points>25&hitsPerPage=40"
         let aiKeywords = [
             "ai", "llm", "llms", "gpt", "claude", "qwen", "gemini", "deepseek", "llama", "mistral",
             "neural", "gpu", "cuda", "metal", "ane", "npu", "tpu", "quant", "gguf", "mlx", "pytorch",
@@ -628,6 +630,12 @@ enum Qwen4AgentToolExecutor {
                 let urlStr = rawUrl.hasPrefix("http") ? rawUrl : (oid.isEmpty ? "" : "https://news.ycombinator.com/item?id=\(oid)")
                 let pts = h["points"] as? Int ?? 0
                 let cmts = h["num_comments"] as? Int ?? 0
+                let createdI = h["created_at_i"] as? Int ?? 0
+                let ageStr: String = {
+                    guard createdI > 0 else { return "" }
+                    let hrs = max(0, (nowSec - createdI) / 3600)
+                    return hrs < 24 ? " · \(hrs)h ago" : " · \(hrs / 24)d ago"
+                }()
                 guard !title.isEmpty, !urlStr.isEmpty else { continue }
                 if filterAI && !matchesAITech(title, urlStr) { continue }
                 let hnLink = oid.isEmpty ? "" : "HN discussion: https://news.ycombinator.com/item?id=\(oid)"
@@ -635,28 +643,37 @@ enum Qwen4AgentToolExecutor {
                     title: "[HN] \(title)",
                     url: urlStr,
                     snippet: hnLink,
-                    pubDate: "HN · \(pts)pts · \(cmts)c"
+                    pubDate: "HN · \(pts)pts · \(cmts)c\(ageStr)"
                 ))
             }
             return out
         }
 
         var results: [SearchHit] = []
-        if let u = URL(string: fpURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
-           let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-            results = Array(parseHNHits(data, filterAI: true).prefix(limit))
-        }
-        if results.count < limit {
-            let since7d = nowSec - 7 * 86400
-            let fallbackURL = "https://hn.algolia.com/api/v1/search?tags=story&query=AI+LLM&numericFilters=created_at_i>\(since7d),points>20&hitsPerPage=15"
-            if let u = URL(string: fallbackURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
-               let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                let seen = Set(results.map { $0.url.lowercased() })
-                for item in parseHNHits(data, filterAI: false) where !seen.contains(item.url.lowercased()) {
+        var seen = Set<String>()
+        func appendFresh(_ items: [SearchHit]) {
+            for item in items {
+                let k = item.url.lowercased()
+                if seen.insert(k).inserted {
                     results.append(item)
                     if results.count >= limit { break }
                 }
             }
+        }
+        // 1) Live HN front page right now (always fresh!)
+        if let u = URL(string: liveFrontPageURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
+           let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            appendFresh(parseHNHits(data, filterAI: true))
+        }
+        // 2) Top AI stories from the last 24h
+        if results.count < limit, let u = URL(string: recent24hURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
+           let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            appendFresh(parseHNHits(data, filterAI: true))
+        }
+        // 3) Fallback to 48h only if fewer than `limit` AI stories posted today
+        if results.count < limit, let u = URL(string: recent48hURL), let (data, resp) = try? await URLSession.shared.data(for: makeJSONRequest(u, timeout: 6)),
+           let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            appendFresh(parseHNHits(data, filterAI: true))
         }
         return results
     }
@@ -1094,7 +1111,7 @@ enum Qwen4AgentToolExecutor {
 
     private static func githubRequest(_ url: URL, raw: Bool = false) -> URLRequest {
         var req = URLRequest(url: url, timeoutInterval: 7.0)
-        req.setValue("AnemllForge/0.1.4 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AnemllForge/0.1.5 (iOS)", forHTTPHeaderField: "User-Agent")
         req.setValue(raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", forHTTPHeaderField: "Accept")
         return req
     }

@@ -9,6 +9,8 @@
 
 #include <atomic>
 #include <memory>
+#include <sched.h>
+#include <sys/resource.h>
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK
 #endif
@@ -732,6 +734,28 @@ struct M4HitPages {
     }
 };
 
+struct M4PreemptCtrl {
+    int mode = 0;           // 0=off, 1=preempt+D2-pause, 2=preempt+D2-abort
+    size_t chunk_bytes = 0; // 0=whole plane, else 64K/128K/256K chunked pread
+    int workers = 0;        // 0=3*count, else 1..8 priority-ordered worker pool
+    int iopol = 0;          // 0=USER_INTERACTIVE, 1=USER_INITIATED, 2=UTILITY+IOPOL_UTILITY
+    std::atomic<int> demand_active{0};
+    std::atomic<uint64_t> skipped_planes{0};
+    std::atomic<uint64_t> aborted_chunks{0};
+    std::atomic<uint64_t> reclaimed_experts{0};
+    std::atomic<uint64_t> helped_planes{0};
+    std::atomic<uint64_t> paused_chunks{0};
+    std::atomic<uint64_t> actual_bytes{0};
+    std::atomic<uint64_t> saved_spec_bytes{0};
+    std::atomic<uint64_t> early_batches{0};
+    // Adaptive miss-rate gate: pauses next-route GPU matmul + predictor when SLRU hit rate
+    // is high enough that small 1-2 miss reads already hide behind GPU ShExp + HIT MoE.
+    bool adaptive_enabled = false;
+    bool adaptive_active = true;
+    float adaptive_miss_ema = 4.0f;
+    uint64_t adaptive_skipped = 0;
+};
+
 // Stage speculative reads outside the occupied LRU. An unused prediction
 // cannot evict a weight, alter a route or overwrite a verified slot.
 struct M4NextReads : M4ReadCounters {
@@ -741,6 +765,7 @@ struct M4NextReads : M4ReadCounters {
     static constexpr int capacity = 8;
     static constexpr size_t stride = 2 << 20;
     std::unique_ptr<M4NextReads> odd;
+    std::shared_ptr<M4PreemptCtrl> preempt;
     std::unique_ptr<uint8_t, decltype(&free)> storage{nullptr, free};
     dispatch_group_t reads = nil;
     // One short-lived task per layer with misses. Only the caller reuses
@@ -759,11 +784,33 @@ struct M4NextReads : M4ReadCounters {
     uint64_t vacant_reads = 0, in_place = 0, in_place_bytes = 0, bypassed = 0;
     bool complete[capacity * 3] = {};
     uint64_t issued_ns = 0, finished_ns[capacity * 3] = {};
+    // Lock-free early-preemption & chunked speculative I/O state (opt-in via Q4H_NEXT_PREEMPT):
+    std::atomic<int> next_task{0};
+    std::atomic<uint8_t> bank_cancel{0};
+    std::atomic<uint8_t> slot_cancel[capacity];
+    std::atomic<uint8_t> slot_needed[capacity];
+    // 0=PENDING, 1=RUNNING, 2=DONE_OK, 3=CANCELLED/RECLAIMED, 4=IO_ERROR
+    std::atomic<int> plane_state[capacity * 3];
+    bool plane_helped[capacity * 3] = {};
+    bool expert_reclaimed[capacity] = {};
+    bool preempted_this_layer = false;
+
+    M4NextReads() {
+        for (int i = 0; i < capacity; ++i) {
+            slot_cancel[i].store(0, std::memory_order_relaxed);
+            slot_needed[i].store(0, std::memory_order_relaxed);
+        }
+        for (int t = 0; t < capacity * 3; ++t) plane_state[t].store(0, std::memory_order_relaxed);
+    }
 
     int distance() const { return odd ? 2 : 1; }
     M4NextReads &bank(int il) { return odd && (il & 1) ? *odd : *this; }
+    bool preempt_enabled() const { return preempt && preempt->mode > 0; }
 
-    ~M4NextReads() { join(); }
+    ~M4NextReads() {
+        if (preempt_enabled() && count) bank_cancel.store(1, std::memory_order_release);
+        join();
+    }
 
     bool allocate(int limit = 3, int ahead = 1) {
         void *ptr = nullptr;
@@ -771,12 +818,28 @@ struct M4NextReads : M4ReadCounters {
             posix_memalign(&ptr, 16384, limit * stride)) return false;
         storage.reset(static_cast<uint8_t *>(ptr));
         slots = limit;
+        if (!preempt) preempt = std::make_shared<M4PreemptCtrl>();
         if (ahead == 2) {
             odd = std::make_unique<M4NextReads>();
+            odd->preempt = preempt;
             if (!odd->allocate(limit)) return false;
         }
         reads = dispatch_group_create();
         return reads != nil;
+    }
+
+    void cancel_and_join_all() {
+        if (preempt_enabled() && count) {
+            bank_cancel.store(1, std::memory_order_release);
+            for (int i = 0; i < count; ++i) slot_cancel[i].store(1, std::memory_order_release);
+        }
+        join();
+        count = 0;
+        borrowed = 0;
+        layer = -1;
+        preempted_this_layer = false;
+        if (odd) odd->cancel_and_join_all();
+        if (demand_group) dispatch_group_wait(demand_group, DISPATCH_TIME_FOREVER);
     }
 
     void join() {
@@ -802,6 +865,7 @@ struct M4NextReads : M4ReadCounters {
         // the next forecast, even when ranking overlaps the previous reads.
         count = window.cutoff ? window.admit(il, plan, len[0] + len[1] + len[2]) : plan.count;
         first = borrowed = 0;
+        preempted_this_layer = false;
         uint8_t *slab = nullptr;
         if (vacant && eng && !odd && eng->slru_mem && !eng->all_experts_resident) {
             const auto &cache = eng->layer_lru[il];
@@ -814,27 +878,202 @@ struct M4NextReads : M4ReadCounters {
                 vacant_reads += borrowed;
             }
         }
-        auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
         issued_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        for (int i = 0; i < count; ++i) {
-            ids[i] = plan.choices[i].id;
-            dest[i] = i < borrowed ? slab + (first + i) * l.slot_bytes : storage.get() + i * stride;
-            for (int p = 0; p < 3; ++p) {
-                auto *dst = dest[i] + off[p];
-                const size_t size = len[p];
-                const off_t pos = off_t(src[p] + uint64_t(ids[i]) * size);
-                bool *ok = complete + i * 3 + p;
-                auto *done = finished_ns + i * 3 + p;
+        if (preempt_enabled()) {
+            next_task.store(0, std::memory_order_relaxed);
+            bank_cancel.store(0, std::memory_order_relaxed);
+            for (int i = 0; i < count; ++i) {
+                ids[i] = plan.choices[i].id;
+                dest[i] = i < borrowed ? slab + (first + i) * l.slot_bytes : storage.get() + i * stride;
+                slot_cancel[i].store(0, std::memory_order_relaxed);
+                slot_needed[i].store(0, std::memory_order_relaxed);
+                expert_reclaimed[i] = false;
+                for (int p = 0; p < 3; ++p) {
+                    const int t = i * 3 + p;
+                    plane_state[t].store(0, std::memory_order_relaxed);
+                    plane_helped[t] = false;
+                    complete[t] = false;
+                    finished_ns[t] = 0;
+                }
+            }
+            const int total_tasks = count * 3;
+            const int n_workers = (preempt->workers > 0)
+                ? std::min(total_tasks, preempt->workers)
+                : total_tasks;
+            const int iopol = preempt->iopol;
+            const qos_class_t qos = (iopol == 2) ? QOS_CLASS_UTILITY
+                                  : (iopol == 1) ? QOS_CLASS_USER_INITIATED
+                                                 : QOS_CLASS_USER_INTERACTIVE;
+            auto queue = dispatch_get_global_queue(qos, 0);
+            const size_t chunk = preempt->chunk_bytes;
+            const int mode = preempt->mode;
+            auto *self = this;
+            auto ctrl = preempt;
+            const size_t l0 = len[0], l1 = len[1], l2 = len[2];
+            const size_t o0 = off[0], o1 = off[1], o2 = off[2];
+            const uint64_t s0 = src[0], s1 = src[1], s2 = src[2];
+            for (int w = 0; w < n_workers; ++w) {
                 dispatch_group_async(reads, queue, ^{
-                    *ok = ::pread(fd, dst, size, pos) == ssize_t(size);
-                    *done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    int prev_iop = -1;
+                    if (iopol == 2) {
+                        prev_iop = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
+                        if (prev_iop >= 0) setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY);
+                    }
+                    const size_t tlen[3] = {l0, l1, l2};
+                    const size_t toff[3] = {o0, o1, o2};
+                    const uint64_t tsrc[3] = {s0, s1, s2};
+                    for (;;) {
+                        if (self->bank_cancel.load(std::memory_order_acquire)) break;
+                        const int task = self->next_task.fetch_add(1, std::memory_order_relaxed);
+                        if (task >= total_tasks) break;
+                        const int i = task / 3, p = task % 3;
+                        const size_t size = tlen[p];
+                        int exp = 0;
+                        if (!self->plane_state[task].compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+                            continue;
+                        }
+                        if (self->slot_cancel[i].load(std::memory_order_acquire) ||
+                            self->bank_cancel.load(std::memory_order_acquire)) {
+                            self->complete[task] = false;
+                            self->plane_state[task].store(3, std::memory_order_release);
+                            ctrl->skipped_planes.fetch_add(1, std::memory_order_relaxed);
+                            ctrl->saved_spec_bytes.fetch_add(size, std::memory_order_relaxed);
+                            continue;
+                        }
+                        uint8_t *dst = self->dest[i] + toff[p];
+                        const off_t pos = off_t(tsrc[p] + uint64_t(self->ids[i]) * size);
+                        size_t done = 0;
+                        bool ok = true;
+                        bool aborted = false;
+                        while (done < size) {
+                            if (self->slot_cancel[i].load(std::memory_order_acquire) ||
+                                self->bank_cancel.load(std::memory_order_acquire)) {
+                                ok = false;
+                                aborted = true;
+                                ctrl->aborted_chunks.fetch_add(1, std::memory_order_relaxed);
+                                ctrl->saved_spec_bytes.fetch_add(size - done, std::memory_order_relaxed);
+                                break;
+                            }
+                            if (!self->slot_needed[i].load(std::memory_order_acquire) &&
+                                ctrl->demand_active.load(std::memory_order_acquire) > 0) {
+                                if (mode >= 2) {
+                                    ok = false;
+                                    aborted = true;
+                                    ctrl->aborted_chunks.fetch_add(1, std::memory_order_relaxed);
+                                    ctrl->saved_spec_bytes.fetch_add(size - done, std::memory_order_relaxed);
+                                    break;
+                                }
+                                ctrl->paused_chunks.fetch_add(1, std::memory_order_relaxed);
+                                while (ctrl->demand_active.load(std::memory_order_acquire) > 0 &&
+                                       !self->slot_cancel[i].load(std::memory_order_acquire) &&
+                                       !self->bank_cancel.load(std::memory_order_acquire) &&
+                                       !self->slot_needed[i].load(std::memory_order_acquire)) {
+                                    usleep(25);
+                                }
+                                continue;
+                            }
+                            const size_t step = chunk ? std::min(chunk, size - done) : (size - done);
+                            if (::pread(fd, dst + done, step, pos + off_t(done)) != ssize_t(step)) {
+                                ok = false;
+                                break;
+                            }
+                            done += step;
+                            ctrl->actual_bytes.fetch_add(step, std::memory_order_relaxed);
+                        }
+                        self->finished_ns[task] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        self->complete[task] = ok;
+                        self->plane_state[task].store(ok ? 2 : (aborted ? 3 : 4), std::memory_order_release);
+                    }
+                    if (iopol == 2 && prev_iop >= 0) {
+                        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, prev_iop);
+                    }
                 });
+            }
+        } else {
+            auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+            for (int i = 0; i < count; ++i) {
+                ids[i] = plan.choices[i].id;
+                dest[i] = i < borrowed ? slab + (first + i) * l.slot_bytes : storage.get() + i * stride;
+                for (int p = 0; p < 3; ++p) {
+                    auto *dst = dest[i] + off[p];
+                    const size_t size = len[p];
+                    const off_t pos = off_t(src[p] + uint64_t(ids[i]) * size);
+                    bool *ok = complete + i * 3 + p;
+                    auto *done = finished_ns + i * 3 + p;
+                    dispatch_group_async(reads, queue, ^{
+                        *ok = ::pread(fd, dst, size, pos) == ssize_t(size);
+                        *done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    });
+                }
             }
         }
         projected += count;
         const uint64_t bytes = count * (len[0] + len[1] + len[2]);
         read_bytes += bytes;
         return bytes;
+    }
+
+    // Signal cancellation of false-positive predictions the instant router
+    // misses are known, before GPU encoding or demand I/O begins. Idempotent.
+    template<class Job>
+    void preempt_router(int il, const layer_exp_info &l, const Job *misses, int n) {
+        if (!preempt_enabled() || !count || preempted_this_layer) return;
+        preempted_this_layer = true;
+        const size_t len[3] = {l.gate_exp_bytes, l.up_exp_bytes, l.down_exp_bytes};
+        if (il != layer || n <= 0) {
+            bank_cancel.store(1, std::memory_order_release);
+            for (int i = 0; i < count; ++i) {
+                slot_cancel[i].store(1, std::memory_order_release);
+                for (int p = 0; p < 3; ++p) {
+                    int exp = 0;
+                    if (plane_state[3 * i + p].compare_exchange_strong(exp, 3, std::memory_order_acq_rel)) {
+                        preempt->skipped_planes.fetch_add(1, std::memory_order_relaxed);
+                        preempt->saved_spec_bytes.fetch_add(len[p], std::memory_order_relaxed);
+                    }
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < count; ++i) {
+            bool matched = false;
+            for (int j = 0; j < n; ++j) {
+                if (misses[j].exp_id == ids[i]) { matched = true; break; }
+            }
+            if (!matched) {
+                slot_cancel[i].store(1, std::memory_order_release);
+                for (int p = 0; p < 3; ++p) {
+                    int exp = 0;
+                    if (plane_state[3 * i + p].compare_exchange_strong(exp, 3, std::memory_order_acq_rel)) {
+                        preempt->skipped_planes.fetch_add(1, std::memory_order_relaxed);
+                        preempt->saved_spec_bytes.fetch_add(len[p], std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                slot_needed[i].store(1, std::memory_order_release);
+                // Reclaim true-positive experts whose 3 planes have not started at all:
+                // demand fetch() will read them directly into slab_mem at USER_INTERACTIVE priority.
+                int claimed = 0;
+                for (int p = 0; p < 3; ++p) {
+                    int exp = 0;
+                    if (plane_state[3 * i + p].compare_exchange_strong(exp, 3, std::memory_order_acq_rel)) {
+                        plane_helped[3 * i + p] = true;
+                        ++claimed;
+                    }
+                }
+                if (claimed == 3) {
+                    expert_reclaimed[i] = true;
+                    preempt->reclaimed_experts.fetch_add(1, std::memory_order_relaxed);
+                    preempt->saved_spec_bytes.fetch_add(len[0] + len[1] + len[2], std::memory_order_relaxed);
+                } else if (claimed > 0) {
+                    for (int p = 0; p < 3; ++p) {
+                        if (plane_helped[3 * i + p]) {
+                            preempt->helped_planes.fetch_add(1, std::memory_order_relaxed);
+                            preempt->saved_spec_bytes.fetch_add(len[p], std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // The real router acquired its slots in ordinary sorted order. Exchange
@@ -876,12 +1115,23 @@ struct M4NextReads : M4ReadCounters {
         // The ordinary demand reader would start here. Compare this time
         // against all three completed reads only after the group has joined.
         if (!demand) demand = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (preempt_enabled()) preempt_router(il, l, misses, n);
         join();
         if (window.cutoff && layer == il && std::all_of(complete, complete + 3*count, [](bool x){ return x; }))
             window.observe(il, issued_ns, demand, *std::max_element(finished_ns, finished_ns + 3*count));
         int matched = 0;
+        const bool is_preempt = preempt_enabled();
         for (int i = 0; i < count; ++i) {
-            if (!complete[3*i] || !complete[3*i+1] || !complete[3*i+2]) { ++failures; continue; }
+            if (is_preempt) {
+                bool io_err = false;
+                for (int p = 0; p < 3; ++p)
+                    if (plane_state[3 * i + p].load(std::memory_order_relaxed) == 4) io_err = true;
+                if (io_err) { ++failures; continue; }
+                if (expert_reclaimed[i] || !complete[3*i] || !complete[3*i+1] || !complete[3*i+2]) continue;
+            } else if (!complete[3*i] || !complete[3*i+1] || !complete[3*i+2]) {
+                ++failures;
+                continue;
+            }
             if (il != layer) continue;
             for (int j = 0; j < n; ++j) {
                 if (misses[j].exp_id != ids[i]) continue;
@@ -902,10 +1152,122 @@ struct M4NextReads : M4ReadCounters {
         count = 0;
         borrowed = 0;
         layer = -1;
+        preempted_this_layer = false;
         copied += matched;
         const uint64_t bytes = matched * (l.gate_exp_bytes + l.up_exp_bytes + l.down_exp_bytes);
         saved_bytes += bytes;
         return bytes;
+    }
+
+    // Immediate demand load: cancels false-positive speculative reads, launches
+    // unpredicted & reclaimed demand preads immediately WITHOUT waiting on join(),
+    // copies completed predictions, helps PENDING planes of half-started true
+    // positives directly into slab_mem, and joins only at the end.
+    template<class Job>
+    uint64_t load_preempt(int fd, int il, const layer_exp_info &l, Job *jobs, int n,
+                          uint8_t *slab, uint64_t demand = 0) {
+        if (!demand) demand = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        struct DemandGuard {
+            std::atomic<int> *c;
+            explicit DemandGuard(std::atomic<int> *p) : c(p) { if (c) c->fetch_add(1, std::memory_order_acq_rel); }
+            ~DemandGuard() { if (c) c->fetch_sub(1, std::memory_order_release); }
+        } guard(preempt ? &preempt->demand_active : nullptr);
+
+        preempt_router(il, l, jobs, n);
+
+        int pred_slot[Q4_N_EXP];
+        for (int j = 0; j < n; ++j) {
+            pred_slot[j] = -1;
+            if (il == layer && count > 0) {
+                for (int i = 0; i < count; ++i) {
+                    if (!expert_reclaimed[i] && ids[i] == jobs[j].exp_id) {
+                        pred_slot[j] = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (count > 0) preempt->early_batches.fetch_add(1, std::memory_order_relaxed);
+
+        const size_t total_jobs = size_t(n) * 3;
+        const size_t sz0 = l.gate_exp_bytes, sz1 = l.up_exp_bytes, sz2 = l.down_exp_bytes;
+        const size_t tg0 = l.slot_off_gate, tg1 = l.slot_off_up, tg2 = l.slot_off_down;
+        const uint64_t sr0 = l.gate_off, sr1 = l.up_off, sr2 = l.down_off;
+        auto *self = this;
+        const int *ps = pred_slot;
+        const int b_first = first, b_count = borrowed;
+        const size_t s_bytes = l.slot_bytes;
+        dispatch_apply(total_jobs, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t k) {
+            const size_t sizes[3] = {sz0, sz1, sz2};
+            const size_t targets[3] = {tg0, tg1, tg2};
+            const uint64_t sources[3] = {sr0, sr1, sr2};
+            const size_t j = k / 3, plane = k % 3;
+            const auto &job = jobs[j];
+            const size_t len = sizes[plane];
+            uint8_t *dst = slab + size_t(job.slot) * s_bytes + targets[plane];
+            const uint64_t src = sources[plane] + uint64_t(job.exp_id) * len;
+            const int pi = ps[j];
+            if (pi >= 0) {
+                const int task = 3 * pi + int(plane);
+                if (self->plane_helped[task]) {
+                    const bool ok = ::pread(fd, dst, len, (off_t)src) == ssize_t(len);
+                    self->finished_ns[task] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    self->complete[task] = ok;
+                    self->plane_state[task].store(ok ? 2 : 4, std::memory_order_release);
+                    return;
+                }
+                int st = self->plane_state[task].load(std::memory_order_acquire);
+                int spins = 0;
+                while (st == 1 && spins < 200) {
+                    usleep(10);
+                    ++spins;
+                    st = self->plane_state[task].load(std::memory_order_acquire);
+                }
+                if (st == 2) {
+                    if (dst != self->dest[pi] + targets[plane])
+                        memcpy(dst, self->dest[pi] + targets[plane], len);
+                    return;
+                }
+                // If still running after 2 ms (e.g. OS throttled background thread),
+                // cancel this staging slot and read directly into disjoint slab_mem
+                // (never skip wait if vacant-borrowing into the same dst).
+                if (st == 1) {
+                    if (dst == self->dest[pi] + targets[plane]) {
+                        while ((st = self->plane_state[task].load(std::memory_order_acquire)) == 1) usleep(10);
+                        if (st == 2) return;
+                    } else {
+                        self->slot_cancel[pi].store(1, std::memory_order_release);
+                    }
+                }
+                // Fallback for aborted/failed/timed-out speculative plane: read directly into dst.
+                ::pread(fd, dst, len, (off_t)src);
+                return;
+            }
+            // If vacant borrowing was active and a cancelled borrowed slot is reused by
+            // an unpredicted miss, wait for its cancelled writer to exit before overwriting.
+            if (b_count > 0 && job.slot >= b_first && job.slot < b_first + b_count) {
+                const int bi = job.slot - b_first;
+                const int task = 3 * bi + int(plane);
+                while (self->plane_state[task].load(std::memory_order_acquire) == 1) usleep(10);
+            }
+            ::pread(fd, dst, len, (off_t)src);
+        });
+
+        // Release D2 pause before join() so other bank can resume while we reap.
+        if (preempt) {
+            preempt->demand_active.fetch_sub(1, std::memory_order_release);
+            guard.c = nullptr;
+        }
+        const uint64_t reused = consume(il, l, jobs, n, demand);
+        if (vacant && reused) {
+            int placed = 0;
+            for (int j = 0; j < n; ++j)
+                placed += jobs[j].prefetched == slab + size_t(jobs[j].slot) * l.slot_bytes;
+            in_place += placed;
+            in_place_bytes += placed * (l.gate_exp_bytes + l.up_exp_bytes + l.down_exp_bytes);
+            if (placed == n) ++bypassed;
+        }
+        return reused;
     }
 
     template<class Job, class Fetch>
@@ -1680,6 +2042,7 @@ struct q4_m4_state {
 
     id<MTLCommandBuffer> pending_shexp_cb = nil;
     id<MTLCommandBuffer> pending_moe_cb   = nil;
+    int chat_prefetch_mode = 0; // 0=off, 1=D2 conservative (history_d2), 2=D2 wide (wide_d2)
 
     q4h_m4_stats_t stats = {};
 };
@@ -2127,6 +2490,11 @@ static inline void m4_encode_next_route(q4h_engine_t *eng, q4_m4_state *s,
 #endif
     auto &next = s->next_route;
     if (!next.logits || unsigned(il) >= 39 || T < 1 || T > M4_MAX_VERIFY_T) return;
+    if (s->next_reads && s->next_reads->preempt && s->next_reads->preempt->adaptive_enabled &&
+        !s->next_reads->preempt->adaptive_active) {
+        ++s->next_reads->preempt->adaptive_skipped;
+        return;
+    }
     const int target = il + (s->next_reads ? s->next_reads->distance() : 1);
     if (target >= 40) return;
     // Project the current post-attention residual through the target layer's
@@ -2932,6 +3300,23 @@ void q4h_m4_hybrid_end_decode(q4h_engine_t *eng) {
         printf("[q4h_m4] read deadlines distance=%d ready=%llu late=%llu window_us=%.2f early_us=%.2f late_us=%.2f\n",
                reader.distance(), r.ready, r.late, r.copied ? r.window_ns * .001 / r.copied : 0.,
                r.ready ? r.early_ns * .001 / r.ready : 0., r.late ? r.late_ns * .001 / r.late : 0.);
+        if (reader.preempt && reader.preempt->mode > 0) {
+            const auto &pc = *reader.preempt;
+            printf("[q4h_m4] preempt reads mode=%d chunk_kb=%zu workers=%d iopol=%d "
+                   "skipped_planes=%llu aborted_chunks=%llu reclaimed_exp=%llu helped_planes=%llu "
+                   "paused_chunks=%llu early_batches=%llu adaptive_skip=%llu actual_MB=%.3f saved_spec_MB=%.3f planned_MB=%.3f\n",
+                   pc.mode, pc.chunk_bytes / 1024, pc.workers, pc.iopol,
+                   (unsigned long long)pc.skipped_planes.load(),
+                   (unsigned long long)pc.aborted_chunks.load(),
+                   (unsigned long long)pc.reclaimed_experts.load(),
+                   (unsigned long long)pc.helped_planes.load(),
+                   (unsigned long long)pc.paused_chunks.load(),
+                   (unsigned long long)pc.early_batches.load(),
+                   (unsigned long long)pc.adaptive_skipped,
+                   pc.actual_bytes.load() / 1e6,
+                   pc.saved_spec_bytes.load() / 1e6,
+                   r.read_bytes / 1e6);
+        }
         printf("[q4h_m4] next reads cap=%d passes=%llu used=%llu/%llu requested=%llu reused=%llu failures=%llu join_ms=%.3f plan_ms=%.3f\n",
                n.limit, n.passes, r.copied, r.projected, r.read_bytes, r.saved_bytes, r.failures, r.waited, n.ms);
         s->next_reads.reset();
@@ -4073,6 +4458,20 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         if (!is_mtp && s->next_reads && s->next_reads->vacant)
             s->next_reads->place(il, lru, misses, n_misses, exp_to_slot);
         lru.end_batch(T, wide_verify);
+        // Signal early preemption of false-positive speculative reads immediately
+        // once real router misses are known (even before encoding GPU sh_cb!).
+        if (!is_mtp && s->next_reads && s->next_reads->preempt_enabled()) {
+            s->next_reads->bank(il).preempt_router(il, L, misses, n_misses);
+            auto &pc = *s->next_reads->preempt;
+            if (pc.adaptive_enabled) {
+                pc.adaptive_miss_ema = pc.adaptive_miss_ema * 0.97f + float(n_misses) * 0.03f;
+                if (pc.adaptive_active && pc.adaptive_miss_ema < 1.75f && n_misses < 4) {
+                    pc.adaptive_active = false;
+                } else if (!pc.adaptive_active && (pc.adaptive_miss_ema > 2.15f || n_misses >= 4)) {
+                    pc.adaptive_active = true;
+                }
+            }
+        }
 
         for (int i = 0; i < T * Q4_TOP_K; i++) {
             slot_ids[i] = exp_to_slot[r_ids[i]];
@@ -4091,7 +4490,12 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     // joins before the first command buffer that consumes any of them.
     auto *reader = is_mtp ? nullptr : s->next_reads.get();
     auto *ahead = reader ? &reader->bank(il) : nullptr;
-    const bool parallel = reader && reader->demand_group;
+    // Only dispatch through async demand_group + load_preempt when this layer actually has
+    // prefetched experts to consume/preempt. When ahead->count == 0 (e.g. adaptive gate idle
+    // on high-SLRU warm turns), use direct synchronous fetch() so the main decode thread stays
+    // on P-cores (no dispatch_group_wait sleep!) while keeping chained GPU trunks at full speed.
+    const bool has_ahead = ahead && ahead->count > 0;
+    const bool parallel = reader && reader->demand_group && has_ahead;
     const bool early_reads = n_misses && (s->decode_reads || parallel) && !is_mtp && T <= M4_MAX_VERIFY_T;
     const bool gated = early_reads && parallel && next_trunk && append_trunk && submission && reader->fence.event;
     const uint64_t ticket = gated ? ++reader->fence.batches : 0;
@@ -4165,8 +4569,12 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         const auto demand = parallel ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         dispatch_group_async(parallel ? reader->demand_group : s->decode_reads,
                              dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            if (parallel) *saved = ahead->load(il, Li, mp, n_misses, slab_mem, fetch, demand);
-            else fetch();
+            if (parallel) {
+                if (ahead->preempt_enabled())
+                    *saved = ahead->load_preempt(fetch_fd, il, Li, mp, n_misses, slab_mem, demand);
+                else
+                    *saved = ahead->load(il, Li, mp, n_misses, slab_mem, fetch, demand);
+            } else fetch();
             *elapsed = (CFAbsoluteTimeGetCurrent() - io_start) * 1000.0;
             if (ticket) {
                 // All copies, direct reads and retries finished. The worker
@@ -4337,6 +4745,11 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             s->pending_moe_cb = cb;
         }
     };
+    if (ahead && forecast && !planned && fuse_next_ane && n_misses == 0) {
+        const auto start = CFAbsoluteTimeGetCurrent();
+        plan_reads();
+        next.ms += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+    }
     id<MTLCommandBuffer> sh_cb = nil;
     if (n_misses > 0) {
         // CB 1 (ASYNC): Run ShExp (if GPU) + ALL HIT MoE experts on GPU RIGHT NOW while CPU runs 3x-QD NVMe pread!
@@ -4358,8 +4771,12 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
 
         if (!early_reads) {
             const double t0 = CFAbsoluteTimeGetCurrent();
-            if (ahead) reused = ahead->load(il, L, misses, n_misses, slab_mem, fetch);
-            else fetch();
+            if (ahead) {
+                if (ahead->preempt_enabled())
+                    reused = ahead->load_preempt(fetch_fd, il, L, misses, n_misses, slab_mem);
+                else
+                    reused = ahead->load(il, L, misses, n_misses, slab_mem, fetch);
+            } else fetch();
             io_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
         }
 
@@ -4440,6 +4857,11 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             s->stats.trunk_read_bytes += read_bytes;
             s->stats.ms_moe_io += io_ms;
         }
+        if (!parallel && ahead && forecast && !planned && fuse_next_ane) {
+            const auto start = CFAbsoluteTimeGetCurrent();
+            plan_reads();
+            next.ms += (CFAbsoluteTimeGetCurrent() - start) * 1000;
+        }
         if (hit_pages) hit_pages->finish();
         finish_experts(moe_cb);
         s->pending_shexp_cb = sh_cb;
@@ -4507,7 +4929,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             if (!planned) plan_reads();
             // With distance two, demand for L and speculation for L+2
             // use the same bank. The copy in fetch() has already returned.
-            const auto bytes = s->has_tail(target) ? 0 :
+            // In interactive chat mode, skip speculative reads when headroom is tight
+            // (< 900 MiB) so prefetch never amplifies VM compression or competes with trims.
+            const bool low_mem_chat = s->chat_prefetch_mode > 0 && m4_avail_memory_bytes() < (900ULL << 20);
+            const auto bytes = (s->has_tail(target) || low_mem_chat) ? 0 :
                 ahead->submit(fetch_fd, target, eng->layers[target], next, eng);
             eng->stats.ssd_bytes_read += bytes;
             s->stats.trunk_read_bytes += bytes;
@@ -7041,21 +7466,29 @@ static double m4_slru_trim_cold_core(
 
     size_t avail_now = m4_avail_memory_bytes();
     size_t sys_wired = 0, sys_total = 0;
-    const bool sys_wired_high = q4_m4_state::system_wired_exceeds(0.66, &sys_wired, &sys_total);
+    const bool sys_wired_high = q4_m4_state::system_wired_exceeds(0.74, &sys_wired, &sys_total);
     if (avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
 
     size_t filled_bytes = 0;
+    size_t cap_bytes = 0;
     for (int il = 0; il < 40; il++) {
-        size_t end_off = eng->layers[il].slab_byte_off +
-                         (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
+        size_t layer_cap = (size_t)eng->layer_lru[il].n_slots * eng->layers[il].slot_bytes;
+        size_t end_off = eng->layers[il].slab_byte_off + layer_cap;
         if (end_off > borrow_start) continue; // borrowed tail is invalidated separately
+        cap_bytes += layer_cap;
         filled_bytes += (size_t)eng->layer_lru[il].n_filled * eng->layers[il].slot_bytes;
     }
     if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return 0.0;
+    // Prevent compounding trim loops (e.g. 5.0 -> 3.3 -> 2.3 GB) when MADV_FREE_REUSABLE
+    // hasn't yet reduced kernel wire_count: never trim below 55% of capacity unless per-process
+    // avail itself is critically low (< 700 MiB).
+    if (avail_now >= (700ULL << 20) && cap_bytes > 0 && filled_bytes <= (size_t)(cap_bytes * 0.58)) {
+        return 0.0;
+    }
 
     size_t deficit = (avail_now < target_avail_bytes) ? (target_avail_bytes - avail_now) : 0;
     if (sys_wired_high && sys_total > 0) {
-        const size_t target_wired = (size_t)((double)sys_total * 0.58);
+        const size_t target_wired = (size_t)((double)sys_total * 0.66);
         if (sys_wired > target_wired) {
             deficit = std::max(deficit, sys_wired - target_wired);
         }
@@ -7180,6 +7613,12 @@ double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double m
     m4_join_ple(s);
     if (s->decode_reads) dispatch_group_wait(s->decode_reads, DISPATCH_TIME_FOREVER);
     if (s->mtp_load)     dispatch_group_wait(s->mtp_load, DISPATCH_TIME_FOREVER);
+    if (s->next_reads) {
+        s->next_reads->cancel_and_join_all();
+        s->next_route.layer = -1;
+    }
+    if (s->pending_shexp_cb) { [s->pending_shexp_cb waitUntilCompleted]; s->pending_shexp_cb = nil; }
+    if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
     double clamped_keep = std::max(0.35, std::min(0.90, min_keep_frac));
     size_t target_bytes = (size_t)(std::max(512.0, target_avail_mb) * 1048576.0);
     return m4_slru_trim_cold_core(eng, eng->slru_bytes, target_bytes, clamped_keep, "q4h_slru_trim_pressure");
@@ -7194,6 +7633,78 @@ void q4h_m4_unlock_slab(q4h_engine_t *eng) {
     if (had_pins) {
         printf("[q4h_m4] unlocked pinned SLRU slab (%.1f MiB) | avail=%.0f MiB\n",
                prev_mb, m4_avail_memory_bytes() / 1048576.0);
+        fflush(stdout);
+    }
+}
+
+static inline bool m4_want_chain_gpu_trunk(const q4_m4_state *s) {
+    if (!s || s->ane_shexp_launch) return false;
+    const char *chain = getenv("Q4H_CHAIN_GPU_TRUNK");
+    // Default ON whenever GPU shared experts are active (fuses MoE(L) + Trunk(L+1) into 1 CB
+    // across all contiguous GPU transitions); Q4H_CHAIN_GPU_TRUNK=0 still disables for A/B tests.
+    return !chain || strcmp(chain, "0") != 0;
+}
+
+static void m4_activate_chat_preempt_prefetch(q4h_engine_t *eng, q4_m4_state *s) {
+    if (!eng || !s || s->chat_prefetch_mode <= 0 || eng->all_experts_resident) return;
+    if (s->next_reads || s->next_route.logits) return;
+    if (getenv("Q4H_NEXT_MISSES") || getenv("Q4H_NEXT_HITS")) return;
+    if (s->decode_reads || s->evicted.enabled || s->staging.data) return;
+    const bool wide_d2 = (s->chat_prefetch_mode >= 2);
+    const int cap = wide_d2 ? 8 : 6;
+    const int ahead = wide_d2 ? 2 : 1;
+    auto reads = std::make_unique<M4NextReads>();
+    if (!reads->allocate(cap, ahead)) return;
+    auto &pc = *reads->preempt;
+    pc.mode = 1;                    // targeted false-positive cancel + D2 cross-bank pause-and-resume
+    // D1 Precision has ~95% hit rate (99.5% of planes never cancel), so whole-plane pread (chunk=0)
+    // cuts syscalls 3x and avoids CPU contention with ANE GDN; D2 Wide (~75% hit) keeps 128 KiB chunks.
+    pc.chunk_bytes = wide_d2 ? (128 * 1024) : 0;
+    pc.workers = 4;                 // 4 workers saturate NVMe QD without starving ANE GDN or P-cores
+    // Always use QOS_CLASS_USER_INITIATED (iopol=1) rather than QOS_CLASS_UTILITY (iopol=2)
+    // in interactive chat: under tight memory (<900 MB avail), XNU starves UTILITY/IOPOL_UTILITY
+    // threads for seconds, causing priority inversion when demand join() waits on them.
+    pc.iopol = 1;
+    const char *adapt = getenv("Q4H_NEXT_ADAPTIVE");
+    pc.adaptive_enabled = (!adapt || strcmp(adapt, "0") != 0);
+    pc.adaptive_active = true;
+    pc.adaptive_miss_ema = 4.0f;
+    reads->predictor = std::make_unique<q4_predict::History>();
+    reads->predictor->wide = wide_d2;
+    reads->predictor->model = wide_d2 ? &q4_predict::distance_two : &q4_predict::twelve;
+    reads->demand_group = dispatch_group_create();
+    s->chain_gpu_trunk = m4_want_chain_gpu_trunk(s);
+    const char *fence_env = getenv("Q4H_DEMAND_FENCE");
+    const bool want_fence = (!fence_env || strcmp(fence_env, "0") != 0);
+    if (want_fence && s->chain_gpu_trunk && reads->demand_group) {
+        reads->fence.event = [eng->dev newSharedEvent];
+    }
+    id<MTLBuffer> logits = [eng->dev newBufferWithLength:Q4_N_EXP * M4_MAX_VERIFY_T * sizeof(float)
+                                                 options:MTLResourceStorageModeShared];
+    if (!logits || !reads->demand_group) return;
+    s->next_route = {};
+    s->next_route.limit = cap;
+    s->next_route.logits = logits;
+    s->next_reads = std::move(reads);
+    printf("[q4h_m4] preempt prefetch active: mode=%d (D%d %s cap=%d chunk=%zuKB workers=%d iopol=%d chain=%d fence=%d adaptive=%d)\n",
+           s->chat_prefetch_mode, ahead, wide_d2 ? "wide_d2" : "history12", cap, pc.chunk_bytes / 1024, pc.workers, pc.iopol,
+           s->chain_gpu_trunk ? 1 : 0, s->next_reads->fence.event ? 1 : 0, pc.adaptive_enabled ? 1 : 0);
+    fflush(stdout);
+}
+
+void q4h_m4_set_preempt_prefetch(q4h_engine_t *eng, int mode) {
+    if (!eng || !eng->m4_state) return;
+    if (getenv("Q4H_NEXT_MISSES") || getenv("Q4H_NEXT_HITS")) return;
+    auto *s = (q4_m4_state *)eng->m4_state;
+    const int clamped = std::clamp(mode, 0, 2);
+    if (s->chat_prefetch_mode == clamped && ((clamped == 0) == (!s->next_reads))) return;
+    s->chat_prefetch_mode = clamped;
+    s->next_reads.reset();
+    s->next_route = {};
+    if (clamped > 0) {
+        m4_activate_chat_preempt_prefetch(eng, s);
+    } else {
+        printf("[q4h_m4] preempt prefetch disabled\n");
         fflush(stdout);
     }
 }
@@ -7220,6 +7731,12 @@ void q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib) {
     s->lock_paused = false;
     s->lock_fail = 0;
     s->lock_last_errno = 0;
+}
+
+double q4h_m4_system_wired_frac(void) {
+    size_t wired = 0, total = 0;
+    (void)q4_m4_state::system_wired_exceeds(0.0, &wired, &total);
+    return (total > 0) ? ((double)wired / (double)total) : 0.0;
 }
 
 bool q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng) {
@@ -7544,6 +8061,10 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
         s->pf_router_seed = {};
     }
     s->pf_seed_limit = 0;
+    s->chain_gpu_trunk = m4_want_chain_gpu_trunk(s);
+    if (s->chat_prefetch_mode > 0 && !s->next_reads) {
+        m4_activate_chat_preempt_prefetch(eng, s);
+    }
     double t_free0 = CFAbsoluteTimeGetCurrent();
     @autoreleasepool {
         if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
@@ -8036,7 +8557,7 @@ static void m4_hybrid_run_gpu_layers_impl(
         [enc setBytes:&uT length:4 atIndex:3];
         [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-        m4_encode_next_route(eng, s, enc, il, T);
+        if (!use_seq_pf) m4_encode_next_route(eng, s, enc, il, T);
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
         if (!(skip_last_moe && il == il_end - 1)) {
@@ -8342,7 +8863,7 @@ void q4h_m4_hybrid_ane_post(
             [enc dispatchThreads:MTLSizeMake(Q4_D, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
 
-        m4_encode_next_route(eng, s, enc, il, T);
+        if (!use_seq_pf) m4_encode_next_route(eng, s, enc, il, T);
         m4_encode_hc_mix(eng, s, enc, il, true, T);
         m4_encode_router(eng, enc, il, T);
         m4_encode_pack_shexp_ane(eng, s, enc, T);
@@ -8838,8 +9359,7 @@ void q4h_m4_hybrid_mtp_catchup(
                 M4RouterSeed::parse_limit(getenv("Q4H_ANE_SHARED_MIN_MISSES"), 6 * Q4_TOP_K);
         }
         if (s->duo_long && s->pf_duo_two_pass && s->decode_window_slots == 1) {
-            const char *chain = getenv("Q4H_CHAIN_GPU_TRUNK");
-            s->chain_gpu_trunk = chain && !strcmp(chain, "1") && !s->ane_shexp_launch;
+            s->chain_gpu_trunk = m4_want_chain_gpu_trunk(s);
             auto &next = s->next_route;
             next.limit = M4RouterSeed::parse_limit(getenv("Q4H_NEXT_HITS"), M4NextRoute::max_count);
             if (!next.limit && !s->decode_reads && !s->evicted.enabled && !s->staging.data) {
@@ -8847,8 +9367,20 @@ void q4h_m4_hybrid_mtp_catchup(
                 if (next.limit) {
                     auto reads = std::make_unique<M4NextReads>();
                     const int distance = M4RouterSeed::parse_limit(getenv("Q4H_NEXT_DISTANCE"), 2);
-                    if (reads->allocate(next.limit, distance == 2 ? 2 : 1)) s->next_reads = std::move(reads);
-                    else next.limit = 0;
+                    if (reads->allocate(next.limit, distance == 2 ? 2 : 1)) {
+                        if (const int pm = M4RouterSeed::parse_limit(getenv("Q4H_NEXT_PREEMPT"), 2); pm > 0) {
+                            auto &pc = *reads->preempt;
+                            pc.mode = pm;
+                            const char *ck = getenv("Q4H_NEXT_CHUNK_KB");
+                            const int chunk_kb = ck ? std::clamp(atoi(ck), 0, 1024) : 128;
+                            pc.chunk_bytes = size_t(chunk_kb) * 1024;
+                            const char *wk = getenv("Q4H_NEXT_WORKERS");
+                            pc.workers = wk ? std::clamp(atoi(wk), 0, 8) : 3;
+                            const char *ip = getenv("Q4H_NEXT_IOPOL");
+                            pc.iopol = ip ? std::clamp(atoi(ip), 0, 2) : 0;
+                        }
+                        s->next_reads = std::move(reads);
+                    } else next.limit = 0;
                 }
             }
             if (next.limit)
@@ -8872,6 +9404,14 @@ void q4h_m4_hybrid_mtp_catchup(
                     p.wide = !strncmp(model, "wide", 4);
                     if (fit12) p.model = &q4_predict::twelve;
                     if (d2) p.model = &q4_predict::distance_two;
+                    if (const char *prob = getenv("Q4H_NEXT_PROB")) {
+                        const int pct = std::clamp(atoi(prob), 50, 99);
+                        if (pct >= 50 && pct <= 99) {
+                            const float pf = float(pct) / 100.f;
+                            p.custom_cutoff = std::log(pf / (1.f - pf));
+                            p.has_custom_cutoff = true;
+                        }
+                    }
                     if (const auto opt = getenv("Q4H_NEXT_OVERLAP"); opt && !strcmp(opt, "1"))
                         s->next_reads->demand_group = dispatch_group_create();
                     if (const auto opt = getenv("Q4H_DEMAND_FENCE"); opt && !strcmp(opt, "1") &&

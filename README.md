@@ -1,8 +1,8 @@
-# Anemll Forge (`v0.1.4-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A19 Pro & A20 Pro)
+# Anemll Forge (`v0.1.5-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A19 Pro & A20 Pro)
 
 ![Anemll Forge v0.1.3-alpha: 56.4B Qwen4-35B-A3B on Apple A20 Pro (iOS 27.2+) — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: Research Preview (`v0.1.4`, branch `qwen4-35B`).**
+> **Status: Research Preview (`v0.1.5`, branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 17 Pro / 17 Pro Max (Apple A19 Pro, `h18p`)** and **iPhone 18 Pro / 18 Pro Max / Duo (Apple A20 Pro, `h19p`)** running **iOS 27.0–27.3+** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming** — with an opt-in **Pi-inspired on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, local file tools, 1-tap full-screen HTML5 runner + headless `html_test()`, iOS Files app workspace, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
 >
 > **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo (iOS 27.0+)** without Xcode, or build from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
@@ -13,9 +13,20 @@
 
 ---
 
-## What's New in `v0.1.4`
+## What's New in `v0.1.5`
 
-See [`HISTORY.md`](HISTORY.md), the [iOS settings & reproduction guide](research/qwen4/ios_qwen4_verify/README.md), and the [complete optimization log since `0.1.2`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) for full details.
+See [`HISTORY.md`](HISTORY.md), the [predictive caching & preemptive I/O study](research/qwen4/expert_prefetch/README.md#preemptible-chunked-io-and-adaptive-chat-prefetch-v015), the [iOS settings & reproduction guide](research/qwen4/ios_qwen4_verify/README.md), and the [complete optimization log since `0.1.2`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) for full details.
+
+- **Restored Sustained `50–55 tok/s` Interactive Decode (`Q4H_SPIN_US=1500`):** Fixed a `v0.1.4` regression where `Q4H_SPIN_US=0` let iOS/XNU CLPC demote low-duty-cycle decode threads onto E-cores during sustained 500–800 token replies (`55.2 → 30.5 tok/s`, ANE host wait `12.2 → 41.5 ms/c`, PLE GEMM `3×` slower).
+- **GPU Shared Experts Default + Chained GPU Trunks on A20 Pro (`h19p`):** Hardware matrix + `serious` thermal `A/B/B/A` tests showed **GPU shared experts** beat 40L ANE shared experts across `nominal`, `fair`, and `serious` thermal states (**`52.7–55.2 t/s` nominal**, **`35.9 vs 32.1 t/s` avg at `serious` thermal**, **`-135 MB` RAM**, **`-22%` CPU**, **`-15%` energy**), while unlocking **`chain_gpu_trunk`** (fusing `MoE(L) + Trunk(L+1)` into one Metal CB on all 32 contiguous GPU transitions). Single-ANE **A19 Pro (`h18p`)** keeps **`0L GDN + 40L Mode-1 ANE ShExp`** as default.
+- **Adaptive Preemptible Speculative Expert Prefetch (Opt-In, Zero-Overhead When Warm):** Implemented ProMoE-style lock-free per-plane preemption (`Q4H_NEXT_PREEMPT`), `MTLSharedEvent` demand fencing, `has_ahead` direct-fetch fast-path (preserving P-core residency), whole-plane `w=4` for `D1 Precision`, adaptive miss-rate gating (`Q4H_NEXT_ADAPTIVE`), and pre-SGEMM candidate short-circuiting in [`q4_predict.h`](research/qwen4/m6_ane/q4_predict.h) (`plan_ms` `-4×`). Verified on Duo: **zero slowdown on warm 94%-SLRU Tetris (`52.55 vs 51.57 t/s`)** and **`+13.0–14.2%` drafter-normalized speedup (`-22%` SSD I/O, `94.3%` precision)** under heavy SSD load (`3,072 MiB`, `85%` SLRU); full notes in [`research/qwen4/expert_prefetch/README.md`](research/qwen4/expert_prefetch/README.md#preemptible-chunked-io-and-adaptive-chat-prefetch-v015).
+- **iOS Game Mode (`LSSupportsGameMode = true`) `8.00 GiB` Per-Process Memory Limit:** Raises per-process Jetsam headroom from `6.00 → 8.00 GiB` (`+2.00 GiB`) on iOS `27.2`/`27.3` with live `App Memory Limit` readout in Engine Settings (12 GB iPhones remain safely capped at `<= 5.75 GB` to avoid physical `vm-pageshortage`; `>= 16 GB` devices unlock up to `7.25 GB`).
+- **CoreAI ANE Cache Reliability & Blocking Clear & Rebuild:** Added automatic targeted `deleteEntries` recovery for `shexp_all40_t6.aimodel` (fixing `"ANE OFF"` on iPhone 17 Pro after app updates), serialized `StreamChunkCompileGate` + removed mid-stream `deleteAll()` (fixing `chunk 5/10` prefill stalls on iOS `27.2`), and upgraded **Settings → Clear & Rebuild CoreAI ANE Cache** to compile all installed bundles (`13/13` on A20 Pro, `1/1` on A19 Pro) with a live progress bar while waiting for full completion + engine reload.
+- **Agent & UI Fixes:** Fresh live HN `front_page` + 24h AI Tech News (`reloadIgnoringLocalCacheData`), hardened `extractLastHTMLBlock` so tiny comment snippets never overwrite `latest.html`, restored simple `"Make a game of tetris in HTML"` shortcut in non-agentic mode, and removed proactive `pLvl == 0` SLRU trims that previously caused mid-generation cache drops.
+
+---
+
+## Previous Highlights (`v0.1.4`)
 
 ### 1. Universal CoreAI `.aimodel` Bundles (iOS `27.0–27.3+`) & Apple A19 Pro (`h18p`) Support
 - **Zero OS-Version Lock-In (`iOS 27.0+`):** Shipped universal source `.aimodel` packages (`coreai-build package --platform iOS --min-deployment-version 27.0`) on [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE) (`main`), replacing OS-locked precompiled `.aimodelc` binaries that broke across `MPSGraph 7.0.63 / 7.1.2 / 7.3.5`. Each iPhone compiles natively once into `AIModelCache` (`0.25–0.31s` warm load thereafter). Devices on iOS `27.0`/`27.1` automatically purge legacy `.aimodelc` + CoreAI/Metal caches; devices on `27.2`/`27.3` get a 1-tap upgrade prompt in **Weights**.

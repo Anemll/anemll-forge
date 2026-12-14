@@ -23,7 +23,8 @@ def settings(policy, verb_hint=False, nax_verify=False, match_slots=False, read_
              poll_lead_us=0, draft_miss_cap=None, vacant=False, resident_draft=False, retain_tail=0,
              projection_views=False, parallel_demand=False, seed_limit=96, norm64=0, draft_drop_pct=None,
              diverse_slots=0, gpu_chain=False, seed_lookahead=0, draft_prefix=32768, draft_forms=False,
-             fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None):
+             fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None,
+             preempt=0, preempt_chunk_kb=128, preempt_workers=6, preempt_iopol=2):
     if policy not in POLICIES:
         raise ValueError(f"Unsupported policy {policy}")
     env = {**BONDED, "Q4H_PROFILE_CYCLES": "1", "Q4H_DEBUG_MEM": "1", "Q4H_PROFILE_SH": "1"}
@@ -119,6 +120,15 @@ def settings(policy, verb_hint=False, nax_verify=False, match_slots=False, read_
     if policy != "none":
         env["Q4H_NEXT_MISSES"] = str(read_cap)
         env["Q4H_NEXT_DISTANCE"] = str(distance or 1)
+    if preempt:
+        if policy == "none":
+            raise ValueError("Preemptible speculative I/O requires an active read policy")
+        if preempt not in (1, 2):
+            raise ValueError("Expected preempt mode 1 (pause/resume) or 2 (abort)")
+        env["Q4H_NEXT_PREEMPT"] = str(preempt)
+        env["Q4H_NEXT_CHUNK_KB"] = str(preempt_chunk_kb)
+        env["Q4H_NEXT_WORKERS"] = str(preempt_workers)
+        env["Q4H_NEXT_IOPOL"] = str(preempt_iopol)
     if policy in LEARNED:
         env["Q4H_NEXT_MODEL"] = policy
     if verb_hint:
@@ -138,7 +148,8 @@ def launch(device, policy, log, mtp=5, verb_hint=False, nax_verify=False, match_
            read_cap=3, distance=None, poll_lead_us=0, draft_miss_cap=None, vacant=False, resident_draft=False,
            retain_tail=0, projection_views=False, parallel_demand=False, seed_limit=96, norm64=0,
            draft_drop_pct=None, diverse_slots=0, gpu_chain=False, seed_lookahead=0, draft_prefix=32768,
-           draft_forms=False, fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None):
+           draft_forms=False, fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None,
+           preempt=0, preempt_chunk_kb=128, preempt_workers=6, preempt_iopol=2):
     if diverse_slots and mtp != 11:
         raise ValueError("The diverse cache requires MTP11")
     cmd = ["xcrun", "devicectl", "device", "process", "launch", "--device", device,
@@ -148,7 +159,8 @@ def launch(device, policy, log, mtp=5, verb_hint=False, nax_verify=False, match_
                                poll_lead_us, draft_miss_cap, vacant, resident_draft, retain_tail, projection_views,
                                parallel_demand, seed_limit, norm64, draft_drop_pct, diverse_slots, gpu_chain,
                                seed_lookahead, draft_prefix, draft_forms, fp_grid, read_window, demand_fence,
-                               hit_pages, verify_cols), **json.loads(os.environ.get("Q4H_EXTRA_ENV", "{}"))}),
+                               hit_pages, verify_cols, preempt, preempt_chunk_kb, preempt_workers, preempt_iopol),
+                       **json.loads(os.environ.get("Q4H_EXTRA_ENV", "{}"))}),
            "--timeout", os.environ.get("Q4H_TIMEOUT", "160"), BUNDLE, "--", "-hybrid_full",
            "-max_ctx", "32768", "-moe_cache_mib", CACHE_MIB, "-prompt", os.environ.get("Q4H_PROMPT", "prefill18k"),
            "-n_gen", N_GEN, "-runs", RUNS, "-long_prefill", "duoRetrieval",
@@ -164,7 +176,8 @@ def verify(log, policy, require_target=False, mtp=5, verb_hint=False, nax_verify
            read_cap=3, distance=None, poll_lead_us=0, draft_miss_cap=None, vacant=False, resident_draft=False,
            retain_tail=0, projection_views=False, parallel_demand=False, seed_limit=96, norm64=0,
            draft_drop_pct=None, diverse_slots=0, gpu_chain=False, seed_lookahead=0, draft_prefix=32768,
-           draft_forms=False, fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None):
+           draft_forms=False, fp_grid=False, read_window=0, demand_fence=False, hit_pages=0, verify_cols=None,
+           preempt=0, preempt_chunk_kb=128, preempt_workers=6, preempt_iopol=2):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ios_qwen4_verify"))
     from verify_duo_benchmark import check
     text = log.read_text()
@@ -220,7 +233,7 @@ def verify(log, policy, require_target=False, mtp=5, verb_hint=False, nax_verify
           draft_drop_pct=draft_drop_pct, diverse_slots=diverse_slots, require_gpu_chain=gpu_chain,
           seed_lookahead=seed_lookahead, draft_forms=draft_forms, fp_grid=fp_grid, read_window=read_window,
           demand_fence=demand_fence, hit_pages=hit_pages, verify_cols=(verify_cols or 64) if nax_verify else None)
-    for line in re.findall(r"^\[q4h_m4\] (?:history model|next reads|read deadlines) .+$", text, re.M):
+    for line in re.findall(r"^\[q4h_m4\] (?:history model|next reads|read deadlines|preempt reads) .+$", text, re.M):
         print(line)
 
 
@@ -276,6 +289,14 @@ def main(argv=None):
                      help="Output columns per NAX verification tile (default 64)")
     cli.add_argument("--match-slots", action="store_true", help="Give a narrow control the MTP11 slot floor")
     cli.add_argument("--verb-hint", action="store_true", help="Require a question-tense substitution")
+    cli.add_argument("--preempt", type=int, choices=(0, 1, 2), default=0,
+                     help="Preemptible chunked speculative I/O: 0=off, 1=pause/resume D2, 2=abort D2")
+    cli.add_argument("--preempt-chunk-kb", type=int, default=128,
+                     help="Speculative pread chunk size in KiB when --preempt > 0 (default 128)")
+    cli.add_argument("--preempt-workers", type=int, choices=range(0, 9), default=6,
+                     help="Priority-ordered speculative worker pool size when --preempt > 0 (default 6)")
+    cli.add_argument("--preempt-iopol", type=int, choices=(0, 1, 2), default=2,
+                     help="Speculative QoS/IOPOL when --preempt > 0: 0=interactive, 1=initiated, 2=utility")
     args = cli.parse_args(argv)
     if args.nax_verify and args.mtp < 8:
         cli.error("--nax-verify needs at least eight proposals")
@@ -290,7 +311,8 @@ def main(argv=None):
                    diverse_slots=args.diverse_slots, gpu_chain=args.gpu_chain, seed_lookahead=args.seed_lookahead,
                    draft_prefix=args.draft_prefix, draft_forms=args.draft_forms, fp_grid=args.fp_grid,
                    read_window=args.read_window, demand_fence=args.demand_fence, hit_pages=args.hit_pages,
-                   verify_cols=args.verify_cols)
+                   verify_cols=args.verify_cols, preempt=args.preempt, preempt_chunk_kb=args.preempt_chunk_kb,
+                   preempt_workers=args.preempt_workers, preempt_iopol=args.preempt_iopol)
     if args.device:
         launch(args.device, args.policy, args.log, **options)
     verify(args.log, args.policy, args.require_target, **options)

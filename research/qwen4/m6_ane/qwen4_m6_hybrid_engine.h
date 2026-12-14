@@ -453,6 +453,16 @@ void    q4h_m4_unlock_slab(q4h_engine_t *eng);
 // Configures expert-cache mlock pinning mode (bitmask: 1=prefill seeds, 16=decode fill; 0=off) and byte cap in MiB.
 void    q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib);
 
+// Configures opt-in ProMoE-style preemptible speculative expert prefetch for interactive decode:
+//   0 = Off (default, 0 MB overhead)
+//   1 = D1 Precision (history12 91% cutoff, cap=6, 128 KiB preempt, 8 workers, ~95% precision / minimal waste)
+//   2 = D2 Wide (wide_d2, cap=8, 128 KiB cross-bank pause-resume, 6 workers, IOPOL_UTILITY, max speed)
+// Explicit Q4H_NEXT_MISSES / Q4H_NEXT_HITS env vars always take precedence for CLI benchmarks.
+void    q4h_m4_set_preempt_prefetch(q4h_engine_t *eng, int mode);
+
+// Returns current system-wide kernel wired memory as a fraction of physical RAM (0.0 on macOS or error).
+double  q4h_m4_system_wired_frac(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -330,6 +330,58 @@ python3 check_native.py local/replay predictors.json local/features local/traces
 
 At the three- and eight-read limits, both score thresholds matched Python on all 12,012 layer forecasts in the original nine traces. The standalone `--synthetic` check needs no phone traces. It exercises every width from one through twelve, including the sequence observed in the eleven-draft study. All 507 synthetic forecasts matched Python at both thresholds. This checks implementation parity only. Synthetic records have their own header and the training parser rejects them. A separately retrained model can change selections. Compare its own JSON and compiled header together.
 
+### Preemptible chunked I/O and adaptive chat prefetch (v0.1.5)
+
+Two later additions address speculative I/O contention during foreground demand misses and overhead on high-cache-hit chat turns. Both stay opt-in in chat (`Engine Settings → Speculative expert prefetch`, default `Off`) and leave router decisions and cache admission untouched.
+
+#### 1. Early preemption and chunked speculative I/O (`Q4H_NEXT_PREEMPT`)
+
+In [q4_metal4_full.inc.mm](../m6_ane/q4_metal4_full.inc.mm), `M4NextReads` adds a lock-free per-plane state machine (`0=PENDING, 1=RUNNING, 2=DONE_OK, 3=CANCELLED, 4=IO_ERROR`), targeted false-positive cancellation (`preempt_router`), immediate demand launch without waiting on `join()` (`load_preempt`, with a 2 ms bounded wait fallback on slow staging planes), chunked speculative `pread` (`Q4H_NEXT_CHUNK_KB`, default 128 KiB), and D2 cross-bank pause-and-resume (`demand_active`) so speculative reads on bank `L+2` yield while demand misses on bank `L` execute.
+
+Launch controls in [benchmark.py](benchmark.py):
+
+- `--preempt 1` enables targeted false-positive cancel, immediate demand launch and D2 cross-bank pause/resume (`Q4H_NEXT_PREEMPT=1`).
+- `--chunk-kb 128` sets speculative `pread` granularity (`0` = whole plane; `Q4H_NEXT_CHUNK_KB`).
+- `--prefetch-workers N` bounds the speculative worker pool (`1..8`; `Q4H_NEXT_WORKERS`).
+- `--prefetch-iopol 0|1|2` selects worker QoS/I/O priority (`0=USER_INTERACTIVE`, `1=USER_INITIATED`, `2=UTILITY+IOPOL_UTILITY`; `Q4H_NEXT_IOPOL`). Interactive chat always uses `iopol=1` to avoid XNU priority inversion under tight memory (`< 900 MiB` free).
+- `--prob-pct P` overrides the predictor probability cutoff (`50..99`; `Q4H_NEXT_PROB`).
+
+On **Duo (`iPhone19,4`, h19p, Mode 2)** in reversed `A/B/B/A` `prefill18k` MTP11 trials (`wide_d2`, `--distance 2 --read-cap 8 --preempt 1 --chunk-kb 128 --prefetch-workers 6 --prefetch-iopol 2`), preemptible D2 reached **38.78 tok/s pooled (44.78 tok/s peak)** versus **31.48 tok/s** for non-preemptive `d2_ctrl` and **37.21 tok/s** for `none`, reducing trunk I/O from **88.6 → 71.4 ms/cyc (−19.4%)** with 15/15 bitwise token parity (`token_hash=32d08002dd963729`).
+
+#### 2. Adaptive chat prefetch paired with GPU shared experts and chained trunks
+
+With `v0.1.5` switching dual-ANE A20 Pro (`h19p`) chat to **GPU shared experts** by default (faster than 40L ANE shared experts at nominal, fair and serious thermal states, −135 MB RAM, and unlocks `chain_gpu_trunk` across all 32 contiguous GPU layer transitions) and `Q4H_SPIN_US=1500` restored, initial interactive prefetch runs showed a regression on warm 5.5 GB (`4,544 MiB`) Tetris (`55.3 → 39.3 tok/s`). Profiling isolated four causes:
+
+1. **Unconditional `dispatch_group_wait` on zero-ahead layers:** dispatching demand misses through `demand_group` even when `ahead->count == 0` slept the main decode thread ~2,400 times/reply, triggering XNU CLPC E-core demotion (`ANE GDN 13.1 → 20.3 ms/c`).
+2. **Syscall and worker contention on high-precision D1:** `D1 Precision` (`history12`, cap 6) already hits ~94–95%, so 99.5% of planes never cancel; `8` workers with `128 KiB` chunks tripled `pread` syscalls and added `+6.0 ms/tok` CPU and `+3.4 ms/c` GDN wait.
+3. **Unconditional next-route GPU + SGEMM work at 94% SLRU:** when warm hit rate exceeds ~92%, only ~1–2 misses/layer occur and are already hidden behind `GPU ShExp + HIT MoE`, making unconditional `m4_encode_next_route` + two `cblas_sgemm` calls per layer pure tax (`~230 ms` `plan_ms`).
+4. **Chained GPU trunks + `MTLSharedEvent` demand fencing** were previously only wired inside the `>64`-token long-prefill path, leaving short interactive turns unchained.
+
+`v0.1.5` fixes all four in [q4_metal4_full.inc.mm](../m6_ane/q4_metal4_full.inc.mm) and [q4_predict.h](../m6_ane/q4_predict.h):
+- **`has_ahead` direct-fetch fast-path:** only routes demand misses through `demand_group` + `load_preempt` when `ahead->count > 0`; otherwise executes direct main-thread `fetch()` (preserving P-core residency).
+- **Whole-plane `chunk=0` + `workers=4` for `D1 Precision`** (`D2 Wide` retains `128 KiB` chunks + `workers=4`).
+- **Adaptive miss-rate gate (`Q4H_NEXT_ADAPTIVE=1` default in chat):** tracks rolling per-layer `n_misses` EMA (initialized to `4.0` so cold turns engage immediately); pauses `m4_encode_next_route` + planning when `ema < 1.75` (`SLRU ≥ 92%`), and re-engages immediately when `ema > 2.15` or `n_misses ≥ 4`.
+- **Pre-SGEMM short-circuit in [q4_predict.h](../m6_ane/q4_predict.h):** once the 16-row history ring is populated, scans uncached logits first and returns `0` before the 2048-dim fp16 cast and both `cblas_sgemm` calls whenever no uncached candidate is within `2.5` logits of top-8 (cutting `plan_ms` 4×, `233 → 55 ms`).
+- **Auto-enabled `chain_gpu_trunk` + `MTLSharedEvent` demand fence** whenever GPU shared experts are active (for both short and long prompts; override with `Q4H_CHAIN_GPU_TRUNK=0` / `Q4H_DEMAND_FENCE=0`).
+
+Verified on **Duo (`iPhone19,4`, h19p, Mode 2, iOS 27.3, `GPU ShExp`, `spin_us=1500`, `thermal=nominal`)**:
+
+**High-SLRU warm chat (`tetris`, 512 tok × 2, `4,544 MiB`, `SLRU ≈ 94%`):**
+
+| Mode | Cold (cyc) | Warm (cyc) | `ANE(GDN)` | `GpuL` | `SSD` | `CPU ms/tok` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `Off` (`chain=1`) | 47.67 t/s (99.2 ms) | 51.57 t/s (90.9 ms) | 13.1 ms | 50.7 ms | 25.4 ms | 4.2 ms | Baseline |
+| `D1 Adaptive` (`-preempt_prefetch 1`) | 46.74 t/s (98.5 ms) | **52.55 t/s (90.9 ms)** | **13.0 ms** | **50.4 ms** | **24.4 ms** | 4.3 ms | 2,780 layers skipped; 286/313 (91.4%) hits |
+
+**Heavy-SSD regime (`c11`, 256 tok × 2, `3,072 MiB`, `SLRU ≈ 85%`):**
+
+| Mode | Cold (cyc) | Warm (cyc) | `ANE(GDN)` | `GpuL` | `SSD` | `CPU ms/tok` | Precision |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Off` (`chain=1`) | 26.63 t/s (121.2 ms) | 24.76 t/s (130.4 ms) | 13.9 / 16.5 ms | 72.5 / 77.9 ms | 47.0 / 43.4 ms | 9.3 / 10.6 ms | — |
+| `D1 Adaptive` (`-preempt_prefetch 1`) | **29.33 t/s (107.3 ms)** | **26.91 t/s (114.2 ms)** | **13.5 / 15.3 ms** | **63.2 / 66.6 ms** | **36.5 / 34.2 ms** | **9.3 / 10.2 ms** | **94.3%** (1,623/1,722) |
+
+Under heavy SSD pressure, `D1 Adaptive` cut cold cycle time **−11.5%** (+10.1% tok/s), warm cycle time **−12.4%** (+8.7% tok/s), and SSD I/O **−22%** while lowering both `ANE(GDN)` and CPU time per token, and incurred zero regression on warm 94%-SLRU chat.
+
 ### Limitations
 
 These trials use one language model on one device. A single retrieval task cannot establish generalization. Budget mode still failed to predict most missing expert weights. The diagnostic run does extra projections and file writes, so its timings never enter the runtime table. A gain in accuracy alone is insufficient for enabling prefetch in chat.

@@ -63,17 +63,27 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showRamSheet: Bool = false
     @Published var targetTotalRamGB: Double = {
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        let maxCap = max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
+        // On 12 GB iPhones, >5.75 GB triggers XNU compressor thrashing / vm-pageshortage even under
+        // Game Mode (8.00 GiB per-process cap). Unlock up to 7.25 GB only on >=16 GB physical RAM devices.
+        let initCap = physGB >= 15.0 ? 7.25 : max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
         let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
-        if saved >= 4.0 { return min(maxCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        let suggestedGB = hybridDefaultExpertCapMiB < 4800 ? 5.50 : 5.75
-        return physGB >= 10.0 ? min(maxCap, suggestedGB) : 4.25
+        if saved >= 4.0 { return min(initCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
+        let suggestedGB = 5.00
+        return physGB >= 10.0 ? min(initCap, suggestedGB) : 4.25
     }()
     @Published var longPrefill = HybridLongPrefill(
         rawValue: UserDefaults.standard.string(forKey: "q4_ane_long_prefill") ?? ""
     ) ?? .automatic
-    @Published var gpuDecodeShared = ModelWeightsManager.isSupportedIphoneA20
-        && UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared")
+    @Published var gpuDecodeShared: Bool = {
+        guard ModelWeightsManager.isSupportedIphoneA20 else { return false }
+        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v2") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v2")
+        }
+        // Default GPU shared experts on dual-ANE A20 Pro (h19p): faster at nominal, fair, and serious thermal,
+        // -135 MB RAM, lower CPU/energy, and unlocks chained GPU trunk + demand-fenced prefetch.
+        // Keep ANE 40L ShExp default on single-ANE A19 Pro (h18p) where 0L GDN + 40L ShExp is optimal.
+        return !ModelWeightsManager.isSingleAneChip
+    }()
     @Published var pinExpertCache: Bool = {
         guard ModelWeightsManager.isSupportedIphoneA20,
               !ModelWeightsManager.isSingleAneChip,
@@ -84,6 +94,12 @@ final class HybridChatViewModel: ObservableObject {
             return UserDefaults.standard.bool(forKey: "q4_pin_expert_cache_v2")
         }
         return false
+    }()
+    /// Opt-in ProMoE-style preemptible D2 speculative expert prefetch:
+    /// 0 = Off (default), 1 = D2 Conservative (history_d2, cap=6), 2 = D2 Wide (wide_d2, cap=8).
+    @Published var preemptPrefetchMode: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "q4_preempt_prefetch_mode")
+        return (0...2).contains(saved) ? saved : 0
     }()
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
@@ -149,6 +165,9 @@ final class HybridChatViewModel: ObservableObject {
     @Published var coreAiCacheError: String? = nil
     @Published var coreAiRecompileNotice: String? = nil
     @Published var isRebuildingCache: Bool = false
+    @Published var rebuildCacheStep: Int = 0
+    @Published var rebuildCacheTotal: Int = 0
+    @Published var rebuildCacheDetail: String = ""
     @Published var cacheSchemaVersion: String = CoreAICacheLedger.currentSchemaVersion
     @Published var cacheOsVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     @Published var cacheEntryCount: Int = 0
@@ -381,7 +400,11 @@ final class HybridChatViewModel: ObservableObject {
                 } else {
                     let code = buf.joined(separator: "\n")
                     let lc = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if fenceLang == "html" || fenceLang == "htm" || lc.hasPrefix("<!doctype html") || lc.hasPrefix("<html") {
+                    let looksLikeFullDoc = lc.contains("<!doctype html") || lc.contains("<html")
+                        || (lc.contains("<body") && lc.contains("</body>"))
+                        || (lc.contains("<script") && lc.contains("<style"))
+                    if (looksLikeFullDoc && code.count >= 200)
+                        || ((fenceLang == "html" || fenceLang == "htm") && looksLikeFullDoc) {
                         latestHTML = code
                     }
                     inFence = false
@@ -438,8 +461,25 @@ final class HybridChatViewModel: ObservableObject {
         Double(ProcessInfo.processInfo.physicalMemory) / 1e9
     }
 
+    /// Live per-process Jetsam ceiling (GB): ~6.44 GB standard, ~8.59 GB (8.00 GiB) when iOS Game Mode is active.
+    var processMemoryCeilingGB: Double {
+        let fp = hybridPhysFootprintMBPublic()
+        let av = hybridAvailMemMBPublic()
+        return (fp > 0 && av > 0) ? (fp + av) / 1000.0 : 0.0
+    }
+
+    var isGameModeExpandedMemory: Bool {
+        processMemoryCeilingGB >= 7.5
+    }
+
     var maxSelectableTotalRamGB: Double {
-        // Keep >= ~1.6 GB free below Jetsam & avoid XNU compressor/UBC thrashing with MAP_SHARED dense weights (5.75 GB -> 4736 MiB SLRU on 12 GB iPhones)
+        if devicePhysicalRamGB >= 15.0 && isGameModeExpandedMemory {
+            // >=16 GB physical RAM + Game Mode (8.00 GiB per-process ceiling): safely allow up to 7.25 GB.
+            let gmCap = ((processMemoryCeilingGB - 1.30) * 4.0).rounded(.down) / 4.0
+            return max(5.75, min(7.25, gmCap))
+        }
+        // On 12 GB iPhones, 5.50-5.75 GB + Game Mode (8.00 GiB cap) is the peak-speed, zero-crash sweet spot;
+        // >=6.0 GB fills physical 12 GB RAM and triggers 5-16x XNU decompressions or vm-pageshortage.
         let cap = (devicePhysicalRamGB * 0.53 * 4.0).rounded(.down) / 4.0
         return max(4.25, min(5.75, cap))
     }
@@ -525,17 +565,20 @@ final class HybridChatViewModel: ObservableObject {
         longPrefill newPrefill: HybridLongPrefill,
         gpuDecodeShared newGpuDecodeShared: Bool,
         pinExpertCache newPinExpertCache: Bool,
+        preemptPrefetchMode newPreemptPrefetchMode: Int? = nil,
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
         let validCtx = [5120, 8192, 16384, 32768, 49152, 65536].contains(newMaxCtx) ? newMaxCtx : 16384
         let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
+        let clampedPrefetch = max(0, min(2, newPreemptPrefetchMode ?? preemptPrefetchMode))
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
             || newGpuDecodeShared != gpuDecodeShared
         let thinkingChanged = (newThinking != thinkingLevel)
         let pinChanged = (newPinExpertCache != pinExpertCache)
+        let prefetchChanged = (clampedPrefetch != preemptPrefetchMode)
 
         targetTotalRamGB = clampedRam
         maxContextTokens = validCtx
@@ -544,14 +587,16 @@ final class HybridChatViewModel: ObservableObject {
         longPrefill = newPrefill
         gpuDecodeShared = newGpuDecodeShared
         pinExpertCache = newPinExpertCache
+        preemptPrefetchMode = clampedPrefetch
 
         UserDefaults.standard.set(clampedRam, forKey: "q4_ane_target_total_ram_gb")
         UserDefaults.standard.set(validCtx, forKey: "q4_ane_max_ctx")
         UserDefaults.standard.set(clampedOut, forKey: "q4_ane_max_out_tokens")
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
-        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared")
+        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v2")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
+        UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
@@ -560,6 +605,11 @@ final class HybridChatViewModel: ObservableObject {
             if pinChanged, let sess = session {
                 Task.detached(priority: .userInitiated) {
                     await sess.setPinExpertCache(newPinExpertCache)
+                }
+            }
+            if prefetchChanged, let sess = session {
+                Task.detached(priority: .userInitiated) {
+                    await sess.setPreemptPrefetchMode(clampedPrefetch)
                 }
             }
             if thinkingChanged && !messages.isEmpty {
@@ -623,6 +673,7 @@ final class HybridChatViewModel: ObservableObject {
         let prefill = longPrefill
         let gpuShared = gpuDecodeShared
         let pinCache = pinExpertCache
+        let prefetchMode = preemptPrefetchMode
         statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
@@ -633,6 +684,7 @@ final class HybridChatViewModel: ObservableObject {
                     longPrefill: prefill,
                     gpuDecodeShared: gpuShared,
                     pinExpertCache: pinCache,
+                    preemptPrefetchMode: prefetchMode,
                     onProgress: { progress in
                         Task { @MainActor in
                             box.vm?.statusText = progress
@@ -688,17 +740,64 @@ final class HybridChatViewModel: ObservableObject {
     func rebuildAneCacheAndReboot() {
         guard !isGenerating && !isRebuildingCache else { return }
         isRebuildingCache = true
+        rebuildCacheStep = 0
+        rebuildCacheTotal = 0
+        rebuildCacheDetail = "Purging old CoreAI & Metal caches..."
         coreAiCacheError = nil
+        coreAiRecompileNotice = nil
         unloadEngine()
+        UIApplication.shared.isIdleTimerDisabled = true
         statusText = "Clearing CoreAI ANE cache & rebuilding..."
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
             let msg = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
             print("[UI_CACHE_REBUILD] \(msg)")
-            await MainActor.run {
-                guard let vm = box.vm else { return }
-                vm.isRebuildingCache = false
-                vm.boot()
+            do {
+                let count = try await Qwen4HybridSession.precompileAllCoreAIBundles { done, total, detail in
+                    Task { @MainActor in
+                        guard let vm = box.vm else { return }
+                        vm.rebuildCacheStep = done
+                        vm.rebuildCacheTotal = total
+                        vm.rebuildCacheDetail = detail
+                        vm.cacheEntryCount = done
+                        vm.statusText = detail
+                    }
+                }
+                let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
+                await MainActor.run {
+                    guard let vm = box.vm else { return }
+                    vm.rebuildCacheStep = count
+                    vm.rebuildCacheTotal = max(1, count)
+                    vm.rebuildCacheDetail = "Loading engine (\(count) ANE bundles cached)..."
+                    vm.cacheSchemaVersion = cacheInfo.schema
+                    vm.cacheOsVersion = cacheInfo.osVersion
+                    vm.cacheEntryCount = cacheInfo.entryCount
+                    vm.boot()
+                }
+                // Wait until boot() actually completes (isLoaded or error) before unlocking UI.
+                while true {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    let done = await MainActor.run { () -> Bool in
+                        guard let vm = box.vm else { return true }
+                        return !vm.isLoading
+                    }
+                    if done { break }
+                }
+                await MainActor.run {
+                    guard let vm = box.vm else { return }
+                    vm.rebuildCacheDetail = vm.isLoaded
+                        ? "Rebuild complete — all \(count) CoreAI ANE bundles cached."
+                        : (vm.coreAiCacheError ?? "Engine reload finished.")
+                    vm.isRebuildingCache = false
+                }
+            } catch {
+                await MainActor.run {
+                    guard let vm = box.vm else { return }
+                    vm.coreAiCacheError = error.localizedDescription
+                    vm.rebuildCacheDetail = "Rebuild failed: \(error.localizedDescription)"
+                    vm.statusText = "CoreAI cache rebuild failed: \(error.localizedDescription)"
+                    vm.isRebuildingCache = false
+                }
             }
         }
     }
@@ -2094,7 +2193,6 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
-    private static let iPhoneTetrisPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview."
     private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview. After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
 
     private var activeAgentPresets: [(title: String, prompt: String, display: String?)] {
@@ -2112,7 +2210,7 @@ struct HybridChatView: View {
 
     private let presets: [(title: String, prompt: String, display: String?)] = [
         ("C11 SPSC Ring", "Write a concise, clean C11 lock-free single-producer single-consumer (SPSC) ring buffer with power-of-two capacity using stdatomic.h. Include init, push, pop, and brief comments.", nil),
-        ("Tetris HTML", HybridChatView.iPhoneTetrisPrompt, nil),
+        ("Tetris HTML", hybridTetrisShortcut, nil),
         ("2K Prefill", HybridChatView.build2KPrefillPrompt(), "[2K Prefill Test (~2,048 tokens)] Recall hidden passkey from Section 8 + summarize MoE fusion."),
         ("4K Prefill", HybridChatView.build4KPrefillPrompt(), "[4K Prefill Test (~4,150 tokens)] Recall hidden passkey FORGE-NAX-4096 from Section 13 + summarize MoE fusion."),
         ("8K Prefill", HybridChatView.build8KPrefillPrompt(), "[8K Prefill Test (~8,100 tokens)] Recall hidden passkey FORGE-NAX-8192 from Section 14 across 2×4K chunks."),
@@ -3896,6 +3994,7 @@ private struct RamBudgetSheet: View {
     @State private var draftLongPrefill: HybridLongPrefill = .automatic
     @State private var draftGpuDecodeShared = false
     @State private var draftPinExpertCache = true
+    @State private var draftPreemptPrefetchMode = 0
     @State private var draftThinking: Qwen4ThinkingLevel = .off
 
     private var previewCacheMiB: Int {
@@ -3940,6 +4039,7 @@ private struct RamBudgetSheet: View {
             longPrefill: draftLongPrefill,
             gpuDecodeShared: draftGpuDecodeShared,
             pinExpertCache: draftPinExpertCache,
+            preemptPrefetchMode: draftPreemptPrefetchMode,
             reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
         )
         dismiss()
@@ -4073,15 +4173,26 @@ private struct RamBudgetSheet: View {
                 if ModelWeightsManager.isSupportedIphoneA20 {
                     Section {
                         Picker("Decode shared experts", selection: $draftGpuDecodeShared) {
-                            Text("ANE when available").tag(false)
-                            Text("GPU").tag(true)
+                            Text(ModelWeightsManager.isSingleAneChip ? "ANE (Default on A19 Pro)" : "ANE 40L").tag(false)
+                            Text(ModelWeightsManager.isSingleAneChip ? "GPU" : "GPU (Recommended)").tag(true)
                         }
                         .pickerStyle(.menu)
                         Toggle("Pin hot experts in RAM", isOn: $draftPinExpertCache)
                             .tint(.cyan)
                     } footer: {
-                        Text("GPU shared experts can reduce waiting during repeated replies (reloads engine). Pinning hot experts keeps iOS from compressing the MoE cache during prefill and decode (~1.5–2.5× faster cold replies) and automatically unpins in background, Safari, or under memory pressure.")
+                        Text("GPU shared experts are recommended on A20 Pro (faster under both nominal and serious thermal load, -135 MB RAM, and enables chained GPU trunks). Pinning hot experts is off by default on 12 GB iPhones where AGX already wires the cache.")
                     }
+                }
+
+                Section {
+                    Picker("Speculative expert prefetch (Beta)", selection: $draftPreemptPrefetchMode) {
+                        Text("Off (Default)").tag(0)
+                        Text("D1 Precision (Adaptive · Low Waste)").tag(1)
+                        Text("D2 Wide (Adaptive · Pause/Resume)").tag(2)
+                    }
+                    .pickerStyle(.menu)
+                } footer: {
+                    Text("Adaptive preemptible 128 KiB NVMe prefetch with GPU demand-fence chaining: automatically engages during cold starts, topic shifts, and high-miss long contexts (SLRU <92%), and auto-idles at zero overhead when warm cache hit rate is high. Applies immediately without reload.")
                 }
 
                 if draftMaxCtx > 16384 && ModelWeightsManager.isSupportedIphoneA20 {
@@ -4164,8 +4275,11 @@ private struct RamBudgetSheet: View {
                         }
 
                         HStack(spacing: 8) {
-                            ForEach([4.5, 5.0, 5.5, 5.75].filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
-                                Button(String(format: "%.2g GB", preset)) {
+                            let presets: [Double] = vm.maxSelectableTotalRamGB >= 7.0
+                                ? [5.0, 5.75, 6.5, 7.25]
+                                : [4.5, 5.0, 5.5, 5.75]
+                            ForEach(presets.filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
+                                Button(String(format: "%.3g GB", preset)) {
                                     draftTotalGB = preset
                                 }
                                 .buttonStyle(.bordered)
@@ -4208,6 +4322,15 @@ private struct RamBudgetSheet: View {
                             .font(.system(.body, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
+                    if vm.processMemoryCeilingGB > 0 {
+                        HStack {
+                            Text("App Memory Limit")
+                            Spacer()
+                            Text(String(format: "%.2f GB%@", vm.processMemoryCeilingGB, vm.isGameModeExpandedMemory ? " (Game Mode)" : ""))
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundColor(vm.isGameModeExpandedMemory ? .green : .secondary)
+                        }
+                    }
                     HStack {
                         Text("Current App Footprint")
                         Spacer()
@@ -4243,12 +4366,32 @@ private struct RamBudgetSheet: View {
                     HStack {
                         Text("Cached ANE Bundles")
                         Spacer()
-                        Text("\(vm.cacheEntryCount) entries (Mode-2)")
+                        Text("\(vm.cacheEntryCount) entries (Mode-\(ModelWeightsManager.aneBondedMode))")
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
+                    if vm.isRebuildingCache {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .tint(.cyan)
+                                Text(vm.rebuildCacheDetail.isEmpty ? "Rebuilding CoreAI ANE cache..." : vm.rebuildCacheDetail)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if vm.rebuildCacheTotal > 0 {
+                                ProgressView(value: Double(vm.rebuildCacheStep), total: Double(vm.rebuildCacheTotal))
+                                    .tint(.cyan)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } else if !vm.rebuildCacheDetail.isEmpty {
+                        Text(vm.rebuildCacheDetail)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(vm.coreAiCacheError == nil ? .green : .orange)
+                    }
                     Button(role: .destructive) {
-                        dismiss()
                         vm.rebuildAneCacheAndReboot()
                     } label: {
                         Label(vm.isRebuildingCache ? "Rebuilding CoreAI Cache..." : "Clear & Rebuild CoreAI ANE Cache", systemImage: "arrow.triangle.2.circlepath")
@@ -4258,20 +4401,22 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("CoreAI ANE Cache (Version Tracked)")
                 } footer: {
-                    Text("Automatically detects iOS updates, ANE schema upgrades, or updated bundles, purges stale cache, and alerts you when one-time recompilation is needed. Context Window, Max Output, and Thinking Level changes run on Metal 4 GPU and never recompile ANE.")
+                    Text("Clears stale entries and waits until every installed decode, shared-expert, and 10-chunk prefill ANE bundle finishes recompiling and reloads the engine. Context Window, Max Output, and Thinking Level changes run on Metal 4 GPU and never recompile ANE.")
                 }
             }
             .navigationTitle("Engine Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(vm.isRebuildingCache)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
+                        .disabled(vm.isRebuildingCache)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Apply") { applyAndDismiss() }
                         .fontWeight(.bold)
                         .foregroundColor(.orange)
-                        .disabled(vm.isGenerating || vm.isLoading)
+                        .disabled(vm.isGenerating || vm.isLoading || vm.isRebuildingCache)
                 }
             }
             .onAppear {
@@ -4282,6 +4427,7 @@ private struct RamBudgetSheet: View {
                 draftLongPrefill = vm.longPrefill
                 draftGpuDecodeShared = vm.gpuDecodeShared
                 draftPinExpertCache = vm.pinExpertCache
+                draftPreemptPrefetchMode = vm.preemptPrefetchMode
             }
         }
         .preferredColorScheme(.dark)

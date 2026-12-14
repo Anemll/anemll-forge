@@ -928,6 +928,70 @@ actor Qwen4HybridSession {
                 Double(runner.coreAI.wallNs) / 1e6, Double(runner.coreAI.threadNs) / 1e6)
     }
 
+    /// Sequentially compiles and validates every installed CoreAI ANE bundle on disk
+    /// (decode chunks + shared expert + all 10 long-context prefill chunks on A20 Pro;
+    /// 40L shared expert on single-ANE A19 Pro) so "Clear & Rebuild" truly finishes the
+    /// entire cache rebuild before returning and future 2K/8K prefills never recompile.
+    static func precompileAllCoreAIBundles(
+        onProgress: @escaping @Sendable (Int, Int, String) -> Void
+    ) async throws -> Int {
+        await streamCompileGate.acquire()
+        defer { Task { await streamCompileGate.release() } }
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let arch = AIModel.deviceArchitectureName
+        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+
+        var targets: [(label: String, url: URL, probeFn: String)] = []
+        let shDir = ModelWeightsManager.activeShExp40Dir()
+        let shURL = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_t6")
+        if ModelWeightsManager.isSingleAneChip {
+            if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
+                targets.append(("ShExp 40L (decode)", shURL, "L00_sh_t6"))
+            }
+        } else {
+            let t6Dir = ModelWeightsManager.activeT6Dir()
+            for (stem, fn) in [("chunk_00_03", "L00_t6"), ("chunk_16_19", "L16_t6")] {
+                let u = ModelWeightsManager.resolveBundleURL(in: t6Dir, stem: stem)
+                if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
+                    targets.append(("Decode \(stem)", u, fn))
+                }
+            }
+            if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
+                targets.append(("ShExp 40L", shURL, "L00_sh_t6"))
+            }
+            let p128Dir = ModelWeightsManager.activeP128Dir()
+            for c in 0..<10 {
+                let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
+                let u = ModelWeightsManager.resolveBundleURL(in: p128Dir, stem: stem)
+                if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
+                    let probe = String(format: "L%02d_p128", c * 4)
+                    targets.append(("Prefill \(c + 1)/10 (\(stem))", u, probe))
+                }
+            }
+        }
+
+        let total = targets.count
+        var compiled = 0
+        for (idx, item) in targets.enumerated() {
+            onProgress(idx, total, "Compiling \(idx + 1)/\(total): \(item.label)...")
+            // Release each AIModel immediately after verifying and recording so peak RAM stays minimal.
+            let m = try await AIModel(contentsOf: item.url, options: opts)
+            _ = try? m.loadFunction(named: item.probeFn)
+            await CoreAICacheLedger.shared.record(
+                bundleName: item.url.lastPathComponent,
+                modelURL: item.url,
+                bookmarkData: m.bookmarkData,
+                deviceArch: arch
+            )
+            compiled += 1
+            onProgress(compiled, total, "Cached \(compiled)/\(total): \(item.label)")
+        }
+        _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: arch)
+        return compiled
+    }
+
     private static func loadBundlesAndVerify(
         aneDir: URL,
         chunkIndices: [Int],
@@ -999,10 +1063,12 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = false, pinExpertCache: Bool = false, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
-        // Default to zero-spin GPU waits (~1400x fewer wakeups, ~7.8% lower decode energy counter for ~0.4% speed).
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = !ModelWeightsManager.isSingleAneChip, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+        // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
+        // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs
+        // (spin_us=0 caused ANE host wait 12.2 -> 41.5 ms/c, PLE 3x slower, Tetris 55.2 -> 30.5 tok/s on Duo).
         // Explicit Q4H_SPIN_US env or CLI -spin_us still overrides.
-        setenv("Q4H_SPIN_US", "0", 0)
+        setenv("Q4H_SPIN_US", "1500", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let fm = FileManager.default
@@ -1121,6 +1187,9 @@ actor Qwen4HybridSession {
             // strictly capped at <= 1,600 MiB and paused automatically when avail < 1,400 MiB or system wired > 56%.
             q4h_m4_set_lock_slab(e, 17, 1600)
         }
+        if preemptPrefetchMode > 0 {
+            q4h_m4_set_preempt_prefetch(e, Int32(preemptPrefetchMode))
+        }
         let dev = Unmanaged<MTLDevice>.fromOpaque(q4h_get_metal_device(e)!).takeUnretainedValue()
         let queue = Unmanaged<MTLCommandQueue>.fromOpaque(q4h_get_metal_queue(e)!).takeUnretainedValue()
         // Dedicated independent MTLCommandQueue for CoreAI ComputeStream so ANE executes 100% concurrently with Metal GPU MoE!
@@ -1209,7 +1278,18 @@ actor Qwen4HybridSession {
         if wantAneShExp && fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
             do {
                 onProgress("Compiling / loading 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
-                let r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                let r: AneShExpRunner
+                do {
+                    r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                } catch let firstErr {
+                    print("[CoreAICache] ShExp40 load failed (\(firstErr)); deleting cached entry for \(shURL.lastPathComponent) and retrying...")
+                    fflush(stdout)
+                    try? AIModelCache.default.deleteEntries(for: shURL)
+                    onProgress("Recompiling 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
+                    r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                    print("[CoreAICache] ShExp40 recovered after targeted cache delete")
+                    fflush(stdout)
+                }
                 await CoreAICacheLedger.shared.record(
                     bundleName: shURL.lastPathComponent,
                     modelURL: shURL,
@@ -1225,6 +1305,8 @@ actor Qwen4HybridSession {
                 shRunner = r
                 onProgress(String(format: "Loaded 40/40L INT8 Mode-%@ ANE Shared Expert (ShExp || GPU MoE) | fp=%.0f MB", ModelWeightsManager.aneBondedMode, hybridPhysFootprintMBPublic()))
             } catch {
+                print("[CoreAICache] ShExp40 ANE load skipped after retry: \(error)")
+                fflush(stdout)
                 onProgress("ShExp40 ANE load skipped: \(error)")
             }
         }
@@ -1333,6 +1415,11 @@ actor Qwen4HybridSession {
     /// Toggles expert-cache mlock pinning live without reloading the engine (env Q4H_LOCK_SLAB still overrides).
     func setPinExpertCache(_ enabled: Bool) {
         q4h_m4_set_lock_slab(eng, enabled ? 17 : 0, 1600)
+    }
+
+    /// Toggles opt-in ProMoE-style preemptible D2 speculative expert prefetch live without reloading (0=Off, 1=Conservative, 2=Wide).
+    func setPreemptPrefetchMode(_ mode: Int) {
+        q4h_m4_set_preempt_prefetch(eng, Int32(mode))
     }
 
     /// Trims only the coldest CRF SLRU tail via `MADV_FREE_REUSABLE` while keeping full SLRU capacity untouched.
@@ -1705,7 +1792,29 @@ actor Qwen4HybridSession {
     nonisolated(unsafe) private static var fakeSetupFails = 0
     #endif
 
+    private actor StreamChunkCompileGate {
+        private var busy = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func acquire() async {
+            if !busy { busy = true; return }
+            await withCheckedContinuation { cont in waiters.append(cont) }
+        }
+        func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            } else {
+                busy = false
+            }
+        }
+    }
+    private static let streamCompileGate = StreamChunkCompileGate()
+
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
+        try Task.checkCancellation()
+        await streamCompileGate.acquire()
+        defer { Task { await streamCompileGate.release() } }
+        try Task.checkCancellation()
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
         let stem = String(format: "chunk_%02d_%02d", chunkId * 4, chunkId * 4 + 3)
@@ -1724,13 +1833,16 @@ actor Qwen4HybridSession {
             await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m1!.bookmarkData, deviceArch: arch)
             return chunk
         } catch let firstErr {
+            try Task.checkCancellation()
             let bm1 = m1!.bookmarkData
-            m1 = nil // Release open model handles before purging CoreAI cache
-            print("[ANE_STREAM_RETRY] chunk=\(chunkId) failed from CoreAI cache (\(firstErr)); purging entry & retrying...")
+            m1 = nil // Release open model handles before purging this single chunk's CoreAI cache entry
+            print("[ANE_STREAM_RETRY] chunk=\(chunkId) failed from CoreAI cache (\(firstErr)); purging single entry & retrying...")
             fflush(stdout)
-            onRecompileNotice?("Stale CoreAI prefill cache entry detected (chunk \(chunkId + 1)/10) — purged old entry and recompiling automatically...")
+            onRecompileNotice?("Stale CoreAI prefill cache entry detected (chunk \(chunkId + 1)/10) — purged entry and recompiling automatically...")
             try? AIModelCache.deleteEntry(referencedBy: bm1)
             try? AIModelCache.default.deleteEntries(for: u)
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            try Task.checkCancellation()
 
             var m2: AIModel? = try await AIModel(contentsOf: u, options: opts)
             do {
@@ -1739,10 +1851,13 @@ actor Qwen4HybridSession {
                 return chunk
             } catch let secondErr {
                 m2 = nil
-                print("[ANE_STREAM_RETRY] chunk=\(chunkId) per-entry purge still failed (\(secondErr)); purging full CoreAI cache (deleteAll) & recompiling...")
+                // Never call deleteAll() mid-stream (that wipes other valid chunks and wedges ANECompilerService);
+                // retry only this chunk once more after freeing handles.
+                print("[ANE_STREAM_RETRY] chunk=\(chunkId) second attempt failed (\(secondErr)); retrying single chunk once more...")
                 fflush(stdout)
-                onRecompileNotice?("CoreAI prefill cache version incompatible — cleared all stale ANE cache entries and recompiling...")
-                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                try? AIModelCache.default.deleteEntries(for: u)
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                try Task.checkCancellation()
                 let m3 = try await AIModel(contentsOf: u, options: opts)
                 let chunk = try StreamPrefillChunk(chunkId: chunkId, model: m3, needT6: needT6, pfStep: pfStep)
                 await CoreAICacheLedger.shared.record(bundleName: bundleName, modelURL: u, bookmarkData: m3.bookmarkData, deviceArch: arch)
@@ -3115,18 +3230,22 @@ actor Qwen4HybridSession {
         while genCount < maxNewTokens && !hitEog && !stoppedByTag && pos < ctxLimit {
             if await shouldStop() { break }
             // Zero-overhead reactive memory-pressure defense: keeps full SLRU cap untouched,
-            // only trims coldest CRF tail (~12 ms) right before iOS would Jetsam-kill the app.
+            // trims coldest CRF tail (~12 ms) whenever per-process headroom OR system-wide wired RAM
+            // approaches iOS Jetsam vm-pageshortage (critical on 12 GB Duo where AGX wires bound SLRU buffers).
             let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
             if pLvl >= 2 {
-                _ = trimColdSlru(targetAvailMB: 1700.0, minKeepFrac: 0.55)
+                unlockSlab()
+                _ = trimColdSlru(targetAvailMB: 1700.0, minKeepFrac: 0.50)
             } else if pLvl == 1 {
                 unlockSlab()
-                if hybridAvailMemMBPublic() < 1100.0 {
-                    _ = trimColdSlru(targetAvailMB: 1500.0, minKeepFrac: 0.78)
-                }
-            } else if (decodeLoopIdx & 7) == 7 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 4.0) {
-                if hybridAvailMemMBPublic() < 750.0 {
-                    _ = trimColdSlru(targetAvailMB: 1550.0, minKeepFrac: 0.72)
+                // Only trim on real iOS memory-pressure warning when avail < 1500 MB OR system wired > 74%.
+                _ = trimColdSlru(targetAvailMB: 1500.0, minKeepFrac: 0.72)
+            } else if (decodeLoopIdx & 7) == 7 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 12.0) {
+                // When iOS has NOT signaled memory pressure (pLvl == 0), never proactively trim SLRU
+                // based on sys_wired_frac alone: AGX naturally holds ~70% wired on 12 GB Duo, and
+                // proactive MADV_FREE_REUSABLE slashes SLRU from 5.5 -> 3.6 GB and halves decode speed!
+                if hybridAvailMemMBPublic() < 700.0 {
+                    _ = trimColdSlru(targetAvailMB: 1550.0, minKeepFrac: 0.65)
                 }
             }
             decodeLoopIdx += 1
@@ -3330,7 +3449,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     do {
         let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant,
             longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic,
-            pinExpertCache: args.contains("-pin_slab")) { msg in
+            pinExpertCache: args.contains("-pin_slab"),
+            preemptPrefetchMode: argInt("-preempt_prefetch", 0)) { msg in
             emit("  \(msg)")
         }
 

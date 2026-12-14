@@ -37,6 +37,8 @@ struct History {
         int layer = -1, rows = 0;
     } pending[2];
     bool wide = false;
+    bool has_custom_cutoff = false;
+    float custom_cutoff = 0.f;
     const Network *model = &original;
     uint32_t predicted = 0, observed = 0, with_history = 0;
     double observe_ms = 0;
@@ -97,22 +99,44 @@ struct History {
             !slots || limit < 1 || limit > Capacity || limit > P) return 0;
         auto &slot = pending[layer & 1];
         if (slot.layer != -1) return 0;
+        const auto &past = layers[layer];
+        float base[T], sep[T];
+        for (int t = 0; t < rows; ++t) {
+            auto *src = early + t*E;
+            for (int e = 0; e < E; ++e)
+                if (!std::isfinite(src[e])) return 0;
+            cutoff(src, base[t], sep[t]);
+        }
+        Choice pool[P];
+        int n = 0, cached = 0, result = 0;
+        for (int e = 0; e < E; ++e) {
+            if (slots[e] >= 0) { ++cached; continue; }
+            float best = -INFINITY;
+            for (int t = 0; t < rows; ++t) best = std::max(best, early[t*E+e]-base[t]);
+            if (n == P && best <= pool[P-1].value) continue;
+            int i = std::min(n, P-1);
+            while (i && best > pool[i-1].value) { pool[i] = pool[i-1]; --i; }
+            pool[i] = {e, best};
+            if (n < P) ++n;
+        }
+        // Fast-path short-circuit once history ring is populated: if every expert is cached
+        // or the strongest uncached candidate is >2.5 logits below the top-8 boundary, skip
+        // the 2048-dim fp16 cast and both Accelerate SGEMMs completely (zero change to hits).
+        if (past.n >= N && (n == 0 || pool[0].value < -2.5f)) {
+            return 0;
+        }
         auto &x = slot.x;
         auto &forecast = slot.forecast;
-        const auto &past = layers[layer];
-        float base[T], sep[T], corrected[T][E], alt[T], cosine[T] = {};
+        float corrected[T][E], alt[T], cosine[T] = {};
         for (int t = 0; t < rows; ++t) {
             for (int d = 0; d < D; ++d) x[t][d] = float(__fp16(state[t*D+d]));
             float norm;
             vDSP_svesq(x[t], 1, &norm, D);
             if (!std::isfinite(norm)) return 0;
             float scale = 1.f / std::max(1e-6f, std::sqrt(norm));
-            for (float &v : x[t]) v *= scale;
+            vDSP_vsmul(x[t], 1, &scale, x[t], 1, D);
             auto *src = early + t*E;
-            for (int e = 0; e < E; ++e)
-                if (!std::isfinite(src[e])) return 0;
             std::memcpy(forecast[t], src, E*sizeof(float));
-            cutoff(src, base[t], sep[t]);
             std::memcpy(corrected[t], src, E*sizeof(float));
             alt[t] = base[t];
         }
@@ -141,18 +165,6 @@ struct History {
         slot.layer = layer;
         ++predicted;
         with_history += past.n != 0;
-        Choice pool[P];
-        int n = 0, cached = 0, result = 0;
-        for (int e = 0; e < E; ++e) {
-            if (slots[e] >= 0) { ++cached; continue; }
-            float best = -INFINITY;
-            for (int t = 0; t < rows; ++t) best = std::max(best, forecast[t][e]-base[t]);
-            if (n == P && best <= pool[P-1].value) continue;
-            int i = std::min(n, P-1);
-            while (i && best > pool[i-1].value) { pool[i] = pool[i-1]; --i; }
-            pool[i] = {e, best};
-            if (n < P) ++n;
-        }
         for (int i = 0; i < n; ++i) {
             const int e = pool[i].id;
             float best = -INFINITY, second = -INFINITY, sum = 0, high = -INFINITY;
@@ -173,7 +185,8 @@ struct History {
                 past.n ? past.errors[(past.next+N-1)%N][e] : 0.f, cosine[winner],
                 corrected[winner][e] - forecast[winner][e], high, float(extra)};
             float y = score(features);
-            const float threshold = wide ? model->wide_cutoff : model->strict_cutoff;
+            const float threshold = has_custom_cutoff ? custom_cutoff
+                                  : (wide ? model->wide_cutoff : model->strict_cutoff);
             if (!std::isfinite(y) || y < threshold ||
                 (result == limit && y <= out[limit-1].value)) continue;
             int k = std::min(result, limit-1);

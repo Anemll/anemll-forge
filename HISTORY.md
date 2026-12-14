@@ -8,6 +8,17 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 ---
 
+## v0.1.5 (Build 1) — 2026-12-14
+
+December 14, 2026 · [Preemptible chunked I/O & adaptive chat prefetch study](research/qwen4/expert_prefetch/README.md#preemptible-chunked-io-and-adaptive-chat-prefetch-v015)
+
+- **Restored `Q4H_SPIN_US=1500` Interactive Default (`52–55 tok/s` on Duo):** Fixed the `v0.1.4` `Q4H_SPIN_US=0` regression where iOS/XNU CLPC demoted low-duty-cycle `waitUntilCompleted()` decode threads onto E-cores during sustained replies (`55.2 → 30.5 tok/s`, `ANE GDN 12.2 → 41.5 ms/c`, PLE GEMM `3×` slower).
+- **GPU Shared Experts Default + Auto Chained GPU Trunks on Dual-ANE A20 Pro (`h19p`):** Thermal-controlled `nominal`/`fair`/`serious` `A/B/B/A` benchmarks confirmed GPU shared experts beat 40L ANE shared experts at every thermal state (`+3 to +9 tok/s`, `-135 MB` RAM, `-22%` CPU, `-15%` energy) and unlock `chain_gpu_trunk` across all 32 contiguous GPU transitions (`MoE(L) + Trunk(L+1)` in one CB). Single-ANE A19 Pro (`h18p`) keeps `0L GDN + 40L Mode-1 ANE ShExp` default.
+- **Preemptible Chunked I/O & Adaptive Chat Prefetch (`D1 Precision` / `D2 Wide`):** Added lock-free per-plane preemption (`Q4H_NEXT_PREEMPT`, `benchmark.py --preempt`), `MTLSharedEvent` demand fencing, `has_ahead` direct-fetch fast-path, whole-plane `w=4` for `D1`, adaptive miss-rate gating (`Q4H_NEXT_ADAPTIVE`), and pre-SGEMM candidate short-circuiting in `q4_predict.h` (`plan_ms` `233 → 55 ms`). Verified `0%` slowdown on warm 94%-SLRU Tetris (`52.55 vs 51.57 tok/s`) and **`+13.0–14.2%`** normalized speedup (`-22%` SSD I/O, `94.3%` precision) under heavy SSD load (`3,072 MiB`, `85%` SLRU); `prefill18k` MTP11 reached `38.78` pooled / `44.78 tok/s` peak (`-19.4%` trunk I/O).
+- **iOS Game Mode (`LSSupportsGameMode = true`) `8.00 GiB` App Memory Limit:** Unlocks `+2.00 GiB` per-process Jetsam headroom (`6.00 → 8.00 GiB`) on iOS `27.2`/`27.3` with live readout in Engine Settings while keeping 12 GB iPhones safely capped at `<= 5.75 GB` (`>= 16 GB` devices unlock up to `7.25 GB`).
+- **CoreAI Cache Self-Healing & Blocking Full Rebuild:** Added targeted `deleteEntries` retry for `shexp_all40_t6.aimodel` (fixing `"ANE OFF"` on iPhone 17 Pro after app updates), serialized `StreamChunkCompileGate` + removed mid-stream `deleteAll()` (fixing `chunk 5/10` prefill stalls), and upgraded **Settings → Clear & Rebuild CoreAI ANE Cache** to precompile all installed bundles (`13/13` A20 Pro, `1/1` A19 Pro) with live progress and wait until engine reload completes.
+- **SLRU Safeguard, Agent & UI Fixes:** Drained `M4NextReads` + GPU CBs inside `q4h_m4_trim_cold_slru()`, removed proactive `pLvl == 0` `sys_wired_frac` trims from `generateStream`, fixed stale AI Tech News caching (`front_page` + 24h HN + `.reloadIgnoringLocalCacheData`), hardened `extractLastHTMLBlock` against tiny comment snippets overwriting `latest.html`, and restored the simple non-agentic `"Make a game of tetris in HTML"` shortcut.
+
 ## v0.1.4 (Build 1) — 2026-12-13
 
 December 13, 2026 · [Expert-cache pinning & zero-spin study](research/qwen4/ios_qwen4_verify/DUO_LOCK_SLAB.md)
