@@ -94,7 +94,7 @@ func makeScene(depth: Int, rayCount requestedRayCount: Int? = nil) throws -> BVH
                     origins: origins, directions: directions)
 }
 
-func reference(_ scene: BVHScene) -> ([Float], [Bool]) {
+func referenceScalar(_ scene: BVHScene) -> ([Float], [Bool]) {
     var nearest = [Float](repeating: 1.0e4, count: scene.rayCount)
     for r in 0..<scene.rayCount {
         let ro = r * 3
@@ -127,4 +127,84 @@ func reference(_ scene: BVHScene) -> ([Float], [Bool]) {
         }
     }
     return (nearest, nearest.map { $0 < 1.0e4 })
+}
+
+/// Four-ray packet reference. SIMD4 arithmetic lowers to the native AdvSIMD/NEON
+/// vector instructions on Apple Silicon; the scalar oracle above stays independent.
+func referenceNEON(_ scene: BVHScene) -> ([Float], [Bool]) {
+    let packetWidth = 4
+    let packetCount = (scene.rayCount + packetWidth - 1) / packetWidth
+    var nearest = [Float](repeating: 1.0e4, count: scene.rayCount)
+
+    for packet in 0..<packetCount {
+        var ox = SIMD4<Float>(repeating: 4) // padded lanes are guaranteed root misses
+        var oy = SIMD4<Float>(repeating: 0)
+        var oz = SIMD4<Float>(repeating: 0)
+        var dx = SIMD4<Float>(repeating: 0)
+        var dy = SIMD4<Float>(repeating: 0)
+        var dz = SIMD4<Float>(repeating: -1)
+        let firstRay = packet * packetWidth
+        let validLanes = min(packetWidth, scene.rayCount - firstRay)
+        for lane in 0..<validLanes {
+            let q = (firstRay + lane) * 3
+            ox[lane] = Float(scene.origins[q])
+            oy[lane] = Float(scene.origins[q + 1])
+            oz[lane] = Float(scene.origins[q + 2])
+            dx[lane] = Float(scene.directions[q])
+            dy[lane] = Float(scene.directions[q + 1])
+            dz[lane] = Float(scene.directions[q + 2])
+        }
+
+        var packetNearest = SIMD4<Float>(repeating: 1.0e4)
+        for triangle in 0..<scene.triangleCount {
+            let q = triangle * 9
+            let v0x = Float(scene.triangles[q]), v0y = Float(scene.triangles[q + 1]), v0z = Float(scene.triangles[q + 2])
+            let e1x = Float(scene.triangles[q + 3]) - v0x
+            let e1y = Float(scene.triangles[q + 4]) - v0y
+            let e1z = Float(scene.triangles[q + 5]) - v0z
+            let e2x = Float(scene.triangles[q + 6]) - v0x
+            let e2y = Float(scene.triangles[q + 7]) - v0y
+            let e2z = Float(scene.triangles[q + 8]) - v0z
+
+            let pX = dy * e2z - dz * e2y
+            let pY = dz * e2x - dx * e2z
+            let pZ = dx * e2y - dy * e2x
+            let determinant = pX * e1x + pY * e1y + pZ * e1z
+            let inverse = SIMD4<Float>(repeating: 1) / determinant
+            let tX = ox - v0x, tY = oy - v0y, tZ = oz - v0z
+            let u = (tX * pX + tY * pY + tZ * pZ) * inverse
+            let qX = tY * e1z - tZ * e1y
+            let qY = tZ * e1x - tX * e1z
+            let qZ = tX * e1y - tY * e1x
+            let v = (dx * qX + dy * qY + dz * qZ) * inverse
+            let distance = (qX * e2x + qY * e2y + qZ * e2z) * inverse
+
+            // Keep validity and nearest-distance selection in SIMD masks. Extracting
+            // individual lanes here makes the optimizer scalarize the packet math.
+            let absoluteDeterminant = simdMaximum(determinant, -determinant)
+            let zero = SIMD4<Float>(repeating: 0)
+            let one = SIMD4<Float>(repeating: 1)
+            var valid = SIMD4<Float>(repeating: 1)
+            valid = valid.replacing(with: zero, where: absoluteDeterminant .<= SIMD4<Float>(repeating: 1.0e-5))
+            valid = valid.replacing(with: zero, where: u .< zero)
+            valid = valid.replacing(with: zero, where: u .> one)
+            valid = valid.replacing(with: zero, where: v .< zero)
+            valid = valid.replacing(with: zero, where: (u + v) .> one)
+            valid = valid.replacing(with: zero, where: distance .<= SIMD4<Float>(repeating: 1.0e-5))
+            let hitMask = valid .> zero
+            let candidate = simdMinimum(packetNearest, distance)
+            packetNearest = packetNearest.replacing(with: candidate, where: hitMask)
+        }
+
+        for lane in 0..<validLanes { nearest[firstRay + lane] = packetNearest[lane] }
+    }
+    return (nearest, nearest.map { $0 < 1.0e4 })
+}
+
+@inline(__always) private func simdMinimum(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
+    a.replacing(with: b, where: a .> b)
+}
+
+@inline(__always) private func simdMaximum(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
+    a.replacing(with: b, where: a .< b)
 }

@@ -4,7 +4,7 @@ This ANEMLL Forge experiment tests whether a fixed level-parallel BVH broad phas
 
 ## Native versus Python responsibilities
 
-- **Swift:** deterministic triangle scene, balanced CPU BVH construction/reordering, CoreAI model loading, input packing, scalar reference, inference, parity checks and timings.
+- **Swift:** deterministic triangle scene, balanced CPU BVH construction/reordering, CoreAI model loading, input packing, an independent scalar oracle, a four-ray `SIMD4<Float>`/NEON reference, inference, parity checks and timings.
 - **Python:** offline Core AI Torch export only. Forge's public authoring path currently supplies `coreai_torch.TorchConverter`; runtime execution does not import Python, NumPy or PyTorch. Use the pinned conversion requirements on Python 3.13: `coreai-opt 0.2.1` declares Python `<3.14`, Torch `<=2.11`. A Python 3.15.3 / Torch 2.15.0 export was accepted, but produced an ANE compile failure and GPU fallback in the first prototype; treat that combination as unsupported for this experiment. `build_graph.sh` now fails clearly if the pinned 3.13 environment is absent instead of silently falling back to 3.15.
 
 ## Graph
@@ -37,17 +37,18 @@ xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o a
 ../../.venv-bvh313/bin/python -m unittest test_model.py -v
 ```
 
-The final arguments are optional: `ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual|multi:N] [verify=1|0]`. Build with `--rays 64` to make each independent worker process 64 rays; `multi:4` runs four disjoint 64-ray shards. By default the runner compares hit masks and nearest distances against the independent Swift scalar oracle. `verify=0` is for repeated load-generator processes after a matching model has already passed parity. A preferred compute unit is not proof of actual placement. The CPU reference is native Swift; CoreAI `.cpu` specialization is not exposed as a supported baseline in this runner.
+The final arguments are optional: `ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual|multi:N] [verify=1|0]`. Build with `--rays 64` to make each independent worker process 64 rays; `multi:4` runs four disjoint 64-ray shards. By default the runner checks CoreAI and NEON outputs against an independent scalar Swift oracle, and checks NEON against that same oracle. `verify=0` is for repeated load-generator processes after a matching model has already passed parity. A preferred compute unit is not proof of actual placement. CoreAI `.cpu` specialization is not exposed as a supported baseline in this runner.
 
 ## What the timings mean
 
-Reported call time includes the async CoreAI invocation and its runtime output allocation. It excludes model loading and Swift scene construction/input packing. Python is not in the inference path. Swift can reduce host-side interpreter and FFI overhead; it cannot make the ANE graph's kernels faster by itself. For a useful performance claim, separately time Swift BVH construction, tensor packing, CoreAI calls, and full end-to-end work.
+Reported CoreAI call time includes the async invocation and runtime output allocation. It excludes model loading and Swift scene construction/input packing. With parity enabled, the runner reports seven-sample median times for the scalar CPU oracle and four-ray `SIMD4<Float>` NEON implementation; each timing includes a warm-up call. Python is not in the inference path. For an end-to-end performance claim, separately time Swift BVH construction, tensor packing, CoreAI calls, and full-scene work.
 
 ## Current limits
 
 - Fixed balanced topology and ray count per exported model. Dual mode launches two model calls with that fixed batch size apiece.
 - Level-wide AABB work instead of dynamic per-ray traversal. The default graph evaluates every triangle; `leaf-conditional` gates each triangle test, but adds substantial control-flow overhead in the small tested graph (15.50 ms versus 0.41 ms per serial pair for matched depth-3 runs).
-- Two and up to eight independent ANE-preferred calls have run concurrently and recorded ANE execution, but per-group assignment and a performance win over GPU/CPU have not been demonstrated.
+- The NEON CPU path vectorizes four rays' triangle arithmetic at a time, but remains a brute-force pass and does not yet prune with the CPU BVH. On the measured depth-9 / 4,096-ray scene it was 2.27x faster than the scalar Swift reference. This improves the CPU baseline; it does not replace GPU/ANE work or establish an end-to-end win over CoreAI.
+- Two and up to eight independent ANE-preferred calls have run concurrently and recorded ANE execution, but per-group assignment and an end-to-end win over GPU/ANE have not been demonstrated.
 - This is a traversal experiment, not a renderer; it omits shading, material lookup and presentation.
 
 Current M6 observations and limitations are recorded in [dual_ane_results_2026-12-15.md](dual_ane_results_2026-12-15.md). In the initial depth-5 run, Core AI Instruments recorded ANE activity and two independent model instances passed parity at 512 rays each; concurrent dispatch measured 1.057x over serial. The later depth-9 / 4,096-ray comparison passed parity on GPU and ANE-preferred runs, but ANE was slower than GPU and the Swift brute-force reference. Larger concurrent batches showed no scheduling gain. None of these traces identifies the physical ANE group. In the latest rerun, depth-3 ANE still passes while depth-5 and depth-9 assets fail during `loadFunction("main")` with `Foundation._GenericObjCError.nilError`; the GPU path for a freshly exported depth-5 model passes. The Swift runner now reports the failing stage and available model function names instead of terminating with an uncaught fatal error.

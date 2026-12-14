@@ -23,6 +23,17 @@ func median(_ values: [Double]) -> Double {
     let s = values.sorted(); guard !s.isEmpty else { return 0 }
     return s.count.isMultiple(of: 2) ? (s[s.count / 2 - 1] + s[s.count / 2]) * 0.5 : s[s.count / 2]
 }
+func benchmarkReference(_ body: () -> ([Float], [Bool]), rounds: Int = 7) -> (value: ([Float], [Bool]), medianMs: Double) {
+    _ = body() // warm caches and code before collecting samples
+    var value = ([Float](), [Bool]())
+    var samples = [Double](); samples.reserveCapacity(rounds)
+    for _ in 0..<rounds {
+        let start = clockMs()
+        value = body()
+        samples.append(clockMs() - start)
+    }
+    return (value, median(samples))
+}
 func ndDesc(_ value: InferenceValue.Descriptor?, _ name: String) -> NDArrayDescriptor {
     guard let value else { fatalError("Missing tensor descriptor: \(name)") }
     switch value { case .ndArray(let d): return d; case .image: fatalError("\(name) is an image"); @unknown default: fatalError("unknown value kind: \(name)") }
@@ -246,12 +257,24 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
             if workerCount == 1 { try await runInto(fn, inputs[0], outputs[0]) }
             else { try await runConcurrently(workers) }
         }
-        let oracleStart = clockMs()
-        let expected = verify ? reference(scene) : nil
+        var scalarResult: ([Float], [Bool])?
+        var scalarMs = -1.0, neonMs = -1.0
+        if verify {
+            let scalar = benchmarkReference { referenceScalar(scene) }
+            let neon = benchmarkReference { referenceNEON(scene) }
+            let cpuCheck = parity((t: neon.value.0, hit: neon.value.1), expected: scalar.value)
+            guard cpuCheck.ok else {
+                fputs(String(format: "NEON parity failed: hit_mismatches=%d distance_mismatches=%d max_abs_t=%.6g\n",
+                              cpuCheck.hitMismatches, cpuCheck.distanceMismatches, cpuCheck.maxError), stderr)
+                exit(1)
+            }
+            scalarResult = scalar.value
+            scalarMs = scalar.medianMs
+            neonMs = neon.medianMs
+        }
         let decoded = outputs.map(decode)
         let got = (t: decoded.flatMap { $0.t }, hit: decoded.flatMap { $0.hit })
-        let check = expected.map { parity(got, expected: $0) } ?? (true, Float(0), 0, 0)
-        let oracleMs = clockMs() - oracleStart
+        let check = scalarResult.map { parity(got, expected: $0) } ?? (true, Float(0), 0, 0)
         guard check.0 else {
             fputs(String(format: "Swift oracle parity failed: hit_mismatches=%d distance_mismatches=%d max_abs_t=%.6g\n",
                           check.2, check.3, check.1), stderr)
@@ -262,8 +285,8 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
         if workerCount == 1 {
             var times = [Double](); times.reserveCapacity(repeats)
             for _ in 0..<repeats { let t = clockMs(); try await runInto(fn, inputs[0], outputs[0]); times.append(clockMs() - t) }
-            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g swift_bruteforce_ms=%.4f median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
-                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", maxError, oracleMs,
+            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g swift_scalar_ms=%.4f swift_neon_ms=%.4f median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
+                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", maxError, scalarMs, neonMs,
                          median(times), percentile(times, 0.10), percentile(times, 0.90)))
         } else {
             var serial = [Double](), parallel = [Double]()
@@ -274,8 +297,8 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
                 t = clockMs(); try await runConcurrently(workers); parallel.append(clockMs() - t)
             }
             let rays = scene.rayCount
-            print(String(format: "mode=%@ unit=%@ tasks=%d scheduling=system_managed rays=%d leaves=%d parity=%@ swift_bruteforce_ms=%.4f serial_batch_median_ms=%.4f concurrent_batch_median_ms=%.4f throughput_speedup=%.3f",
-                         mode, unit, workerCount, rays, scene.triangleCount, verify ? "true" : "skipped", oracleMs, median(serial), median(parallel), median(serial) / median(parallel)))
+            print(String(format: "mode=%@ unit=%@ tasks=%d scheduling=system_managed rays=%d leaves=%d parity=%@ swift_scalar_ms=%.4f swift_neon_ms=%.4f serial_batch_median_ms=%.4f concurrent_batch_median_ms=%.4f throughput_speedup=%.3f",
+                         mode, unit, workerCount, rays, scene.triangleCount, verify ? "true" : "skipped", scalarMs, neonMs, median(serial), median(parallel), median(serial) / median(parallel)))
         }
     }
     static func percentile(_ values: [Double], _ p: Double) -> Double {
