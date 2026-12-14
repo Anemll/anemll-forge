@@ -1,0 +1,78 @@
+"""Export and compile the fixed-shape BVH graph as a Core AI .aimodel asset."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import json
+import subprocess
+import tempfile
+import torch
+import coreai_torch
+
+from model import LeafConditionalBVH, LevelParallelBVH
+from pathlib import Path as _Path
+
+
+def swift_scene(depth: int, rays: int) -> tuple[list[float], list[float], list[float], list[float]]:
+    """Get canonical tensors from the Swift scene generator as JSON; Python does not build the scene."""
+    source = _Path(__file__).with_name("Scene.swift")
+    helper = r'''
+import Foundation
+let s = try makeScene(depth: Int(CommandLine.arguments[1])!, rayCount: Int(CommandLine.arguments[2])!)
+func f(_ a: [Float16]) -> [Float] { a.map(Float.init) }
+let obj: [String: Any] = ["ray_o": f(s.origins), "ray_d": f(s.directions), "node_bounds": f(s.bounds), "triangles": f(s.triangles)]
+let data = try JSONSerialization.data(withJSONObject: obj)
+FileHandle.standardOutput.write(data)
+'''
+    with tempfile.NamedTemporaryFile("w", suffix=".swift", delete=False) as f:
+        f.write(source.read_text() + "\n" + helper)
+        helper_path = f.name
+    try:
+        result = subprocess.run(["swift", helper_path, str(depth), str(rays)], text=True, capture_output=True, check=True)
+    finally:
+        _Path(helper_path).unlink(missing_ok=True)
+    data = json.loads(result.stdout)
+    return data["ray_o"], data["ray_d"], data["node_bounds"], data["triangles"]
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--depth", type=int, default=5, help="BVH depth; leaves = 2**depth (demo accepts odd depths 1..9)")
+    p.add_argument("--rays", type=int, default=None, help="fixed ray batch per independent CoreAI inference function")
+    p.add_argument("--traversal", choices=("masked", "leaf-conditional"), default="masked",
+                   help="masked computes all leaf intersections; leaf-conditional gates each ray/leaf pair")
+    p.add_argument("--out", type=Path, default=None)
+    args = p.parse_args()
+    if args.out is None:
+        args.out = Path(__file__).parent / "artifacts" / f"ane_bvh_d{args.depth}.aimodel"
+
+    if args.depth < 1 or args.depth > 9 or args.depth % 2 != 1:
+        p.error("the tiled demo uses an odd depth (1, 3, 5, 7, 9); each depth maps to a power-of-two grid")
+    rays = args.rays if args.rays is not None else (1 << (args.depth - 1))
+    if rays < 1:
+        p.error("--rays must be positive")
+    ray_o, ray_d, node_bounds, triangles = swift_scene(args.depth, rays)
+    # Core AI runs FP16 model tensors; values are generated as runtime inputs by the runner.
+    model_type = LeafConditionalBVH if args.traversal == "leaf-conditional" else LevelParallelBVH
+    model = model_type(args.depth).eval().to(torch.float16)
+    ex = (
+        torch.tensor(ray_o, dtype=torch.float16).reshape(-1, 3),
+        torch.tensor(ray_d, dtype=torch.float16).reshape(-1, 3),
+        torch.tensor(node_bounds, dtype=torch.float16).reshape(-1, 6),
+        torch.tensor(triangles, dtype=torch.float16).reshape(-1, 9),
+    )
+    ep = torch.export.export(model, ex, strict=False).run_decompositions(coreai_torch.get_decomp_table())
+    converter = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
+    converter.add_exported_program(
+        ep,
+        input_names=["ray_o", "ray_d", "node_bounds", "triangles"],
+        output_names=["nearest_t", "hit"],
+    )
+    program = converter.to_coreai()
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    program.save_asset(args.out)
+    print(f"saved {args.out} depth={args.depth} leaves={1 << args.depth} nodes={(1 << (args.depth + 1)) - 1} rays={rays} traversal={args.traversal}")
+
+
+if __name__ == "__main__":
+    main()

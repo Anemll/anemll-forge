@@ -1,0 +1,65 @@
+# Swift native BVH on Core AI
+
+This ANEMLL Forge experiment tests whether a fixed level-parallel BVH broad phase can run usefully on the M6 Neural Engine. It does not assume that Metal kernels can execute on the ANE.
+
+## Native versus Python responsibilities
+
+- **Swift:** deterministic triangle scene, balanced CPU BVH construction/reordering, CoreAI model loading, input packing, scalar reference, inference, parity checks and timings.
+- **Python:** offline Core AI Torch export only. Forge's public authoring path currently supplies `coreai_torch.TorchConverter`; runtime execution does not import Python, NumPy or PyTorch. Use the pinned conversion requirements on Python 3.13: `coreai-opt 0.2.1` declares Python `<3.14`, Torch `<=2.11`. A Python 3.15.3 / Torch 2.15.0 export was accepted, but produced an ANE compile failure and GPU fallback in the first prototype; treat that combination as unsupported for this experiment. `build_graph.sh` now fails clearly if the pinned 3.13 environment is absent instead of silently falling back to 3.15.
+
+## Graph
+
+`LevelParallelBVH` statically unrolls a balanced binary tree. Each level tests every node AABB in parallel and propagates hit masks to children. Its default `masked` graph still evaluates every leaf triangle and masks the results afterward. The optional `leaf-conditional` graph places each ray/leaf Möller–Trumbore test inside a scalar `torch.cond`; its AABB broad phase remains level-parallel and tests inactive nodes too. Both variants use fixed shapes and accept odd depths 1, 3, 5, 7 and 9 across the Swift scene builder, exporter and graph. The deterministic scene includes an off-mesh ray every eight rays to exercise the miss path. Changing depth requires exporting another `.aimodel`.
+
+The recursive nested-conditional traversal prototype was removed after `coreai-torch 0.4.2` raised `RecursionError` converting a depth-3 graph. The non-nested per-ray/per-leaf condition graph converts and has recorded ANE prediction intervals. Whether its conditional branches save device work at useful scale remains a benchmark question.
+
+## Two independent ANE-preferred workers
+
+`dual` mode divides a ray batch into two disjoint halves. Each concurrent CoreAI call receives its own rays and output buffers, then completes the full tree traversal for that shard. The runner creates two independently specialized `AIModel` / `InferenceFunction` instances and compares concurrent execution with the same two shards run serially. Both outputs are checked against the Swift scalar oracle.
+
+The framework exposes only a preferred compute-unit kind, not an ANE index/affinity. Thus the calls are **two independent ANE-preferred jobs**, not a software guarantee that job A is pinned to ANE group 0 and job B to group 1. Use the CoreAI Instruments trace to verify whether this workload actually occupies both engines on the M6.
+
+## Build and run
+
+Create the pinned conversion environment once, export the graph, then compile and run the native Swift CLI:
+
+```sh
+uv python install 3.13
+uv venv --python 3.13 .venv-bvh313
+uv pip install --python .venv-bvh313/bin/python -r requirements-conversion.txt
+cd research/ane_bvh
+../../.venv-bvh313/bin/python build.py --depth 5 --rays 64
+xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o ane_bvh
+./ane_bvh artifacts/ane_bvh_d5.aimodel 5 ane 10 100 single
+./ane_bvh artifacts/ane_bvh_d5.aimodel 5 ane 10 100 dual
+../../.venv-bvh313/bin/python build.py --depth 3 --rays 4 --traversal leaf-conditional --out artifacts/ane_bvh_d3_leaf_cond.aimodel
+./ane_bvh artifacts/ane_bvh_d3_leaf_cond.aimodel 3 ane 2 20 dual
+../../.venv-bvh313/bin/python -m unittest test_model.py -v
+```
+
+The final arguments are optional: `ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual] [verify=1|0]`. Build with `--rays 64` to make each independent worker process 64 rays; dual mode processes 128 distinct rays across two calls. By default the runner compares hit masks and nearest distances against the independent Swift scalar oracle. `verify=0` is for repeated load-generator processes after a matching model has already passed parity. A preferred compute unit is not proof of actual placement. The CPU reference is native Swift; CoreAI `.cpu` specialization is not exposed as a supported baseline in this runner.
+
+## What the timings mean
+
+Reported call time includes the async CoreAI invocation and its runtime output allocation. It excludes model loading and Swift scene construction/input packing. Python is not in the inference path. Swift can reduce host-side interpreter and FFI overhead; it cannot make the ANE graph's kernels faster by itself. For a useful performance claim, separately time Swift BVH construction, tensor packing, CoreAI calls, and full end-to-end work.
+
+## Current limits
+
+- Fixed balanced topology and ray count per exported model. Dual mode launches two model calls with that fixed batch size apiece.
+- Level-wide AABB work instead of dynamic per-ray traversal. The default graph evaluates every triangle; `leaf-conditional` gates each triangle test, but adds substantial control-flow overhead in the small tested graph (15.50 ms versus 0.41 ms per serial pair for matched depth-3 runs).
+- Two independent ANE-preferred calls have run concurrently and recorded ANE execution, but per-group assignment and a performance win over GPU/CPU have not been demonstrated.
+- This is a traversal experiment, not a renderer; it omits shading, material lookup and presentation.
+
+Current M6 observation (2026-12-15): with the supported Python 3.13.18 / Torch 2.11.0 exporter, Core AI Instruments recorded ANE compile/load/prediction activity for the depth-5 model. With two independent model instances and 512 rays per worker, both outputs passed parity; serial pair median was 0.6461 ms and concurrent pair median 0.6112 ms (1.057x). The aggregate ANE trace does not expose group identity or affinity, and the observed gain is small, so this does not demonstrate that one task was pinned to each 16-core group. By contrast, the Python 3.15.3 / Torch 2.15.0 export generated GPU fallback and no ANE hardware intervals in its trace.
+
+For a GPU-pressure run, export a deeper GPU model and run separate GPU and ANE assets:
+
+```sh
+../../.venv-bvh313/bin/python build.py --depth 7 --rays 512 --out artifacts/gpu_d7.aimodel
+../../.venv-bvh313/bin/python build.py --depth 5 --rays 512 --out artifacts/ane_d5.aimodel
+GPU_WORKERS=12 GPU_REPEATS=3000 ANE_REPEATS=100 ./bench_dual_under_gpu.sh artifacts/gpu_d7.aimodel 7 artifacts/ane_d5.aimodel 5
+```
+
+This creates sustained GPU-preferred CoreAI work while measuring the dual ANE-preferred path. First run each model once with parity enabled; the load workers skip repeated scalar-reference work to keep CPU time focused on dispatch. In the 12-worker M6 run, Instruments reported 23.5% GPU active time across the full trace window, so this workload did not saturate the GPU. Use Instruments to measure activity for each run rather than treating worker count as proof of saturation.
+
+Next, sweep depths 3–7 and per-worker ray batches 16–256+. Record actual placement, parity, serial-versus-concurrent throughput, Swift BVH build time, packing time and end-to-end throughput. To claim independent execution on both groups, obtain evidence that distinguishes the groups; CoreAI's public API currently exposes only `.neuralEngine` as a preferred kind, with no per-group selector. Compare with brute-force triangle intersection and Metal hardware ray tracing where available.
