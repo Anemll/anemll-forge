@@ -30,6 +30,7 @@ uv pip install --python .venv-bvh313/bin/python -r requirements-conversion.txt
 cd research/ane_bvh
 ../../.venv-bvh313/bin/python build.py --depth 5 --rays 64
 xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o ane_bvh
+./test_scene.sh
 ./ane_bvh artifacts/ane_bvh_d5.aimodel 5 ane 10 100 single
 ./ane_bvh artifacts/ane_bvh_d5.aimodel 5 ane 10 100 dual
 ../../.venv-bvh313/bin/python build.py --depth 3 --rays 4 --traversal leaf-conditional --out artifacts/ane_bvh_d3_leaf_cond.aimodel
@@ -38,6 +39,8 @@ xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o a
 ```
 
 The final arguments are optional: `ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual|multi:N] [verify=1|0]`. Build with `--rays 64` to make each independent worker process 64 rays; `multi:4` runs four disjoint 64-ray shards. By default the runner checks CoreAI and NEON outputs against an independent scalar Swift oracle, and checks NEON against that same oracle. `verify=0` is for repeated load-generator processes after a matching model has already passed parity. A preferred compute unit is not proof of actual placement. CoreAI `.cpu` specialization is not exposed as a supported baseline in this runner.
+
+`./test_scene.sh` builds a standalone Swift parity harness without CoreAI and checks 37 scene/batch combinations, including incomplete four-ray packets, hit/miss cases, and randomized oblique rays.
 
 ## What the timings mean
 
