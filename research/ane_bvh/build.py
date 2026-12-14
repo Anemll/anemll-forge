@@ -40,7 +40,7 @@ def main() -> None:
     p.add_argument("--depth", type=int, default=5, help="BVH depth; leaves = 2**depth (demo accepts odd depths 1..9)")
     p.add_argument("--rays", type=int, default=None, help="fixed ray batch per independent CoreAI inference function")
     p.add_argument("--traversal", choices=("masked", "leaf-conditional"), default="masked",
-                   help="masked computes all leaf intersections; leaf-conditional gates each ray/leaf pair")
+                   help="masked computes all leaves; leaf-conditional branches per ray/leaf")
     p.add_argument("--out", type=Path, default=None)
     args = p.parse_args()
     if args.out is None:
@@ -51,6 +51,8 @@ def main() -> None:
     rays = args.rays if args.rays is not None else (1 << (args.depth - 1))
     if rays < 1:
         p.error("--rays must be positive")
+    if args.traversal == "leaf-conditional" and (args.depth, rays) != (3, 4):
+        print("WARNING: only depth=3/rays=4 has recorded ANE execution for leaf-conditional; depth-5 shapes failed M6 ANE compilation, other shapes are unverified.")
     ray_o, ray_d, node_bounds, triangles = swift_scene(args.depth, rays)
     # Core AI runs FP16 model tensors; values are generated as runtime inputs by the runner.
     model_type = LeafConditionalBVH if args.traversal == "leaf-conditional" else LevelParallelBVH

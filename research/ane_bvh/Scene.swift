@@ -75,21 +75,20 @@ func makeScene(depth: Int, rayCount requestedRayCount: Int? = nil) throws -> BVH
 
     let rayCount = requestedRayCount ?? side * side
     guard rayCount > 0 else { throw SceneError.badRayCount(rayCount) }
-    let samplesPerCell = max(1, Int(ceil(sqrt(Double(rayCount) / Double(side * side)))))
     var origins = [Float16](), directions = [Float16]()
+    let triangleCount = orderedTriangles.count / 9
     for i in 0..<rayCount {
-        let cell = i % (side * side), sample = i / (side * side)
-        let x = cell % side, y = cell / side
-        let sx = sample % samplesPerCell, sy = sample / samplesPerCell
-        let px = -1 + 2 * (Float(x) + (Float(sx) + 0.37) / Float(samplesPerCell)) / Float(side)
-        let py = -1 + 2 * (Float(y) + (Float(sy) + 0.61) / Float(samplesPerCell)) / Float(side)
-        var d: [Float] = [px * 0.04 + 1.0e-4, py * 0.04 + 2.0e-4, -1]
-        let norm = sqrt(d.reduce(Float(0)) { $0 + $1 * $1 }); d = d.map { $0 / norm }
-        // Keep a deterministic miss path in dual batches so the leaf gate and oracle
-        // cover both rays that hit the mesh and rays whose root AABB is missed.
+        let leaf = i % triangleCount, sample = i / triangleCount, q = leaf * 9
+        let u = 0.25 + Float(sample % 4) * 0.05
+        let v = 0.25 + Float((sample / 4) % 4) * 0.05
+        let w = 1 - u - v
+        let px = w * Float(orderedTriangles[q]) + u * Float(orderedTriangles[q + 3]) + v * Float(orderedTriangles[q + 6])
+        let py = w * Float(orderedTriangles[q + 1]) + u * Float(orderedTriangles[q + 4]) + v * Float(orderedTriangles[q + 7])
+        // Targets stay well inside each triangle. Vertical rays avoid edge-sensitive
+        // grazing hits; an occasional offset ray exercises the root-miss path.
         let missOffset: Float = i % 8 == 7 ? 4 : 0
-        origins.append(contentsOf: [px * 2 + missOffset, py * 2, 0].map(Float16.init))
-        directions.append(contentsOf: d.map(Float16.init))
+        origins.append(contentsOf: [px + missOffset, py, 0].map(Float16.init))
+        directions.append(contentsOf: [0, 0, -1].map(Float16.init))
     }
     return BVHScene(depth: depth, side: side, bounds: bounds, triangles: orderedTriangles,
                     origins: origins, directions: directions)
@@ -98,26 +97,34 @@ func makeScene(depth: Int, rayCount requestedRayCount: Int? = nil) throws -> BVH
 func reference(_ scene: BVHScene) -> ([Float], [Bool]) {
     var nearest = [Float](repeating: 1.0e4, count: scene.rayCount)
     for r in 0..<scene.rayCount {
-        let o = (0..<3).map { Float(scene.origins[r * 3 + $0]) }
-        let d = (0..<3).map { Float(scene.directions[r * 3 + $0]) }
+        let ro = r * 3
+        let ox = Float(scene.origins[ro]), oy = Float(scene.origins[ro + 1]), oz = Float(scene.origins[ro + 2])
+        let dx = Float(scene.directions[ro]), dy = Float(scene.directions[ro + 1]), dz = Float(scene.directions[ro + 2])
         for i in 0..<scene.triangleCount {
             let q = i * 9
-            let v0 = (0..<3).map { Float(scene.triangles[q + $0]) }
-            let v1 = (0..<3).map { Float(scene.triangles[q + 3 + $0]) }
-            let v2 = (0..<3).map { Float(scene.triangles[q + 6 + $0]) }
-            let e1 = zip(v1, v0).map(-), e2 = zip(v2, v0).map(-)
-            let p = cross(d, e2), det = dot(e1, p)
+            let v0x = Float(scene.triangles[q]), v0y = Float(scene.triangles[q + 1]), v0z = Float(scene.triangles[q + 2])
+            let e1x = Float(scene.triangles[q + 3]) - v0x
+            let e1y = Float(scene.triangles[q + 4]) - v0y
+            let e1z = Float(scene.triangles[q + 5]) - v0z
+            let e2x = Float(scene.triangles[q + 6]) - v0x
+            let e2y = Float(scene.triangles[q + 7]) - v0y
+            let e2z = Float(scene.triangles[q + 8]) - v0z
+            let px = dy * e2z - dz * e2y
+            let py = dz * e2x - dx * e2z
+            let pz = dx * e2y - dy * e2x
+            let det = e1x * px + e1y * py + e1z * pz
             if abs(det) <= 1.0e-5 { continue }
-            let inv = 1 / det, tv = zip(o, v0).map(-), u = dot(tv, p) * inv
+            let inv = 1 / det, tvx = ox - v0x, tvy = oy - v0y, tvz = oz - v0z
+            let u = (tvx * px + tvy * py + tvz * pz) * inv
             if u < 0 || u > 1 { continue }
-            let qv = cross(tv, e1), v = dot(d, qv) * inv
+            let qx = tvy * e1z - tvz * e1y
+            let qy = tvz * e1x - tvx * e1z
+            let qz = tvx * e1y - tvy * e1x
+            let v = (dx * qx + dy * qy + dz * qz) * inv
             if v < 0 || u + v > 1 { continue }
-            let t = dot(e2, qv) * inv
+            let t = (e2x * qx + e2y * qy + e2z * qz) * inv
             if t > 1.0e-5 { nearest[r] = min(nearest[r], t) }
         }
     }
     return (nearest, nearest.map { $0 < 1.0e4 })
 }
-
-private func dot(_ a: [Float], _ b: [Float]) -> Float { zip(a, b).reduce(Float(0)) { $0 + $1.0 * $1.1 } }
-private func cross(_ a: [Float], _ b: [Float]) -> [Float] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }

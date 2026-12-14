@@ -1,6 +1,23 @@
 import CoreAI
 import Foundation
 
+struct RunnerFailure: Error, CustomStringConvertible {
+    let operation: String
+    let underlying: String
+
+    init(_ operation: String, _ error: Error) {
+        self.operation = operation
+        self.underlying = String(reflecting: error)
+    }
+
+    init(_ operation: String, details: String) {
+        self.operation = operation
+        self.underlying = details
+    }
+
+    var description: String { "\(operation): \(underlying)" }
+}
+
 func clockMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000 }
 func median(_ values: [Double]) -> Double {
     let s = values.sorted(); guard !s.isEmpty else { return 0 }
@@ -81,15 +98,26 @@ func runInto(_ fn: InferenceFunction, _ inputs: [String: NDArray], _ outputs: Ou
     var views = InferenceFunction.MutableViews()
     views.insert(_overrideLifetime(outputs.nearestT.mutableRawView(), borrowing: outputs), for: "nearest_t")
     views.insert(_overrideLifetime(outputs.hit.mutableRawView(), borrowing: outputs), for: "hit")
-    _ = try await fn.run(inputs: inputs, outputViews: views)
+    do {
+        _ = try await fn.run(inputs: inputs, outputViews: views)
+    } catch {
+        throw RunnerFailure("CoreAI inference", error)
+    }
 }
 
-func runPair(_ fnA: InferenceFunction, _ fnB: InferenceFunction,
-             _ a: [String: NDArray], _ b: [String: NDArray],
-             _ outA: OutputBuffers, _ outB: OutputBuffers) async throws {
-    async let first: Void = runInto(fnA, a, outA)
-    async let second: Void = runInto(fnB, b, outB)
-    _ = try await (first, second)
+struct WorkerCall {
+    let function: InferenceFunction
+    let inputs: [String: NDArray]
+    let outputs: OutputBuffers
+}
+
+func runConcurrently(_ workers: [WorkerCall]) async throws {
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for worker in workers {
+            group.addTask { try await runInto(worker.function, worker.inputs, worker.outputs) }
+        }
+        try await group.waitForAll()
+    }
 }
 
 func decode(_ outputs: OutputBuffers) -> (t: [Float], hit: [Bool]) {
@@ -97,85 +125,157 @@ func decode(_ outputs: OutputBuffers) -> (t: [Float], hit: [Bool]) {
             unpackF16(outputs.hit, descriptor: outputs.hitDescriptor).map { $0 > 0.5 })
 }
 
-func parity(_ got: (t: [Float], hit: [Bool]), scene: BVHScene) -> (Bool, Float) {
-    let (expectedT, expectedHit) = reference(scene)
-    guard got.t.count == expectedT.count, got.hit == expectedHit else { return (false, .infinity) }
+func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (ok: Bool, maxError: Float, hitMismatches: Int, distanceMismatches: Int) {
+    let (expectedT, expectedHit) = expected
+    guard got.t.count == expectedT.count, got.hit.count == expectedHit.count else { return (false, .infinity, -1, -1) }
+    let hitMismatches = zip(got.hit, expectedHit).reduce(0) { $0 + ($1.0 == $1.1 ? 0 : 1) }
+    let mismatchSamples = got.hit.indices.filter {
+        got.hit[$0] != expectedHit[$0] ||
+        (expectedHit[$0] && (!got.t[$0].isFinite || abs(got.t[$0] - expectedT[$0]) >= 0.02))
+    }.prefix(8)
+        .map { String(format: "%d:got=%@/expected=%@,t=%.6g/%.6g", $0, got.hit[$0] ? "hit" : "miss", expectedHit[$0] ? "hit" : "miss", got.t[$0], expectedT[$0]) }
+    if !mismatchSamples.isEmpty { fputs("Parity samples: \(mismatchSamples.joined(separator: "; "))\n", stderr) }
     var maxError: Float = 0
+    var distanceMismatches = 0
     for i in expectedT.indices where expectedHit[i] {
-        let error = abs(got.t[i] - expectedT[i]); maxError = max(maxError, error)
-        if error >= 0.02 { return (false, maxError) }
+        let error = abs(got.t[i] - expectedT[i])
+        if !error.isFinite || error >= 0.02 { distanceMismatches += 1 }
+        if error.isFinite { maxError = max(maxError, error) }
     }
-    return (true, maxError)
+    return (hitMismatches == 0 && distanceMismatches == 0, maxError, hitMismatches, distanceMismatches)
 }
 
 @main struct BVHRunner {
-    static func main() async throws {
+    static func main() async {
+        do {
+            try await run()
+        } catch {
+            fputs("CoreAI BVH run failed: \(String(reflecting: error))\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func run() async throws {
         let args = CommandLine.arguments
         guard args.count >= 3 else {
-            fputs("usage: ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual] [verify=1|0]\n", stderr)
+            fputs("usage: ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual|multi:N] [verify=1|0]\n", stderr)
             exit(2)
         }
-        let path = URL(fileURLWithPath: args[1]), depth = Int(args[2])!
+        guard args.count <= 8 else { fputs("too many arguments\n", stderr); exit(2) }
+        let path = URL(fileURLWithPath: args[1])
+        guard let depth = Int(args[2]), (1...9).contains(depth), !depth.isMultiple(of: 2) else {
+            fputs("depth must be one of 1, 3, 5, 7, 9\n", stderr); exit(2)
+        }
         let unit = args.count > 3 ? args[3] : "ane"
+        guard args.count <= 4 || (Int(args[4]) != nil && Int(args[4])! >= 0) else {
+            fputs("warmup must be a non-negative integer\n", stderr); exit(2)
+        }
+        guard args.count <= 5 || (Int(args[5]) != nil && Int(args[5])! > 0) else {
+            fputs("repeats must be a positive integer\n", stderr); exit(2)
+        }
         let warmup = args.count > 4 ? Int(args[4])! : 10
         let repeats = args.count > 5 ? Int(args[5])! : 100
         let mode = args.count > 6 ? args[6] : "single"
         let verify = args.count <= 7 || args[7] != "0"
-        guard mode == "single" || mode == "dual" else { fatalError("mode must be single or dual") }
-        let compute: ComputeUnitKind
-        switch unit { case "ane": compute = .neuralEngine; case "gpu": compute = .gpu; default: fatalError("unit must be ane or gpu; CPU baseline is the native Swift reference") }
-        guard mode != "dual" || unit == "ane" else { fatalError("dual mode is for two independent ANE-preferred tasks; use unit=ane") }
-        let model = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
-        guard let fn = try model.loadFunction(named: "main") else { fatalError("model has no main function: \(model.functionNames)") }
-        let modelB: AIModel?
-        let fnB: InferenceFunction?
-        if mode == "dual" {
-            let secondModel = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
-            guard let secondFunction = try secondModel.loadFunction(named: "main") else { fatalError("second model has no main function") }
-            modelB = secondModel; fnB = secondFunction
-        } else {
-            modelB = nil; fnB = nil
+        guard args.count <= 7 || args[7] == "0" || args[7] == "1" else {
+            fputs("verify must be 0 or 1\n", stderr); exit(2)
         }
-        _ = modelB
+        let workerCount: Int
+        switch mode {
+        case "single": workerCount = 1
+        case "dual": workerCount = 2
+        default:
+            guard mode.hasPrefix("multi:"), let n = Int(mode.dropFirst("multi:".count)), n > 0, n <= 16 else {
+                fputs("mode must be single, dual, or multi:N with N in 1...16\n", stderr); exit(2)
+            }
+            workerCount = n
+        }
+        let compute: ComputeUnitKind
+        switch unit { case "ane": compute = .neuralEngine; case "gpu": compute = .gpu; default: fputs("unit must be ane or gpu; CPU baseline is the native Swift reference\n", stderr); exit(2) }
+        guard workerCount == 1 || unit == "ane" else {
+            fputs("concurrent worker modes require unit=ane\n", stderr); exit(2)
+        }
+        let model: AIModel
+        do {
+            model = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
+        } catch {
+            throw RunnerFailure("loading \(path.path) for \(unit)", error)
+        }
+        let fn: InferenceFunction
+        do {
+            guard let loaded = try model.loadFunction(named: "main") else {
+                throw RunnerFailure("loading CoreAI function 'main'", details: "model functions: \(model.functionNames)")
+            }
+            fn = loaded
+        } catch {
+            throw RunnerFailure("loading CoreAI function 'main'", details: "\(String(reflecting: error)); model functions: \(model.functionNames)")
+        }
+        var models = [model]
+        var functions = [fn]
+        if workerCount > 1 {
+            for _ in 1..<workerCount {
+                let nextModel: AIModel
+                do {
+                    nextModel = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
+                } catch {
+                    throw RunnerFailure("loading worker model \(models.count + 1)", error)
+                }
+                guard let nextFunction = try nextModel.loadFunction(named: "main") else {
+                    throw RunnerFailure("loading worker function 'main'", details: "worker model functions: \(nextModel.functionNames)")
+                }
+                models.append(nextModel); functions.append(nextFunction)
+            }
+        }
+        _ = models
         let desc = fn.descriptor
         guard let rayInput = ndDesc(desc.inputDescriptor(of: "ray_o"), "ray_o").shape.first else { fatalError("ray batch dimension missing") }
-        let scene = try makeScene(depth: depth, rayCount: rayInput * (mode == "dual" ? 2 : 1))
-        let inputA: [String: NDArray], inputB: [String: NDArray]?
-        let sceneA: BVHScene, sceneB: BVHScene?
-        if mode == "dual" {
-            sceneA = rayShard(scene, start: 0, count: rayInput)
-            sceneB = rayShard(scene, start: rayInput, count: rayInput)
-            inputA = makeInputs(sceneA, desc); inputB = makeInputs(sceneB!, desc)
+        let scene = try makeScene(depth: depth, rayCount: rayInput * workerCount)
+        let shards = (0..<workerCount).map { rayShard(scene, start: $0 * rayInput, count: rayInput) }
+        let inputs = shards.map { makeInputs($0, desc) }
+        let outputs = functions.map { OutputBuffers($0.descriptor) }
+        let workers = functions.indices.map { WorkerCall(function: functions[$0], inputs: inputs[$0], outputs: outputs[$0]) }
+        print("CoreAI outputs: \(Array(desc.outputNames)); requested=\(unit); mode=\(mode); tasks=\(workerCount); batchPerTask=\(rayInput)")
+        if workerCount == 1 {
+            for _ in 0..<warmup { try await runInto(fn, inputs[0], outputs[0]) }
         } else {
-            sceneA = scene; sceneB = nil; inputA = makeInputs(scene, desc); inputB = nil
+            for _ in 0..<warmup { try await runConcurrently(workers) }
         }
-        print("CoreAI outputs: \(Array(desc.outputNames)); requested=\(unit); mode=\(mode); batchPerTask=\(rayInput)")
-        let outputsA = OutputBuffers(desc), outputsB = OutputBuffers(desc)
-        if mode == "single" {
-            for _ in 0..<warmup { try await runInto(fn, inputA, outputsA) }
-        } else {
-            for _ in 0..<warmup { try await runPair(fn, fnB!, inputA, inputB!, outputsA, outputsB) }
+        // The oracle reads the output buffers before the timed loop. Ensure those
+        // buffers contain a real inference result even when the caller requests 0 warmups.
+        if warmup == 0 {
+            if workerCount == 1 { try await runInto(fn, inputs[0], outputs[0]) }
+            else { try await runConcurrently(workers) }
         }
-        let checkA = verify ? parity(decode(outputsA), scene: sceneA) : (true, Float(0))
-        var checkB = (true, Float(0))
-        if verify && mode == "dual" { checkB = parity(decode(outputsB), scene: sceneB!) }
-        guard checkA.0 && checkB.0 else { fputs("Swift oracle parity failed\n", stderr); exit(1) }
+        let oracleStart = clockMs()
+        let expected = verify ? reference(scene) : nil
+        let decoded = outputs.map(decode)
+        let got = (t: decoded.flatMap { $0.t }, hit: decoded.flatMap { $0.hit })
+        let check = expected.map { parity(got, expected: $0) } ?? (true, Float(0), 0, 0)
+        let oracleMs = clockMs() - oracleStart
+        guard check.0 else {
+            fputs(String(format: "Swift oracle parity failed: hit_mismatches=%d distance_mismatches=%d max_abs_t=%.6g\n",
+                          check.2, check.3, check.1), stderr)
+            exit(1)
+        }
+        let maxError = check.1
 
-        if mode == "single" {
+        if workerCount == 1 {
             var times = [Double](); times.reserveCapacity(repeats)
-            for _ in 0..<repeats { let t = clockMs(); try await runInto(fn, inputA, outputsA); times.append(clockMs() - t) }
-            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
-                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", checkA.1,
+            for _ in 0..<repeats { let t = clockMs(); try await runInto(fn, inputs[0], outputs[0]); times.append(clockMs() - t) }
+            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g swift_bruteforce_ms=%.4f median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
+                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", maxError, oracleMs,
                          median(times), percentile(times, 0.10), percentile(times, 0.90)))
         } else {
             var serial = [Double](), parallel = [Double]()
             for _ in 0..<repeats {
-                var t = clockMs(); try await runInto(fn, inputA, outputsA); try await runInto(fnB!, inputB!, outputsB); serial.append(clockMs() - t)
-                t = clockMs(); try await runPair(fn, fnB!, inputA, inputB!, outputsA, outputsB); parallel.append(clockMs() - t)
+                var t = clockMs()
+                for worker in workers { try await runInto(worker.function, worker.inputs, worker.outputs) }
+                serial.append(clockMs() - t)
+                t = clockMs(); try await runConcurrently(workers); parallel.append(clockMs() - t)
             }
             let rays = scene.rayCount
-            print(String(format: "mode=dual unit=%@ tasks=2 scheduling=system_managed rays=%d leaves=%d parity=%@ serial_pair_median_ms=%.4f concurrent_pair_median_ms=%.4f throughput_speedup=%.3f",
-                         unit, rays, scene.triangleCount, verify ? "true" : "skipped", median(serial), median(parallel), median(serial) / median(parallel)))
+            print(String(format: "mode=%@ unit=%@ tasks=%d scheduling=system_managed rays=%d leaves=%d parity=%@ swift_bruteforce_ms=%.4f serial_batch_median_ms=%.4f concurrent_batch_median_ms=%.4f throughput_speedup=%.3f",
+                         mode, unit, workerCount, rays, scene.triangleCount, verify ? "true" : "skipped", oracleMs, median(serial), median(parallel), median(serial) / median(parallel)))
         }
     }
     static func percentile(_ values: [Double], _ p: Double) -> Double {
