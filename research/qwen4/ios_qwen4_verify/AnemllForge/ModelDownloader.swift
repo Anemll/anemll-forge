@@ -1443,11 +1443,13 @@ final class ModelWeightsManager: ObservableObject {
         let shDir = activeShExp40Dir()
         let smallDir = activeSmallWeightsDir()
 
-        for stem in aneBundleStems {
-            if !hasBundle(in: aneDir, stem: stem) { return false }
-        }
-        for stem in aneT6DecodeStems {
-            if !hasBundle(in: t6Dir, stem: stem) { return false }
+        if !isSingleAneChip {
+            for stem in aneBundleStems {
+                if !hasBundle(in: aneDir, stem: stem) { return false }
+            }
+            for stem in aneT6DecodeStems {
+                if !hasBundle(in: t6Dir, stem: stem) { return false }
+            }
         }
         if !hasBundle(in: shDir, stem: "shexp_all40_t6") { return false }
 
@@ -1587,7 +1589,7 @@ final class ModelWeightsManager: ObservableObject {
         if Self.isSingleAneChip {
             list.append(WeightComponentStatus(
                 id: "ane_decode",
-                title: decodeIsUni ? "CoreAI ANE Shared Experts (Universal .aimodel)" : (shOK ? "CoreAI ANE Shared Experts (Legacy .aimodelc)" : "CoreAI ANE Shared Experts (Universal .aimodel)"),
+                title: decodeIsUni ? "CoreAI ANE ShExp (.aimodel)" : (shOK ? "CoreAI ANE ShExp (.aimodelc)" : "CoreAI ANE ShExp (.aimodel)"),
                 subtitle: "40L INT8 ShExp || Metal 4 NAX 40L (A19 Pro optimal)",
                 approxGB: 0.13,
                 isOptional: false,
