@@ -206,9 +206,18 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
         guard workerCount == 1 || unit == "ane" else {
             fputs("concurrent worker modes require unit=ane\n", stderr); exit(2)
         }
+        let specializationOptions = SpecializationOptions(preferredComputeUnitKind: compute)
+        if ProcessInfo.processInfo.environment["ANE_BVH_PURGE_MODEL_CACHE"] == "1" {
+            do {
+                try AIModelCache.default.deleteEntry(for: path, options: specializationOptions)
+                print("Deleted CoreAI cached specialization for \(unit): \(path.lastPathComponent)")
+            } catch {
+                throw RunnerFailure("deleting CoreAI model cache entry", error)
+            }
+        }
         let model: AIModel
         do {
-            model = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
+            model = try await AIModel(contentsOf: path, options: specializationOptions)
         } catch {
             throw RunnerFailure("loading \(path.path) for \(unit)", error)
         }
@@ -227,7 +236,7 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
             for _ in 1..<workerCount {
                 let nextModel: AIModel
                 do {
-                    nextModel = try await AIModel(contentsOf: path, options: SpecializationOptions(preferredComputeUnitKind: compute))
+                    nextModel = try await AIModel(contentsOf: path, options: specializationOptions)
                 } catch {
                     throw RunnerFailure("loading worker model \(models.count + 1)", error)
                 }

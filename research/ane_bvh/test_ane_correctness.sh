@@ -7,6 +7,7 @@ RAYS_LIST=${RAYS_LIST:-${RAYS:-"4 8 16"}}
 PATTERNS=${PATTERNS:-"vertical oblique root-miss"}
 REPEATS=${REPEATS:-7}
 TRAVERSAL=${TRAVERSAL:-masked}
+PURGE_MODEL_CACHE=${PURGE_MODEL_CACHE:-1}
 
 if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
   echo "ANE correctness suite requires Apple Silicon macOS; current host: $(uname -s)/$(uname -m)" >&2
@@ -18,7 +19,13 @@ run_case() {
   local model=$1 rays=$2 pattern=$3 mode=$4
   local log
   log=$(mktemp)
-  if ANE_BVH_RAY_PATTERN="$pattern" ./ane_bvh "$model" "$DEPTH" ane 1 "$REPEATS" "$mode" 1 >"$log" 2>&1; then
+  local status=0
+  if [[ "$PURGE_MODEL_CACHE" == "1" ]]; then
+    ANE_BVH_PURGE_MODEL_CACHE=1 ANE_BVH_RAY_PATTERN="$pattern" ./ane_bvh "$model" "$DEPTH" ane 1 "$REPEATS" "$mode" 1 >"$log" 2>&1 || status=$?
+  else
+    ANE_BVH_RAY_PATTERN="$pattern" ./ane_bvh "$model" "$DEPTH" ane 1 "$REPEATS" "$mode" 1 >"$log" 2>&1 || status=$?
+  fi
+  if (( status == 0 )); then
     if ! rg -q 'parity=true' "$log"; then
       cat "$log" >&2
       rm -f "$log"
@@ -27,7 +34,6 @@ run_case() {
     fi
     cat "$log"
   else
-    local status=$?
     cat "$log" >&2
     rm -f "$log"
     echo "ANE correctness case failed (exit=$status): depth=$DEPTH rays_per_task=$rays pattern=$pattern mode=$mode traversal=$TRAVERSAL" >&2
@@ -54,6 +60,6 @@ for rays in $RAYS_LIST; do
     done
   done
 done
-echo "ANE correctness matrix summary: passed=$passed failed=$failures (rays_per_task: $RAYS_LIST; patterns: $PATTERNS; modes: single, dual, multi:4)"
+echo "ANE correctness matrix summary: passed=$passed failed=$failures (rays_per_task: $RAYS_LIST; patterns: $PATTERNS; modes: single, dual, multi:4; purge_model_cache=$PURGE_MODEL_CACHE)"
 if (( failures > 0 )); then exit 1; fi
 echo "Every CoreAI result matched the independent Swift scalar oracle."
