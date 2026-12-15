@@ -240,12 +240,14 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
         _ = models
         let desc = fn.descriptor
         guard let rayInput = ndDesc(desc.inputDescriptor(of: "ray_o"), "ray_o").shape.first else { fatalError("ray batch dimension missing") }
-        let scene = try makeScene(depth: depth, rayCount: rayInput * workerCount)
+        let baseScene = try makeScene(depth: depth, rayCount: rayInput * workerCount)
+        let rayPattern = ProcessInfo.processInfo.environment["ANE_BVH_RAY_PATTERN"] ?? "vertical"
+        let scene = try makeRayPattern(baseScene, rayPattern)
         let shards = (0..<workerCount).map { rayShard(scene, start: $0 * rayInput, count: rayInput) }
         let inputs = shards.map { makeInputs($0, desc) }
         let outputs = functions.map { OutputBuffers($0.descriptor) }
         let workers = functions.indices.map { WorkerCall(function: functions[$0], inputs: inputs[$0], outputs: outputs[$0]) }
-        print("CoreAI outputs: \(Array(desc.outputNames)); requested=\(unit); mode=\(mode); tasks=\(workerCount); batchPerTask=\(rayInput)")
+        print("CoreAI outputs: \(Array(desc.outputNames)); requested=\(unit); mode=\(mode); tasks=\(workerCount); batchPerTask=\(rayInput); ray_pattern=\(rayPattern)")
         if workerCount == 1 {
             for _ in 0..<warmup { try await runInto(fn, inputs[0], outputs[0]) }
         } else {

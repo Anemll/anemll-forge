@@ -14,10 +14,12 @@ struct BVHScene {
 enum SceneError: Error, CustomStringConvertible {
     case badDepth(Int)
     case badRayCount(Int)
+    case badRayPattern(String)
     var description: String {
         switch self {
         case .badDepth(let d): return "depth must be an odd number in 1...9 (got \(d))"
         case .badRayCount(let n): return "ray count must be positive (got \(n))"
+        case .badRayPattern(let pattern): return "unknown ray pattern: \(pattern)"
         }
     }
 }
@@ -91,6 +93,42 @@ func makeScene(depth: Int, rayCount requestedRayCount: Int? = nil) throws -> BVH
         directions.append(contentsOf: [0, 0, -1].map(Float16.init))
     }
     return BVHScene(depth: depth, side: side, bounds: bounds, triangles: orderedTriangles,
+                    origins: origins, directions: directions)
+}
+
+/// Deterministic runtime-input variants for Core AI correctness checks. The model
+/// graph and fixed tensor shapes stay unchanged; only ray origins/directions vary.
+func makeRayPattern(_ scene: BVHScene, _ pattern: String) throws -> BVHScene {
+    guard pattern == "vertical" || pattern == "oblique" || pattern == "root-miss" else {
+        throw SceneError.badRayPattern(pattern)
+    }
+    guard pattern != "vertical" else { return scene }
+    var origins = scene.origins
+    var directions = scene.directions
+    for ray in 0..<scene.rayCount {
+        let q = ray * 3
+        if pattern == "root-miss" || ray % 8 == 7 {
+            origins[q] = Float16(Float(origins[q]) + 4)
+            continue
+        }
+        let triangle = ray % scene.triangleCount
+        let t = triangle * 9
+        let v0 = SIMD3<Float>(Float(scene.triangles[t]), Float(scene.triangles[t + 1]), Float(scene.triangles[t + 2]))
+        let v1 = SIMD3<Float>(Float(scene.triangles[t + 3]), Float(scene.triangles[t + 4]), Float(scene.triangles[t + 5]))
+        let v2 = SIMD3<Float>(Float(scene.triangles[t + 6]), Float(scene.triangles[t + 7]), Float(scene.triangles[t + 8]))
+        let target = v0 * 0.25 + v1 * 0.35 + v2 * 0.40
+        let direction: SIMD3<Float>
+        switch ray % 4 {
+        case 0: direction = SIMD3<Float>(0.25, 0.125, -1)
+        case 1: direction = SIMD3<Float>(-0.25, 0.125, -1)
+        case 2: direction = SIMD3<Float>(0.125, -0.25, -1)
+        default: direction = SIMD3<Float>(-0.125, -0.25, -1)
+        }
+        let origin = target - direction * 2.5
+        origins.replaceSubrange(q..<(q + 3), with: [Float16(origin.x), Float16(origin.y), Float16(origin.z)])
+        directions.replaceSubrange(q..<(q + 3), with: [Float16(direction.x), Float16(direction.y), Float16(direction.z)])
+    }
+    return BVHScene(depth: scene.depth, side: scene.side, bounds: scene.bounds, triangles: scene.triangles,
                     origins: origins, directions: directions)
 }
 
