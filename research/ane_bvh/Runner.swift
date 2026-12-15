@@ -96,19 +96,33 @@ final class OutputBuffers {
     var nearestT: NDArray
     var hit: NDArray
     let nearestDescriptor: NDArrayDescriptor
-    let hitDescriptor: NDArrayDescriptor
+    let hitDescriptor: NDArrayDescriptor?
+    let hostReduction: Bool
     init(_ desc: InferenceFunctionDescriptor) {
-        guard let t = desc.outputDescriptor(of: "nearest_t"), let h = desc.outputDescriptor(of: "hit") else { fatalError("missing output descriptors") }
-        nearestDescriptor = ndDesc(t, "nearest_t"); hitDescriptor = ndDesc(h, "hit")
+        guard let t = desc.outputDescriptor(of: "nearest_t") else { fatalError("missing nearest_t output descriptor") }
+        nearestDescriptor = ndDesc(t, "nearest_t")
         nearestT = NDArray(descriptor: nearestDescriptor)
-        hit = NDArray(descriptor: hitDescriptor)
+        if let h = desc.outputDescriptor(of: "hit") {
+            let hd = ndDesc(h, "hit")
+            hitDescriptor = hd
+            hit = NDArray(descriptor: hd)
+            hostReduction = false
+        } else {
+            hitDescriptor = nil
+            hit = NDArray(descriptor: nearestDescriptor)
+            hostReduction = true
+            precondition(nearestDescriptor.shape.count == 2 && nearestDescriptor.shape[1] > 1,
+                         "host-reduction nearest_t must have [rays, leaves] shape")
+        }
     }
 }
 
 func runInto(_ fn: InferenceFunction, _ inputs: [String: NDArray], _ outputs: OutputBuffers) async throws {
     var views = InferenceFunction.MutableViews()
     views.insert(_overrideLifetime(outputs.nearestT.mutableRawView(), borrowing: outputs), for: "nearest_t")
-    views.insert(_overrideLifetime(outputs.hit.mutableRawView(), borrowing: outputs), for: "hit")
+    if !outputs.hostReduction {
+        views.insert(_overrideLifetime(outputs.hit.mutableRawView(), borrowing: outputs), for: "hit")
+    }
     do {
         _ = try await fn.run(inputs: inputs, outputViews: views)
     } catch {
@@ -132,8 +146,20 @@ func runConcurrently(_ workers: [WorkerCall]) async throws {
 }
 
 func decode(_ outputs: OutputBuffers) -> (t: [Float], hit: [Bool]) {
-    return (unpackF16(outputs.nearestT, descriptor: outputs.nearestDescriptor),
-            unpackF16(outputs.hit, descriptor: outputs.hitDescriptor).map { $0 > 0.5 })
+    let candidates = unpackF16(outputs.nearestT, descriptor: outputs.nearestDescriptor)
+    if outputs.hostReduction {
+        let rows = outputs.nearestDescriptor.shape[0]
+        let leaves = outputs.nearestDescriptor.shape[1]
+        precondition(candidates.count == rows * leaves, "host-reduction output shape does not match its data")
+        var nearest = [Float](repeating: 1.0e4, count: rows)
+        for ray in 0..<rows {
+            let start = ray * leaves
+            for leaf in 0..<leaves { nearest[ray] = min(nearest[ray], candidates[start + leaf]) }
+        }
+        return (nearest, nearest.map { $0 < 1.0e4 })
+    }
+    guard let hitDescriptor = outputs.hitDescriptor else { fatalError("missing hit output descriptor") }
+    return (candidates, unpackF16(outputs.hit, descriptor: hitDescriptor).map { $0 > 0.5 })
 }
 
 func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (ok: Bool, maxError: Float, hitMismatches: Int, distanceMismatches: Int) {

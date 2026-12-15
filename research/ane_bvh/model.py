@@ -13,11 +13,14 @@ from torch import nn
 
 
 class LevelParallelBVH(nn.Module):
-    def __init__(self, depth: int) -> None:
+    def __init__(self, depth: int, host_reduction: bool = False,
+                 leaf_aabb_only: bool = False) -> None:
         super().__init__()
         if depth < 1 or depth > 9 or depth % 2 != 1:
             raise ValueError("depth must be an odd number in [1, 9]")
         self.depth = depth
+        self.host_reduction = host_reduction
+        self.leaf_aabb_only = leaf_aabb_only
         self.leaf_count = 1 << depth
         self.node_count = (1 << (depth + 1)) - 1
         self.level_offsets = tuple((1 << d) - 1 for d in range(depth + 1))
@@ -69,29 +72,41 @@ class LevelParallelBVH(nn.Module):
         return t, hit
 
     def forward(self, ray_o: torch.Tensor, ray_d: torch.Tensor,
-                node_bounds: torch.Tensor, triangles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                node_bounds: torch.Tensor, triangles: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
         ray_inv_d = 1.0 / ray_d
         ro = ray_o.unsqueeze(1)
         rid = ray_inv_d.unsqueeze(1)
         active = torch.ones((ray_o.shape[0], 1), dtype=torch.bool, device=ray_o.device)
 
-        leaf_active = active
-        for level in range(self.depth + 1):
-            count = 1 << level
-            start = self.level_offsets[level]
-            boxes = node_bounds[start:start + count].unsqueeze(0)
-            box_hit = self._box_intersection(ro, rid, boxes)
-            reached = active & box_hit
-            if level < self.depth:
-                # The builder stores each level as [all left children, all right children].
-                active = torch.cat((reached, reached), dim=1)
-            else:
-                leaf_active = reached
+        if self.leaf_aabb_only:
+            # Every leaf box is contained by all of its ancestor boxes. Testing the
+            # leaves directly preserves the exact candidate set while avoiding the
+            # intermediate level masks and their fan-out in the exported graph.
+            leaf_start = self.level_offsets[self.depth]
+            leaf_bounds = node_bounds[leaf_start:leaf_start + self.leaf_count].unsqueeze(0)
+            leaf_active = self._box_intersection(ro, rid, leaf_bounds)
+        else:
+            leaf_active = active
+            for level in range(self.depth + 1):
+                count = 1 << level
+                start = self.level_offsets[level]
+                boxes = node_bounds[start:start + count].unsqueeze(0)
+                box_hit = self._box_intersection(ro, rid, boxes)
+                reached = active & box_hit
+                if level < self.depth:
+                    # The builder stores each level as [all left children, all right children].
+                    active = torch.cat((reached, reached), dim=1)
+                else:
+                    leaf_active = reached
 
         t, tri_hit = self._triangle_intersection(ray_o, ray_d, triangles)
         # This masks outputs only. The fixed graph above still evaluates every leaf's
         # triangle arithmetic; actual conditional work reduction remains unimplemented.
         valid_t = torch.where(leaf_active & tri_hit, t, torch.full_like(t, 1.0e4))
+        if self.host_reduction:
+            # Keep the large candidate minimum out of the fixed Core AI graph.
+            # Swift reduces each ray's leaf candidates after inference.
+            return valid_t
         nearest = valid_t[:, 0:1]
         for leaf in range(1, self.leaf_count):
             nearest = torch.minimum(nearest, valid_t[:, leaf:leaf + 1])
