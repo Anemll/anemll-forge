@@ -28,7 +28,7 @@ uv python install 3.13
 uv venv --python 3.13 .venv-bvh313
 uv pip install --python .venv-bvh313/bin/python -r requirements-conversion.txt
 cd research/ane_bvh
-../../.venv-bvh313/bin/python build.py --depth 5 --rays 64
+../../.venv-bvh313/bin/python build.py --depth 5 --rays 512
 xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o ane_bvh
 ./test_scene.sh
 ./ane_bvh artifacts/ane_bvh_d5.aimodel 5 ane 10 100 single
@@ -56,7 +56,7 @@ Reported CoreAI call time includes the async invocation and runtime output alloc
 - Two and up to eight independent ANE-preferred calls have run concurrently and recorded ANE execution, but per-group assignment and an end-to-end win over GPU/ANE have not been demonstrated.
 - This is a traversal experiment, not a renderer; it omits shading, material lookup and presentation.
 
-Current M6 observations and limitations are recorded in [dual_ane_results_2026-12-15.md](dual_ane_results_2026-12-15.md). With model-specific cache purge enabled, the depth-3 masked matrix passes at 4, 8 and 16 rays per task for vertical-hit, oblique-hit and root-miss inputs in single, dual and four-worker modes (27 CoreAI parity runs). A Core AI Instruments capture of the 4-ray masked oblique single-run recorded an Apple Neural Engine Prediction interval and the run passed scalar parity, confirming actual ANE execution for that case. The matrix does not establish physical-group assignment or ANE execution for every concurrent dispatch; the trace does not label group identity. Depth-5 and depth-9 assets have failed during `loadFunction("main")` in previous reruns even after these depth-3 cases became cache-clean.
+Current M6 observations and limitations are recorded in [dual_ane_results_2026-12-15.md](dual_ane_results_2026-12-15.md). With model-specific cache purge enabled, the depth-3 masked matrix passes at 4, 8 and 16 rays per task (27 parity runs), and the depth-5 / 512-ray matrix passes all nine input-pattern/dispatch combinations. Core AI Instruments recorded ANE Prediction for depth-3 / 4-ray and depth-5 / 512-ray masked single runs. Depth-5 at 4/64 rays passed parity but showed no ANE Prediction in its traces. Depth-7 and depth-9 graphs export and pass GPU parity; their ANE-preferred depth-7 loads stalled beyond 30 seconds, and depth-9 / 4-ray did not complete within 30 seconds. Instrument traces do not identify which physical ANE group runs a prediction.
 
 For a GPU-pressure run, export a deeper GPU model and run separate GPU and ANE assets:
 
