@@ -4,7 +4,7 @@ This ANEMLL Forge experiment tests whether a fixed level-parallel BVH broad phas
 
 ## Native versus Python responsibilities
 
-- **Swift:** deterministic triangle scene, balanced CPU BVH construction/reordering, CoreAI model loading, input packing, an independent scalar oracle, a four-ray `SIMD4<Float>`/NEON reference, inference, parity checks and timings.
+- **Swift:** deterministic triangle scene, balanced CPU BVH construction/reordering, CoreAI model loading, input packing, an independent scalar oracle, four-ray `SIMD4<Float>` NEON brute-force and BVH traversal paths, inference, parity checks and timings.
 - **Python:** offline Core AI Torch export only. Forge's public authoring path currently supplies `coreai_torch.TorchConverter`; runtime execution does not import Python, NumPy or PyTorch. Use the pinned conversion requirements on Python 3.13: `coreai-opt 0.2.1` declares Python `<3.14`, Torch `<=2.11`. A Python 3.15.3 / Torch 2.15.0 export was accepted, but produced an ANE compile failure and GPU fallback in the first prototype; treat that combination as unsupported for this experiment. `build_graph.sh` now fails clearly if the pinned 3.13 environment is absent instead of silently falling back to 3.15.
 
 ## Graph
@@ -40,17 +40,17 @@ xcrun swiftc -O -swift-version 5 Runner.swift Scene.swift -framework CoreAI -o a
 
 The final arguments are optional: `ane_bvh <model.aimodel> <depth> [ane|gpu] [warmup=10] [repeats=100] [single|dual|multi:N] [verify=1|0]`. Build with `--rays 64` to make each independent worker process 64 rays; `multi:4` runs four disjoint 64-ray shards. By default the runner checks CoreAI and NEON outputs against an independent scalar Swift oracle, and checks NEON against that same oracle. `verify=0` is for repeated load-generator processes after a matching model has already passed parity. A preferred compute unit is not proof of actual placement. CoreAI `.cpu` specialization is not exposed as a supported baseline in this runner.
 
-`./test_scene.sh` builds a standalone Swift parity harness without CoreAI and checks 37 scene/batch combinations, including incomplete four-ray packets, hit/miss cases, and randomized oblique rays.
+`./test_scene.sh` builds a standalone Swift parity harness without CoreAI and checks 38 scene/batch combinations against the scalar oracle, including incomplete four-ray packets, parallel rays on AABB boundaries, hit/miss cases, and randomized oblique rays. It checks both NEON brute-force and NEON BVH results.
 
 ## What the timings mean
 
-Reported CoreAI call time includes the async invocation and runtime output allocation. It excludes model loading and Swift scene construction/input packing. With parity enabled, the runner reports seven-sample median times for the scalar CPU oracle and four-ray `SIMD4<Float>` NEON implementation; each timing includes a warm-up call. Python is not in the inference path. For an end-to-end performance claim, separately time Swift BVH construction, tensor packing, CoreAI calls, and full-scene work.
+Reported CoreAI call time includes the async invocation and runtime output allocation. It excludes model loading and Swift scene construction/input packing. With parity enabled, the runner reports seven-sample median times for the scalar CPU oracle, four-ray NEON brute-force pass, and four-ray NEON BVH traversal; each timing includes a warm-up call. Python is not in the inference path. For an end-to-end performance claim, separately time Swift BVH construction, tensor packing, CoreAI calls, and full-scene work.
 
 ## Current limits
 
 - Fixed balanced topology and ray count per exported model. Dual mode launches two model calls with that fixed batch size apiece.
 - Level-wide AABB work instead of dynamic per-ray traversal. The default graph evaluates every triangle; `leaf-conditional` gates each triangle test, but adds substantial control-flow overhead in the small tested graph (15.50 ms versus 0.41 ms per serial pair for matched depth-3 runs).
-- The NEON CPU path vectorizes four rays' triangle arithmetic at a time, but remains a brute-force pass and does not yet prune with the CPU BVH. On the measured depth-9 / 4,096-ray scene it was 2.27x faster than the scalar Swift reference. This improves the CPU baseline; it does not replace GPU/ANE work or establish an end-to-end win over CoreAI.
+- The NEON BVH path vectorizes four rays' AABB tests, skips subtrees missed by every lane, then vectorizes leaf triangle tests. On the measured depth-9 / 4,096-ray scene it was about 12.4x faster than the scalar brute-force oracle and 5.5x faster than the NEON brute-force pass. On the smaller depth-5 / 512-ray scene, AABB traversal overhead made it slower than NEON brute force (0.0303 ms versus 0.0194 ms), though still faster than scalar (0.0442 ms). These are synthetic reference timings, not end-to-end renderer results or GPU/ANE replacement claims.
 - Two and up to eight independent ANE-preferred calls have run concurrently and recorded ANE execution, but per-group assignment and an end-to-end win over GPU/ANE have not been demonstrated.
 - This is a traversal experiment, not a renderer; it omits shading, material lookup and presentation.
 

@@ -31,9 +31,9 @@ This confirms ANE predictions occurred during a GPU compute workload and remaine
 
 An earlier export using Python 3.15.3 / Torch 2.15.0 produced an ANE compiler failure and a Core AI trace with zero ANE hardware intervals. The same graph exported using the pinned Python 3.13.18 / Torch 2.11.0 / CoreAI Torch 0.4.2 environment produced ANE activity. Keep Python out of runtime; use only the supported converter environment for `.aimodel` generation.
 
-## Current graph limitation
+## Current Core AI graph limitation
 
-The default graph computes every leaf triangle intersection and then masks results with BVH traversal. The optional `leaf-conditional` graph gates the triangle test per ray/leaf, but its measured latency is much worse. Neither path has shown a BVH speedup over a comparable brute-force baseline.
+The default Core AI graph computes every leaf triangle intersection and then masks results with BVH traversal. The optional `leaf-conditional` graph gates the triangle test per ray/leaf, but its measured latency is much worse. Neither Core AI graph path has shown a BVH speedup over a comparable brute-force baseline. The separately measured native Swift NEON CPU BVH results are reported below.
 
 ## Depth-range fix
 
@@ -69,10 +69,10 @@ Follow-up isolation: a fresh depth-5 / 512-ray asset exported with the pinned co
 
 After the runner changes, depth-3 / 4-ray `multi:2` ANE smoke runs passed parity. Four low-repeat runs measured 2.054x (five repeats), 1.832x (three), 1.747x (three) and 1.753x (five) concurrent-batch speedup over serial. They confirm the generalized task-group path executes but are not stable scaling estimates and do not identify physical ANE groups.
 
-## Swift NEON CPU reference
+## Swift NEON CPU BVH traversal
 
-`referenceNEON` processes four rays per packet using `SIMD4<Float>` arithmetic for the Möller–Trumbore triangle calculations. `referenceScalar` remains independent and is the correctness oracle. The runner verifies NEON against scalar and CoreAI against scalar, then reports each CPU reference's median across seven timed samples after one warm-up call.
+`referenceNEONBVH` processes four rays per packet, tests each level-ordered node AABB across the packet, prunes a subtree when every lane misses, and vectorizes Möller–Trumbore tests at active leaves. Child indices follow the scene builder's breadth-first layout (left-child group then right-child group). `referenceNEONBruteForce` uses the same packet triangle math without AABB pruning. `referenceScalar` remains an independent oracle. The runner compares both NEON implementations and CoreAI against scalar, then reports seven-sample medians after one warm-up call.
 
-On the M6 / Swift 6.4.4 host, depth 9 with 4,096 rays and 512 triangles passed both NEON-vs-scalar and GPU-vs-scalar parity (`max_abs_t=0`). Across three runs, the scalar reference median was 5.4566–5.4808 ms; NEON was 2.4055–2.4120 ms, about 2.27x faster. `otool` inspection of the optimized `referenceNEON` symbol confirmed four-lane instructions including `fmul.4s`, `fadd.4s`, `fdiv.4s` and vector comparisons/selects. This is CPU SIMD acceleration of the brute-force reference; the function does not yet use the CPU BVH to prune triangles, and it does not replace the GPU or ANE path.
+On the M6 / Swift 6.4.4 host, depth 9 with 4,096 rays and 512 triangles passed NEON brute-force, NEON BVH and GPU parity (`max_abs_t=0`). Across four runs of the optimized implementation, scalar medians were 5.4187–5.4418 ms, NEON brute-force 2.4057–2.4168 ms, and NEON BVH 0.4316–0.4471 ms. Thus this fixed, spatially coherent synthetic ray set measured about 12.4x over scalar and 5.5x over NEON brute force. `otool` inspection confirmed four-lane NEON instructions in the optimized code. On depth 5 with 512 rays and 32 triangles, smoke runs measured 0.0442–0.0444 ms scalar, 0.0194 ms NEON brute-force, and 0.0303–0.0306 ms NEON BVH; tree traversal overhead outweighed pruning at this smaller graph shape.
 
-The standalone `test_scene.sh` harness passes 37 parity cases across depths 1, 3, 5 and 9; ray batches include every tail size from one to three lanes, deterministic hits and misses, and 257 deterministic randomized rays with oblique directions. The Python exporter shape suite passes both tests. The final integration smoke run passed depth-9 GPU parity and depth-3 `multi:2` ANE parity.
+The standalone `test_scene.sh` harness passes 38 parity cases across depths 1, 3, 5 and 9; ray batches include every tail size from one to three lanes, parallel rays on AABB boundaries, deterministic hits and misses, and 257 deterministic randomized oblique rays. Both NEON paths are checked against the scalar oracle. The Python exporter shape suite passes both tests. Integration smoke runs passed depth-9 GPU parity and depth-3 `multi:2` ANE parity.

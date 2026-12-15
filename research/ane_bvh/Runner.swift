@@ -258,19 +258,24 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
             else { try await runConcurrently(workers) }
         }
         var scalarResult: ([Float], [Bool])?
-        var scalarMs = -1.0, neonMs = -1.0
+        var scalarMs = -1.0, neonBruteForceMs = -1.0, neonBVHMs = -1.0
         if verify {
             let scalar = benchmarkReference { referenceScalar(scene) }
-            let neon = benchmarkReference { referenceNEON(scene) }
-            let cpuCheck = parity((t: neon.value.0, hit: neon.value.1), expected: scalar.value)
-            guard cpuCheck.ok else {
-                fputs(String(format: "NEON parity failed: hit_mismatches=%d distance_mismatches=%d max_abs_t=%.6g\n",
-                              cpuCheck.hitMismatches, cpuCheck.distanceMismatches, cpuCheck.maxError), stderr)
+            let neonBruteForce = benchmarkReference { referenceNEONBruteForce(scene) }
+            let neonBVH = benchmarkReference { referenceNEONBVH(scene) }
+            let bruteForceCheck = parity((t: neonBruteForce.value.0, hit: neonBruteForce.value.1), expected: scalar.value)
+            let bvhCheck = parity((t: neonBVH.value.0, hit: neonBVH.value.1), expected: scalar.value)
+            guard bruteForceCheck.ok && bvhCheck.ok else {
+                fputs(String(format: "NEON parity failed: brute_hit=%d brute_distance=%d bvh_hit=%d bvh_distance=%d max_abs_t=%.6g\n",
+                              bruteForceCheck.hitMismatches, bruteForceCheck.distanceMismatches,
+                              bvhCheck.hitMismatches, bvhCheck.distanceMismatches,
+                              max(bruteForceCheck.maxError, bvhCheck.maxError)), stderr)
                 exit(1)
             }
             scalarResult = scalar.value
             scalarMs = scalar.medianMs
-            neonMs = neon.medianMs
+            neonBruteForceMs = neonBruteForce.medianMs
+            neonBVHMs = neonBVH.medianMs
         }
         let decoded = outputs.map(decode)
         let got = (t: decoded.flatMap { $0.t }, hit: decoded.flatMap { $0.hit })
@@ -285,8 +290,9 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
         if workerCount == 1 {
             var times = [Double](); times.reserveCapacity(repeats)
             for _ in 0..<repeats { let t = clockMs(); try await runInto(fn, inputs[0], outputs[0]); times.append(clockMs() - t) }
-            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g swift_scalar_ms=%.4f swift_neon_ms=%.4f median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
-                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", maxError, scalarMs, neonMs,
+            print(String(format: "mode=single unit=%@ rays=%d leaves=%d parity=%@ max_abs_t=%.5g swift_scalar_ms=%.4f swift_neon_bruteforce_ms=%.4f swift_neon_bvh_ms=%.4f median_ms=%.4f p10_ms=%.4f p90_ms=%.4f",
+                         unit, scene.rayCount, scene.triangleCount, verify ? "true" : "skipped", maxError,
+                         scalarMs, neonBruteForceMs, neonBVHMs,
                          median(times), percentile(times, 0.10), percentile(times, 0.90)))
         } else {
             var serial = [Double](), parallel = [Double]()
@@ -297,8 +303,9 @@ func parity(_ got: (t: [Float], hit: [Bool]), expected: ([Float], [Bool])) -> (o
                 t = clockMs(); try await runConcurrently(workers); parallel.append(clockMs() - t)
             }
             let rays = scene.rayCount
-            print(String(format: "mode=%@ unit=%@ tasks=%d scheduling=system_managed rays=%d leaves=%d parity=%@ swift_scalar_ms=%.4f swift_neon_ms=%.4f serial_batch_median_ms=%.4f concurrent_batch_median_ms=%.4f throughput_speedup=%.3f",
-                         mode, unit, workerCount, rays, scene.triangleCount, verify ? "true" : "skipped", scalarMs, neonMs, median(serial), median(parallel), median(serial) / median(parallel)))
+            print(String(format: "mode=%@ unit=%@ tasks=%d scheduling=system_managed rays=%d leaves=%d parity=%@ swift_scalar_ms=%.4f swift_neon_bruteforce_ms=%.4f swift_neon_bvh_ms=%.4f serial_batch_median_ms=%.4f concurrent_batch_median_ms=%.4f throughput_speedup=%.3f",
+                         mode, unit, workerCount, rays, scene.triangleCount, verify ? "true" : "skipped",
+                         scalarMs, neonBruteForceMs, neonBVHMs, median(serial), median(parallel), median(serial) / median(parallel)))
         }
     }
     static func percentile(_ values: [Double], _ p: Double) -> Double {

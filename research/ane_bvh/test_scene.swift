@@ -11,6 +11,18 @@ import Foundation
             }
         }
 
+        let boundaryBase = try makeScene(depth: 3, rayCount: 8)
+        let boundaryOrigins: [Float16] = [
+            -1, 0, 0,  1, 0, 0,  0, -1, 0,  0, 1, 0,
+            -1, -1, 0,  1, 1, 0,  -1, 1, 0,  1, -1, 0
+        ]
+        let boundaryDirections = Array(repeating: [Float16(0), Float16(0), Float16(-1)], count: 8).flatMap { $0 }
+        let boundaryScene = BVHScene(depth: boundaryBase.depth, side: boundaryBase.side,
+                                     bounds: boundaryBase.bounds, triangles: boundaryBase.triangles,
+                                     origins: boundaryOrigins, directions: boundaryDirections)
+        try assertParity(boundaryScene, label: "parallel-rays-on-AABB-boundaries")
+        caseCount += 1
+
         let base = try makeScene(depth: 5, rayCount: 1)
         let rayCount = 257
         var origins = [Float16](), directions = [Float16]()
@@ -37,23 +49,30 @@ import Foundation
             throw TestFailure("randomized case did not exercise both hits and misses")
         }
         caseCount += 1
-        print("NEON reference parity passed: \(caseCount) cases, packet tails, hit/miss rays, and oblique directions")
+        print("NEON reference parity passed: \(caseCount) cases, packet tails, parallel boundary rays, hit/miss rays, and oblique directions")
     }
 
     @discardableResult
     static func assertParity(_ scene: BVHScene, label: String) throws -> (hits: Int, misses: Int) {
         let scalar = referenceScalar(scene)
-        let neon = referenceNEON(scene)
-        guard scalar.0.count == neon.0.count, scalar.1 == neon.1 else {
-            throw TestFailure("\(label): ray count or hit mask mismatch")
+        try assertEquivalent(scalar, referenceNEONBruteForce(scene), label: "\(label)/neon-brute-force")
+        try assertEquivalent(scalar, referenceNEONBVH(scene), label: "\(label)/neon-bvh")
+        return (scalar.1.filter { $0 }.count, scalar.1.filter { !$0 }.count)
+    }
+
+    static func assertEquivalent(_ scalar: ([Float], [Bool]), _ candidate: ([Float], [Bool]),
+                                 label: String) throws {
+        guard scalar.0.count == candidate.0.count, scalar.1 == candidate.1 else {
+            let commonCount = min(scalar.1.count, candidate.1.count)
+            let mismatches = (0..<commonCount).filter { scalar.1[$0] != candidate.1[$0] }.prefix(8)
+            throw TestFailure("\(label): count scalar=\(scalar.0.count) candidate=\(candidate.0.count), hit mismatch indices=\(Array(mismatches))")
         }
         for ray in scalar.0.indices where scalar.1[ray] {
-            let error = abs(scalar.0[ray] - neon.0[ray])
+            let error = abs(scalar.0[ray] - candidate.0[ray])
             guard error.isFinite, error <= 1.0e-5 else {
-                throw TestFailure("\(label): ray \(ray) distance mismatch scalar=\(scalar.0[ray]) neon=\(neon.0[ray])")
+                throw TestFailure("\(label): ray \(ray) distance mismatch scalar=\(scalar.0[ray]) candidate=\(candidate.0[ray])")
             }
         }
-        return (scalar.1.filter { $0 }.count, scalar.1.filter { !$0 }.count)
     }
 }
 
