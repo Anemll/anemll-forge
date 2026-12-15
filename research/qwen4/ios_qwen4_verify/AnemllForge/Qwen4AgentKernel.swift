@@ -1,5 +1,9 @@
 import Foundation
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import os
 
 // MARK: - Local Qwen4 Agentic Kernel (Pi-style Minimal Core + Progressive Disclosure + Zero-Bloat Swift Tools)
@@ -262,7 +266,7 @@ enum Qwen4AgentToolExecutor {
     static var workspaceDir: URL {
         let base: URL
         if exposeInFilesApp {
-            base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            base = ModelWeightsManager.documentsDir
         } else {
             base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         }
@@ -1395,25 +1399,15 @@ enum Qwen4AgentToolExecutor {
         switch action {
         case "device_info":
             return await MainActor.run {
-                UIDevice.current.isBatteryMonitoringEnabled = true
-                let batLevel = UIDevice.current.batteryLevel
-                let batPct = batLevel >= 0 ? String(format: "%.0f%%", batLevel * 100.0) : "unknown"
-                let batState: String = {
-                    switch UIDevice.current.batteryState {
-                    case .charging: return "charging"
-                    case .full: return "full"
-                    case .unplugged: return "unplugged"
-                    default: return "unknown"
-                    }
-                }()
+                let (batStr, devStr) = PlatformDevice.batteryAndDeviceLine(chipArch: ModelWeightsManager.detectedDeviceArch)
                 let df = DateFormatter()
                 df.dateFormat = "yyyy-MM-dd HH:mm:ss zzz (EEEE)"
                 let nowStr = df.string(from: Date())
                 let info = """
                 Local Date/Time: \(nowStr)
                 Timezone: \(TimeZone.current.identifier)
-                Device: \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion) · Chip \(ModelWeightsManager.detectedDeviceArch)
-                Battery: \(batPct) (\(batState)) · LowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)
+                Device: \(devStr)
+                Battery: \(batStr) · LowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled)
                 Thermal: \(hybridThermalStrPublic())
                 Memory: footprint=\(String(format: "%.2f", hybridPhysFootprintMBPublic() / 1000.0)) GB, available=\(String(format: "%.2f", hybridAvailMemMBPublic() / 1000.0)) GB
                 """
@@ -1431,7 +1425,11 @@ enum Qwen4AgentToolExecutor {
             }
             guard let url = URL(string: urlStr) else { return ("Error: malformed shortcut URL.", false) }
             let opened = await Task { @MainActor in
-                await UIApplication.shared.open(url)
+                #if os(iOS)
+                return await UIApplication.shared.open(url)
+                #elseif os(macOS)
+                return NSWorkspace.shared.open(url)
+                #endif
             }.value
             return opened
                 ? ("Triggered Apple Shortcut '\(arg)'.", true)
@@ -1444,7 +1442,11 @@ enum Qwen4AgentToolExecutor {
                 return ("Error: disallowed or invalid URL scheme (allowed: https, http, maps, mailto, tel, calshow, shortcuts).", false)
             }
             let opened = await Task { @MainActor in
-                await UIApplication.shared.open(url)
+                #if os(iOS)
+                return await UIApplication.shared.open(url)
+                #elseif os(macOS)
+                return NSWorkspace.shared.open(url)
+                #endif
             }.value
             return opened ? ("Opened \(arg).", true) : ("Could not open \(arg).", false)
 

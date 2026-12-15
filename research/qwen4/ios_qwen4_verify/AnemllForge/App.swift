@@ -4,10 +4,30 @@ import Foundation
 import IOSurface
 import Metal
 import SwiftUI
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+#if os(macOS)
+final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        q4h_set_init_cancel(true)
+    }
+}
+#endif
 
 @main
 struct Qwen4PhoneVerifyApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor(AnemllForgeMacAppDelegate.self) private var appDelegate
+    #endif
+
     init() {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
     }
@@ -20,6 +40,17 @@ struct Qwen4PhoneVerifyApp: App {
             || args.contains("-prompt") || args.contains("-ple_io_bench") || args.contains("-singlepass_prefill_bench")
     }
     var body: some Scene {
+        #if os(macOS)
+        Window("Anemll Forge", id: "main") {
+            if isBenchMode {
+                VerifyView()
+            } else {
+                HybridChatView()
+                    .frame(minWidth: 760, minHeight: 580)
+            }
+        }
+        .defaultSize(width: 1120, height: 820)
+        #else
         WindowGroup {
             if isBenchMode {
                 VerifyView()
@@ -27,6 +58,7 @@ struct Qwen4PhoneVerifyApp: App {
                 HybridChatView()
             }
         }
+        #endif
     }
 }
 
@@ -52,7 +84,7 @@ struct VerifyView: View {
         .task {
             guard !started else { return }
             started = true
-            UIApplication.shared.isIdleTimerDisabled = true
+            PlatformApp.setIdleTimerDisabled(true)
             let args = ProcessInfo.processInfo.arguments
             let autoExit = args.contains("-autoexit")
             let aneProbe = args.contains("-ane_probe")
@@ -81,7 +113,7 @@ struct VerifyView: View {
                         let msg = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
                         emit("[test_ane_bundle] \(msg)")
                     }
-                    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+                    let docs = ModelWeightsManager.documentsDir
                     let url = docs.appendingPathComponent(relPath)
                     let fp0 = hybridPhysFootprintMBPublic()
                     emit("[test_ane_bundle] OS=\(ProcessInfo.processInfo.operatingSystemVersionString) arch=\(AIModel.deviceArchitectureName) mode=\(mode) path=\(relPath) start_fp=\(String(format: "%.1f", fp0)) MB")
@@ -210,7 +242,7 @@ private func physFootprintMB() -> Double {
 }
 
 private func availMemMB() -> Double {
-    Double(os_proc_available_memory()) / 1e6
+    PlatformMemory.availableMemoryMB()
 }
 
 private func thermalStr() -> String {

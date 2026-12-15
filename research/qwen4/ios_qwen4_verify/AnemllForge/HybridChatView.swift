@@ -1,5 +1,7 @@
 import SwiftUI
+#if os(iOS)
 import SafariServices
+#endif
 import WebKit
 import os
 
@@ -63,26 +65,44 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showRamSheet: Bool = false
     @Published var targetTotalRamGB: Double = {
         let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+        #if os(macOS)
+        let initCap = physGB >= 24.0
+            ? min(18.0, (physGB * 0.58 * 4.0).rounded(.down) / 4.0)
+            : max(5.25, min(12.50, (physGB * 0.55 * 4.0).rounded(.down) / 4.0))
+        let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
+        if saved >= 4.0 { return min(initCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
+        let suggestedGB = physGB >= 24.0 ? 12.00 : 8.00
+        return min(initCap, suggestedGB)
+        #else
         // On 12 GB iPhones, >5.75 GB triggers XNU compressor thrashing / vm-pageshortage even under
         // Game Mode (8.00 GiB per-process cap). Unlock up to 7.25 GB only on >=16 GB physical RAM devices.
         let initCap = physGB >= 15.0 ? 7.25 : max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
         let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
         if saved >= 4.0 { return min(initCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        let suggestedGB = 5.00
+        // 5.25 GB sits right below the 12 GB iOS XNU compression / CLPC throttling cliff (~5.50 GB / 77% wired).
+        let suggestedGB = physGB >= 15.0 ? 5.75 : 5.25
         return physGB >= 10.0 ? min(initCap, suggestedGB) : 4.25
+        #endif
     }()
     @Published var longPrefill = HybridLongPrefill(
         rawValue: UserDefaults.standard.string(forKey: "q4_ane_long_prefill") ?? ""
     ) ?? .automatic
     @Published var gpuDecodeShared: Bool = {
         guard ModelWeightsManager.isSupportedIphoneA20 else { return false }
-        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v2") != nil {
-            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v2")
+        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v3") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v3")
         }
-        // Default GPU shared experts on dual-ANE A20 Pro (h19p): faster at nominal, fair, and serious thermal,
-        // -135 MB RAM, lower CPU/energy, and unlocks chained GPU trunk + demand-fenced prefetch.
-        // Keep ANE 40L ShExp default on single-ANE A19 Pro (h18p) where 0L GDN + 40L ShExp is optimal.
-        return !ModelWeightsManager.isSingleAneChip
+        #if os(macOS)
+        // On Apple Silicon Macs (M5/M6), 40L ANE Shared Expert overlapped with 40L Metal 4 NAX
+        // beats GPU ShExp on all-resident decode (~133.4 vs ~128.7 tok/s) with live Mode-2 ANE.
+        return false
+        #else
+        // Default GPU shared experts on ALL supported chips (A19 Pro h18p + A20 Pro h19p):
+        // With v0.1.5 chained GPU trunks + demand-fenced D1 adaptive prefetch, GPU ShExp wins
+        // across A19 Pro (+36% Tetris / +22% heavy-SSD), A20 Max (2.18x), and A20 Duo (+50%,
+        // and faster even at serious thermal), saving 126-135 MB RAM and 2-5x CPU.
+        return true
+        #endif
     }()
     @Published var pinExpertCache: Bool = {
         guard ModelWeightsManager.isSupportedIphoneA20,
@@ -95,15 +115,32 @@ final class HybridChatViewModel: ObservableObject {
         }
         return false
     }()
-    /// Opt-in ProMoE-style preemptible D2 speculative expert prefetch:
-    /// 0 = Off (default), 1 = D2 Conservative (history_d2, cap=6), 2 = D2 Wide (wide_d2, cap=8).
+    /// Preemptible speculative expert prefetch:
+    /// 0 = Off, 1 = D1 Adaptive (91% pure-EMA, default), 2 = D1 Always (82% + vacant zero-copy), 3 = D2 Wide (Experimental).
     @Published var preemptPrefetchMode: Int = {
-        let saved = UserDefaults.standard.integer(forKey: "q4_preempt_prefetch_mode")
-        return (0...2).contains(saved) ? saved : 0
+        if UserDefaults.standard.object(forKey: "q4_preempt_prefetch_mode_v2") != nil {
+            let saved = UserDefaults.standard.integer(forKey: "q4_preempt_prefetch_mode_v2")
+            return (0...3).contains(saved) ? saved : 1
+        }
+        return 1
     }()
+    nonisolated static var selectableContextOptions: [Int] {
+        #if os(macOS)
+        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+        var opts = [8192, 16384, 32768, 49152, 65536]
+        if physGB >= 22.0 { opts.append(98304) }   // 96K on 24 GB+ Macs
+        if physGB >= 30.0 { opts.append(131072) }  // 128K on 32 GB+ Macs
+        return opts
+        #else
+        return [8192, 16384, 32768, 49152, 65536]
+        #endif
+    }
+
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
-        if [5120, 8192, 16384, 32768, 49152, 65536].contains(saved) { return saved }
+        var allowed = HybridChatViewModel.selectableContextOptions
+        allowed.append(5120)
+        if allowed.contains(saved) { return saved }
         return 16384 // Lazy mmap QSA KV (22 MiB/1K only when filled; 0 MB extra on short chats!)
     }()
     /// `0` = Auto (scales dynamically with Context Window and Thinking Level); otherwise explicit token cap (128...16384).
@@ -168,6 +205,12 @@ final class HybridChatViewModel: ObservableObject {
     @Published var rebuildCacheStep: Int = 0
     @Published var rebuildCacheTotal: Int = 0
     @Published var rebuildCacheDetail: String = ""
+    @Published var loadProgress: Double? = nil
+    @Published var loadStageDetail: String = ""
+    @Published var loadElapsedSec: Int = 0
+    private var loadPollTask: Task<Void, Never>? = nil
+    private var bootTask: Task<Void, Never>? = nil
+    private var bootGeneration: UInt64 = 0
     @Published var cacheSchemaVersion: String = CoreAICacheLedger.currentSchemaVersion
     @Published var cacheOsVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     @Published var cacheEntryCount: Int = 0
@@ -473,6 +516,15 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     var maxSelectableTotalRamGB: Double {
+        #if os(macOS)
+        if devicePhysicalRamGB >= 24.0 {
+            // 24 GB+ Apple Silicon Macs: allow up to ~58% physical RAM (capped at 18 GB) so 64K/96K contexts
+            // always fit comfortably alongside zero-copy mmap MoE (256/256 experts).
+            return min(18.0, (devicePhysicalRamGB * 0.58 * 4.0).rounded(.down) / 4.0)
+        }
+        let macCap = (devicePhysicalRamGB * 0.55 * 4.0).rounded(.down) / 4.0
+        return max(5.25, min(12.50, macCap))
+        #else
         if devicePhysicalRamGB >= 15.0 && isGameModeExpandedMemory {
             // >=16 GB physical RAM + Game Mode (8.00 GiB per-process ceiling): safely allow up to 7.25 GB.
             let gmCap = ((processMemoryCeilingGB - 1.30) * 4.0).rounded(.down) / 4.0
@@ -482,14 +534,22 @@ final class HybridChatViewModel: ObservableObject {
         // >=6.0 GB fills physical 12 GB RAM and triggers 5-16x XNU decompressions or vm-pageshortage.
         let cap = (devicePhysicalRamGB * 0.53 * 4.0).rounded(.down) / 4.0
         return max(4.25, min(5.75, cap))
+        #endif
     }
 
     static func moeCacheMiB(forTotalRamGB totalGB: Double, maxCtx: Int) -> Int {
+        #if os(macOS)
+        // On 20 GB+ Macs, >=12.0 GB target selects full 256/256 zero-copy mmap MoE (0 MB dirty anonymous expert RAM)
+        // regardless of 16K/32K/64K/96K context window so increasing context never silently disables mmap MoE.
+        if totalGB >= 12.0 && ProcessInfo.processInfo.physicalMemory >= 20_000_000_000 {
+            return 10240
+        }
+        #endif
         let baseCacheGB = max(1.25, totalGB - Self.baseEngineRamGB)
         let extraKvMiB = max(0, ((maxCtx - 16384) / 1024) * 22)
         let rawMiB = Int(baseCacheGB * (1000.0 / 1.048576)) - extraKvMiB
         let mib = Int((Double(rawMiB) / 64.0).rounded() * 64.0)
-        return max(1280, min(9600, mib))
+        return max(1280, min(10240, mib))
     }
 
     var computedMoeCacheMiB: Int {
@@ -569,9 +629,11 @@ final class HybridChatViewModel: ObservableObject {
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
-        let validCtx = [5120, 8192, 16384, 32768, 49152, 65536].contains(newMaxCtx) ? newMaxCtx : 16384
+        var allowedCtx = Self.selectableContextOptions
+        allowedCtx.append(5120)
+        let validCtx = allowedCtx.contains(newMaxCtx) ? newMaxCtx : 16384
         let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
-        let clampedPrefetch = max(0, min(2, newPreemptPrefetchMode ?? preemptPrefetchMode))
+        let clampedPrefetch = max(0, min(3, newPreemptPrefetchMode ?? preemptPrefetchMode))
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
@@ -594,9 +656,9 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(clampedOut, forKey: "q4_ane_max_out_tokens")
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
-        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v2")
+        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v3")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
-        UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode")
+        UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode_v2")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
@@ -665,8 +727,16 @@ final class HybridChatViewModel: ObservableObject {
             return
         }
         isLoading = true
+        loadProgress = nil
+        loadStageDetail = ""
+        loadElapsedSec = 0
+        loadPollTask?.cancel()
+        let prevBootTask = bootTask
+        prevBootTask?.cancel()
+        bootGeneration &+= 1
+        let myGen = bootGeneration
         coreAiRecompileNotice = nil
-        UIApplication.shared.isIdleTimerDisabled = true
+        PlatformApp.setIdleTimerDisabled(true)
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
         let ctxToks = maxContextTokens
@@ -674,9 +744,60 @@ final class HybridChatViewModel: ObservableObject {
         let gpuShared = gpuDecodeShared
         let pinCache = pinExpertCache
         let prefetchMode = preemptPrefetchMode
-        statusText = String(format: "Compiling / Loading CoreAI ANE + Metal 4 (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
+        statusText = String(format: "Loading Qwen4-35B-A3B Engine (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
+        let loadStart = CFAbsoluteTimeGetCurrent()
         let box = WeakVMBox(self)
-        Task.detached(priority: .userInitiated) {
+        loadPollTask = Task { @MainActor [weak self] in
+            var preloadStart: CFAbsoluteTime? = nil
+            while !Task.isCancelled {
+                guard let self, self.isLoading, self.bootGeneration == myGen else { break }
+                let elapsed = CFAbsoluteTimeGetCurrent() - loadStart
+                self.loadElapsedSec = Int(elapsed)
+                self.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                var doneL: Int32 = 0
+                var totalL: Int32 = 0
+                var bytesLoaded: Double = 0
+                var bytesTotal: Double = 0
+                q4h_get_preload_progress(&doneL, &totalL, &bytesLoaded, &bytesTotal)
+                if totalL > 0 && bytesTotal > 0 {
+                    if preloadStart == nil { preloadStart = CFAbsoluteTimeGetCurrent() }
+                    let pElapsed = max(0.1, CFAbsoluteTimeGetCurrent() - (preloadStart ?? loadStart))
+                    if doneL < totalL {
+                        let frac = max(0.0, min(0.99, bytesLoaded / bytesTotal))
+                        self.loadProgress = frac
+                        let gbDone = bytesLoaded / (1024.0 * 1024.0 * 1024.0)
+                        let gbTot = bytesTotal / (1024.0 * 1024.0 * 1024.0)
+                        let mbps = (bytesLoaded / (1024.0 * 1024.0)) / pElapsed
+                        let etaSec = mbps > 1.0 ? Int(max(0.0, ((bytesTotal - bytesLoaded) / (1024.0 * 1024.0)) / mbps)) : 0
+                        #if os(macOS)
+                        let stagePrefix = "Warming OS page cache"
+                        #else
+                        let stagePrefix = "Preloading experts"
+                        #endif
+                        self.loadStageDetail = etaSec > 0
+                            ? String(format: "%@: %d/%d layers (%.2f / %.2f GB) · %.0f MB/s · ~%ds left", stagePrefix, doneL, totalL, gbDone, gbTot, mbps, etaSec)
+                            : String(format: "%@: %d/%d layers (%.2f / %.2f GB) · %.0f MB/s", stagePrefix, doneL, totalL, gbDone, gbTot, mbps)
+                    } else {
+                        self.loadProgress = nil
+                        let gbTot = bytesTotal / (1024.0 * 1024.0 * 1024.0)
+                        #if os(macOS)
+                        self.loadStageDetail = String(format: "Model weights cached in OS RAM (%.2f GB) · Loading CoreAI ANE...", gbTot)
+                        #else
+                        self.loadStageDetail = String(format: "Experts resident in RAM (%.2f GB) · Initializing Metal 4 NAX & CoreAI ANE...", gbTot)
+                        #endif
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        bootTask = Task.detached(priority: .userInitiated) {
+            // Wait for any previously cancelled bootTask to finish tearing down before clearing the cancel flag,
+            // preventing two Qwen4HybridSession initializations from racing on folder change or settings reload.
+            if let prevBootTask {
+                await prevBootTask.value
+            }
+            if Task.isCancelled { return }
+            q4h_set_init_cancel(false)
             do {
                 let sess = try await Qwen4HybridSession(
                     moeCacheMiB: cacheMiB,
@@ -687,24 +808,33 @@ final class HybridChatViewModel: ObservableObject {
                     preemptPrefetchMode: prefetchMode,
                     onProgress: { progress in
                         Task { @MainActor in
-                            box.vm?.statusText = progress
-                            box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
-                            box.vm?.thermal = hybridThermalStrPublic()
+                            guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
+                            vm.statusText = progress
+                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            vm.thermal = hybridThermalStrPublic()
                         }
                     },
                     onCacheRecompileNotice: { notice in
                         Task { @MainActor in
-                            box.vm?.coreAiRecompileNotice = notice
+                            guard let vm = box.vm, vm.bootGeneration == myGen else { return }
+                            vm.coreAiRecompileNotice = notice
                         }
                     }
                 )
+                if Task.isCancelled { return }
                 let tel = await sess.getAneTelemetry()
                 let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
                 await MainActor.run {
-                    guard let vm = box.vm else { return }
+                    guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
                     vm.session = sess
                     vm.isLoaded = true
                     vm.isLoading = false
+                    vm.coreAiRecompileNotice = nil
+                    vm.loadPollTask?.cancel()
+                    vm.loadPollTask = nil
+                    vm.bootTask = nil
+                    vm.loadProgress = nil
+                    vm.loadStageDetail = ""
                     vm.aneBundlesLoaded = tel.bundles
                     vm.aneGdnLayers = tel.gdnLayers
                     vm.aneShExpActive = tel.shExpActive
@@ -713,28 +843,62 @@ final class HybridChatViewModel: ObservableObject {
                     vm.cacheSchemaVersion = cacheInfo.schema
                     vm.cacheOsVersion = cacheInfo.osVersion
                     vm.cacheEntryCount = cacheInfo.entryCount
-                    let aneDesc: String
-                    if tel.gdnLayers == 0 && tel.shExpActive {
-                        aneDesc = "40L ShExp + Metal 4 NAX"
+                    let engineDesc: String
+                    if tel.gdnLayers == 0 && !tel.shExpActive {
+                        engineDesc = "Metal 4 NAX 40/40L (Chained)"
+                    } else if tel.gdnLayers == 0 && tel.shExpActive {
+                        engineDesc = "ANE \(tel.arch) 40L ShExp + Metal 4 NAX"
                     } else if tel.shExpActive {
-                        aneDesc = "\(tel.gdnLayers)L GDN+40L ShExp"
+                        engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)L GDN+40L ShExp"
                     } else {
-                        aneDesc = "\(tel.gdnLayers)/40L"
+                        engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)/40L + GPU ShExp"
                     }
-                    vm.statusText = String(format: "Ready · ANE %@ %@ · %dK ctx · MTP5", tel.arch, aneDesc, tel.ctxLimit / 1024)
+                    vm.statusText = String(format: "Ready · %@ · %dK ctx · MTP5", engineDesc, tel.ctxLimit / 1024)
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
                 }
+            } catch is CancellationError {
+                await MainActor.run {
+                    guard let vm = box.vm, vm.bootGeneration == myGen else { return }
+                    vm.isLoading = false
+                    vm.coreAiRecompileNotice = nil
+                    vm.loadPollTask?.cancel()
+                    vm.loadPollTask = nil
+                    vm.bootTask = nil
+                    vm.loadProgress = nil
+                    vm.loadStageDetail = ""
+                    vm.statusText = "Loading cancelled — tap Load Engine to start."
+                }
             } catch {
                 await MainActor.run {
-                    guard let vm = box.vm else { return }
+                    guard let vm = box.vm, vm.bootGeneration == myGen else { return }
+                    if Task.isCancelled { return }
                     vm.isLoading = false
+                    vm.loadPollTask?.cancel()
+                    vm.loadPollTask = nil
+                    vm.bootTask = nil
+                    vm.loadProgress = nil
+                    vm.loadStageDetail = ""
                     vm.aneBundlesLoaded = 0
                     vm.statusText = "ANE Load failed: \(error.localizedDescription)"
                     vm.coreAiCacheError = error.localizedDescription
                 }
             }
         }
+    }
+
+    func cancelLoading() {
+        guard isLoading else { return }
+        bootGeneration &+= 1
+        q4h_set_init_cancel(true)
+        bootTask?.cancel()
+        loadPollTask?.cancel()
+        loadPollTask = nil
+        isLoading = false
+        coreAiRecompileNotice = nil
+        loadProgress = nil
+        loadStageDetail = ""
+        statusText = "Loading cancelled — tap Load Engine to start."
     }
 
     func rebuildAneCacheAndReboot() {
@@ -746,7 +910,7 @@ final class HybridChatViewModel: ObservableObject {
         coreAiCacheError = nil
         coreAiRecompileNotice = nil
         unloadEngine()
-        UIApplication.shared.isIdleTimerDisabled = true
+        PlatformApp.setIdleTimerDisabled(true)
         statusText = "Clearing CoreAI ANE cache & rebuilding..."
         let box = WeakVMBox(self)
         Task.detached(priority: .userInitiated) {
@@ -1110,9 +1274,7 @@ final class HybridChatViewModel: ObservableObject {
                     "user: \(userText.prefix(200))"
                 ]
                 defer {
-                    if isAgent {
-                        Qwen4AgentToolExecutor.writeTurnLog(turnLog)
-                    }
+                    Qwen4AgentToolExecutor.writeTurnLog(turnLog)
                 }
 
                 for round in 0..<maxRounds {
@@ -1174,6 +1336,7 @@ final class HybridChatViewModel: ObservableObject {
                         onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                             Task { @MainActor in
                                 guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                vm.coreAiRecompileNotice = nil
                                 vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                 vm.prefillTps = preTps
                                 vm.aneCalls = aneCallsNow
@@ -1247,11 +1410,12 @@ final class HybridChatViewModel: ObservableObject {
                     lastRawText = res.text
                     lastHitEog = res.hitEog
                     let posAfter = await sess.currentPos
+                    let turnDiag = await sess.lastTurnDiag
                     await MainActor.run { box.vm?.currentCtxPos = posAfter }
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
                     let calls = (isAgent && !abortedRunawayTool && !cappedThinkBudget) ? Qwen4ToolCallParser.parse(res.text) : []
                     let hitMaxTokens = !res.hitEog && !res.stoppedByTag && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary)")
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | \(turnDiag)")
 
                     // Harness-level max_tokens / thinking-budget recovery (zero system-prompt overhead):
                     // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
@@ -1539,6 +1703,7 @@ final class HybridChatViewModel: ObservableObject {
                         message.statsLine = finalSummary + stopSuffix
                     }
                     vm.statusText = idleStatusText
+                    vm.coreAiRecompileNotice = nil
                     if let errStr = finalCoreAiErr {
                         vm.coreAiCacheError = errStr
                     }
@@ -1563,10 +1728,16 @@ final class HybridChatViewModel: ObservableObject {
         genTask = nil
         trickleTask?.cancel()
         trickleTask = nil
+        loadPollTask?.cancel()
+        loadPollTask = nil
+        bootGeneration &+= 1
+        bootTask?.cancel()
+        q4h_set_init_cancel(true)
         session = nil
         isLoaded = false
         isLoading = false
         isGenerating = false
+        coreAiRecompileNotice = nil
         aneBundlesLoaded = 0
         aneCalls = 0
         aneMsPerCyc = 0
@@ -1606,6 +1777,7 @@ final class HybridChatViewModel: ObservableObject {
 @MainActor
 private enum InAppSafariPresenter {
     static func present(_ url: URL) {
+        #if os(iOS)
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }),
@@ -1630,6 +1802,9 @@ private enum InAppSafariPresenter {
         vc.dismissButtonStyle = .done
         vc.modalPresentationStyle = .pageSheet
         top.present(vc, animated: true)
+        #elseif os(macOS)
+        PlatformApp.openURL(url)
+        #endif
     }
 }
 
@@ -1723,7 +1898,11 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
             ucc.addUserScript(WKUserScript(source: HTMLJSErrorProbe.scriptSource, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             ucc.add(WeakScriptMessageHandler(self), name: HTMLJSErrorProbe.handlerName)
 
+            #if os(macOS)
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 960, height: 720), configuration: cfg)
+            #else
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 760), configuration: cfg)
+            #endif
             wv.navigationDelegate = self
             self.webView = wv
             wv.loadHTMLString(html, baseURL: nil)
@@ -1815,6 +1994,7 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
 /// Full-screen local HTML5 runner (`WKWebView`) for 100% offline playable games & previews
 /// (e.g., Tetris HTML). Captures JS runtime errors with a 1-tap "Fix with AI" banner and
 /// stops audio/JS cleanly on dismiss so zero background resources linger.
+#if os(iOS)
 @MainActor
 private final class HTMLPreviewViewController: UIViewController, WKScriptMessageHandler {
     private let htmlString: String
@@ -2012,6 +2192,7 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
         webView = nil
     }
 }
+#endif
 
 @MainActor
 private enum InAppHTMLPreviewPresenter {
@@ -2020,6 +2201,7 @@ private enum InAppHTMLPreviewPresenter {
 
     static func present(html: String, title: String = "Local HTML Runner") {
         onWillPresent?()
+        #if os(iOS)
         guard let scene = UIApplication.shared.connectedScenes
             .compactMap({ $0 as? UIWindowScene })
             .first(where: { $0.activationState == .foregroundActive }),
@@ -2039,12 +2221,16 @@ private enum InAppHTMLPreviewPresenter {
         let nav = UINavigationController(rootViewController: vc)
         nav.modalPresentationStyle = .fullScreen
         top.present(nav, animated: true)
+        #elseif os(macOS)
+        MacHTMLPreviewBridge.present(html: html, title: title, onFixWithAI: onFixWithAI)
+        #endif
     }
 }
 
-/// Shares generated HTML as a real `.html` file via the native iOS Share Sheet (AirDrop, Files, Messages, Safari, etc.).
+/// Shares generated HTML as a real `.html` file via the native Share Sheet (iOS) or Save Panel (macOS).
 @MainActor
 private enum InAppHTMLSharePresenter {
+    #if os(iOS)
     static func share(html: String, suggestedFilename: String? = nil, from presenter: UIViewController? = nil) {
         let filename = resolvedFilename(html: html, suggested: suggestedFilename)
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
@@ -2079,6 +2265,12 @@ private enum InAppHTMLSharePresenter {
         }
         vc.present(activity, animated: true)
     }
+    #elseif os(macOS)
+    static func share(html: String, suggestedFilename: String? = nil) {
+        let filename = resolvedFilename(html: html, suggested: suggestedFilename)
+        MacHTMLPreviewBridge.saveOrShare(html: html, suggestedFilename: filename)
+    }
+    #endif
 
     private static func resolvedFilename(html: String, suggested: String?) -> String {
         if let s = suggested?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
@@ -2119,8 +2311,10 @@ private enum InAppHTMLSharePresenter {
 struct HybridChatView: View {
     @StateObject private var vm = HybridChatViewModel()
     @StateObject private var weightsMgr = ModelWeightsManager()
+    #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isInputFocused: Bool
     @State private var userScrolledUp: Bool = false
@@ -2129,9 +2323,15 @@ struct HybridChatView: View {
     @ScaledMetric(relativeTo: .body) private var compactInputFont: CGFloat = 16
     @ScaledMetric(relativeTo: .body) private var wideInputFont: CGFloat = 20
 
+    #if os(iOS)
     private var isLandscape: Bool { verticalSizeClass == .compact }
     private var isCompactPortrait: Bool { horizontalSizeClass == .compact && !isLandscape }
     private var hideChromeForKeyboard: Bool { isInputFocused && (isCompactPortrait || isLandscape) }
+    #else
+    private var isLandscape: Bool { false }
+    private var isCompactPortrait: Bool { false }
+    private var hideChromeForKeyboard: Bool { false }
+    #endif
 
     private static func build2KPrefillPrompt() -> String {
         var sections: [String] = []
@@ -2193,16 +2393,33 @@ struct HybridChatView: View {
         return sections.joined(separator: "\n")
     }
 
-    private static let iPhoneTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview. After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
+    #if os(macOS)
+    private static let platformTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for desktop macOS (100vh, no scroll, clean centered layout) with standard keyboard controls (Left/Right arrows to move, Up arrow or Z/X to rotate, Down arrow for soft drop, Space for hard drop, P to pause, R to restart) and no on-screen touch buttons. Include ghost piece preview, next piece preview, score/level/lines HUD, and a compact keyboard legend. After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
+    #else
+    private static let platformTetrisAgentPrompt = "Make a playable single-file HTML5 Tetris game for iPhone portrait (100dvh, no scroll) with wide bottom touch buttons (Left/drop on left, Rotate/right on right). With ghost preview and next piece preview. After writing the ```html block (auto-saved to latest.html), call html_test() and edit latest.html to fix any JS errors."
+    #endif
 
     private var activeAgentPresets: [(title: String, prompt: String, display: String?)] {
+        #if os(macOS)
+        let deviceInfoPreset: (String, String, String?) = (
+            "⚡ Mac Info",
+            "Check my Mac's current local time, battery/power level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.",
+            nil
+        )
+        #else
+        let deviceInfoPreset: (String, String, String?) = (
+            "⚡ Phone Info",
+            "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.",
+            nil
+        )
+        #endif
         var list: [(title: String, prompt: String, display: String?)] = [
             ("🌐 AI Tech News", "Fetch today's top 10 technical AI news from Hacker News and Hugging Face (trending models and daily papers) using the web news tool, and present a numbered Top 10 list tagged with [HN], [HF Model], or [HF Paper], with a concise 1-sentence technical summary and clickable [Source](url) link for each.", nil),
             ("☀️ Weather", "Check the live weather and 3-day forecast for San Francisco using the web weather tool and present it in a clean summary.", nil),
-            ("⚡ Phone Info", "Check my iPhone's current local time, battery level, thermal state, and available RAM using the ios tool, and summarize in 2 concise lines.", nil),
+            deviceInfoPreset,
         ]
         if vm.agentCodingTools {
-            list.append(("🎮 Tetris HTML", HybridChatView.iPhoneTetrisAgentPrompt, nil))
+            list.append(("🎮 Tetris HTML", HybridChatView.platformTetrisAgentPrompt, nil))
         }
         list.append(("📝 Local Note", "Save a brief note in MEMORY.md recording that I prefer concise technical answers, then confirm what was saved.", nil))
         return list
@@ -2265,21 +2482,23 @@ struct HybridChatView: View {
             if !hideChromeForKeyboard {
             VStack(alignment: .leading, spacing: (isLandscape || isCompactPortrait) ? 5 : 6) {
                 let aneActive = vm.aneBundlesLoaded > 0 || vm.aneShExpActive
+                let pureMetalNax = vm.isLoaded && !aneActive && vm.gpuDecodeShared && vm.aneGdnLayers == 0
                 let aneBadgeDetail: String = {
                     if vm.aneGdnLayers > 0 {
                         return vm.aneShExpActive ? "\(vm.aneGdnLayers)L+40Sh" : "\(vm.aneGdnLayers)L"
                     }
                     return "40Sh"
                 }()
+                let isPreloadingExperts = vm.isLoading && vm.loadProgress != nil
                 let aneBadgeText = vm.isLoading
-                    ? "ANE COMPILE"
+                    ? (isPreloadingExperts ? "LOADING RAM" : "LOADING")
                     : (aneActive
                        ? "ANE \(vm.aneArch) \(aneBadgeDetail)"
-                       : "ANE OFF")
+                       : (pureMetalNax ? "NAX \(vm.aneArch) 40L" : "ANE OFF"))
                 let aneBadgeBg: Color = vm.isLoading
                     ? Color.yellow.opacity(0.25)
-                    : (aneActive ? Color.green.opacity(0.28) : Color.red.opacity(0.32))
-                let aneBadgeFg: Color = vm.isLoading ? .yellow : (aneActive ? .green : .red)
+                    : ((aneActive || pureMetalNax) ? Color.green.opacity(0.28) : Color.red.opacity(0.32))
+                let aneBadgeFg: Color = vm.isLoading ? .yellow : ((aneActive || pureMetalNax) ? .green : .red)
 
                 if isCompactPortrait {
                     // Portrait iPhone (17 Pro / 18 Pro Max):
@@ -2825,30 +3044,7 @@ struct HybridChatView: View {
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal, 24)
                                     if vm.isLoading {
-                                        VStack(spacing: 10) {
-                                            HStack(spacing: 10) {
-                                                ProgressView()
-                                                    .tint(.yellow)
-                                                Text("Compiling & Loading CoreAI ANE Engine")
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                    .foregroundColor(.yellow)
-                                            }
-                                            Text(vm.statusText)
-                                                .font(.system(size: 12, design: .monospaced))
-                                                .foregroundColor(.white.opacity(0.9))
-                                                .multilineTextAlignment(.center)
-                                            Text("First-time ANE compilation caches binaries on \(ModelWeightsManager.detectedChipDisplayName) (~30–60s). Please keep Anemll Forge open — future launches take < 0.5s.")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.gray)
-                                                .multilineTextAlignment(.center)
-                                        }
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 14)
-                                        .background(Color.yellow.opacity(0.10))
-                                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.yellow.opacity(0.35), lineWidth: 1))
-                                        .cornerRadius(12)
-                                        .padding(.horizontal, 20)
-                                        .padding(.top, 10)
+                                        EmptyView()
                                     } else if !vm.isLoaded && weightsMgr.allRequiredReady {
                                         Button(action: { vm.boot() }) {
                                             Label("Compile & Load CoreAI ANE Engine", systemImage: "arrow.clockwise.circle.fill")
@@ -2936,7 +3132,7 @@ struct HybridChatView: View {
                         .padding(isCompactPortrait ? 10 : 12)
                     }
                     .background(Color.black)
-                    .scrollDismissesKeyboard(.interactively)
+                    .platformInteractiveKeyboardDismiss()
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 6).onChanged { val in
                             // Downward drag pulls earlier messages down -> user is scrolling UP!
@@ -2957,11 +3153,117 @@ struct HybridChatView: View {
                         geometry.contentSize.height
                     } action: { oldHeight, newHeight in
                         if newHeight > oldHeight && !userScrolledUp {
-                            proxy.scrollTo("chatBottom", anchor: .bottom)
+                            DispatchQueue.main.async {
+                                var tx = Transaction()
+                                tx.disablesAnimations = true
+                                withTransaction(tx) {
+                                    proxy.scrollTo("chatBottom", anchor: .bottom)
+                                }
+                            }
                         }
                     }
 
-                    if userScrolledUp {
+                    if vm.isLoading {
+                        ZStack {
+                            Color.black.opacity(0.68)
+                            VStack(spacing: 12) {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                        .tint(.yellow)
+                                    Text(vm.loadProgress != nil ? "Loading Model Weights into RAM" : "Loading Qwen4-35B-A3B Engine")
+                                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                                        .foregroundColor(.yellow)
+                                }
+
+                                if let prog = vm.loadProgress {
+                                    VStack(spacing: 6) {
+                                        ProgressView(value: prog)
+                                            .tint(.cyan)
+                                        HStack {
+                                            Text(String(format: "%.0f%%", prog * 100.0))
+                                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                                .foregroundColor(.cyan)
+                                            Spacer()
+                                            Text(String(format: "%ds · RAM %.2f GB", vm.loadElapsedSec, vm.ramGB))
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundColor(.gray)
+                                        }
+                                    }
+                                    .frame(maxWidth: 420)
+                                } else {
+                                    Text(String(format: "%ds elapsed · RAM %.2f GB", vm.loadElapsedSec, vm.ramGB))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.gray)
+                                }
+
+                                if !vm.loadStageDetail.isEmpty {
+                                    Text(vm.loadStageDetail)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.center)
+                                }
+
+                                Text(vm.statusText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.78))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(3)
+
+                                #if os(macOS)
+                                Text("Weights folder: \(ModelWeightsManager.documentsDir.path)\nZero-copy mmap MoE active — weights stream lazily into macOS OS cache and stay warm across restarts.")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                                    .multilineTextAlignment(.center)
+                                #else
+                                Text("First-time ANE compilation caches binaries on \(ModelWeightsManager.detectedChipDisplayName) (~30–60s). Keep Anemll Forge open — future launches take < 0.5s.")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                                    .multilineTextAlignment(.center)
+                                #endif
+
+                                Button(action: { vm.cancelLoading() }) {
+                                    Label("Cancel Loading", systemImage: "xmark.circle.fill")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .background(Color.red.opacity(0.22))
+                                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.6), lineWidth: 1))
+                                        .foregroundColor(.red)
+                                        .cornerRadius(10)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 4)
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 20)
+                            .frame(maxWidth: 500)
+                            .background(Color(red: 0.10, green: 0.11, blue: 0.15).opacity(0.96))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16)
+                                    .stroke(Color.yellow.opacity(0.45), lineWidth: 1.2)
+                            )
+                            .cornerRadius(16)
+                            .shadow(color: .black.opacity(0.55), radius: 18)
+                            .padding(.horizontal, 24)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity)
+                    } else if !vm.isLoaded && !vm.messages.isEmpty && weightsMgr.allRequiredReady {
+                        Button(action: { vm.boot() }) {
+                            Label("Load Engine", systemImage: "play.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.green.opacity(0.88))
+                                .foregroundColor(.white)
+                                .clipShape(Capsule())
+                                .shadow(radius: 4)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                    } else if userScrolledUp {
                         Button(action: {
                             userScrolledUp = false
                             withAnimation(.easeOut(duration: 0.22)) {
@@ -2986,10 +3288,11 @@ struct HybridChatView: View {
 
             Divider().background(Color.white.opacity(0.15))
 
-            // Input Bar (generous typing field on compact portrait iPhones; wide layout on Duo & landscape)
+            // Input Bar (generous typing field on compact portrait iPhones; wide layout on Duo, landscape & macOS)
             let compactBar = isLandscape || isCompactPortrait
             let iconOnlyAgent = isCompactPortrait && isInputFocused
             HStack(spacing: compactBar ? 7 : 10) {
+                #if os(iOS)
                 if isInputFocused {
                     Button(action: { isInputFocused = false }) {
                         Image(systemName: "keyboard.chevron.compact.down")
@@ -3002,9 +3305,12 @@ struct HybridChatView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                #endif
 
                 Button(action: {
+                    #if os(iOS)
                     isInputFocused = false
+                    #endif
                     vm.toggleAgentMode()
                 }) {
                     HStack(spacing: 4) {
@@ -3031,10 +3337,15 @@ struct HybridChatView: View {
                 .buttonStyle(.plain)
                 .disabled(vm.isGenerating)
 
-                TextField(
+                #if os(macOS)
+                let wideAgentPlaceholder = "Ask Qwen4 Agent (web, macOS, notes)..."
+                #else
+                let wideAgentPlaceholder = "Ask Qwen4 Agent (web, iOS, notes)..."
+                #endif
+                let inputField = TextField(
                     isCompactPortrait
                         ? (vm.agentModeEnabled ? "Ask Qwen4 Agent..." : "Ask Qwen4...")
-                        : (vm.agentModeEnabled ? "Ask Qwen4 Agent (web, iOS, notes)..." : "Ask Qwen4-35B-A3B..."),
+                        : (vm.agentModeEnabled ? wideAgentPlaceholder : "Ask Qwen4-35B-A3B..."),
                     text: $vm.inputText,
                     axis: .vertical
                 )
@@ -3049,9 +3360,24 @@ struct HybridChatView: View {
                     .cornerRadius(compactBar ? 11 : 14)
                     .layoutPriority(1)
                     .disabled(!vm.isLoaded || vm.isGenerating)
+
+                #if os(macOS)
+                inputField
+                    .textFieldStyle(.plain)
+                    .onKeyPress(.return, phases: .down) { press in
+                        guard !press.modifiers.contains(.shift) else { return .ignored }
+                        if vm.isLoaded && !vm.isGenerating && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            vm.send()
+                            return .handled
+                        }
+                        return .handled
+                    }
+                #else
+                inputField
                     .onTapGesture {
                         if vm.isLoaded && !vm.isGenerating { isInputFocused = true }
                     }
+                #endif
 
                 if vm.isGenerating {
                     Button(action: { vm.stop() }) {
@@ -3059,15 +3385,19 @@ struct HybridChatView: View {
                             .font(.system(size: compactBar ? 34 : 44))
                             .foregroundColor(.red)
                     }
+                    .buttonStyle(.plain)
                 } else {
                     Button(action: {
+                        #if os(iOS)
                         isInputFocused = false
+                        #endif
                         vm.send()
                     }) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: compactBar ? 34 : 44))
                             .foregroundColor(vm.isLoaded && !vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? .blue : .gray)
                     }
+                    .buttonStyle(.plain)
                     .disabled(!vm.isLoaded || vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
@@ -3118,7 +3448,7 @@ struct HybridChatView: View {
             )
         }
         .sheet(isPresented: $vm.showRamSheet) {
-            RamBudgetSheet(vm: vm)
+            RamBudgetSheet(vm: vm, weightsMgr: weightsMgr)
         }
         .sheet(isPresented: $vm.showAboutSheet) {
             AboutAnemllForgeSheet(vm: vm)
@@ -3885,7 +4215,7 @@ private struct MarkdownAnswerView: View {
                                 .disabled(isStreaming)
                             }
                             Button(action: {
-                                UIPasteboard.general.string = content
+                                PlatformPasteboard.copy(content)
                                 copiedBlockId = bid
                             }) {
                                 Label(copiedBlockId == bid ? "Copied" : "Copy", systemImage: copiedBlockId == bid ? "checkmark" : "doc.on.doc")
@@ -3908,7 +4238,8 @@ private struct MarkdownAnswerView: View {
                                     ForEach(0..<chunkCount, id: \.self) { cIdx in
                                         let lo = cIdx * chunkSize
                                         let hi = min(codeLines.count, lo + chunkSize)
-                                        CodeChunkView(text: codeLines[lo..<hi].joined(separator: "\n"), fontSize: codeFontSize)
+                                        let slice = codeLines[lo..<hi].joined(separator: "\n")
+                                        CodeChunkView(text: slice.isEmpty ? " " : slice, fontSize: codeFontSize)
                                             .equatable()
                                     }
                                 }
@@ -3922,7 +4253,7 @@ private struct MarkdownAnswerView: View {
                             }
                         }
 
-                        if isRunnableHTML || content.count > 360 {
+                        if !isStreaming && (isRunnableHTML || content.count > 360) {
                             Divider().background(Color.white.opacity(0.10))
                             HStack(spacing: 10) {
                                 if isRunnableHTML {
@@ -3956,7 +4287,7 @@ private struct MarkdownAnswerView: View {
                                 }
                                 Spacer()
                                 Button(action: {
-                                    UIPasteboard.general.string = content
+                                    PlatformPasteboard.copy(content)
                                     copiedBlockId = bid
                                 }) {
                                     Label(copiedBlockId == bid ? "Copied" : "Copy", systemImage: copiedBlockId == bid ? "checkmark" : "doc.on.doc")
@@ -3987,6 +4318,7 @@ private struct MarkdownAnswerView: View {
 
 private struct RamBudgetSheet: View {
     @ObservedObject var vm: HybridChatViewModel
+    @ObservedObject var weightsMgr: ModelWeightsManager
     @Environment(\.dismiss) private var dismiss
     @State private var draftTotalGB: Double = 5.75
     @State private var draftMaxCtx: Int = 16384
@@ -4145,8 +4477,9 @@ private struct RamBudgetSheet: View {
                 }
 
                 Section {
-                    HStack(spacing: 6) {
-                        ForEach([8192, 16384, 32768, 49152, 65536], id: \.self) { ctx in
+                    let ctxOpts = HybridChatViewModel.selectableContextOptions
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: min(ctxOpts.count, 5)), spacing: 6) {
+                        ForEach(ctxOpts, id: \.self) { ctx in
                             Button("\(ctx / 1024)K") {
                                 draftMaxCtx = ctx
                                 if draftMaxOut > 0 && draftMaxOut > ctx { draftMaxOut = ctx }
@@ -4167,32 +4500,37 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Context Window (No ANE Recompile Needed)")
                 } footer: {
+                    #if os(macOS)
+                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). 96K unlocks on 24 GB+ Macs and 128K unlocks on 32 GB+ Macs.")
+                    #else
                     Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, MoE SLRU cache auto-reserves KV headroom to stay safely under iOS jetsam limits.")
+                    #endif
                 }
 
                 if ModelWeightsManager.isSupportedIphoneA20 {
                     Section {
                         Picker("Decode shared experts", selection: $draftGpuDecodeShared) {
-                            Text(ModelWeightsManager.isSingleAneChip ? "ANE (Default on A19 Pro)" : "ANE 40L").tag(false)
-                            Text(ModelWeightsManager.isSingleAneChip ? "GPU" : "GPU (Recommended)").tag(true)
+                            Text("GPU (Recommended)").tag(true)
+                            Text("ANE 40L").tag(false)
                         }
                         .pickerStyle(.menu)
                         Toggle("Pin hot experts in RAM", isOn: $draftPinExpertCache)
                             .tint(.cyan)
                     } footer: {
-                        Text("GPU shared experts are recommended on A20 Pro (faster under both nominal and serious thermal load, -135 MB RAM, and enables chained GPU trunks). Pinning hot experts is off by default on 12 GB iPhones where AGX already wires the cache.")
+                        Text("GPU shared experts are recommended on A19 Pro and A20 Pro (+36% to 2.2× faster with chained GPU trunks, -135 MB RAM, 2–5× lower CPU, and faster under serious thermal load). Pinning hot experts is off by default on 12 GB iPhones.")
                     }
                 }
 
                 Section {
-                    Picker("Speculative expert prefetch (Beta)", selection: $draftPreemptPrefetchMode) {
-                        Text("Off (Default)").tag(0)
-                        Text("D1 Precision (Adaptive · Low Waste)").tag(1)
-                        Text("D2 Wide (Adaptive · Pause/Resume)").tag(2)
+                    Picker("Speculative expert prefetch", selection: $draftPreemptPrefetchMode) {
+                        Text("D1 Adaptive (Default)").tag(1)
+                        Text("D1 Always (82%)").tag(2)
+                        Text("Off").tag(0)
+                        Text("D2 Wide (Experimental)").tag(3)
                     }
                     .pickerStyle(.menu)
                 } footer: {
-                    Text("Adaptive preemptible 128 KiB NVMe prefetch with GPU demand-fence chaining: automatically engages during cold starts, topic shifts, and high-miss long contexts (SLRU <92%), and auto-idles at zero overhead when warm cache hit rate is high. Applies immediately without reload.")
+                    Text("D1 Adaptive (91% pure-EMA) stays idle during warm chat for peak sustained speed and engages automatically under heavy SSD pressure (+10–18%). D1 Always (82% + zero-copy) prefetches continuously for short bursts. Applies immediately without reload.")
                 }
 
                 if draftMaxCtx > 16384 && ModelWeightsManager.isSupportedIphoneA20 {
@@ -4266,25 +4604,52 @@ private struct RamBudgetSheet: View {
                         )
                         .tint(.orange)
 
+                        let recGB: Double = {
+                            #if os(macOS)
+                            return vm.maxSelectableTotalRamGB >= 12.0 ? 12.0 : 8.0
+                            #else
+                            return vm.maxSelectableTotalRamGB >= 7.0 ? 5.75 : 5.25
+                            #endif
+                        }()
+
                         HStack {
                             Text("4.25 GB (Safe)")
                                 .font(.caption2).foregroundColor(.gray)
+                            Spacer()
+                            Text(String(format: "%.2f GB ★ Recommended", recGB))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(.green)
                             Spacer()
                             Text(String(format: "%.2f GB (Max)", vm.maxSelectableTotalRamGB))
                                 .font(.caption2).foregroundColor(.gray)
                         }
 
                         HStack(spacing: 8) {
-                            let presets: [Double] = vm.maxSelectableTotalRamGB >= 7.0
-                                ? [5.0, 5.75, 6.5, 7.25]
-                                : [4.5, 5.0, 5.5, 5.75]
+                            let presets: [Double] = {
+                                #if os(macOS)
+                                return vm.maxSelectableTotalRamGB >= 12.0
+                                    ? [6.0, 8.0, 10.0, 12.0]
+                                    : [5.0, 6.0, 8.0, 10.0]
+                                #else
+                                return vm.maxSelectableTotalRamGB >= 7.0
+                                    ? [5.0, 5.75, 6.5, 7.25]
+                                    : [4.5, 5.0, 5.25, 5.75]
+                                #endif
+                            }()
                             ForEach(presets.filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
-                                Button(String(format: "%.3g GB", preset)) {
+                                let isSel = abs(draftTotalGB - preset) < 0.05
+                                let isRec = abs(preset - recGB) < 0.05
+                                Button {
                                     draftTotalGB = preset
+                                } label: {
+                                    Text(isRec ? String(format: "%.3g GB ★", preset) : String(format: "%.3g GB", preset))
+                                        .font(.system(size: 13, weight: isRec ? .semibold : .regular))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                        .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(abs(draftTotalGB - preset) < 0.05 ? .orange : .gray)
-                                .frame(maxWidth: .infinity)
+                                .tint(isSel ? .orange : (isRec ? .green : .gray))
                             }
                         }
 
@@ -4311,7 +4676,7 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Total RAM & MoE Cache Allocation")
                 } footer: {
-                    Text("Higher RAM keeps more routed experts resident in Metal SLRU cache for faster decode and fewer SSD reads. Lower RAM reduces iOS jetsam risk on 12 GB devices.")
+                    Text("5.25 GB is the recommended peak-speed sweet spot on 12 GB iPhones (stays below XNU memory compression). Higher values (5.50–5.75 GB) cache more experts but can trigger iOS compression throttling under load.")
                 }
 
                 Section("Live Device Memory") {
@@ -4403,16 +4768,97 @@ private struct RamBudgetSheet: View {
                 } footer: {
                     Text("Clears stale entries and waits until every installed decode, shared-expert, and 10-chunk prefill ANE bundle finishes recompiling and reloads the engine. Context Window, Max Output, and Thinking Level changes run on Metal 4 GPU and never recompile ANE.")
                 }
+
+                #if os(macOS)
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Weights & Models Folder")
+                                .font(.subheadline)
+                            Spacer()
+                            if ModelWeightsManager.isUsingEnvDataDirOverride {
+                                Text("ENV OVERRIDE")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                            } else if weightsMgr.isCustomWeightsDirActive {
+                                Text("CUSTOM")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            } else {
+                                Text("DEFAULT")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+
+                        Text(ModelWeightsManager.documentsDir.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.88))
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .truncationMode(.middle)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                if let chosen = PlatformApp.chooseDirectory(
+                                    initialURL: ModelWeightsManager.documentsDir,
+                                    prompt: "Select Weights & Models Folder"
+                                ) {
+                                    weightsMgr.setCustomWeightsFolder(chosen) {
+                                        vm.unloadEngine()
+                                        if ModelWeightsManager.hasAllRequiredWeights() {
+                                            vm.boot()
+                                            dismiss()
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Choose Folder…", systemImage: "folder.badge.gearshape")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.cyan)
+                            .disabled(vm.isGenerating || vm.isLoading || weightsMgr.isDownloading || ModelWeightsManager.isUsingEnvDataDirOverride)
+
+                            Button {
+                                PlatformApp.revealInFinder(ModelWeightsManager.documentsDir)
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "arrow.up.forward.square")
+                            }
+                            .buttonStyle(.bordered)
+
+                            if weightsMgr.isCustomWeightsDirActive && !ModelWeightsManager.isUsingEnvDataDirOverride {
+                                Button("Reset to Default") {
+                                    weightsMgr.setCustomWeightsFolder(nil) {
+                                        vm.unloadEngine()
+                                        if ModelWeightsManager.hasAllRequiredWeights() {
+                                            vm.boot()
+                                            dismiss()
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .disabled(vm.isGenerating || vm.isLoading || weightsMgr.isDownloading)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("macOS Storage Location")
+                } footer: {
+                    Text("Select a custom folder or external SSD to store and load Qwen4 weights, CoreAI ANE bundles, and chat sessions. Changing folders reloads the engine automatically when weights are present.")
+                }
+                #endif
             }
             .navigationTitle("Engine Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .platformInlineNavTitle()
             .interactiveDismissDisabled(vm.isRebuildingCache)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: PlatformToolbarPlacement.leading) {
                     Button("Cancel") { dismiss() }
                         .disabled(vm.isRebuildingCache)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: PlatformToolbarPlacement.trailing) {
                     Button("Apply") { applyAndDismiss() }
                         .fontWeight(.bold)
                         .foregroundColor(.orange)
@@ -4430,6 +4876,9 @@ private struct RamBudgetSheet: View {
                 draftPreemptPrefetchMode = vm.preemptPrefetchMode
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 540, minHeight: 620)
+        #endif
         .preferredColorScheme(.dark)
     }
 }
@@ -4617,14 +5066,17 @@ private struct AboutAnemllForgeSheet: View {
                 }
             }
             .navigationTitle("About")
-            .navigationBarTitleDisplayMode(.inline)
+            .platformInlineNavTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: PlatformToolbarPlacement.trailing) {
                     Button("Done") { dismiss() }
                         .fontWeight(.bold)
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 520)
+        #endif
         .preferredColorScheme(.dark)
     }
 }

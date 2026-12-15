@@ -74,6 +74,15 @@ static void q4h_force_ane_bonded_mode2(void) {
                 mode = "1";
             }
         }
+#else
+        // macOS Apple Silicon: M5 family (H17 single-ANE) -> Mode 1; M6 family (H18g dual-ANE) & H19+ -> Mode 2.
+        char brand[128] = {0};
+        size_t sz = sizeof(brand) - 1;
+        if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
+            if (strstr(brand, "Apple M5") != nullptr) {
+                mode = "1";
+            }
+        }
 #endif
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", mode, 1);
     }
@@ -183,6 +192,7 @@ struct layer_class_lru {
     static constexpr float CRF_HALF_LIFE = 128.0f; // Exact llama-moe-cache.cpp half-life (128 tokens)
 
     int      n_slots = 0;
+    int      active_slots = 0;
     int      n_filled = 0;
     int64_t  clock = 0;
     int      slot_of[Q4_N_EXP];
@@ -199,6 +209,7 @@ struct layer_class_lru {
 
     void init(int slots) {
         n_slots = slots;
+        active_slots = slots;
         n_filled = 0;
         clock = 0;
         pin_gen = 0;
@@ -272,7 +283,8 @@ struct layer_class_lru {
             return s;
         }
         was_hit = false;
-        if (n_filled < n_slots) {
+        const int lim = (active_slots > 0 && active_slots <= n_slots) ? active_slots : n_slots;
+        if (n_filled < lim) {
             s = n_filled++;
         } else {
             // Exact ClassLRU victim selection: pick unpinned head with max (age / 2^class)
@@ -523,6 +535,7 @@ struct q4h_engine {
     id<MTLBuffer>         buf_moe_grp_tk    = nil; // [Q4_MAX_T * 8] u32 (token << 3 | k)
     id<MTLCommandBuffer>  pending_moe_cb    = nil;
     bool                  all_experts_resident = false;
+    bool                  mmap_direct_experts  = false;
 
     // 96K Metal QSA Sparse Block-4 Attention state (10 trunk QSA + 1 MTP blk.40)
     int                   qsa_max_ctx = 0;
@@ -2489,12 +2502,34 @@ static void encode_gpu_combine_f32_pf(q4h_engine_t *eng, id<MTLComputeCommandEnc
 
 extern "C" {
 
+// Live all-resident expert preload progress & cooperative cancel flag for UI feedback.
+static std::atomic<int>      g_q4h_preload_done_layers{0};
+static std::atomic<int>      g_q4h_preload_total_layers{0};
+static std::atomic<uint64_t> g_q4h_preload_bytes_loaded{0};
+static std::atomic<uint64_t> g_q4h_preload_bytes_total{0};
+static std::atomic<bool>     g_q4h_init_cancel{false};
+
+extern "C" void q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, double *out_bytes_loaded, double *out_bytes_total) {
+    if (out_done_layers)  *out_done_layers  = g_q4h_preload_done_layers.load(std::memory_order_relaxed);
+    if (out_total_layers) *out_total_layers = g_q4h_preload_total_layers.load(std::memory_order_relaxed);
+    if (out_bytes_loaded) *out_bytes_loaded = (double)g_q4h_preload_bytes_loaded.load(std::memory_order_relaxed);
+    if (out_bytes_total)  *out_bytes_total  = (double)g_q4h_preload_bytes_total.load(std::memory_order_relaxed);
+}
+
+extern "C" void q4h_set_init_cancel(bool cancel) {
+    g_q4h_init_cancel.store(cancel, std::memory_order_release);
+}
+
 q4h_engine_t *q4h_init(
         const char *gguf_path,
         const char *ple_path,
         const char *small_bin_path,
         const char *manifest_json_path,
         int         moe_cache_mib) {
+    g_q4h_preload_done_layers.store(0, std::memory_order_relaxed);
+    g_q4h_preload_total_layers.store(0, std::memory_order_relaxed);
+    g_q4h_preload_bytes_loaded.store(0, std::memory_order_relaxed);
+    g_q4h_preload_bytes_total.store(0, std::memory_order_relaxed);
     auto *eng = new q4h_engine();
 
     // 1. Open GGUF & PLE files (macOS M6 uses mmap+MADV_RANDOM for PLE + preloaded token_embd -> zero USB lock contention!)
@@ -3149,52 +3184,98 @@ q4h_engine_t *q4h_init(
                 eng->diverse_slots = target;
         }
     }
-    size_t cur_slab_off = 0;
-    for (int il = 0; il < 40; il++) {
-        auto &L = eng->layers[il];
-        L.slab_byte_off = cur_slab_off;
-        cur_slab_off += (size_t)layer_slots[il] * L.slot_bytes;
-        cur_slab_off = (cur_slab_off + 255ULL) & ~255ULL;
-        eng->layer_lru[il].init(layer_slots[il]);
+    // On macOS, when all 256/256 experts fit, use true zero-copy mmap(PROT_READ, MAP_SHARED)
+    // Metal views directly over the GGUF + MTP files instead of copying 10 GB into posix_memalign:
+    //   - 0 MB dirty anonymous expert RAM (eliminates 20 GB UBC + anonymous double-buffering!)
+    //   - Instant boot (~2s instead of ~37s scatter-copy)
+    //   - Cached pages persist in macOS Unified Buffer Cache across app restarts!
+    bool use_mmap_direct = false;
+#if !TARGET_OS_IPHONE
+    if (slots_per_layer == Q4_N_EXP && getenv("Q4H_MAC_PRELOAD_COPY") == nullptr) {
+        use_mmap_direct = true;
+        for (int il = 0; il < Q4_N_LAYER; il++) {
+            const auto &L = eng->layers[il];
+            if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
+                L.gate_type != L.up_type || !L.down_exp_bytes) {
+                use_mmap_direct = false;
+                break;
+            }
+        }
     }
-    eng->slru_bytes = (cur_slab_off + 16383ULL) & ~16383ULL;
-    if (::posix_memalign(&eng->slru_mem, 16384, eng->slru_bytes) != 0 || !eng->slru_mem) {
-        fprintf(stderr, "[q4h] FATAL: posix_memalign SLRU (%zu B) failed\n", eng->slru_bytes);
-        q4h_free(eng);
-        return nullptr;
-    }
-    eng->buf_slru = [eng->dev newBufferWithBytesNoCopy:eng->slru_mem length:eng->slru_bytes options:MTLResourceStorageModeShared deallocator:nil];
-    if (!eng->buf_slru) {
-        fprintf(stderr, "[q4h] FATAL: Metal zero-copy buffer(SLRU, %zu B) failed\n", eng->slru_bytes);
-        q4h_free(eng);
-        return nullptr;
-    }
+#endif
 
-    // Dedicated blk.40 MTP Q4_K slab (zero-copy Metal buffer, runtime-tunable via Q4H_MTP_SLOTS)
     const char *mtp_direct = getenv("Q4H_MTP_DIRECT");
-    int mtp_slots = (mtp_direct && atoi(mtp_direct) == 2) ? Q4_N_EXP : MTP_SLRU_SLOTS;
+    int mtp_slots = (slots_per_layer == Q4_N_EXP || (mtp_direct && atoi(mtp_direct) == 2)) ? Q4_N_EXP : MTP_SLRU_SLOTS;
     if (const char *ms = getenv("Q4H_MTP_SLOTS")) {
         int v = atoi(ms);
         if (v >= 32 && v <= Q4_N_EXP) mtp_slots = v;
     }
-    eng->layers[40].slot_off_gate = MTP_SLOT_OFF_GATE;
-    eng->layers[40].slot_off_up   = MTP_SLOT_OFF_UP;
-    eng->layers[40].slot_off_down = MTP_SLOT_OFF_DOWN;
-    eng->layers[40].slot_bytes    = MTP_SLOT_BYTES;
-    eng->layers[40].slab_byte_off = 0;
-    eng->mtp_slru_bytes = ((size_t)mtp_slots * MTP_SLOT_BYTES + 16383ULL) & ~16383ULL;
-    if (::posix_memalign(&eng->mtp_slru_mem, 16384, eng->mtp_slru_bytes) != 0 || !eng->mtp_slru_mem) {
-        fprintf(stderr, "[q4h] FATAL: posix_memalign MTP SLRU (%zu B) failed\n", eng->mtp_slru_bytes);
-        q4h_free(eng);
-        return nullptr;
+
+    if (use_mmap_direct) {
+        for (int il = 0; il < 40; il++) {
+            eng->layers[il].slab_byte_off = 0;
+            eng->layer_lru[il].init(Q4_N_EXP);
+        }
+        eng->layers[40].slot_off_gate = MTP_SLOT_OFF_GATE;
+        eng->layers[40].slot_off_up   = MTP_SLOT_OFF_UP;
+        eng->layers[40].slot_off_down = MTP_SLOT_OFF_DOWN;
+        eng->layers[40].slot_bytes    = MTP_SLOT_BYTES;
+        eng->layers[40].slab_byte_off = 0;
+        eng->layer_lru[40].init(Q4_N_EXP);
+        eng->slru_mem = nullptr;
+        eng->slru_bytes = 0;
+        eng->buf_slru = nil;
+        eng->mtp_slru_mem = nullptr;
+        eng->mtp_slru_bytes = 0;
+        eng->buf_mtp_slru = nil;
+        eng->all_experts_resident = true;
+        eng->mmap_direct_experts = true;
+        printf("[ANEMLL-FORGE Qwen4 M6] Zero-copy mmap MoE enabled (41x256 experts direct from GGUF, 0 MB dirty RAM, OS UBC cached!)\n");
+        fflush(stdout);
+    } else {
+        size_t cur_slab_off = 0;
+        for (int il = 0; il < 40; il++) {
+            auto &L = eng->layers[il];
+            L.slab_byte_off = cur_slab_off;
+            cur_slab_off += (size_t)layer_slots[il] * L.slot_bytes;
+            cur_slab_off = (cur_slab_off + 255ULL) & ~255ULL;
+            eng->layer_lru[il].init(layer_slots[il]);
+        }
+        eng->slru_bytes = (cur_slab_off + 16383ULL) & ~16383ULL;
+        if (::posix_memalign(&eng->slru_mem, 16384, eng->slru_bytes) != 0 || !eng->slru_mem) {
+            fprintf(stderr, "[q4h] FATAL: posix_memalign SLRU (%zu B) failed\n", eng->slru_bytes);
+            q4h_free(eng);
+            return nullptr;
+        }
+        eng->buf_slru = [eng->dev newBufferWithBytesNoCopy:eng->slru_mem length:eng->slru_bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (!eng->buf_slru) {
+            fprintf(stderr, "[q4h] FATAL: Metal zero-copy buffer(SLRU, %zu B) failed\n", eng->slru_bytes);
+            q4h_free(eng);
+            return nullptr;
+        }
+
+        // Dedicated blk.40 MTP Q4_K slab (zero-copy Metal buffer, runtime-tunable via Q4H_MTP_SLOTS).
+        // When full-resident mode is active (slots_per_layer == Q4_N_EXP), allocate all 256 MTP slots
+        // so the 41-layer resident preload never overruns mtp_slru_mem.
+        eng->layers[40].slot_off_gate = MTP_SLOT_OFF_GATE;
+        eng->layers[40].slot_off_up   = MTP_SLOT_OFF_UP;
+        eng->layers[40].slot_off_down = MTP_SLOT_OFF_DOWN;
+        eng->layers[40].slot_bytes    = MTP_SLOT_BYTES;
+        eng->layers[40].slab_byte_off = 0;
+        eng->mtp_slru_bytes = ((size_t)mtp_slots * MTP_SLOT_BYTES + 16383ULL) & ~16383ULL;
+        if (::posix_memalign(&eng->mtp_slru_mem, 16384, eng->mtp_slru_bytes) != 0 || !eng->mtp_slru_mem) {
+            fprintf(stderr, "[q4h] FATAL: posix_memalign MTP SLRU (%zu B) failed\n", eng->mtp_slru_bytes);
+            q4h_free(eng);
+            return nullptr;
+        }
+        eng->buf_mtp_slru = [eng->dev newBufferWithBytesNoCopy:eng->mtp_slru_mem length:eng->mtp_slru_bytes options:MTLResourceStorageModeShared deallocator:nil];
+        if (!eng->buf_mtp_slru) {
+            fprintf(stderr, "[q4h] FATAL: Metal zero-copy buffer(MTP SLRU, %zu B) failed\n", eng->mtp_slru_bytes);
+            q4h_free(eng);
+            return nullptr;
+        }
+        eng->layer_lru[40].init(mtp_slots);
     }
-    eng->buf_mtp_slru = [eng->dev newBufferWithBytesNoCopy:eng->mtp_slru_mem length:eng->mtp_slru_bytes options:MTLResourceStorageModeShared deallocator:nil];
-    if (!eng->buf_mtp_slru) {
-        fprintf(stderr, "[q4h] FATAL: Metal zero-copy buffer(MTP SLRU, %zu B) failed\n", eng->mtp_slru_bytes);
-        q4h_free(eng);
-        return nullptr;
-    }
-    eng->layer_lru[40].init(mtp_slots);
 
     // Standalone Metal 4 MoE scratch & output buffers (2x grp halves for overlapped HITs || SSD || MISSes!)
     eng->buf_moe_act       = [eng->dev newBufferWithLength:(size_t)Q4_MAX_T * Q4_TOP_K * Q4_FF * sizeof(uint16_t) options:MTLResourceStorageModeShared];
@@ -3205,42 +3286,63 @@ q4h_engine_t *q4h_init(
     eng->buf_moe_grp_offs  = [eng->dev newBufferWithLength:2ULL * (size_t)(Q4_N_EXP + Q4_MAX_T * Q4_TOP_K + 1) * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     eng->buf_moe_grp_tk    = [eng->dev newBufferWithLength:2ULL * (size_t)Q4_MAX_T * Q4_TOP_K * sizeof(uint32_t)     options:MTLResourceStorageModeShared];
 
-    // M6 mlp-in-ram preload: 3 big sequential reads per layer (123 reads vs 31,488 tiny preads -> ~30x faster boot!)
-    if (slots_per_layer == Q4_N_EXP) {
+    // M6 mlp-in-ram preload (only used if explicit Q4H_MAC_PRELOAD_COPY=1; uses F_NOCACHE to avoid 20 GB double-buffering)
+    g_q4h_preload_done_layers.store(0, std::memory_order_relaxed);
+    g_q4h_preload_total_layers.store(0, std::memory_order_relaxed);
+    g_q4h_preload_bytes_loaded.store(0, std::memory_order_relaxed);
+    g_q4h_preload_bytes_total.store(0, std::memory_order_relaxed);
+    if (slots_per_layer == Q4_N_EXP && !use_mmap_direct) {
         double tp0 = CFAbsoluteTimeGetCurrent();
+        g_q4h_preload_bytes_total.store((uint64_t)(eng->slru_bytes + eng->mtp_slru_bytes), std::memory_order_relaxed);
+        g_q4h_preload_total_layers.store(41, std::memory_order_release);
         int seq_fd = ::open(gguf_path, O_RDONLY);
+        if (seq_fd >= 0) ::fcntl(seq_fd, F_NOCACHE, 1);
         int read_fd = (seq_fd >= 0) ? seq_fd : eng->gguf_fd;
         int mtp_read_fd = (eng->mtp_fd >= 0) ? eng->mtp_fd : read_fd;
         auto pread_all = [](int fd, void *dst, size_t nbytes, off_t off) {
             uint8_t *p = (uint8_t *)dst;
             size_t done = 0;
             while (done < nbytes) {
+                if (g_q4h_init_cancel.load(std::memory_order_relaxed)) break;
                 ssize_t r = ::pread(fd, p + done, nbytes - done, off + (off_t)done);
                 if (r <= 0) break;
                 done += (size_t)r;
             }
         };
         dispatch_apply(41, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t il) {
+            if (g_q4h_init_cancel.load(std::memory_order_relaxed)) return;
             const auto &L = eng->layers[il];
             const bool is_mtp = (il == 40);
             int fd_use = is_mtp ? mtp_read_fd : read_fd;
             uint8_t *slab_mem = (is_mtp ? (uint8_t *)eng->mtp_slru_mem : (uint8_t *)eng->slru_mem) + L.slab_byte_off;
             std::vector<uint8_t> tmp(std::max({L.gate_exp_bytes, L.up_exp_bytes, L.down_exp_bytes}) * Q4_N_EXP);
             auto load_scatter = [&](uint64_t file_off, size_t exp_bytes, size_t slot_off) {
+                if (g_q4h_init_cancel.load(std::memory_order_relaxed)) return;
                 pread_all(fd_use, tmp.data(), exp_bytes * Q4_N_EXP, (off_t)file_off);
                 for (int e = 0; e < Q4_N_EXP; e++) {
                     memcpy(slab_mem + (size_t)e * L.slot_bytes + slot_off, tmp.data() + (size_t)e * exp_bytes, exp_bytes);
                 }
+                g_q4h_preload_bytes_loaded.fetch_add((uint64_t)(exp_bytes * Q4_N_EXP), std::memory_order_relaxed);
             };
             load_scatter(L.gate_off, L.gate_exp_bytes, L.slot_off_gate);
             load_scatter(L.up_off,   L.up_exp_bytes,   L.slot_off_up);
             load_scatter(L.down_off, L.down_exp_bytes, L.slot_off_down);
+            g_q4h_preload_done_layers.fetch_add(1, std::memory_order_relaxed);
         });
         if (seq_fd >= 0) ::close(seq_fd);
+        if (g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+            printf("[ANEMLL-FORGE Qwen4] Init cancelled during preload.\n");
+            q4h_free(eng);
+            return nullptr;
+        }
         eng->all_experts_resident = true;
         printf("[ANEMLL-FORGE Qwen4 M6] Preloaded ALL 41x256 experts into UMA Metal RAM (%.1f MiB) in %.2fs (ZERO SSD misses!)\n",
                (eng->slru_bytes + eng->mtp_slru_bytes) / (1024.0 * 1024.0),
                CFAbsoluteTimeGetCurrent() - tp0);
+    }
+    if (g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+        q4h_free(eng);
+        return nullptr;
     }
 
     int total_slots = 0, min_sl = Q4_N_EXP, max_sl = 0;

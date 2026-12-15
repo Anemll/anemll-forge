@@ -751,8 +751,8 @@ struct M4PreemptCtrl {
     // Adaptive miss-rate gate: pauses next-route GPU matmul + predictor when SLRU hit rate
     // is high enough that small 1-2 miss reads already hide behind GPU ShExp + HIT MoE.
     bool adaptive_enabled = false;
-    bool adaptive_active = true;
-    float adaptive_miss_ema = 4.0f;
+    bool adaptive_active = false;
+    float adaptive_miss_ema = 2.0f;
     uint64_t adaptive_skipped = 0;
 };
 
@@ -869,11 +869,13 @@ struct M4NextReads : M4ReadCounters {
         uint8_t *slab = nullptr;
         if (vacant && eng && !odd && eng->slru_mem && !eng->all_experts_resident) {
             const auto &cache = eng->layer_lru[il];
-            if (cache.n_filled >= 0 && cache.n_filled < cache.n_slots && cache.n_slots <= Q4_N_EXP &&
+            const int lim = (cache.active_slots > 0 && cache.active_slots <= cache.n_slots)
+                          ? cache.active_slots : cache.n_slots;
+            if (cache.n_filled >= 0 && cache.n_filled < lim && cache.n_slots <= Q4_N_EXP &&
                 l.slab_byte_off < eng->slru_bytes &&
                 l.slot_bytes <= (eng->slru_bytes - l.slab_byte_off) / cache.n_slots) {
                 first = cache.n_filled;
-                borrowed = std::min(count, cache.n_slots - first);
+                borrowed = std::min(count, lim - first);
                 slab = static_cast<uint8_t *>(eng->slru_mem) + l.slab_byte_off;
                 vacant_reads += borrowed;
             }
@@ -1716,6 +1718,12 @@ struct q4_m4_state {
     size_t                     mtp_mmap_size  = 0;
     id<MTLBuffer>              mtp_experts = nil;
     MoeArgsHost                mtp_args = {};
+    struct M4DirectMmapLayer {
+        id<MTLBuffer> buf = nil;
+        uint64_t off_gate = 0, off_up = 0, off_down = 0;
+        uint64_t stride_gu = 0, stride_down = 0;
+    };
+    M4DirectMmapLayer          mmap_experts[Q4_N_LAYER];
     uint64_t                   mtp_direct_calls = 0;
     int                        mtp_seed_slots = 0, mtp_seed_used = 0;
     bool                       mtp_seed_unused[Q4_N_EXP] = {};
@@ -1991,6 +1999,7 @@ struct q4_m4_state {
         return true;
     }
     int            pf_seeded_slots[40] = {};
+    double         slru_soft_cap_until = 0.0;
     std::unique_ptr<M4PassageSeed> pf_passage;
     bool           pf_duo_two_pass = false;
     bool           pf_ple_trimmed = false;
@@ -2042,7 +2051,7 @@ struct q4_m4_state {
 
     id<MTLCommandBuffer> pending_shexp_cb = nil;
     id<MTLCommandBuffer> pending_moe_cb   = nil;
-    int chat_prefetch_mode = 0; // 0=off, 1=D2 conservative (history_d2), 2=D2 wide (wide_d2)
+    int chat_prefetch_mode = 0; // 0=off, 1=D1 Adaptive (91% pure-EMA), 2=D1 Always (82% + vacant), 3=D2 Wide (Experimental)
 
     q4h_m4_stats_t stats = {};
 };
@@ -4008,7 +4017,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         M4AppendTrunk append_trunk = nil, M4TrunkSubmission *submission = nullptr) {
     const bool is_mtp = (il == 40);
     const auto &L = eng->layers[il];
-    uint8_t *slab_mem = (is_mtp ? (uint8_t *)eng->mtp_slru_mem : (uint8_t *)eng->slru_mem) + L.slab_byte_off;
+    uint8_t *raw_slab = is_mtp ? (uint8_t *)eng->mtp_slru_mem : (uint8_t *)eng->slru_mem;
+    uint8_t *slab_mem = raw_slab ? (raw_slab + L.slab_byte_off) : nullptr;
     id<MTLBuffer> slab_buf = is_mtp ? eng->buf_mtp_slru : eng->buf_slru;
     layer_class_lru &lru = eng->layer_lru[il];
     auto *planes = !use_seq_pf && !s->pf_n_bufs && T > 0 && T <= M4_MAX_VERIFY_T &&
@@ -4465,9 +4475,12 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             auto &pc = *s->next_reads->preempt;
             if (pc.adaptive_enabled) {
                 pc.adaptive_miss_ema = pc.adaptive_miss_ema * 0.97f + float(n_misses) * 0.03f;
-                if (pc.adaptive_active && pc.adaptive_miss_ema < 1.75f && n_misses < 4) {
+                // Pure EMA hysteresis (no single-layer hair-trigger): engage only under sustained
+                // heavy-SSD pressure (SLRU <= ~89%, >2.6 misses/layer) and stay 100% idle through
+                // warm 91-95% SLRU chat (<2.1 misses/layer) to avoid 4x idle_wakeups / CLPC downclocking.
+                if (pc.adaptive_active && pc.adaptive_miss_ema < 2.10f) {
                     pc.adaptive_active = false;
-                } else if (!pc.adaptive_active && (pc.adaptive_miss_ema > 2.15f || n_misses >= 4)) {
+                } else if (!pc.adaptive_active && pc.adaptive_miss_ema > 2.60f) {
                     pc.adaptive_active = true;
                 }
             }
@@ -4655,6 +4668,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         }
     }
 
+    const bool use_direct_mmap = !planes && eng->mmap_direct_experts && s->mmap_experts[il].buf != nil;
+    if (use_direct_mmap) {
+        slab_buf = s->mmap_experts[il].buf;
+    }
     size_t slab_off = L.slab_byte_off;
     if (s->decode_layer_views && !s->decode_window_slots && T <= 8 && !is_mtp && !eng->all_experts_resident) {
         id<MTLBuffer> view = m4_decode_layer_view(eng, s, il, slab_off);
@@ -4671,6 +4688,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     };
     if (planes)
         args = {0, L.gate_exp_bytes, planes->gate, planes->up, planes->down, uint32_t(T), n_active};
+    else if (use_direct_mmap) {
+        const auto &me = s->mmap_experts[il];
+        args = {0, me.stride_gu, me.off_gate, me.off_up, me.off_down, uint32_t(T), n_active};
+    }
     MoeMmArgsHost mm_args = {
         (uint64_t)slab_off + slot_off_gate,
         (uint64_t)slab_off + slot_off_up,
@@ -4681,6 +4702,13 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         (uint32_t)T,
         n_active,
     };
+    if (use_direct_mmap) {
+        const auto &me = s->mmap_experts[il];
+        mm_args = {me.off_gate, me.off_up, me.off_down, me.stride_gu, me.stride_gu, me.stride_down, uint32_t(T), n_active};
+    }
+    const size_t direct_down_stride = use_direct_mmap
+        ? (size_t)s->mmap_experts[il].stride_down
+        : (planes ? L.down_exp_bytes : 0);
 
     const bool fuse_next_ane = (!is_mtp && T <= 8 && (il + 1) >= 1 && (il + 1) < 40 &&
                                 ((s->ane_layer_mask & (1ULL << (il + 1))) != 0));
@@ -4872,7 +4900,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         id<MTLComputeCommandEncoder> enc = [moe_cb computeCommandEncoder];
         if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8,
-                                    planes ? L.down_exp_bytes : 0);
+                                    direct_down_stride);
         if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
         [enc endEncoding];
         q4h_submit(eng, moe_cb);
@@ -4900,7 +4928,7 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         if (!use_ane_shexp) m4_encode_shexp(eng, s, enc, il, T);
         if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8,
-                                    planes ? L.down_exp_bytes : 0);
+                                    direct_down_stride);
         if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
         encode_fused_next_ane(enc);
         [enc endEncoding];
@@ -4930,8 +4958,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             // With distance two, demand for L and speculation for L+2
             // use the same bank. The copy in fetch() has already returned.
             // In interactive chat mode, skip speculative reads when headroom is tight
-            // (< 900 MiB) so prefetch never amplifies VM compression or competes with trims.
-            const bool low_mem_chat = s->chat_prefetch_mode > 0 && m4_avail_memory_bytes() < (900ULL << 20);
+            // (< 1,350 MiB) so prefetch never nudges 5.75 GB / 32K sessions into a pLvl=1 trim.
+            const bool low_mem_chat = s->chat_prefetch_mode > 0 && m4_avail_memory_bytes() < (1350ULL << 20);
             const auto bytes = (s->has_tail(target) || low_mem_chat) ? 0 :
                 ahead->submit(fetch_fd, target, eng->layers[target], next, eng);
             eng->stats.ssd_bytes_read += bytes;
@@ -5585,6 +5613,177 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
 // Bind the three equal-stride expert arrays as one read-only Metal view.
 // The MTP routing result is then a direct array index, so the draft can
 // stay in one command buffer. Fall back to ClassLRU on incompatible files.
+static bool m4_bind_mmap_direct_experts(q4h_engine_t *eng, q4_m4_state *s) {
+    if (!eng->mmap_direct_experts) return true;
+    struct WarmSlice {
+        int    fd;
+        void  *ptr;
+        size_t file_off;
+        size_t len;
+        bool   cold;
+    };
+    WarmSlice slices[Q4_N_LAYER]{};
+    size_t total_view_bytes = 0;
+    for (int il = 0; il < Q4_N_LAYER; il++) {
+        const auto &L = eng->layers[il];
+        const bool is_mtp = (il == 40);
+        void *base_ptr = (is_mtp && s->mtp_mmap_ptr) ? s->mtp_mmap_ptr : s->gguf_mmap_ptr;
+        const int slice_fd = (is_mtp && s->mtp_mmap_ptr) ? s->mtp_mmap_fd : s->gguf_mmap_fd;
+        const size_t file_sz = (is_mtp && s->mtp_mmap_ptr) ? s->mtp_mmap_size : s->gguf_mmap_size;
+        if (!base_ptr || !L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
+            L.gate_type != L.up_type || !L.down_exp_bytes) {
+            fprintf(stderr, "[q4h_m4] FATAL: mmap direct experts incompatible at layer %d\n", il);
+            return false;
+        }
+        const uint64_t g_end = L.gate_off + (uint64_t)Q4_N_EXP * L.gate_exp_bytes;
+        const uint64_t u_end = L.up_off   + (uint64_t)Q4_N_EXP * L.up_exp_bytes;
+        const uint64_t d_end = L.down_off + (uint64_t)Q4_N_EXP * L.down_exp_bytes;
+        const uint64_t first = std::min({L.gate_off, L.up_off, L.down_off});
+        const uint64_t last  = std::max({g_end, u_end, d_end});
+        if (last > file_sz) {
+            fprintf(stderr, "[q4h_m4] FATAL: mmap direct experts OOB at layer %d\n", il);
+            return false;
+        }
+        const size_t begin = (size_t)(first & ~16383ULL);
+        const size_t end   = (size_t)((last + 16383ULL) & ~16383ULL);
+        const size_t len   = end - begin;
+        if (len > eng->dev.maxBufferLength) {
+            fprintf(stderr, "[q4h_m4] FATAL: mmap direct layer %d len=%zu > maxBufferLength=%llu\n",
+                    il, len, (unsigned long long)eng->dev.maxBufferLength);
+            return false;
+        }
+        id<MTLBuffer> buf = [eng->dev newBufferWithBytesNoCopy:(uint8_t *)base_ptr + begin
+                                                        length:len
+                                                       options:MTLResourceStorageModeShared
+                                                   deallocator:nil];
+        if (!buf) {
+            fprintf(stderr, "[q4h_m4] FATAL: newBufferWithBytesNoCopy failed for mmap layer %d (%zu B)\n", il, len);
+            return false;
+        }
+        auto &me = s->mmap_experts[il];
+        me.buf         = buf;
+        me.off_gate    = L.gate_off - begin;
+        me.off_up      = L.up_off   - begin;
+        me.off_down    = L.down_off - begin;
+        me.stride_gu   = L.gate_exp_bytes;
+        me.stride_down = L.down_exp_bytes;
+        slices[il]     = {slice_fd, (uint8_t *)base_ptr + begin, begin, len, false};
+        total_view_bytes += len;
+        if (is_mtp && me.stride_gu == me.stride_down) {
+            s->mtp_experts = buf;
+            s->mtp_args    = {0, me.stride_gu, me.off_gate, me.off_up, me.off_down, 1, 0};
+        }
+    }
+    printf("[q4h_m4] Bound 41/41 zero-copy mmap MoE views (%.1f MiB logical, 0 MB dirty RAM, OS UBC cached!)\n",
+           total_view_bytes / (1024.0 * 1024.0));
+    fflush(stdout);
+
+#if !TARGET_OS_IPHONE
+    // On macOS, a brand-new / freshly copied / newly mounted GGUF starts cold in the OS page cache.
+    // Letting Metal synchronously fault ~10 GB of random 940 KiB experts during Cycle 0-2 causes
+    // ~4.4s/cycle (0.8 tok/s) stalls. Probe residency via mincore() (<3 ms): if already >=85% warm
+    // in macOS UBC, skip immediately (0 ms restart); otherwise stream cold slices sequentially into
+    // OS UBC through a single 4 MiB buffer (0 MB dirty RAM, ~2-3s on internal SSD, cancellable).
+    const char *warm_env = getenv("Q4H_MAC_WARM_MMAP");
+    const bool want_warm = (!warm_env || strcmp(warm_env, "0") != 0);
+    if (want_warm && !g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+        auto avail_mb_now = []() -> double {
+            vm_statistics64_data_t vm{};
+            mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) {
+                return 0.0;
+            }
+            const uint64_t avail_pg = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.purgeable_count;
+            return (double)(avail_pg * (uint64_t)vm_kernel_page_size) / 1e6;
+        };
+        const size_t pg = (size_t)vm_kernel_page_size;
+        uint64_t total_pages = 0;
+        uint64_t res_pages = 0;
+        uint64_t cold_bytes = 0;
+        int cold_layers = 0;
+        std::vector<char> mc_vec;
+        for (int il = 0; il < Q4_N_LAYER; il++) {
+            const size_t npg = (slices[il].len + pg - 1) / pg;
+            if (mc_vec.size() < npg) mc_vec.resize(npg);
+            uint64_t l_res = 0;
+            if (::mincore(slices[il].ptr, slices[il].len, mc_vec.data()) == 0) {
+                for (size_t p = 0; p < npg; p++) {
+                    if (mc_vec[p] & 1) l_res++;
+                }
+            }
+            total_pages += npg;
+            res_pages += l_res;
+            if (npg > 0 && (double)l_res / (double)npg < 0.90) {
+                slices[il].cold = true;
+                cold_bytes += slices[il].len;
+                cold_layers++;
+            }
+        }
+        const double res_pct = total_pages > 0 ? (100.0 * (double)res_pages / (double)total_pages) : 100.0;
+        const double start_avail_mb = avail_mb_now();
+        if (res_pct >= 85.0 || cold_layers == 0) {
+            printf("[q4h_m4] mmap MoE already warm in OS UBC (%.1f%% resident) — instant boot!\n", res_pct);
+            fflush(stdout);
+        } else if (start_avail_mb >= 5500.0) {
+            const double t_w0 = CFAbsoluteTimeGetCurrent();
+            g_q4h_preload_done_layers.store(0, std::memory_order_relaxed);
+            g_q4h_preload_total_layers.store(cold_layers, std::memory_order_relaxed);
+            g_q4h_preload_bytes_loaded.store(0, std::memory_order_relaxed);
+            g_q4h_preload_bytes_total.store(cold_bytes, std::memory_order_relaxed);
+            constexpr size_t kChunk = 4ULL << 20;
+            std::vector<uint8_t> scratch(kChunk);
+            uint64_t warmed_bytes = 0;
+            int done_layers = 0;
+            bool stopped_mem = false;
+            bool cancelled = false;
+            for (int il = 0; il < Q4_N_LAYER; il++) {
+                if (!slices[il].cold) continue;
+                if (g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+                    cancelled = true;
+                    break;
+                }
+                if ((done_layers & 3) == 3 && avail_mb_now() < 3500.0) {
+                    stopped_mem = true;
+                    break;
+                }
+                const auto &sl = slices[il];
+                size_t pos = 0;
+                while (pos < sl.len) {
+                    if (g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+                        cancelled = true;
+                        break;
+                    }
+                    const size_t n = std::min(kChunk, sl.len - pos);
+                    ssize_t r = ::pread(sl.fd, scratch.data(), n, (off_t)(sl.file_off + pos));
+                    if (r <= 0) break;
+                    pos += (size_t)r;
+                    warmed_bytes += (uint64_t)r;
+                    g_q4h_preload_bytes_loaded.store(warmed_bytes, std::memory_order_relaxed);
+                }
+                if (cancelled) break;
+                done_layers++;
+                g_q4h_preload_done_layers.store(done_layers, std::memory_order_relaxed);
+            }
+            const double dt = std::max(1e-3, CFAbsoluteTimeGetCurrent() - t_w0);
+            if (cancelled) {
+                g_q4h_preload_done_layers.store(0, std::memory_order_relaxed);
+                g_q4h_preload_total_layers.store(0, std::memory_order_relaxed);
+                g_q4h_preload_bytes_loaded.store(0, std::memory_order_relaxed);
+                g_q4h_preload_bytes_total.store(0, std::memory_order_relaxed);
+                return false;
+            }
+            g_q4h_preload_done_layers.store(cold_layers, std::memory_order_relaxed);
+            printf("[q4h_m4] Warmed %.1f/%.1f MiB mmap MoE into OS UBC in %.2fs (%.0f MB/s, was %.1f%% resident%s)\n",
+                   warmed_bytes / (1024.0 * 1024.0), cold_bytes / (1024.0 * 1024.0),
+                   dt, (warmed_bytes / (1024.0 * 1024.0)) / dt, res_pct,
+                   stopped_mem ? ", stopped early for RAM headroom" : "");
+            fflush(stdout);
+        }
+    }
+#endif
+    return true;
+}
+
 static void m4_bind_mtp_experts(q4h_engine_t *eng, q4_m4_state *s) {
     const char *mode = getenv("Q4H_MTP_DIRECT");
     if (!mode || eng->all_experts_resident) return;
@@ -6377,6 +6576,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     }
 
     m4_bind_mtp_experts(eng, s);
+    if (!m4_bind_mmap_direct_experts(eng, s)) {
+        q4h_m4_free(eng);
+        return false;
+    }
+    if (g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+        q4h_m4_free(eng);
+        return false;
+    }
 
     struct TensorBind {
         bool         from_mtp;
@@ -6867,6 +7074,7 @@ void q4h_m4_free(q4h_engine_t *eng) {
                s->mtp_direct_calls * Q4_TOP_K * 3 * eng->layers[40].gate_exp_bytes / 1e6);
     }
     s->mtp_experts = nil;
+    for (int il = 0; il < Q4_N_LAYER; il++) s->mmap_experts[il].buf = nil;
     s->dense_bufs.clear();
     s->buf_draft_q40 = nil;
     if (s->draft_q40_ptr) ::munmap(s->draft_q40_ptr, s->draft_q40_size);
@@ -7454,10 +7662,11 @@ static void m4_unlock_slab_now(q4h_engine_t *eng, q4_m4_state *s, bool pause_unt
 }
 
 // Compact hot (highest-CRF) SLRU experts to [0..keep_n) per layer and MADV_FREE_REUSABLE the cold/low-frequency tail.
-// Keeps full SLRU capacity (n_slots) untouched; returns reclaimed MiB.
+// Keeps full SLRU capacity (n_slots) untouched; optionally soft-caps active_slots = keep_n to prevent sawtooth refill.
+// Returns reclaimed MiB.
 static double m4_slru_trim_cold_core(
     q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes,
-    double min_keep_frac, const char *tag)
+    double min_keep_frac, double sys_wired_thresh, bool apply_soft_cap, const char *tag)
 {
     if (!eng || eng->all_experts_resident || !eng->slru_mem) return 0.0;
     // Always unpin before any early-return check so backgrounding / memory pressure
@@ -7466,7 +7675,8 @@ static double m4_slru_trim_cold_core(
 
     size_t avail_now = m4_avail_memory_bytes();
     size_t sys_wired = 0, sys_total = 0;
-    const bool sys_wired_high = q4_m4_state::system_wired_exceeds(0.74, &sys_wired, &sys_total);
+    const bool sys_wired_high = (sys_wired_thresh > 0.0) &&
+        q4_m4_state::system_wired_exceeds(sys_wired_thresh, &sys_wired, &sys_total);
     if (avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
 
     size_t filled_bytes = 0;
@@ -7479,23 +7689,34 @@ static double m4_slru_trim_cold_core(
         filled_bytes += (size_t)eng->layer_lru[il].n_filled * eng->layers[il].slot_bytes;
     }
     if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return 0.0;
-    // Prevent compounding trim loops (e.g. 5.0 -> 3.3 -> 2.3 GB) when MADV_FREE_REUSABLE
-    // hasn't yet reduced kernel wire_count: never trim below 55% of capacity unless per-process
-    // avail itself is critically low (< 700 MiB).
-    if (avail_now >= (700ULL << 20) && cap_bytes > 0 && filled_bytes <= (size_t)(cap_bytes * 0.58)) {
-        return 0.0;
+    // Prevent compounding trim loops when MADV_FREE_REUSABLE hasn't yet reduced kernel wire_count:
+    // - If per-process avail is healthy (>= 1500 MiB, system-wired pressure only), never chop SLRU
+    //   below 78% of capacity (which destroys SLRU hit rate from 92% -> 84%).
+    // - If avail is moderate (700..1500 MiB), never trim below 58%.
+    // - Below 700 MiB (imminent Jetsam), allow full emergency reclaim.
+    if (cap_bytes > 0) {
+        if (apply_soft_cap && avail_now >= (1500ULL << 20) && filled_bytes <= (size_t)(cap_bytes * 0.78)) {
+            return 0.0;
+        }
+        if (avail_now >= (700ULL << 20) && filled_bytes <= (size_t)(cap_bytes * 0.58)) {
+            return 0.0;
+        }
     }
 
     size_t deficit = (avail_now < target_avail_bytes) ? (target_avail_bytes - avail_now) : 0;
+    const bool gentle_wired_only = apply_soft_cap && (avail_now >= (1500ULL << 20));
     if (sys_wired_high && sys_total > 0) {
-        const size_t target_wired = (size_t)((double)sys_total * 0.66);
+        const double wired_drop = gentle_wired_only ? 0.035 : 0.08;
+        const size_t target_wired = (size_t)((double)sys_total * std::max(0.66, sys_wired_thresh - wired_drop));
         if (sys_wired > target_wired) {
             deficit = std::max(deficit, sys_wired - target_wired);
         }
     }
     double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
-    if (keep_frac < min_keep_frac) keep_frac = min_keep_frac;
-    if (keep_frac > 0.92) return 0.0;
+    const double eff_min_keep = gentle_wired_only ? std::max(min_keep_frac, 0.88) : min_keep_frac;
+    if (keep_frac < eff_min_keep) keep_frac = eff_min_keep;
+    const double noop_thresh = gentle_wired_only ? 0.96 : 0.92;
+    if (keep_frac > noop_thresh) return 0.0;
 
     double t0 = CFAbsoluteTimeGetCurrent();
     std::atomic<size_t> reclaimed_bytes{0};
@@ -7568,16 +7789,33 @@ static double m4_slru_trim_cold_core(
             cold_idx++;
         }
 
-        // Rebuild ClassLRU doubly-linked frequency lists for [0..keep_n)
+        // Rebuild ClassLRU doubly-linked frequency lists for [0..keep_n) preserving
+        // BOTH decayed frequency class AND true LRU recency order (oldest at head, newest at tail).
+        struct KeptSlot { int slot; int cls; int64_t last_use; };
+        KeptSlot kept[Q4_N_EXP];
+        int n_kept_valid = 0;
         for (int c = 0; c < layer_class_lru::N_CLASS; c++) { lru.head[c] = -1; lru.tail[c] = -1; }
         for (int s = 0; s < lru.n_slots; s++) { lru.prev[s] = -1; lru.next[s] = -1; lru.list_of[s] = -1; }
         for (int s = 0; s < keep_n; s++) {
             int e = lru.key_of[s];
-            if (e < 0) continue;
-            int cls = lru.crf_to_class(lru.crf[e]);
-            lru.push_tail(cls, s);
+            if (e < 0 || e >= Q4_N_EXP) continue;
+            float v = lru.crf[e];
+            if (lru.last_use[e] >= 0) {
+                float dt = (float)(lru.clock - lru.last_use[e]);
+                if (dt > 0.0f) v *= exp2f(-dt / layer_class_lru::CRF_HALF_LIFE);
+            }
+            kept[n_kept_valid++] = { s, lru.crf_to_class(v), lru.last_use[e] };
+        }
+        std::sort(kept, kept + n_kept_valid, [](const KeptSlot &a, const KeptSlot &b) {
+            return a.last_use < b.last_use;
+        });
+        for (int i = 0; i < n_kept_valid; i++) {
+            lru.push_tail(kept[i].cls, kept[i].slot);
         }
         lru.n_filled = keep_n;
+        if (apply_soft_cap) {
+            lru.active_slots = std::min(lru.n_slots, keep_n);
+        }
 
         // Page-aligned MADV_FREE_REUSABLE on the evicted cold tail [keep_n..old_filled)
         uintptr_t p0 = ((uintptr_t)(slab + (size_t)keep_n * sb) + 16383ULL) & ~16383ULL;
@@ -7595,16 +7833,20 @@ static double m4_slru_trim_cold_core(
     double dt_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     size_t avail_post = m4_avail_memory_bytes();
     double rec_mb = reclaimed_bytes.load() / 1048576.0;
-    printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB\n",
+    if (apply_soft_cap && rec_mb > 0.0 && eng->m4_state) {
+        ((q4_m4_state *)eng->m4_state)->slru_soft_cap_until = CFAbsoluteTimeGetCurrent() + 90.0;
+    }
+    printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB%s\n",
            tag, kept_slots_total.load(), evicted_slots_total.load(),
            copied_bytes.load() / 1048576.0, rec_mb,
-           dt_ms, avail_now / 1048576.0, avail_post / 1048576.0);
+           dt_ms, avail_now / 1048576.0, avail_post / 1048576.0,
+           apply_soft_cap ? " (soft-capped 90s)" : "");
     fflush(stdout);
     return rec_mb;
 }
 
 static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes) {
-    (void)m4_slru_trim_cold_core(eng, borrow_start, target_avail_bytes, 0.35, "q4h_slru_trim");
+    (void)m4_slru_trim_cold_core(eng, borrow_start, target_avail_bytes, 0.35, 0.74, /*apply_soft_cap=*/false, "q4h_slru_trim");
 }
 
 double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac) {
@@ -7621,7 +7863,67 @@ double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double m
     if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
     double clamped_keep = std::max(0.35, std::min(0.90, min_keep_frac));
     size_t target_bytes = (size_t)(std::max(512.0, target_avail_mb) * 1048576.0);
-    return m4_slru_trim_cold_core(eng, eng->slru_bytes, target_bytes, clamped_keep, "q4h_slru_trim_pressure");
+    // Background trims pass min_keep_frac < 0.50 (0.45): release pages without locking active_slots
+    // so returning to foreground can warm back up. Foreground pressure trims (>= 0.50) soft-cap
+    // active_slots = keep_n for 90s to stop trim->refill sawtooth loops, and only use a high
+    // sys_wired threshold (80% warning / 76% critical) so healthy 12 GB Duo sessions aren't over-trimmed.
+    const bool is_bg_trim = (min_keep_frac < 0.50);
+    const double wired_thresh = is_bg_trim ? 0.74 : (min_keep_frac <= 0.58 ? 0.76 : 0.80);
+    return m4_slru_trim_cold_core(eng, eng->slru_bytes, target_bytes, clamped_keep,
+                                  wired_thresh, /*apply_soft_cap=*/!is_bg_trim, "q4h_slru_trim_pressure");
+}
+
+void q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng) {
+    if (!eng || !eng->m4_state || eng->all_experts_resident) return;
+    auto *s = (q4_m4_state *)eng->m4_state;
+    if (s->slru_soft_cap_until <= 0.0) return;
+    const double now = CFAbsoluteTimeGetCurrent();
+    if (now < s->slru_soft_cap_until) return;
+    const size_t avail = m4_avail_memory_bytes();
+    // Step active_slots back up gradually (+8% every 90s) when per-process headroom is healthy
+    // (>= 2200 MiB) and the caller verified no recent pressure signals. Do NOT require wired < 70%,
+    // since 12 GB iPhones naturally sit at 76-79% wired even at 4.0 GB process RAM.
+    if (avail >= (2200ULL << 20)) {
+        bool all_full = true;
+        int new_active_total = 0, cap_total = 0;
+        for (int il = 0; il < 40; il++) {
+            auto &lru = eng->layer_lru[il];
+            int cur = (lru.active_slots > 0 && lru.active_slots <= lru.n_slots) ? lru.active_slots : lru.n_slots;
+            if (cur < lru.n_slots) {
+                int step = std::max(1, (int)ceil((double)lru.n_slots * 0.08));
+                cur = std::min(lru.n_slots, cur + step);
+                lru.active_slots = cur;
+            }
+            if (cur < lru.n_slots) all_full = false;
+            new_active_total += cur;
+            cap_total += lru.n_slots;
+        }
+        s->slru_soft_cap_until = all_full ? 0.0 : (now + 90.0);
+        printf("[q4h_slru_cap] stepped soft cap -> %d/%d slots (avail=%.0f MiB)\n",
+               new_active_total, cap_total, avail / 1048576.0);
+        fflush(stdout);
+    } else {
+        s->slru_soft_cap_until = now + 45.0;
+    }
+}
+
+void q4h_m4_slru_fill_info(q4h_engine_t *eng, int *out_filled, int *out_active, int *out_total) {
+    int f = 0, a = 0, t = 0;
+    if (eng) {
+        if (eng->mmap_direct_experts) {
+            f = a = t = 40 * Q4_N_EXP;
+        } else {
+            for (int il = 0; il < 40; il++) {
+                const auto &lru = eng->layer_lru[il];
+                f += lru.n_filled;
+                a += (lru.active_slots > 0 && lru.active_slots <= lru.n_slots) ? lru.active_slots : lru.n_slots;
+                t += lru.n_slots;
+            }
+        }
+    }
+    if (out_filled) *out_filled = f;
+    if (out_active) *out_active = a;
+    if (out_total)  *out_total  = t;
 }
 
 void q4h_m4_unlock_slab(q4h_engine_t *eng) {
@@ -7650,28 +7952,46 @@ static void m4_activate_chat_preempt_prefetch(q4h_engine_t *eng, q4_m4_state *s)
     if (s->next_reads || s->next_route.logits) return;
     if (getenv("Q4H_NEXT_MISSES") || getenv("Q4H_NEXT_HITS")) return;
     if (s->decode_reads || s->evicted.enabled || s->staging.data) return;
-    const bool wide_d2 = (s->chat_prefetch_mode >= 2);
-    const int cap = wide_d2 ? 8 : 6;
+    const bool wide_d2   = (s->chat_prefetch_mode >= 3);
+    const bool d1_always = (s->chat_prefetch_mode == 2);
+    const char *cap_env = getenv("Q4H_NEXT_CAP");
+    const int cap = cap_env ? std::clamp(atoi(cap_env), 1, M4NextReads::capacity) : (wide_d2 ? 8 : 6);
     const int ahead = wide_d2 ? 2 : 1;
     auto reads = std::make_unique<M4NextReads>();
     if (!reads->allocate(cap, ahead)) return;
     auto &pc = *reads->preempt;
     pc.mode = 1;                    // targeted false-positive cancel + D2 cross-bank pause-and-resume
-    // D1 Precision has ~95% hit rate (99.5% of planes never cancel), so whole-plane pread (chunk=0)
+    // D1 has ~88-95% hit rate (most planes never cancel), so whole-plane pread (chunk=0)
     // cuts syscalls 3x and avoids CPU contention with ANE GDN; D2 Wide (~75% hit) keeps 128 KiB chunks.
-    pc.chunk_bytes = wide_d2 ? (128 * 1024) : 0;
+    const char *ck_env = getenv("Q4H_NEXT_CHUNK_KB");
+    pc.chunk_bytes = ck_env ? (size_t(std::clamp(atoi(ck_env), 0, 1024)) * 1024) : (wide_d2 ? (128 * 1024) : 0);
     pc.workers = 4;                 // 4 workers saturate NVMe QD without starving ANE GDN or P-cores
     // Always use QOS_CLASS_USER_INITIATED (iopol=1) rather than QOS_CLASS_UTILITY (iopol=2)
     // in interactive chat: under tight memory (<900 MB avail), XNU starves UTILITY/IOPOL_UTILITY
     // threads for seconds, causing priority inversion when demand join() waits on them.
     pc.iopol = 1;
     const char *adapt = getenv("Q4H_NEXT_ADAPTIVE");
-    pc.adaptive_enabled = (!adapt || strcmp(adapt, "0") != 0);
-    pc.adaptive_active = true;
-    pc.adaptive_miss_ema = 4.0f;
+    // mode=1 (D1 Adaptive): pure-EMA gate ON (starts idle at 2.0, engages >2.60, disengages <2.10) — zero warm overhead, +10-18% heavy SSD.
+    // mode=2 (D1 Always 82%): steady always-on cadence (adaptive OFF) + vacant zero-copy cold fill.
+    // mode=3 (D2 Wide): 2-layer lookahead with adaptive gate ON.
+    pc.adaptive_enabled = adapt ? (strcmp(adapt, "0") != 0) : !d1_always;
+    pc.adaptive_active = !pc.adaptive_enabled;
+    pc.adaptive_miss_ema = 2.0f;
     reads->predictor = std::make_unique<q4_predict::History>();
     reads->predictor->wide = wide_d2;
     reads->predictor->model = wide_d2 ? &q4_predict::distance_two : &q4_predict::twelve;
+    int prob_pct = d1_always ? 82 : (wide_d2 ? 0 : 91);
+    if (const char *prob = getenv("Q4H_NEXT_PROB")) {
+        prob_pct = std::clamp(atoi(prob), 50, 99);
+    }
+    if (prob_pct >= 50 && prob_pct <= 99 && (d1_always || getenv("Q4H_NEXT_PROB"))) {
+        const float pf = float(prob_pct) / 100.f;
+        reads->predictor->custom_cutoff = std::log(pf / (1.f - pf));
+        reads->predictor->has_custom_cutoff = true;
+    }
+    const char *vac_env = getenv("Q4H_NEXT_VACANT");
+    // mode=2 enables zero-copy vacant SLRU writes during cold fill; Q4H_NEXT_VACANT=0/1 overrides.
+    reads->vacant = (ahead == 1) && (vac_env ? !strcmp(vac_env, "1") : d1_always);
     reads->demand_group = dispatch_group_create();
     s->chain_gpu_trunk = m4_want_chain_gpu_trunk(s);
     const char *fence_env = getenv("Q4H_DEMAND_FENCE");
@@ -7686,8 +8006,9 @@ static void m4_activate_chat_preempt_prefetch(q4h_engine_t *eng, q4_m4_state *s)
     s->next_route.limit = cap;
     s->next_route.logits = logits;
     s->next_reads = std::move(reads);
-    printf("[q4h_m4] preempt prefetch active: mode=%d (D%d %s cap=%d chunk=%zuKB workers=%d iopol=%d chain=%d fence=%d adaptive=%d)\n",
-           s->chat_prefetch_mode, ahead, wide_d2 ? "wide_d2" : "history12", cap, pc.chunk_bytes / 1024, pc.workers, pc.iopol,
+    printf("[q4h_m4] preempt prefetch active: mode=%d (D%d %s cap=%d prob=%d%% vac=%d chunk=%zuKB workers=%d iopol=%d chain=%d fence=%d adaptive=%d)\n",
+           s->chat_prefetch_mode, ahead, wide_d2 ? "wide_d2" : "history12", cap, prob_pct,
+           s->next_reads->vacant ? 1 : 0, pc.chunk_bytes / 1024, pc.workers, pc.iopol,
            s->chain_gpu_trunk ? 1 : 0, s->next_reads->fence.event ? 1 : 0, pc.adaptive_enabled ? 1 : 0);
     fflush(stdout);
 }
@@ -7696,7 +8017,7 @@ void q4h_m4_set_preempt_prefetch(q4h_engine_t *eng, int mode) {
     if (!eng || !eng->m4_state) return;
     if (getenv("Q4H_NEXT_MISSES") || getenv("Q4H_NEXT_HITS")) return;
     auto *s = (q4_m4_state *)eng->m4_state;
-    const int clamped = std::clamp(mode, 0, 2);
+    const int clamped = std::clamp(mode, 0, 3);
     if (s->chat_prefetch_mode == clamped && ((clamped == 0) == (!s->next_reads))) return;
     s->chat_prefetch_mode = clamped;
     s->next_reads.reset();
@@ -7734,9 +8055,15 @@ void q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib) {
 }
 
 double q4h_m4_system_wired_frac(void) {
-    size_t wired = 0, total = 0;
-    (void)q4_m4_state::system_wired_exceeds(0.0, &wired, &total);
-    return (total > 0) ? ((double)wired / (double)total) : 0.0;
+    const uint64_t total = [NSProcessInfo processInfo].physicalMemory;
+    if (total == 0) return 0.0;
+    vm_statistics64_data_t vm = {};
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) {
+        return 0.0;
+    }
+    const double wired = (double)vm.wire_count * (double)vm_page_size;
+    return wired / (double)total;
 }
 
 bool q4h_m4_hybrid_retrieval_drafts(const q4h_engine_t *eng) {
@@ -8925,14 +9252,24 @@ void q4h_m4_hybrid_ane_post_tile(
         id<MTLBuffer> slab_buf = nil;
         MoeMmArgsHost mm_args = {};
         if (eng->all_experts_resident) {
-            slab_buf = eng->buf_slru;
-            mm_args = {
-                (uint64_t)L.slab_byte_off + L.slot_off_gate,
-                (uint64_t)L.slab_byte_off + L.slot_off_up,
-                (uint64_t)L.slab_byte_off + L.slot_off_down,
-                (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
-                (uint32_t)T_tile, ng
-            };
+            if (eng->mmap_direct_experts && s->mmap_experts[il].buf != nil) {
+                const auto &me = s->mmap_experts[il];
+                slab_buf = me.buf;
+                mm_args = {
+                    me.off_gate, me.off_up, me.off_down,
+                    me.stride_gu, me.stride_gu, me.stride_down,
+                    (uint32_t)T_tile, ng
+                };
+            } else {
+                slab_buf = eng->buf_slru;
+                mm_args = {
+                    (uint64_t)L.slab_byte_off + L.slot_off_gate,
+                    (uint64_t)L.slab_byte_off + L.slot_off_up,
+                    (uint64_t)L.slab_byte_off + L.slot_off_down,
+                    (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
+                    (uint32_t)T_tile, ng
+                };
+            }
         } else {
             const int slot_idx = (s->pf_n_bufs >= 2) ? (il & 1) : 0;
             if (is_first) {
@@ -9880,14 +10217,24 @@ static void m4_run_routed_tile(
     id<MTLBuffer> slab_buf = nil;
     MoeMmArgsHost mm_args = {};
     if (eng->all_experts_resident) {
-        slab_buf = eng->buf_slru;
-        mm_args = {
-            (uint64_t)L.slab_byte_off + L.slot_off_gate,
-            (uint64_t)L.slab_byte_off + L.slot_off_up,
-            (uint64_t)L.slab_byte_off + L.slot_off_down,
-            (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
-            (uint32_t)T_tile, ng
-        };
+        if (eng->mmap_direct_experts && s->mmap_experts[il].buf != nil) {
+            const auto &me = s->mmap_experts[il];
+            slab_buf = me.buf;
+            mm_args = {
+                me.off_gate, me.off_up, me.off_down,
+                me.stride_gu, me.stride_gu, me.stride_down,
+                (uint32_t)T_tile, ng
+            };
+        } else {
+            slab_buf = eng->buf_slru;
+            mm_args = {
+                (uint64_t)L.slab_byte_off + L.slot_off_gate,
+                (uint64_t)L.slab_byte_off + L.slot_off_up,
+                (uint64_t)L.slab_byte_off + L.slot_off_down,
+                (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
+                (uint32_t)T_tile, ng
+            };
+        }
     } else {
         const int slot_idx = (s->pf_n_bufs >= 2) ? (il & 1) : 0;
         if (is_first) {
@@ -10101,6 +10448,7 @@ static void m4_wf_run_moe_and_comb(
                 pair_tk[cur_off[e]++] = (uint32_t)((t << 3) | k);
             }
         }
+        id<MTLBuffer> wf_slab_buf = eng->buf_slru;
         MoeMmArgsHost mm_args = {
             (uint64_t)L.slab_byte_off + L.slot_off_gate,
             (uint64_t)L.slab_byte_off + L.slot_off_up,
@@ -10108,10 +10456,19 @@ static void m4_wf_run_moe_and_comb(
             (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes, (uint64_t)L.slot_bytes,
             uT, ng
         };
+        if (eng->mmap_direct_experts && s->mmap_experts[il].buf != nil) {
+            const auto &me = s->mmap_experts[il];
+            wf_slab_buf = me.buf;
+            mm_args = {
+                me.off_gate, me.off_up, me.off_down,
+                me.stride_gu, me.stride_gu, me.stride_down,
+                uT, ng
+            };
+        }
         id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         m4_encode_shexp(eng, s, enc, il, T, 0);
-        m4_encode_moe_mm_slice(eng, s, enc, il, T, eng->buf_slru, mm_args, 0, ng, true, 0);
+        m4_encode_moe_mm_slice(eng, s, enc, il, T, wf_slab_buf, mm_args, 0, ng, true, 0);
         [enc setComputePipelineState:s->pso_comb_moe_sh];
         [enc setBuffer:eng->buf_res_hc  offset:0 atIndex:0];
         [enc setBuffer:eng->buf_moe_out offset:0 atIndex:1];

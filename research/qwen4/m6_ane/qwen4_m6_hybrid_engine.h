@@ -447,6 +447,12 @@ bool    q4h_m4_load_prefix_state(
 // Returns reclaimed MiB (0.0 if available memory already >= target_avail_mb or nothing to trim).
 double  q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac);
 
+// Relaxes any post-trim soft slot cap once cooldown has elapsed and iOS memory headroom is healthy.
+void    q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng);
+
+// Reports summed trunk SLRU slot counts (filled, soft-capped active limit, total capacity).
+void    q4h_m4_slru_fill_info(q4h_engine_t *eng, int *out_filled, int *out_active, int *out_total);
+
 // Unconditionally releases any mlock'd SLRU expert cache pages back to XNU (safe on background, Safari, memory pressure, or teardown).
 void    q4h_m4_unlock_slab(q4h_engine_t *eng);
 
@@ -454,14 +460,21 @@ void    q4h_m4_unlock_slab(q4h_engine_t *eng);
 void    q4h_m4_set_lock_slab(q4h_engine_t *eng, int mode, int cap_mib);
 
 // Configures opt-in ProMoE-style preemptible speculative expert prefetch for interactive decode:
-//   0 = Off (default, 0 MB overhead)
-//   1 = D1 Precision (history12 91% cutoff, cap=6, 128 KiB preempt, 8 workers, ~95% precision / minimal waste)
-//   2 = D2 Wide (wide_d2, cap=8, 128 KiB cross-bank pause-resume, 6 workers, IOPOL_UTILITY, max speed)
+//   0 = Off (0 MB overhead)
+//   1 = D1 Adaptive (history12 91% cutoff, cap=6, chunk=0, 4 workers, pure-EMA gate — default)
+//   2 = D1 Always (history12 82% cutoff, cap=6, chunk=0, 4 workers, vacant zero-copy, steady always-on)
+//   3 = D2 Wide (wide_d2, cap=8, 128 KiB cross-bank pause-resume, 4 workers, adaptive)
 // Explicit Q4H_NEXT_MISSES / Q4H_NEXT_HITS env vars always take precedence for CLI benchmarks.
 void    q4h_m4_set_preempt_prefetch(q4h_engine_t *eng, int mode);
 
-// Returns current system-wide kernel wired memory as a fraction of physical RAM (0.0 on macOS or error).
+// Returns current system-wide kernel wired memory as a fraction of physical RAM (0.0 on error).
 double  q4h_m4_system_wired_frac(void);
+
+// Reports live all-resident expert preload progress during q4h_init (total_layers > 0 while/after preloading).
+void    q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, double *out_bytes_loaded, double *out_bytes_total);
+
+// Requests cooperative cancellation of an in-progress q4h_init / q4h_m4_init_hybrid_configured call.
+void    q4h_set_init_cancel(bool cancel);
 
 #ifdef __cplusplus
 }

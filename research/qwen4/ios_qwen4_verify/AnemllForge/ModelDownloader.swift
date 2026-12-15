@@ -1,7 +1,10 @@
 import CoreAI
 import Foundation
+import os
 import SwiftUI
+#if os(iOS)
 import UIKit
+#endif
 
 // MARK: - CoreAI Cache Ledger (Versioned tracking of every specialized .aimodelc bookmark + auto-purge & clean uninstall)
 
@@ -51,14 +54,24 @@ actor CoreAICacheLedger {
     /// Metal 4 GPU context window (5K/8K/16K/32K), Max Output, and Thinking Level changes do NOT require ANE recompile.
     static let currentSchemaVersion = "qwen4-35b-ane-m2-v1"
 
+    /// Store cache tracking files inside the app's own local container (matching `AIModelCache.default`),
+    /// NOT inside a user-selected/external weights folder that may be moved across machines or re-selected.
+    private static var ledgerDir: URL {
+        #if os(macOS)
+        let dir = ModelWeightsManager.defaultMacDocumentsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+        #else
+        return ModelWeightsManager.documentsDir
+        #endif
+    }
+
     private static var ledgerURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("coreai_cache_log.json")
+        ledgerDir.appendingPathComponent("coreai_cache_log.json")
     }
 
     private static var stampURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("coreai_cache_stamp.json")
+        ledgerDir.appendingPathComponent("coreai_cache_stamp.json")
     }
 
     private var entries: [CoreAICacheEntryRecord] = []
@@ -67,6 +80,16 @@ actor CoreAICacheLedger {
     init() {
         self.entries = Self.loadFromDisk()
         self.stamp = Self.loadStampFromDisk()
+    }
+
+    /// Canonicalizes a CoreAI JSON bookmark so random dictionary key order never looks like a change.
+    private static func canonicalBookmarkKey(_ data: Data) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data),
+           JSONSerialization.isValidJSONObject(obj),
+           let norm = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+            return norm.base64EncodedString()
+        }
+        return data.base64EncodedString()
     }
 
     private static func loadFromDisk() -> [CoreAICacheEntryRecord] {
@@ -109,17 +132,27 @@ actor CoreAICacheLedger {
         return "2"
     }
 
-    /// Lightweight deterministic fingerprint of on-disk CoreAI .aimodelc bundles (manifest + metadata size/mtime).
+    /// Lightweight content-stable fingerprint of active CoreAI .aimodel/.aimodelc bundles.
+    /// Uses sizes + `main.hash` content (NOT file mtime) so copying weights or selecting an existing folder
+    /// never triggers a false cache purge/recompile.
     private static func computeBundleFingerprint(docs: URL) -> String {
         let fm = FileManager.default
-        let roots = [
-            ModelWeightsManager.universalAneSubdirT6,
-            ModelWeightsManager.universalAneSubdirShExp40,
-            ModelWeightsManager.universalAneSubdirP128,
-            ModelWeightsManager.aneSubdirT6,
-            ModelWeightsManager.aneSubdirShExp40,
-            ModelWeightsManager.aneSubdirP128,
-        ]
+        let roots: [String]
+        if ModelWeightsManager.usesShExpOnlyAne {
+            roots = [
+                ModelWeightsManager.universalAneSubdirShExp40,
+                ModelWeightsManager.aneSubdirShExp40,
+            ]
+        } else {
+            roots = [
+                ModelWeightsManager.universalAneSubdirT6,
+                ModelWeightsManager.universalAneSubdirShExp40,
+                ModelWeightsManager.universalAneSubdirP128,
+                ModelWeightsManager.aneSubdirT6,
+                ModelWeightsManager.aneSubdirShExp40,
+                ModelWeightsManager.aneSubdirP128,
+            ]
+        }
         var parts: [String] = []
         for sub in roots {
             let dir = docs.appendingPathComponent(sub)
@@ -130,8 +163,12 @@ actor CoreAICacheLedger {
                     let f = bundle.appendingPathComponent(leaf)
                     if let attrs = try? fm.attributesOfItem(atPath: f.path) {
                         let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                        let mt = Int64(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0).rounded())
-                        parts.append("\(sub)/\(name)/\(leaf):\(sz):\(mt)")
+                        if leaf == "main.hash", let hashData = try? Data(contentsOf: f), !hashData.isEmpty {
+                            let hex = hashData.prefix(64).map { String(format: "%02x", $0) }.joined()
+                            parts.append("\(sub)/\(name)/\(leaf):\(sz):\(hex)")
+                        } else {
+                            parts.append("\(sub)/\(name)/\(leaf):\(sz)")
+                        }
                     }
                 }
             }
@@ -189,7 +226,7 @@ actor CoreAICacheLedger {
                 if entries.isEmpty {
                     return CoreAICacheAuditResult(
                         requiresRecompile: true,
-                        reason: "First-time CoreAI ANE compilation for this device (Mode-2 INT8)",
+                        reason: "First-time CoreAI ANE compilation for this device (Mode-\(current.bondedCompileMode) INT8)",
                         purgedOldCache: false,
                         purgedSummary: nil,
                         stamp: current
@@ -206,7 +243,7 @@ actor CoreAICacheLedger {
 
             var diffs: [String] = []
             if prev.osVersion != current.osVersion {
-                diffs.append("iOS updated (\(prev.osVersion) → \(current.osVersion))")
+                diffs.append("\(PlatformDevice.osPlatformName) updated (\(prev.osVersion) → \(current.osVersion))")
             }
             if prev.schemaVersion != current.schemaVersion {
                 diffs.append("ANE cache schema upgraded (\(prev.schemaVersion) → \(current.schemaVersion))")
@@ -252,7 +289,7 @@ actor CoreAICacheLedger {
                 saveStampToDisk()
                 return CoreAICacheAuditResult(
                     requiresRecompile: true,
-                    reason: "First-time CoreAI ANE compilation for this device (Mode-2 INT8)",
+                    reason: "First-time CoreAI ANE compilation for this device (Mode-\(current.bondedCompileMode) INT8)",
                     purgedOldCache: false,
                     purgedSummary: nil,
                     stamp: current
@@ -263,16 +300,18 @@ actor CoreAICacheLedger {
 
     func record(bundleName: String, modelURL: URL, bookmarkData: Data, deviceArch: String) {
         let bmB64 = bookmarkData.base64EncodedString()
+        let bmCanon = Self.canonicalBookmarkKey(bookmarkData)
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let modeStr = Self.currentBondedModeString()
         let schemaVer = Self.currentSchemaVersion
         if let existing = entries.first(where: { $0.modelPath == modelURL.path }),
-           existing.bookmarkBase64 == bmB64,
+           let existingData = Data(base64Encoded: existing.bookmarkBase64),
+           Self.canonicalBookmarkKey(existingData) == bmCanon,
            existing.deviceArch == deviceArch,
            existing.schemaVersion == schemaVer,
            existing.osVersion == osVer,
            existing.bondedCompileMode == modeStr {
-            return // Already logged identically — avoid redundant disk enumeration/write on warm prefill chunks
+            return // Already logged identically — avoid redundant disk enumeration/write on warm launches
         }
         let nowISO = ISO8601DateFormatter().string(from: Date())
         let rec = CoreAICacheEntryRecord(
@@ -338,7 +377,7 @@ actor CoreAICacheLedger {
         }
 
         // Also delete any known current or legacy bundle paths even if not in ledger
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = ModelWeightsManager.documentsDir
         for sub in [
             ModelWeightsManager.universalAneSubdirP128, ModelWeightsManager.universalAneSubdirT6,
             ModelWeightsManager.aneSubdirP128, ModelWeightsManager.aneSubdirT6, ModelWeightsManager.aneSubdir,
@@ -1106,7 +1145,8 @@ private final class ParallelRangeFileDownloader: @unchecked Sendable {
 final class ModelWeightsManager: ObservableObject {
     nonisolated static var aneArchTag: String {
         let arch = AIModel.deviceArchitectureName.lowercased()
-        if arch.hasPrefix("h18") { return "h18p" }
+        if arch == "h18p" { return "h18p" }
+        if arch.hasPrefix("h18") || arch.hasPrefix("h17") { return arch }
         return "h19p"
     }
     /// Single-ANE A19 Pro (h18p) / M5 (h17*) use Mode 1 (non-bonded, 1x RAM);
@@ -1120,6 +1160,16 @@ final class ModelWeightsManager: ObservableObject {
     /// outperforms serial ANE GDN on both decode and 4K/8K prefill while saving ~1.4 GB download & ~3.5 min compile.
     nonisolated static var isSingleAneChip: Bool {
         aneBondedMode == "1"
+    }
+    /// True when the engine runs 40/40L Metal 4 NAX GPU GDN+QSA paired with 40L ANE Shared Expert
+    /// instead of 6L ANE GDN (single-ANE iOS chips and Apple Silicon Macs, where Metal 4 NAX 40L + Mode-2 ANE ShExp
+    /// reaches ~133 tok/s all-resident and avoids macOS 27.3 h18g ANECompiler GDN hangs).
+    nonisolated static var usesShExpOnlyAne: Bool {
+        #if os(macOS)
+        return true
+        #else
+        return isSingleAneChip
+        #endif
     }
     /// Universal OS- & chip-independent CoreAI `.aimodel` source packages (preferred on HF `main`).
     nonisolated static let universalAneSubdirP128 = "ane_universal_p128_int8"
@@ -1179,9 +1229,9 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     nonisolated static func hasAllUniversalAneBundles() -> Bool {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = documentsDir
         let sh   = docs.appendingPathComponent(universalAneSubdirShExp40)
-        if isSingleAneChip {
+        if usesShExpOnlyAne {
             return hasUniversalBundle(in: sh, stem: "shexp_all40_t6")
         }
         let p128 = docs.appendingPathComponent(universalAneSubdirP128)
@@ -1192,7 +1242,7 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     nonisolated static func activeP128Dir() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = documentsDir
         let uni = docs.appendingPathComponent(universalAneSubdirP128)
         if !isIOS27_2OrLater { return uni }
         if hasBundle(in: uni, stem: "chunk_00_03") { return uni }
@@ -1204,7 +1254,7 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     nonisolated static func activeT6Dir() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = documentsDir
         let uni = docs.appendingPathComponent(universalAneSubdirT6)
         if !isIOS27_2OrLater { return uni }
         if hasBundle(in: uni, stem: "chunk_00_03") { return uni }
@@ -1214,7 +1264,7 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     nonisolated static func activeShExp40Dir() -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = documentsDir
         let uni = docs.appendingPathComponent(universalAneSubdirShExp40)
         if !isIOS27_2OrLater { return uni }
         if hasBundle(in: uni, stem: "shexp_all40_t6") { return uni }
@@ -1228,16 +1278,31 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     static var detectedChipDisplayName: String {
+        #if os(macOS)
+        let brand = PlatformDevice.cpuBrandString
+        if !brand.isEmpty { return brand }
+        let arch = detectedDeviceArch.lowercased()
+        if arch.hasPrefix("h18") { return "Apple M6" }
+        if arch.hasPrefix("h17") { return "Apple M5" }
+        return "Apple Silicon"
+        #else
         let arch = detectedDeviceArch.lowercased()
         if arch.hasPrefix("h19") { return "Apple A20" }
         if arch.hasPrefix("h18") { return "Apple A19 Pro" }
         return "Apple Silicon"
+        #endif
     }
 
-    // Supported iPhone chips: Apple A19 Pro (h18p) and Apple A20 / A20 Pro (h19p)
+    // Supported chips:
+    // - iOS: Apple A19 Pro (h18p) and Apple A20 / A20 Pro (h19p)
+    // - macOS: Apple M5 (h17*), M6 (h18*), and newer Apple Silicon Macs with Metal 4 NAX + CoreAI
     static var isSupportedIphoneChip: Bool {
         let arch = detectedDeviceArch.lowercased()
+        #if os(macOS)
+        return arch.hasPrefix("h19") || arch.hasPrefix("h18") || arch.hasPrefix("h17")
+        #else
         return arch.hasPrefix("h19") || arch.hasPrefix("h18")
+        #endif
     }
 
     static var isSupportedIphoneA20: Bool {
@@ -1305,7 +1370,7 @@ final class ModelWeightsManager: ObservableObject {
             return []
         }
         let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docs = documentsDir
         let candidateDirs = Array(Set([
             aneSubdirP128, aneSubdirT6, aneSubdirShExp40, aneSubdir,
             "ane_h19p_m2_p128_int8", "ane_h19p_m2_t6_int8", "ane_h19p_m2_shexp40_int8", "ane_h19p_m2_p64_int8",
@@ -1402,13 +1467,137 @@ final class ModelWeightsManager: ObservableObject {
     @Published var incompatibleBundleNotice: String? = nil
     @Published var hasUniversalAneInstalled: Bool = false
     @Published var freeDiskGB: Double = 0
+    @Published var customWeightsDirPath: String = ""
+
+    nonisolated static let customMacWeightsDirKey = "q4_macos_custom_weights_dir"
+    nonisolated static let customMacWeightsBookmarkKey = "q4_macos_custom_weights_bookmark"
+
+    #if os(macOS)
+    private struct ScopedDirState {
+        var resolved: Bool = false
+        var activeURL: URL? = nil
+        var isAccessing: Bool = false
+    }
+    nonisolated private static let macScopedState = OSAllocatedUnfairLock(initialState: ScopedDirState())
+
+    nonisolated private static func resolveActiveMacCustomURL() -> URL? {
+        macScopedState.withLock { st in
+            if st.resolved { return st.activeURL }
+            st.resolved = true
+            let ud = UserDefaults.standard
+            if let bm = ud.data(forKey: customMacWeightsBookmarkKey) {
+                var stale = false
+                if let url = try? URL(resolvingBookmarkData: bm, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale) {
+                    let ok = url.startAccessingSecurityScopedResource()
+                    st.activeURL = url
+                    st.isAccessing = ok
+                    if stale, let refreshed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                        ud.set(refreshed, forKey: customMacWeightsBookmarkKey)
+                    }
+                    ud.set(url.standardizedFileURL.path, forKey: customMacWeightsDirKey)
+                    return url
+                }
+            }
+            if let custom = ud.string(forKey: customMacWeightsDirKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty {
+                let url = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+                st.activeURL = url
+                st.isAccessing = false
+                return url
+            }
+            return nil
+        }
+    }
+
+    nonisolated private static func updateActiveMacCustomURL(_ newURL: URL?) {
+        macScopedState.withLock { st in
+            if st.isAccessing, let old = st.activeURL {
+                old.stopAccessingSecurityScopedResource()
+            }
+            st.resolved = true
+            if let u = newURL {
+                st.isAccessing = u.startAccessingSecurityScopedResource()
+                st.activeURL = u
+            } else {
+                st.isAccessing = false
+                st.activeURL = nil
+            }
+        }
+    }
+    #endif
 
     private var downloadTask: Task<Void, Never>?
     private var activeDownloader: ResumableFileDownloader?
     private var activeParallelDownloader: ParallelRangeFileDownloader?
 
-    static var documentsDir: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    nonisolated static var defaultMacDocumentsDir: URL {
+        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSup.appendingPathComponent("AnemllForge", isDirectory: true)
+    }
+
+    nonisolated static var isUsingEnvDataDirOverride: Bool {
+        #if os(macOS)
+        if let envDir = ProcessInfo.processInfo.environment["ANEMLL_FORGE_DATA_DIR"], !envDir.isEmpty {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    nonisolated static var documentsDir: URL {
+        #if os(macOS)
+        if let envDir = ProcessInfo.processInfo.environment["ANEMLL_FORGE_DATA_DIR"], !envDir.isEmpty {
+            let u = URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath, isDirectory: true)
+            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+        if let customURL = resolveActiveMacCustomURL() {
+            try? FileManager.default.createDirectory(at: customURL, withIntermediateDirectories: true)
+            return customURL
+        }
+        let dir = defaultMacDocumentsDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+        #else
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        #endif
+    }
+
+    var isCustomWeightsDirActive: Bool {
+        #if os(macOS)
+        return !customWeightsDirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        #else
+        return false
+        #endif
+    }
+
+    /// Updates the macOS weights/models storage folder (persisting a security-scoped bookmark for App Sandbox / TestFlight),
+    /// refreshes local component status, and notifies caller to unload/reload if needed.
+    func setCustomWeightsFolder(_ url: URL?, onChanged: (() -> Void)? = nil) {
+        #if os(macOS)
+        let newPath = url?.standardizedFileURL.path ?? ""
+        if newPath.isEmpty || newPath == Self.defaultMacDocumentsDir.standardizedFileURL.path {
+            Self.updateActiveMacCustomURL(nil)
+            UserDefaults.standard.removeObject(forKey: Self.customMacWeightsBookmarkKey)
+            UserDefaults.standard.removeObject(forKey: Self.customMacWeightsDirKey)
+            customWeightsDirPath = ""
+        } else if let picked = url {
+            Self.updateActiveMacCustomURL(picked)
+            try? FileManager.default.createDirectory(at: picked, withIntermediateDirectories: true)
+            if let bm = try? picked.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(bm, forKey: Self.customMacWeightsBookmarkKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customMacWeightsBookmarkKey)
+            }
+            UserDefaults.standard.set(newPath, forKey: Self.customMacWeightsDirKey)
+            customWeightsDirPath = newPath
+        }
+        refreshLocalStatus()
+        onChanged?()
+        #else
+        _ = url
+        _ = onChanged
+        #endif
     }
 
     init() {
@@ -1429,6 +1618,7 @@ final class ModelWeightsManager: ObservableObject {
             ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.mtpFileName)"
         self.includeMtpWeights = (ud.object(forKey: "q4_hf_include_mtp") as? Bool) ?? true
         self.hfToken = ud.string(forKey: "q4_hf_token") ?? ""
+        self.customWeightsDirPath = ud.string(forKey: Self.customMacWeightsDirKey) ?? ""
         refreshLocalStatus()
     }
 
@@ -1443,7 +1633,7 @@ final class ModelWeightsManager: ObservableObject {
         let shDir = activeShExp40Dir()
         let smallDir = activeSmallWeightsDir()
 
-        if !isSingleAneChip {
+        if !usesShExpOnlyAne {
             for stem in aneBundleStems {
                 if !hasBundle(in: aneDir, stem: stem) { return false }
             }
@@ -1504,7 +1694,7 @@ final class ModelWeightsManager: ObservableObject {
 
         self.aneHFBranch = "main"
         if !hasUniversal {
-            let sizeHint = Self.isSingleAneChip ? "~126 MB" : "~1.54 GB"
+            let sizeHint = Self.usesShExpOnlyAne ? "~126 MB" : "~1.54 GB"
             let msg = "iOS \(Self.detectedIOSVersion) requires universal .aimodel bundles (found \(sample)). Cleared old CoreAI & Metal caches and removed \(bad.count) precompiled .aimodelc bundle(s) while keeping your shared GGUF/PLE/MTP weights. Tap Download Weights to fetch the \(sizeHint) universal .aimodel bundle(s)."
             self.incompatibleBundleNotice = msg
             self.cacheStatusNote = purgeSummary
@@ -1542,11 +1732,18 @@ final class ModelWeightsManager: ObservableObject {
         let shDir = Self.activeShExp40Dir()
         let smallDir = Self.activeSmallWeightsDir()
 
-        // Check free disk space
+        // Check free disk space (use .volumeAvailableCapacityKey on macOS to avoid CacheDelete errors on external ExFAT volumes)
+        #if os(macOS)
+        if let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let free = vals.volumeAvailableCapacity {
+            freeDiskGB = Double(free) / 1e9
+        }
+        #else
         if let vals = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
            let free = vals.volumeAvailableCapacityForImportantUsage {
             freeDiskGB = Double(free) / 1e9
         }
+        #endif
 
         // 1. CoreAI ANE prefill bundles (10 p128 INT8 .aimodel / legacy .aimodelc)
         let bundlesOK = Self.aneBundleStems.allSatisfy { Self.hasBundle(in: aneDir, stem: $0) }
@@ -1556,15 +1753,15 @@ final class ModelWeightsManager: ObservableObject {
         let t6OK = Self.aneT6DecodeStems.allSatisfy { Self.hasBundle(in: t6Dir, stem: $0) }
         let shOK = Self.hasBundle(in: shDir, stem: "shexp_all40_t6")
         let shBytes = Self.directorySize(Self.resolveBundleURL(in: shDir, stem: "shexp_all40_t6"))
-        let decodeAneOK = Self.isSingleAneChip ? shOK : (t6OK && shOK)
-        let decodeAneBytes = Self.isSingleAneChip
+        let decodeAneOK = Self.usesShExpOnlyAne ? shOK : (t6OK && shOK)
+        let decodeAneBytes = Self.usesShExpOnlyAne
             ? shBytes
             : (Self.aneT6DecodeStems.reduce(Int64(0)) { $0 + Self.directorySize(Self.resolveBundleURL(in: t6Dir, stem: $1)) } + shBytes)
 
         let universalOK = Self.hasAllUniversalAneBundles()
         hasUniversalAneInstalled = universalOK
         let p128IsUni = aneDir.lastPathComponent == Self.universalAneSubdirP128 && bundlesOK
-        let decodeIsUni = Self.isSingleAneChip
+        let decodeIsUni = Self.usesShExpOnlyAne
             ? (shDir.lastPathComponent == Self.universalAneSubdirShExp40 && shOK)
             : (t6Dir.lastPathComponent == Self.universalAneSubdirT6 && shDir.lastPathComponent == Self.universalAneSubdirShExp40 && decodeAneOK)
 
@@ -1586,11 +1783,16 @@ final class ModelWeightsManager: ObservableObject {
         let mtpOK = mtpBytes > 1_000_000_000
 
         var list: [WeightComponentStatus] = []
-        if Self.isSingleAneChip {
+        if Self.usesShExpOnlyAne {
+            #if os(macOS)
+            let shSubtitle = "40L INT8 Mode-\(Self.aneBondedMode) ShExp || Metal 4 NAX 40L"
+            #else
+            let shSubtitle = "40L INT8 ShExp || Metal 4 NAX 40L (A19 Pro optimal)"
+            #endif
             list.append(WeightComponentStatus(
                 id: "ane_decode",
                 title: decodeIsUni ? "CoreAI ANE ShExp (.aimodel)" : (shOK ? "CoreAI ANE ShExp (.aimodelc)" : "CoreAI ANE ShExp (.aimodel)"),
-                subtitle: "40L INT8 ShExp || Metal 4 NAX 40L (A19 Pro optimal)",
+                subtitle: shSubtitle,
                 approxGB: 0.13,
                 isOptional: false,
                 isInstalled: shOK,
@@ -1736,7 +1938,7 @@ final class ModelWeightsManager: ObservableObject {
         errorMessage = nil
         incompatibleBundleNotice = nil
         isDownloading = true
-        UIApplication.shared.isIdleTimerDisabled = true
+        PlatformApp.setIdleTimerDisabled(true)
 
         let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawBranch = aneHFBranch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1798,7 +2000,7 @@ final class ModelWeightsManager: ObservableObject {
                 // On single-ANE A19 Pro (h18p), only `shexp_all40_t6.aimodel` (~126 MB) is needed because
                 // Metal 4 NAX 40L + ANE 40L ShExp beats serial ANE GDN on both decode and 4K/8K prefill.
                 // Gracefully fall back to legacy precompiled `ane_h19p_m2_*` on h19p + iOS 27.2+ if universal folders are not uploaded yet.
-                if Self.isSingleAneChip {
+                if Self.usesShExpOnlyAne {
                     try await enqueueTree(Self.universalAneSubdirShExp40, filterPrefix: ["shexp_all40_t6.aimodel"])
                 } else {
                     do {
@@ -2125,6 +2327,87 @@ struct ModelDownloaderSheet: View {
     var body: some View {
         NavigationStack {
             List {
+                #if os(macOS)
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Weights & Models Folder")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            if ModelWeightsManager.isUsingEnvDataDirOverride {
+                                Text("ENV OVERRIDE")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                            } else if mgr.isCustomWeightsDirActive {
+                                Text("CUSTOM")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            } else {
+                                Text("DEFAULT")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        Text(ModelWeightsManager.documentsDir.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.9))
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .truncationMode(.middle)
+                        HStack(spacing: 8) {
+                            Button {
+                                if let chosen = PlatformApp.chooseDirectory(
+                                    initialURL: ModelWeightsManager.documentsDir,
+                                    prompt: "Select Weights & Models Folder"
+                                ) {
+                                    mgr.setCustomWeightsFolder(chosen) {
+                                        onUnloadEngine()
+                                        if ModelWeightsManager.hasAllRequiredWeights() {
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Choose Folder…", systemImage: "folder.badge.gearshape")
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.cyan)
+                            .disabled(mgr.isDownloading || ModelWeightsManager.isUsingEnvDataDirOverride)
+
+                            Button {
+                                PlatformApp.revealInFinder(ModelWeightsManager.documentsDir)
+                            } label: {
+                                Label("Reveal", systemImage: "arrow.up.forward.square")
+                            }
+                            .buttonStyle(.bordered)
+
+                            if mgr.isCustomWeightsDirActive && !ModelWeightsManager.isUsingEnvDataDirOverride {
+                                Button("Reset") {
+                                    mgr.setCustomWeightsFolder(nil) {
+                                        onUnloadEngine()
+                                        if ModelWeightsManager.hasAllRequiredWeights() {
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(.orange)
+                                .disabled(mgr.isDownloading)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("macOS Storage Location")
+                } footer: {
+                    Text("Pick any local folder or external SSD to store or reuse downloaded Qwen4 weights (~28.4 GB).")
+                        .font(.caption2)
+                }
+                #endif
+
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -2187,7 +2470,7 @@ struct ModelDownloaderSheet: View {
                                         .foregroundColor(.cyan)
                                         .padding(.top, 2)
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text("Universal .aimodel Recommended (\(ModelWeightsManager.isSingleAneChip ? "~126 MB" : "~1.54 GB"))")
+                                        Text("Universal .aimodel Recommended (\(ModelWeightsManager.usesShExpOnlyAne ? "~126 MB" : "~1.54 GB"))")
                                             .font(.system(size: 12, weight: .bold))
                                             .foregroundColor(.cyan)
                                         Text("You are using legacy precompiled .aimodelc bundles. Download universal .aimodel and recompile on-device for best speed and full iOS 27.0–27.3+ compatibility (keeps your 25 GB GGUF/PLE/MTP weights).")
@@ -2328,7 +2611,7 @@ struct ModelDownloaderSheet: View {
                             .font(.caption)
                             .foregroundColor(.gray)
                         TextField("anemll/Qwen4-35B-A3B-CoreAI-ANE", text: $mgr.coreAIRepo)
-                            .textInputAutocapitalization(.never)
+                            .platformNoAutocap()
                             .autocorrectionDisabled()
                             .font(.system(size: 13, design: .monospaced))
                     }
@@ -2339,12 +2622,12 @@ struct ModelDownloaderSheet: View {
                                 .font(.caption)
                                 .foregroundColor(.gray)
                             Spacer()
-                            Text("Auto: \(ModelWeightsManager.recommendedAneHFBranch) · iOS \(ModelWeightsManager.detectedIOSVersion)")
+                            Text("Auto: \(ModelWeightsManager.recommendedAneHFBranch) · \(PlatformDevice.osPlatformName) \(ModelWeightsManager.detectedIOSVersion)")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundColor(.cyan)
                         }
                         TextField("27.0 or main", text: $mgr.aneHFBranch)
-                            .textInputAutocapitalization(.never)
+                            .platformNoAutocap()
                             .autocorrectionDisabled()
                             .font(.system(size: 13, design: .monospaced))
                     }
@@ -2356,14 +2639,14 @@ struct ModelDownloaderSheet: View {
                             Text("IQ2_S Routed MoE GGUF URL")
                                 .font(.caption).foregroundColor(.gray)
                             TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.ggufURLString)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .platformNoAutocap().autocorrectionDisabled()
                                 .font(.system(size: 11, design: .monospaced))
                         }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Engram IQ4_NL PLE URL")
                                 .font(.caption).foregroundColor(.gray)
                             TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.pleURLString)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .platformNoAutocap().autocorrectionDisabled()
                                 .font(.system(size: 11, design: .monospaced))
                         }
                         if mgr.includeMtpWeights {
@@ -2371,7 +2654,7 @@ struct ModelDownloaderSheet: View {
                                 Text("Dec 7 MTP Q4_K GGUF URL")
                                     .font(.caption).foregroundColor(.gray)
                                 TextField("https://huggingface.co/.../resolve/main/...", text: $mgr.mtpURLString)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                    .platformNoAutocap().autocorrectionDisabled()
                                     .font(.system(size: 11, design: .monospaced))
                             }
                         }
@@ -2381,7 +2664,7 @@ struct ModelDownloaderSheet: View {
                         Text("HF Token (optional, for private/gated repos)")
                             .font(.caption).foregroundColor(.gray)
                         SecureField("hf_...", text: $mgr.hfToken)
-                            .textInputAutocapitalization(.never)
+                            .platformNoAutocap()
                             .autocorrectionDisabled()
                             .font(.system(size: 13, design: .monospaced))
                     }
@@ -2417,6 +2700,15 @@ struct ModelDownloaderSheet: View {
                             .foregroundColor(.green)
                     }
 
+                    #if os(macOS)
+                    Button {
+                        PlatformApp.revealInFinder(ModelWeightsManager.documentsDir)
+                    } label: {
+                        Label("Reveal Weights Folder in Finder", systemImage: "folder")
+                            .foregroundColor(.cyan)
+                    }
+                    #endif
+
                     Button {
                         confirmPurgeCache = true
                     } label: {
@@ -2434,14 +2726,14 @@ struct ModelDownloaderSheet: View {
                 } header: {
                     Text("CoreAI ANE Cache & Uninstall Cleanup")
                 } footer: {
-                    Text("Every ANE bundle is specialized with purgeConditions: [.storagePressure, .sourceAssetChangedOrDeleted] and logged to coreai_cache_log.json so iOS reclaims cache on uninstall — or tap Wipe before uninstalling to reclaim immediately.")
+                    Text("Every ANE bundle is specialized with purgeConditions: [.storagePressure, .sourceAssetChangedOrDeleted] and logged to coreai_cache_log.json so the OS reclaims cache on uninstall — or tap Wipe before uninstalling to reclaim immediately.")
                         .font(.caption2)
                 }
             }
             .navigationTitle("Model Weights")
-            .navigationBarTitleDisplayMode(.inline)
+            .platformInlineNavTitle()
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: PlatformToolbarPlacement.trailing) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -2471,6 +2763,9 @@ struct ModelDownloaderSheet: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 560, minHeight: 620)
+        #endif
         .preferredColorScheme(.dark)
     }
 }

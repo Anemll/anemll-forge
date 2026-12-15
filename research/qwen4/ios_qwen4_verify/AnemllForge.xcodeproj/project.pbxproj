@@ -16,6 +16,17 @@
 		A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100009A0000000000000001 /* Qwen4AgentKernel.swift */; };
 		A10000990000000000000001 /* ChatStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001000000000000000001 /* ChatStream.swift */; };
 		A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001010000000000000001 /* MTPDraftBudget.swift */; };
+		A100009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
+		A20000010000000000000001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000001 /* App.swift */; };
+		A20000930000000000000001 /* HybridEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000940000000000000001 /* HybridEngine.swift */; };
+		A20000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */ = {isa = PBXBuildFile; fileRef = B10000950000000000000001 /* qwen4_m6_hybrid_engine.mm */; };
+		A20000950000000000000001 /* HybridChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000970000000000000001 /* HybridChatView.swift */; };
+		A20000960000000000000001 /* ModelDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000980000000000000001 /* ModelDownloader.swift */; };
+		A20000970000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000990000000000000001 /* Assets.xcassets */; };
+		A20000980000000000000001 /* Qwen4AgentKernel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100009A0000000000000001 /* Qwen4AgentKernel.swift */; };
+		A20000990000000000000001 /* ChatStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001000000000000000001 /* ChatStream.swift */; };
+		A200009A0000000000000001 /* MTPDraftBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001010000000000000001 /* MTPDraftBudget.swift */; };
+		A200009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -32,10 +43,21 @@
 		B100009A0000000000000001 /* Qwen4AgentKernel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4AgentKernel.swift; sourceTree = "<group>"; };
 		B10001000000000000000001 /* ChatStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatStream.swift; sourceTree = "<group>"; };
 		B10001010000000000000001 /* MTPDraftBudget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MTPDraftBudget.swift; sourceTree = "<group>"; };
+		B10001020000000000000001 /* PlatformSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformSupport.swift; sourceTree = "<group>"; };
+		B10001030000000000000001 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
+		B10001040000000000000001 /* AnemllForgeMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AnemllForgeMac.entitlements; sourceTree = "<group>"; };
+		B10001050000000000000001 /* AnemllForgeMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AnemllForgeMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		C10000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C10000020000000000000001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -65,8 +87,11 @@
 				B100009A0000000000000001 /* Qwen4AgentKernel.swift */,
 				B10001000000000000000001 /* ChatStream.swift */,
 				B10001010000000000000001 /* MTPDraftBudget.swift */,
+				B10001020000000000000001 /* PlatformSupport.swift */,
 				B10000040000000000000001 /* Info.plist */,
+				B10001030000000000000001 /* Info-macOS.plist */,
 				B10000050000000000000001 /* AnemllForge.entitlements */,
+				B10001040000000000000001 /* AnemllForgeMac.entitlements */,
 				B10000990000000000000001 /* Assets.xcassets */,
 			);
 			path = AnemllForge;
@@ -76,6 +101,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000060000000000000001 /* AnemllForge.app */,
+				B10001050000000000000001 /* AnemllForgeMac.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -100,6 +126,23 @@
 			productReference = B10000060000000000000001 /* AnemllForge.app */;
 			productType = "com.apple.product-type.application";
 		};
+		E10000020000000000000001 /* AnemllForgeMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F10000030000000000000001 /* Build configuration list for PBXNativeTarget "AnemllForgeMac" */;
+			buildPhases = (
+				E20000020000000000000001 /* Sources */,
+				C10000020000000000000001 /* Frameworks */,
+				E30000020000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AnemllForgeMac;
+			productName = AnemllForgeMac;
+			productReference = B10001050000000000000001 /* AnemllForgeMac.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -122,6 +165,7 @@
 			projectRoot = "";
 			targets = (
 				E10000010000000000000001 /* AnemllForge */,
+				E10000020000000000000001 /* AnemllForgeMac */,
 			);
 		};
 /* End PBXProject section */
@@ -132,6 +176,14 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000970000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E30000020000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A20000970000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -150,6 +202,23 @@
 				A10000980000000000000001 /* Qwen4AgentKernel.swift in Sources */,
 				A10000990000000000000001 /* ChatStream.swift in Sources */,
 				A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */,
+				A100009B0000000000000001 /* PlatformSupport.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E20000020000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A20000010000000000000001 /* App.swift in Sources */,
+				A20000930000000000000001 /* HybridEngine.swift in Sources */,
+				A20000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */,
+				A20000950000000000000001 /* HybridChatView.swift in Sources */,
+				A20000960000000000000001 /* ModelDownloader.swift in Sources */,
+				A20000980000000000000001 /* Qwen4AgentKernel.swift in Sources */,
+				A20000990000000000000001 /* ChatStream.swift in Sources */,
+				A200009A0000000000000001 /* MTPDraftBudget.swift in Sources */,
+				A200009B0000000000000001 /* PlatformSupport.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -163,10 +232,8 @@
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++17";
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				GCC_OPTIMIZATION_LEVEL = 3;
-				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
-				SDKROOT = iphoneos;
-				TARGETED_DEVICE_FAMILY = 1;
 			};
 			name = Release;
 		};
@@ -182,6 +249,7 @@
 				INFOPLIST_FILE = AnemllForge/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Anemll Forge";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				MARKETING_VERSION = 0.1.5;
 				OTHER_LDFLAGS = (
@@ -197,6 +265,46 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.forge;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_OBJC_BRIDGING_HEADER = "AnemllForge/Qwen4PhoneVerify-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		F20000030000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = AnemllForge/AnemllForgeMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../m6_ane";
+				INFOPLIST_FILE = "AnemllForge/Info-macOS.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "Anemll Forge";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 0.1.5;
+				OTHER_LDFLAGS = (
+					"-lc++",
+					"-framework",
+					Metal,
+					"-framework",
+					Accelerate,
+					"-framework",
+					AppKit,
+					"-framework",
+					Foundation,
+					"-framework",
+					IOKit,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.anemll.forge;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
 				SWIFT_OBJC_BRIDGING_HEADER = "AnemllForge/Qwen4PhoneVerify-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
@@ -217,6 +325,14 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				F20000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F10000030000000000000001 /* Build configuration list for PBXNativeTarget "AnemllForgeMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F20000030000000000000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
