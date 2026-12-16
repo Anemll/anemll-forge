@@ -646,13 +646,16 @@ enum OpenAIServerHelpers {
         return str
     }
 
-    /// One-line shell command that registers/updates `anemll-<device>` in `~/.pi/agent/models.json` and launches `pi`.
+    /// One-line shell command that registers/updates `anemll-<device>` in `~/.pi/agent/models.json`
+    /// (plus a safe compaction `modelOverrides` entry in `~/.pi/agent/settings.json`) and launches `pi`.
     /// Uses `chr(36)+'var'` (never raw `$var` inside double quotes) so zsh/bash/fish never expand `$var` to `""`.
     static func piQuickConnectCommand(baseURL: String, maxCtx: Int, maxOut: Int) -> String {
         let effMaxOut = max(4096, maxOut)
         let label = deviceLabel.replacingOccurrences(of: "'", with: "")
+        let resTok = maxCtx >= 65536 ? 16384 : (maxCtx >= 32768 ? 8192 : 4096)
+        let keepTok = maxCtx >= 65536 ? 8192 : (maxCtx >= 32768 ? 4096 : 2048)
         let py = """
-        import json, pathlib; p = pathlib.Path.home() / '.pi/agent/models.json'; p.parent.mkdir(parents=True, exist_ok=True); d = json.loads(p.read_text()) if p.exists() else {}; v = chr(36) + 'var'; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)', 'reasoning': True, 'input': ['text'], 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'thinkingTokenBudgetField': 'thinking_budget', 'chatTemplateKwargs': {'enable_thinking': {v: 'thinking.enabled'}, 'reasoning_effort': {v: 'thinking.effort', 'omitWhenOff': True}, 'preserve_thinking': True}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); print('Updated', p)
+        import json, pathlib; hd = pathlib.Path.home() / '.pi/agent'; hd.mkdir(parents=True, exist_ok=True); p = hd / 'models.json'; d = json.loads(p.read_text()) if p.exists() else {}; v = chr(36) + 'var'; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)', 'reasoning': True, 'input': ['text'], 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'thinkingTokenBudgetField': 'thinking_budget', 'chatTemplateKwargs': {'enable_thinking': {v: 'thinking.enabled'}, 'reasoning_effort': {v: 'thinking.effort', 'omitWhenOff': True}, 'preserve_thinking': True}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); sp = hd / 'settings.json'; sd = json.loads(sp.read_text()) if sp.exists() else {}; sd.setdefault('compaction', {}).setdefault('modelOverrides', {})['\(providerId)/\(modelId)'] = {'reserveTokens': \(resTok), 'keepRecentTokens': \(keepTok)}; sp.write_text(json.dumps(sd, indent=2) + '\\n'); print('Updated', p, 'and', sp)
         """
         return "python3 -c \"\(py)\" && pi --provider \(providerId) --model \(modelId)"
     }
@@ -1967,6 +1970,14 @@ final class AnemllServerController: ObservableObject {
                 return
             }
 
+            // Compaction summaries fail in Pi if they hit `finish_reason: "length"` under a low global `reserveTokens`
+            // (e.g. `reserveTokens=1024` -> `max_tokens=819`). Give summary requests a safe minimum floor when context allows.
+            let effMaxTokens: Int = {
+                guard isSummary, maxTokens < 4096 else { return maxTokens }
+                let availHeadroom = max(maxTokens, snapshot.maxCtx - promptTokCount - 256)
+                return min(4096, availHeadroom)
+            }()
+
             await MainActor.run {
                 self.beginServerRequest()
             }
@@ -1982,7 +1993,7 @@ final class AnemllServerController: ObservableObject {
                     let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                     let res = try await sess.generateServerTurn(
                         promptText: prompt,
-                        maxNewTokens: maxTokens,
+                        maxNewTokens: effMaxTokens,
                         stopSequences: stopSeqs,
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
@@ -2126,7 +2137,7 @@ final class AnemllServerController: ObservableObject {
                 let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                 let res = try await sess.generateServerTurn(
                     promptText: prompt,
-                    maxNewTokens: maxTokens,
+                    maxNewTokens: effMaxTokens,
                     stopSequences: stopSeqs,
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
