@@ -186,11 +186,65 @@ enum OpenAIServerHelpers {
         return s
     }
 
+    /// Detects repeated identical tool-call cycles across trailing assistant turns since the last real user message.
+    /// Catches period-1 (`A,A,A`), period-2 (`A,B,A,B`), and period-3 (`A,B,C,A,B,C`) greedy tool loops.
+    static func detectRepeatedToolCallLoop(in messages: [[String: Any]]) -> (detected: Bool, period: Int, extraCycles: Int) {
+        var sigs: [String] = []
+        for m in messages {
+            let role = (m["role"] as? String) ?? "user"
+            if role == "user" {
+                sigs.removeAll(keepingCapacity: true)
+            } else if role == "assistant", let toolCalls = m["tool_calls"] as? [[String: Any]], !toolCalls.isEmpty {
+                var parts: [String] = []
+                parts.reserveCapacity(toolCalls.count)
+                for tc in toolCalls {
+                    let fn = (tc["function"] as? [String: Any]) ?? [:]
+                    let name = (fn["name"] as? String) ?? ""
+                    let rawArgs = fn["arguments"]
+                    let normArgs: String
+                    if let s = rawArgs as? String {
+                        if let d = s.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: d) {
+                            normArgs = compactJSON(obj)
+                        } else {
+                            normArgs = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } else if let rawArgs {
+                        normArgs = compactJSON(rawArgs)
+                    } else {
+                        normArgs = "{}"
+                    }
+                    parts.append("\(name):\(normArgs)")
+                }
+                sigs.append(parts.joined(separator: "|"))
+            }
+        }
+        let n = sigs.count
+        guard n >= 3 else { return (false, 0, 0) }
+        for period in 1...3 {
+            let minNeeded = (period == 1) ? 3 : (period * 2)
+            guard n >= minNeeded else { continue }
+            var matched = 0
+            var idx = n - 1
+            while idx - period >= 0 && sigs[idx] == sigs[idx - period] {
+                matched += 1
+                idx -= 1
+            }
+            let totalTurnsInCycle = matched + period
+            if totalTurnsInCycle >= minNeeded {
+                let extra = max(0, (totalTurnsInCycle - minNeeded) / period)
+                return (true, period, extra)
+            }
+        }
+        return (false, 0, 0)
+    }
+
     /// Formats OpenAI `/v1/chat/completions` messages + optional `tools` into exact Qwen4 ChatML.
     static func formatQwen4Prompt(
         messages: [[String: Any]],
         tools: [[String: Any]]?,
-        enableThinking: Bool
+        enableThinking: Bool,
+        preserveThinking: Bool = true,
+        toolLoopDetected: Bool = false
     ) -> String {
         var out: [String] = []
         var sysParts: [String] = []
@@ -226,10 +280,15 @@ enum OpenAIServerHelpers {
             out.append("<|im_start|>system\n" + sysParts.joined(separator: "\n\n") + "<|im_end|>\n")
         }
 
-        for m in rest {
+        let lastToolIdx: Int? = toolLoopDetected ? rest.lastIndex(where: { (($0["role"] as? String) ?? "") == "tool" }) : nil
+
+        for (idx, m) in rest.enumerated() {
             let role = (m["role"] as? String) ?? "user"
-            let content = extractTextContent(m["content"])
+            var content = extractTextContent(m["content"])
             if role == "tool" {
+                if let lti = lastToolIdx, idx == lti {
+                    content += "\n\n[SYSTEM NOTICE: Loop detected — you have already repeated the exact same tool call(s) multiple times with unchanged results. Do NOT repeat those commands again. Use a different approach or proceed directly to completing the user's request now.]"
+                }
                 out.append("<|im_start|>user\n<tool_response>\n\(content)\n</tool_response><|im_end|>\n")
             } else if role == "assistant" {
                 var tcStr = ""
@@ -265,8 +324,15 @@ enum OpenAIServerHelpers {
                     }
                 }
                 var body = content + tcStr
-                if !enableThinking && !body.hasPrefix("<think>") {
-                    body = "<think></think>" + body
+                let rawReasoning = (m["reasoning_content"] as? String) ?? (m["reasoning"] as? String) ?? ""
+                if !body.hasPrefix("<think>") {
+                    if preserveThinking && enableThinking && !rawReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let preClose = rawReasoning.hasSuffix("\n") ? "" : "\n"
+                        let postClose = (body.isEmpty || body.hasPrefix("\n")) ? "" : "\n"
+                        body = "<think>\n\(rawReasoning)\(preClose)</think>\(postClose)" + body
+                    } else if !enableThinking {
+                        body = "<think></think>" + body
+                    }
                 }
                 out.append("<|im_start|>assistant\n\(body)<|im_end|>\n")
             } else {
@@ -547,7 +613,7 @@ enum OpenAIServerHelpers {
             "compat": [
                 "supportsStore": false,
                 "supportsDeveloperRole": false,
-                "supportsReasoningEffort": true,
+                "supportsReasoningEffort": false,
                 "supportsUsageInStreaming": true,
                 "maxTokensField": "max_tokens",
                 "supportsStrictMode": false,
@@ -563,8 +629,11 @@ enum OpenAIServerHelpers {
                     "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0],
                     "compat": [
                         "thinkingFormat": "chat-template",
+                        "thinkingTokenBudgetField": "thinking_budget",
                         "chatTemplateKwargs": [
                             "enable_thinking": ["$var": "thinking.enabled"],
+                            "reasoning_effort": ["$var": "thinking.effort", "omitWhenOff": true],
+                            "preserve_thinking": true,
                         ],
                     ],
                 ],
@@ -578,11 +647,12 @@ enum OpenAIServerHelpers {
     }
 
     /// One-line shell command that registers/updates `anemll-<device>` in `~/.pi/agent/models.json` and launches `pi`.
+    /// Uses `chr(36)+'var'` (never raw `$var` inside double quotes) so zsh/bash/fish never expand `$var` to `""`.
     static func piQuickConnectCommand(baseURL: String, maxCtx: Int, maxOut: Int) -> String {
         let effMaxOut = max(4096, maxOut)
         let label = deviceLabel.replacingOccurrences(of: "'", with: "")
         let py = """
-        import json, pathlib; p = pathlib.Path.home() / '.pi/agent/models.json'; p.parent.mkdir(parents=True, exist_ok=True); d = json.loads(p.read_text()) if p.exists() else {}; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': True, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)', 'reasoning': True, 'input': ['text'], 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'chatTemplateKwargs': {'enable_thinking': {'$var': 'thinking.enabled'}}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); print('Updated', p)
+        import json, pathlib; p = pathlib.Path.home() / '.pi/agent/models.json'; p.parent.mkdir(parents=True, exist_ok=True); d = json.loads(p.read_text()) if p.exists() else {}; v = chr(36) + 'var'; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)', 'reasoning': True, 'input': ['text'], 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'thinkingTokenBudgetField': 'thinking_budget', 'chatTemplateKwargs': {'enable_thinking': {v: 'thinking.enabled'}, 'reasoning_effort': {v: 'thinking.effort', 'omitWhenOff': True}, 'preserve_thinking': True}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); print('Updated', p)
         """
         return "python3 -c \"\(py)\" && pi --provider \(providerId) --model \(modelId)"
     }
@@ -1818,10 +1888,15 @@ final class AnemllServerController: ObservableObject {
 
             let ctk = json["chat_template_kwargs"] as? [String: Any]
             let effortStr = (json["reasoning_effort"] as? String) ?? (ctk?["reasoning_effort"] as? String)
-            let explicitThinkBudget = json["thinking_budget"] as? Int
+            let explicitThinkBudget = (json["thinking_budget"] as? Int) ?? (ctk?["thinking_budget"] as? Int)
+            let preserveThinking = (ctk?["preserve_thinking"] as? Bool) ?? (json["preserve_thinking"] as? Bool) ?? true
             let rawEnableThinking: Bool = {
                 if let et = ctk?["enable_thinking"] as? Bool {
                     return et
+                }
+                if let etStr = ctk?["enable_thinking"] as? String {
+                    let l = etStr.lowercased()
+                    return l == "true" || l == "1" || l == "yes"
                 }
                 if let re = effortStr {
                     let lower = re.lowercased()
@@ -1830,22 +1905,47 @@ final class AnemllServerController: ObservableObject {
                 if let reBool = json["reasoning_effort"] as? Bool {
                     return reBool
                 }
+                if let b = explicitThinkBudget, b > 0 {
+                    return true
+                }
                 // Default off unless client explicitly requests thinking (matches pi --thinking off & main branch)
                 return false
             }()
+            if let etDict = ctk?["enable_thinking"] as? [String: Any], (etDict[""] as? String) == "thinking.enabled" {
+                await MainActor.run {
+                    self.appendLog(method: "WARN", path: normPath, status: 200,
+                                   summary: "Client sent corrupted enable_thinking dict ({\"\":\"thinking.enabled\"}) — re-run Pi Copy Setup + Launch to fix $var")
+                }
+            }
             // Pi compaction / summary request auto-disables thinking (matches main branch `is_summary_request`).
-            let enableThinking = rawEnableThinking && !OpenAIServerHelpers.isSummaryRequest(messages)
-            let thinkBudget = OpenAIServerHelpers.thinkingBudget(
+            let isSummary = OpenAIServerHelpers.isSummaryRequest(messages)
+            let toolLoop = OpenAIServerHelpers.detectRepeatedToolCallLoop(in: messages)
+            var enableThinking = rawEnableThinking && !isSummary
+            var thinkBudget = OpenAIServerHelpers.thinkingBudget(
                 enabled: enableThinking,
                 effort: effortStr,
                 explicitBudget: explicitThinkBudget,
                 maxTokens: maxTokens
             )
+            // If an agentic tool-call loop persists even after a loop notice while thinking is off,
+            // briefly give the model a capped reasoning scratchpad so it can break out of the greedy cycle.
+            if toolLoop.detected && toolLoop.extraCycles >= 1 && !enableThinking && !isSummary {
+                enableThinking = true
+                thinkBudget = min(1024, max(256, maxTokens / 4))
+            }
+            if toolLoop.detected {
+                await MainActor.run {
+                    self.appendLog(method: "WARN", path: normPath, status: 200,
+                                   summary: "Cross-turn tool loop detected (period=\(toolLoop.period), extra=\(toolLoop.extraCycles)) — injected loop-breaker notice")
+                }
+            }
 
             let prompt = OpenAIServerHelpers.formatQwen4Prompt(
                 messages: messages,
                 tools: tools,
-                enableThinking: enableThinking
+                enableThinking: enableThinking,
+                preserveThinking: preserveThinking,
+                toolLoopDetected: toolLoop.detected
             )
             let reqId = "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
             let created = Int(Date().timeIntervalSince1970)
