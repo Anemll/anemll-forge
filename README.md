@@ -1,11 +1,11 @@
-# Anemll Forge (`v0.1.5-alpha`) — Qwen4-35B-A3B + Local Agent Mode for iPhone (Apple A19 Pro & A20 Pro)
+# Anemll Forge (`v0.2.0`) — Qwen4-35B-A3B Local Chat, Agent & OpenAI Server for iPhone, iPad & Mac
 
-![Anemll Forge v0.1.3-alpha: 56.4B Qwen4-35B-A3B on Apple A20 Pro (iOS 27.2+) — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.0: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: Research Preview (`v0.1.5`, branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone 17 Pro / 17 Pro Max (Apple A19 Pro, `h18p`)** and **iPhone 18 Pro / 18 Pro Max / Duo (Apple A20 Pro, `h19p`)** running **iOS 27.0–27.3+** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming** — with an opt-in **Pi-inspired on-device Local Agent Mode** (Hacker News + Hugging Face AI Tech News, arXiv, Weather, GitHub smart-fetch, local file tools, 1-tap full-screen HTML5 runner + headless `html_test()`, iOS Files app workspace, `~8–15 ms` `.q4state` prefix restore, and Auto-Compact).
+> **Status: `v0.2.0` (branch `qwen4-35B`).**
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
-> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo (iOS 27.0+)** without Xcode, or build from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on supported iPhones/iPads (**iOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`791 tok/s` A20 / `456 tok/s` A19) |
 | :---: | :---: |
@@ -13,7 +13,24 @@
 
 ---
 
-## What's New in `v0.1.5`
+## What's New in `v0.2.0`
+
+- **Built-In OpenAI-Compatible Server Mode (iOS, iPadOS & macOS) for `pi` Coding Agents:**
+  - Serve `/v1/chat/completions` (streaming SSE with live reasoning & incremental JSON/XML tool-call deltas), `/v1/models`, and `/health` over localhost or LAN (Bonjour discovery, device-named model IDs, persistent LAN & Prevent Sleep toggles, live prefill/decode telemetry).
+  - **1-Click `pi` Setup:** Auto-registers provider/model config with `thinking_budget`, `reasoning_effort`, `preserve_thinking` (~99.8% KV-cache reuse across thinking turns), and context-scaled `compaction.modelOverrides`.
+  - **Agentic Reliability & Sustained Speed:** Cross-turn repeated tool-call loop breaker (zero KV invalidation), 4096-token compaction summary floor, cross-platform `ProcessInfo` `[.userInitiated, .latencyCritical]` activity assertion + explicit `.userInitiated` request dispatch, throttled 2 Hz Server Mode UI updates, and fast pure-Swift XML tool-call streaming.
+- **Native macOS (`AnemllForgeMac`), iPad Pro (M4), & Unified Multi-Chip `HardwareProfile`:**
+  - Added full support and chip-tuned profiles for **M5 Max (`h17c`)**, **M6 (`h18g`)**, **M5 (`h17g`)**, **M4 Pro / iPad Pro M4 (`h16g`)**, **M3 Ultra (`h15d`)**, and **iPhone 15 Pro Max (`A17 Pro`, `h16p`)** alongside **A20 Pro (`h19p`)** and **A19 Pro (`h18p`)**, with external SSD weight folder selection on macOS and automatic Low Power Mode tuning.
+- **Resident 8-Way MoE & Wide-GPU Metal 4 NAX Kernels (`32+ GB` Systems):**
+  - Added **Resident** memory mode (hardwired MoE + `MTP7` speculative decoding, fused single-TG router+top-k, zero-TG-mem 2-row-pipelined `Q4_0` argmax, widened QSA split-K, software-pipelined `moe_gu`/`moe_down` & `hc_down`).
+  - Verified peak macOS Resident speeds: **M5 Max (`h17c`, 40-core NAX)** `355–392 tok/s` decode (`15.3–15.9 ms/cyc`), `3,556 / 3,385 tok/s` 4K/8K prefill; **M3 Ultra (`h15d`)** `317 tok/s` decode, `1,043 tok/s` 4K prefill; **M5 (`h17g`)** `125.7 tok/s` decode.
+- **KV-Cache Compression (`FP16`, `K8`, `KV8`) & Targeted-Tail >16K KV↔SLRU Sharing:**
+  - Added `K8` (`16.59 KiB/tok`) and `KV8` (`11.17 KiB/tok`, ~50% KV savings vs `FP16`) selectable in Engine Settings, enabling `64K–128K` context windows.
+  - Upgraded >16K KV↔SLRU dynamic sharing to `munlock` only the page-aligned evicted tail before `MADV_FREE_REUSABLE`, keeping hot SLRU expert slots pinned without XNU compression stalls.
+
+---
+
+## Previous Highlights (`v0.1.5`)
 
 See [`HISTORY.md`](HISTORY.md), the [predictive caching & preemptive I/O study](research/qwen4/expert_prefetch/README.md#preemptible-chunked-io-and-adaptive-chat-prefetch-v015), the [iOS settings & reproduction guide](research/qwen4/ios_qwen4_verify/README.md), and the [complete optimization log since `0.1.2`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md) for full details.
 
@@ -286,26 +303,25 @@ Measured on physical **iPhone 17 Pro (`iPhone18,1`, A19 Pro `h18p`, iOS 27.2)** 
 | **8K Prefill (`8,034 tok`, `16K ctx`)** | **395.92 tok/s** | `20.29 s`, `-44%` energy vs 30L single-ANE, exact `FORGE-NAX-8192` (`0cc060cb111dddd5`) |
 
 ### Key Project & Research Files
-- **Xcode Project:** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
-- **SwiftUI App, Local Agent Kernel & CoreAI ANE Runner:** [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
-- **Standalone Metal 4 NAX + ClassLRU + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
-- **macOS M6 OpenAI-Compatible Server:** [`research/qwen4/m6_ane/qwen4_m6_ane_server.py`](research/qwen4/m6_ane/qwen4_m6_ane_server.py)
+- **Xcode Project (iOS `AnemllForge` & macOS `AnemllForgeMac`):** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
+- **SwiftUI App, OpenAI Server, Hardware Profiles, Local Agent Kernel & CoreAI ANE Runner:** [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
+- **Standalone Metal 4 NAX + ClassLRU + Resident MoE + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
-- **`0.1.3` Optimization, Benchmark & Expert-Prefetch Studies:** [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
+- **Optimization, Benchmark & Expert-Prefetch Studies:** [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
 
 ---
 
-## Known Alpha (`v0.1.x`) Limitations
+## Known Preview (`v0.2.x`) Limitations
 
-- **Supported iPhones & iOS (`27.0+`):** Supports **Apple A19 Pro (`h18p`, iPhone 17 Pro / 17 Pro Max)** and **Apple A20 / A20 Pro (`h19p`, iPhone 18 Pro / 18 Pro Max / Duo)** on **iOS 27.0 or later** (`IPHONEOS_DEPLOYMENT_TARGET = 27.0`) using universal `.aimodel` bundles compiled natively on-device. Earlier iPhones without Metal 4 NAX / CoreAI are gated in the UI.
-- **Download Footprint (`~27.0–28.4 GB`):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, `0.51 GB` `small_weights.bin`, and `0.13 GB` (`h18p`) or `1.54 GB` (`h19p`) of universal CoreAI ANE `.aimodel` bundles. Planned `0.2.x` work targets ~20–21 GB by extracting `small_weights` directly from the GGUF and evaluating `IQ2_S` Engram/MTP quantizations.
-- **Research Preview Stability:** Sustained 80 tok/s cold decode after very long prompts and thermal throttling under back-to-back long prefills remain active areas of optimization.
+- **Supported Hardware & OS:** Supports **iPhone 15 Pro Max (`A17 Pro`)**, **iPhone 17 Pro / Pro Max (`A19 Pro`)**, **iPhone 18 Pro / Pro Max / Duo (`A20 Pro`)**, **iPad Pro (`M4`)** on **iOS/iPadOS 27.0+**, and **Apple Silicon Macs (`M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** on **macOS 27.0+** using universal `.aimodel` bundles compiled natively on-device (or pure Metal 4 NAX / GPU on M3 Ultra & M5 Max).
+- **Download Footprint (`~27.0–28.4 GB`):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, `0.51 GB` `small_weights.bin`, and `0.13 GB` (`h18p`) or `1.54 GB` (`h19p`) of universal CoreAI ANE `.aimodel` bundles.
+- **Thermal & Long-Session Variance:** Sustained cold decode after very long prompts and thermal throttling under back-to-back long mobile prefills remain active areas of optimization.
 
 ---
 
 ## Acknowledgements & Upstream Work
 
-Anemll Forge `v0.1.x-alpha` builds on prior ANEMLL research and the open-source projects, models, quantizations, and kernel implementations of the following teams and contributors:
+Anemll Forge `v0.2.0` builds on prior ANEMLL research and the open-source projects, models, quantizations, and kernel implementations of the following teams and contributors:
 
 - **GGML / `llama.cpp` — [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp):** Foundational open-source LLM inference ecosystem (MIT). Our original Flash-MoE / SSD-streamed MoE and Layer-Major Dedup work was built and validated on `llama.cpp` (`Anemll/anemll-flash-llama.cpp`), and our standalone Metal 4 runtime relies directly on the GGUF container specification, `IQ2_S` / `IQ4_NL` / `Q4_K` / `Q5_K` / `Q4_0` quantization formats, and Metal dequantization & matrix-kernel design patterns influenced by `llama.cpp` and `ggml`.
 - **Prior ANEMLL Projects — [`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp), [`Anemll/anemll`](https://github.com/Anemll/anemll), & [`Anemll/anemll-forge`](https://github.com/Anemll/anemll-forge):** Prior ANEMLL Flash-MoE NVMe SSD streaming, Layer-Major Dedup-MoE, ClassLRU/SLRU expert caching, CoreAI/ANE conversion workflows, and hybrid ANE + GPU execution research.
