@@ -238,6 +238,37 @@ enum OpenAIServerHelpers {
         return (false, 0, 0)
     }
 
+    /// Context-adaptive deterministic token cap for any single `role: "tool"` message.
+    /// Depends ONLY on `maxCtx` (never on current conversation length) so middle-truncated
+    /// tool results stay byte-identical across turns and preserve 100% KV-cache prefix reuse.
+    static func perToolTokenCap(maxCtx: Int) -> Int {
+        max(4096, min(24576, maxCtx / 3))
+    }
+
+    /// Deterministically middle-truncates an oversized tool output using its actual BPE density
+    /// (`chars / actualTokens`), preserving head (45%) and tail (45%) with a clear notice.
+    static func middleTruncateToolText(
+        _ text: String,
+        maxTokens: Int,
+        actualTokens: Int,
+        maxCtx: Int
+    ) -> String {
+        guard actualTokens > maxTokens, maxTokens >= 512 else { return text }
+        let totalChars = text.count
+        let charsPerTok = Double(totalChars) / Double(max(1, actualTokens))
+        let usableToks = max(256, maxTokens - 64)
+        let targetChars = max(512, Int(Double(usableToks) * charsPerTok))
+        guard totalChars > targetChars else { return text }
+        let headChars = max(256, (targetChars * 45) / 100)
+        let tailChars = max(256, (targetChars * 45) / 100)
+        guard headChars + tailChars < totalChars else { return text }
+        let omittedChars = totalChars - headChars - tailChars
+        let omittedToks = max(0, actualTokens - maxTokens)
+        let ctxK = max(1, maxCtx / 1024)
+        let marker = "\n\n[... Anemll Forge Server: truncated \(omittedChars) chars (~\(omittedToks) tokens) from oversized tool output to preserve \(ctxK)K context headroom ...]\n\n"
+        return String(text.prefix(headChars)) + marker + String(text.suffix(tailChars))
+    }
+
     /// Formats OpenAI `/v1/chat/completions` messages + optional `tools` into exact Qwen4 ChatML.
     static func formatQwen4Prompt(
         messages: [[String: Any]],
@@ -1971,13 +2002,6 @@ final class AnemllServerController: ObservableObject {
                 }
             }
 
-            let prompt = OpenAIServerHelpers.formatQwen4Prompt(
-                messages: messages,
-                tools: tools,
-                enableThinking: enableThinking,
-                preserveThinking: preserveThinking,
-                toolLoopDetected: toolLoop.detected
-            )
             let reqId = "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
             let created = Int(Date().timeIntervalSince1970)
             let hasTools = !(tools?.isEmpty ?? true)
@@ -1985,9 +2009,97 @@ final class AnemllServerController: ObservableObject {
             await inferenceGate.acquire()
             defer { Task { await self.inferenceGate.release() } }
 
+            // Tier 1: Adaptive deterministic per-tool-message BPE token cap (scales with maxCtx:
+            // 16K->5.4K, 32K->10.9K, 48K->16.4K, 64K->21.8K, 96K/128K->24K). Catches dense
+            // Base64/binary/minified dumps by real BPE token count while leaving normal prose/code
+            // untouched and preserving 100% deterministic KV-cache prefix reuse across turns.
+            var workMessages = messages
+            let toolCap = OpenAIServerHelpers.perToolTokenCap(maxCtx: snapshot.maxCtx)
+            var tier1Notes: [String] = []
+            if !isSummary {
+                for i in workMessages.indices {
+                    guard (workMessages[i]["role"] as? String) == "tool" else { continue }
+                    let txt = OpenAIServerHelpers.extractTextContent(workMessages[i]["content"])
+                    guard txt.utf8.count > toolCap else { continue }
+                    let tokCount = await sess.countTokens(txt)
+                    if tokCount > toolCap {
+                        workMessages[i]["content"] = OpenAIServerHelpers.middleTruncateToolText(
+                            txt, maxTokens: toolCap, actualTokens: tokCount, maxCtx: snapshot.maxCtx
+                        )
+                        tier1Notes.append("#\(i):\(tokCount)->\(toolCap)t")
+                    }
+                }
+            }
+            if !tier1Notes.isEmpty {
+                let noteStr = tier1Notes.joined(separator: ", ")
+                await MainActor.run {
+                    self.appendLog(method: "WARN", path: normPath, status: 200,
+                                   summary: "Adaptive tool cap (\(snapshot.maxCtx / 1024)K ctx): trimmed \(noteStr)")
+                }
+            }
+
+            var prompt = OpenAIServerHelpers.formatQwen4Prompt(
+                messages: workMessages,
+                tools: tools,
+                enableThinking: enableThinking,
+                preserveThinking: preserveThinking,
+                toolLoopDetected: toolLoop.detected
+            )
+
             // Pre-check context overflow before sending HTTP 200 / SSE headers so `pi` can auto-compact cleanly!
-            let promptTokCount = await sess.countTokens(prompt)
-            if promptTokCount > max(1, snapshot.maxCtx - 32) {
+            var promptTokCount = await sess.countTokens(prompt)
+            let maxAllowedPrompt = max(1, snapshot.maxCtx - 32)
+
+            // Tier 2: Emergency post-compaction deadlock guard — normal multi-turn history (>8 msgs)
+            // still returns 400 so `pi` runs semantic auto-compaction, but if <=8 messages STILL
+            // overflow due to large tool output(s), trim the largest tool message(s) to fit.
+            if promptTokCount > maxAllowedPrompt && !isSummary && workMessages.count <= 8 {
+                let origToks = promptTokCount
+                var toolCandidates: [(idx: Int, text: String, toks: Int)] = []
+                for i in workMessages.indices {
+                    guard (workMessages[i]["role"] as? String) == "tool" else { continue }
+                    let txt = OpenAIServerHelpers.extractTextContent(workMessages[i]["content"])
+                    guard txt.utf8.count > 1024 else { continue }
+                    let tc = await sess.countTokens(txt)
+                    if tc > 1024 {
+                        toolCandidates.append((idx: i, text: txt, toks: tc))
+                    }
+                }
+                if !toolCandidates.isEmpty {
+                    toolCandidates.sort { $0.toks > $1.toks }
+                    let targetPrompt = max(1024, snapshot.maxCtx - 1024)
+                    var excess = promptTokCount - targetPrompt
+                    var didTrim = false
+                    for cand in toolCandidates where excess > 0 {
+                        let minKeep = 1024
+                        let reducible = max(0, cand.toks - minKeep)
+                        guard reducible > 0 else { continue }
+                        let newLimit = max(minKeep, cand.toks - min(reducible, excess))
+                        workMessages[cand.idx]["content"] = OpenAIServerHelpers.middleTruncateToolText(
+                            cand.text, maxTokens: newLimit, actualTokens: cand.toks, maxCtx: snapshot.maxCtx
+                        )
+                        excess -= (cand.toks - newLimit)
+                        didTrim = true
+                    }
+                    if didTrim {
+                        prompt = OpenAIServerHelpers.formatQwen4Prompt(
+                            messages: workMessages,
+                            tools: tools,
+                            enableThinking: enableThinking,
+                            preserveThinking: preserveThinking,
+                            toolLoopDetected: toolLoop.detected
+                        )
+                        promptTokCount = await sess.countTokens(prompt)
+                        let trimmedToks = promptTokCount
+                        await MainActor.run {
+                            self.appendLog(method: "WARN", path: normPath, status: 200,
+                                           summary: "Post-compaction overflow guard trimmed tool output: \(origToks) → \(trimmedToks) tok")
+                        }
+                    }
+                }
+            }
+
+            if promptTokCount > maxAllowedPrompt {
                 let msg = "prompt is \(promptTokCount) tokens; context is \(snapshot.maxCtx)"
                 sendJSON(conn: conn, status: 400, statusText: "Bad Request", obj: [
                     "error": ["message": msg, "type": "invalid_request_error", "code": "context_length_exceeded"],
