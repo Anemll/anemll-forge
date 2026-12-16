@@ -531,6 +531,7 @@ struct q4h_engine {
     id<MTLComputePipelineState> pso_moe_group_gpu     = nil;
     id<MTLComputePipelineState> pso_moe_group_gpu4    = nil;
     id<MTLComputePipelineState> pso_moe_group_gpu4_f16 = nil;
+    id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_f16 = nil;
     int                   scratch_cap_T               = Q4_MAX_T;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
@@ -3098,6 +3099,9 @@ q4h_engine_t *q4h_init(
         }
         if (id<MTLFunction> fn_grp4f = [moe_lib newFunctionWithName:@"moe_group_routes_gpu4_f16"]) {
             eng->pso_moe_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_grp4f error:nil];
+        }
+        if (id<MTLFunction> fn_rtg4f = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_f16"]) {
+            eng->pso_moe_router_topk_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtg4f error:nil];
         }
         const char *pack = getenv("Q4H_MOE_PACKED");
         if (eng->has_nax && (pack ? atoi(pack) != 0 : TARGET_OS_IOS)) {

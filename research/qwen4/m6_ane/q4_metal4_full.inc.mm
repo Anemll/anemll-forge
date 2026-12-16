@@ -1821,6 +1821,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState> pso_mv_tN_q5k       = nil;
     id<MTLComputePipelineState> pso_mv_q40_soa_t1   = nil;
     id<MTLComputePipelineState> pso_mv_q40_soa_t1_am = nil;
+    id<MTLComputePipelineState> pso_mv_f16_t4       = nil;
     id<MTLComputePipelineState> pso_gdn_commit      = nil;
 
     // Zero-dirty-RAM mmap(PROT_READ) 128B-aligned SoA Q4_0 73K MTP Draft Head (81.0 MiB on disk, 0 MB dirty RAM!)
@@ -2204,6 +2205,15 @@ static inline void m4_encode_raw_mm(
         return;
     }
 
+    if (qt == Q4_TYPE_F16 && T == 4 && (K % 256u) == 0u && alpha == 1.0f && s->pso_mv_f16_t4) {
+        DenseMMArgsHost a = { w_off, K, N_use, 4u, alpha, 4u, rbytes };
+        [enc setBytes:&a length:sizeof(a) atIndex:3];
+        [enc setComputePipelineState:s->pso_mv_f16_t4];
+        [enc dispatchThreadgroups:MTLSizeMake((N_use + 3u) / 4u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
+
     // A 16-row tile fits a complete two-block verification. Keep the
     // prefill kernel and the fast single-MMA path for 1..8 rows unchanged.
     const bool verify = T == s->verify_nax_rows && T > 8 && T <= M4_MAX_VERIFY_T &&
@@ -2286,7 +2296,8 @@ static inline void m4_encode_raw_mm(
     }
     int req_nsg = (N_use <= 64) ? 32
         : (N_use > 65536 ? s_head_nsg
-           : (s_dense_nsg > 0 ? s_dense_nsg : (N_use <= 6144 ? 16 : 8)));
+           : ((qt == Q4_TYPE_F16 && s->is_resident_mac) ? 8
+              : (s_dense_nsg > 0 ? s_dense_nsg : (N_use <= 6144 ? 16 : 8))));
     while (req_nsg > 1 && req_nsg > n_steps) req_nsg >>= 1;
 
     int nt_smem = 16384 / (req_nsg * rt * 256);
@@ -2671,6 +2682,7 @@ static inline void m4_encode_router(
         [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (probe) return;
     }
+    m4_conc_barrier(enc);
     [enc setComputePipelineState:ep.pso_router_topk];
     [enc setBuffer:eng->buf_router_logits offset:0 atIndex:0];
     [enc setBuffer:eng->buf_r_ids         offset:id_off atIndex:1];
@@ -5161,11 +5173,11 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     }
 }
 
-static inline bool m4_use_fused_am() {
+static inline bool m4_use_fused_am(const q4_m4_state *s) {
     static int s_fused_am = -1;
     if (s_fused_am < 0) {
         const char *efa = getenv("Q4H_FUSED_AM");
-        s_fused_am = efa ? atoi(efa) : 0;
+        s_fused_am = efa ? atoi(efa) : (s->is_wide_gpu ? 1 : 0);
     }
     return s_fused_am > 0;
 }
@@ -5276,7 +5288,7 @@ static void m4_encode_head_and_argmax(
     if (is_mtp && T_out == 1 && s->buf_draft_q40 && s->pso_mv_q40_soa_t1 && vocab_limit <= s->draft_q40_vocab) {
         const auto &v = s->draft_vocab;
         DenseMMArgsHost a = { 0ULL, Q4_D, vocab_limit, 1u, 1.0f, 4u, 1152u };
-        if (m4_use_fused_am() && skip_argmax_s2 && !v.weights && s->pso_mv_q40_soa_t1_am) {
+        if (m4_use_fused_am(s) && skip_argmax_s2 && !v.weights && s->pso_mv_q40_soa_t1_am) {
             [enc setComputePipelineState:s->pso_mv_q40_soa_t1_am];
             [enc setBuffer:s->buf_draft_q40 offset:0 atIndex:0];
             [enc setBuffer:s->buf_head_f32  offset:0 atIndex:1];
@@ -5284,7 +5296,7 @@ static void m4_encode_head_and_argmax(
             [enc setBuffer:s->buf_am_val    offset:0 atIndex:3];
             [enc setBuffer:s->buf_am_idx    offset:0 atIndex:4];
             [enc setBytes:&a length:sizeof(a) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(1024, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(2048, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
             fused_am_s1 = true;
         } else {
@@ -5415,7 +5427,7 @@ static inline void m4_dispatch_prefill_attention(id<MTLComputeCommandEncoder> en
 static inline void m4_encode_qsa_decode(
         q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
         int q, const QsaFullArgsHost &qa, const M4DraftIndex *index = nullptr) {
-    const uint32_t split_min_pos = (!s->has_nax && eng->mmap_direct_experts) ? 64u : 512u;
+    const uint32_t split_min_pos = (s->is_wide_gpu && eng->mmap_direct_experts) ? 32u : 512u;
     const bool split = qa.pos_start >= split_min_pos && qa.T >= 1 && qa.T <= M4_MAX_VERIFY_T &&
                        s->pso_gate_split_part && s->pso_gate_split_reduce;
     // The one-row pipeline saves the duplicate softmax of an odd tail.
@@ -6928,6 +6940,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_mv_tN_q5k          = mk("dense_mv_q5_K_tN");
     s->pso_mv_q40_soa_t1      = mk("dense_mv_q4_0_soa_t1");
     s->pso_mv_q40_soa_t1_am   = mk("dense_mv_q4_0_soa_t1_am");
+    s->pso_mv_f16_t4          = mk("dense_mv_f16_t4");
     s->pso_gdn_commit         = mk("gdn_commit_prefix_kernel");
     if (!s->pso_mv_t1[Q4_TYPE_Q5_K] || !s->pso_mv_t1[Q4_TYPE_IQ4_XS] || !s->pso_mhc_down_mma[0] || !s->pso_ple_conv_add || !s->pso_gdn_recur || !s->pso_qsa_attend || !s->pso_argmax_s2) {
         q4h_m4_free(eng);
@@ -7205,8 +7218,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->buf_head_f16  = [eng->dev newBufferWithLength:(size_t)Q4_D * M4_MAX_VERIFY_T * sizeof(uint16_t) options:MTLResourceStorageModeShared];
     s->buf_head_f32  = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
     s->buf_logits    = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * M4_FULL_VOCAB * sizeof(float) options:MTLResourceStorageModeShared];
-    s->buf_am_val     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 1024) * sizeof(float) options:MTLResourceStorageModeShared];
-    s->buf_am_idx     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 1024) * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    s->buf_am_val     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 4096) * sizeof(float) options:MTLResourceStorageModeShared];
+    s->buf_am_idx     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 2048) * sizeof(int32_t) options:MTLResourceStorageModeShared];
     s->buf_am_out     = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * sizeof(int32_t) options:MTLResourceStorageModeShared];
     s->buf_ple_gated  = s->buf_qkvz;
     s->buf_ple_normed = s->buf_conv_out;
@@ -9764,13 +9777,39 @@ static void m4_hybrid_run_gpu_layers_impl(
             m4_encode_dense_mm(enc, s, eng->dev, L.sh_up,   eng->buf_cur_f32, 0, s->buf_sh_u, 0, T);
             m4_conc_barrier(enc);
 
-            // Wave 2 (CONCURRENT): Router topk || ShExp SwiGLU!
-            [enc setComputePipelineState:ep_res.pso_router_topk];
-            [enc setBuffer:eng->buf_router_logits offset:0 atIndex:0];
-            [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:1];
-            [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
-            [enc setBytes:&uT length:4 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(uT, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            const auto &EL = eng->layers[il];
+            static int s_fused_rtg = -1;
+            if (s_fused_rtg < 0) {
+                const char *efr = getenv("Q4H_FUSED_RTG");
+                s_fused_rtg = efr ? atoi(efr) : 1;
+            }
+            const bool use_fused_rtg = (s_fused_rtg > 0 && gpu_grp_mode == 3 && T >= 2 && T <= 8 &&
+                                        eng->pso_moe_router_topk_group_gpu4_f16 && eng->buf_cur_f16 && eng->pso_moe_gu_grp[EL.gate_type] &&
+                                        (eng->pso_moe_down_grp_w64[EL.down_type] || eng->pso_moe_down_grp[EL.down_type]));
+
+            // Wave 2 (CONCURRENT): Router topk (+ fused chunk-4 grouping + cur_f32->f16!) || ShExp SwiGLU!
+            if (use_fused_rtg) {
+                [enc setComputePipelineState:eng->pso_moe_router_topk_group_gpu4_f16];
+                [enc setBuffer:eng->buf_router_logits offset:0 atIndex:0];
+                [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
+                [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:3];
+                [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:4];
+                [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:5];
+                [enc setBuffer:s->buf_moe_ind_gu      offset:0 atIndex:6];
+                [enc setBuffer:s->buf_moe_ind_dn      offset:0 atIndex:7];
+                [enc setBuffer:eng->buf_cur_f32       offset:0 atIndex:8];
+                [enc setBuffer:eng->buf_cur_f16       offset:0 atIndex:9];
+                [enc setBytes:&uT length:4 atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:ep_res.pso_router_topk];
+                [enc setBuffer:eng->buf_router_logits offset:0 atIndex:0];
+                [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:1];
+                [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
+                [enc setBytes:&uT length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(uT, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
             {
                 uint32_t uN = (uint32_t)(T * Q4_FF);
                 [enc setComputePipelineState:s->pso_shexp_swiglu];
@@ -9782,7 +9821,6 @@ static void m4_hybrid_run_gpu_layers_impl(
             }
             m4_conc_barrier(enc);
 
-            const auto &EL = eng->layers[il];
             id<MTLBuffer> slab_buf = eng->mmap_direct_experts ? s->mmap_experts[il].buf : eng->buf_slru;
             MoeArgsHost margs = eng->mmap_direct_experts
                 ? MoeArgsHost{ 0ULL, s->mmap_experts[il].stride_gu,
@@ -9866,34 +9904,36 @@ static void m4_hybrid_run_gpu_layers_impl(
                     s_moe_dn_fp = ed ? atoi(ed) : 1;
                 }
                 const bool use_gu_f16 = (s_moe_gu_f16 > 0 && eng->buf_cur_f16 && eng->pso_moe_group_gpu4_f16 && eng->pso_moe_gu_grp_f16[EL.gate_type]);
-                // Wave 3a (CONCURRENT): GPU chunk-4 route dedup (+ FREE cur_f32->cur_f16!) || ShExp down!
                 uint32_t n_pairs = uT * Q4_TOP_K;
-                if (use_gu_f16) {
-                    [enc setComputePipelineState:eng->pso_moe_group_gpu4_f16];
-                    [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:0];
-                    [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:1];
-                    [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:2];
-                    [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:3];
-                    [enc setBuffer:s->buf_moe_ind_gu      offset:0 atIndex:4];
-                    [enc setBuffer:s->buf_moe_ind_dn      offset:0 atIndex:5];
-                    [enc setBuffer:eng->buf_cur_f32       offset:0 atIndex:6];
-                    [enc setBuffer:eng->buf_cur_f16       offset:0 atIndex:7];
-                    [enc setBytes:&n_pairs length:4 atIndex:8];
-                } else {
-                    [enc setComputePipelineState:eng->pso_moe_group_gpu4];
-                    [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:0];
-                    [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:1];
-                    [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:2];
-                    [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:3];
-                    [enc setBuffer:s->buf_moe_ind_gu      offset:0 atIndex:4];
-                    [enc setBuffer:s->buf_moe_ind_dn      offset:0 atIndex:5];
-                    [enc setBytes:&n_pairs length:4 atIndex:6];
+                if (!use_fused_rtg) {
+                    // Wave 3a (CONCURRENT): GPU chunk-4 route dedup (+ FREE cur_f32->cur_f16!) || ShExp down!
+                    if (use_gu_f16) {
+                        [enc setComputePipelineState:eng->pso_moe_group_gpu4_f16];
+                        [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:0];
+                        [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:1];
+                        [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:2];
+                        [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:3];
+                        [enc setBuffer:s->buf_moe_ind_gu      offset:0 atIndex:4];
+                        [enc setBuffer:s->buf_moe_ind_dn      offset:0 atIndex:5];
+                        [enc setBuffer:eng->buf_cur_f32       offset:0 atIndex:6];
+                        [enc setBuffer:eng->buf_cur_f16       offset:0 atIndex:7];
+                        [enc setBytes:&n_pairs length:4 atIndex:8];
+                    } else {
+                        [enc setComputePipelineState:eng->pso_moe_group_gpu4];
+                        [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:0];
+                        [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:1];
+                        [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:2];
+                        [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:3];
+                        [enc setBuffer:s->buf_moe_ind_gu      offset:0 atIndex:4];
+                        [enc setBuffer:s->buf_moe_ind_dn      offset:0 atIndex:5];
+                        [enc setBytes:&n_pairs length:4 atIndex:6];
+                    }
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    m4_encode_dense_mm(enc, s, eng->dev, L.sh_down, s->buf_sh_act, 0, s->buf_sh_out, 0, T);
+                    m4_conc_barrier(enc);
                 }
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                m4_encode_dense_mm(enc, s, eng->dev, L.sh_down, s->buf_sh_act, 0, s->buf_sh_out, 0, T);
-                m4_conc_barrier(enc);
 
-                // Wave 3b (CONCURRENT): Register-only moe_gu_grp4 (0 TG-mem, 0 barrier!) || ShExp gate!
+                // Wave 3 (CONCURRENT): Register-only moe_gu_grp4 || (sh_down when fused_rtg, else sh_gate)!
                 static int s_moe_gu_nr = -1;
                 if (s_moe_gu_nr < 0) {
                     const char *e = getenv("Q4H_MOE_GU_NR");
@@ -9915,15 +9955,19 @@ static void m4_hybrid_run_gpu_layers_impl(
                 [enc setBytes:&ga length:sizeof(ga) atIndex:6];
                 [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_gu indirectBufferOffset:0
                                       threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                [enc setComputePipelineState:s->pso_shexp_gate];
-                [enc setBuffer:eng->buf_cur_f32                     offset:0 atIndex:0];
-                [enc setBuffer:s->dense_bufs[L.sh_gate_inp.buf_idx] offset:L.sh_gate_inp.off atIndex:1];
-                [enc setBuffer:s->buf_sh_out                        offset:0 atIndex:2];
-                [enc setBytes:&uT length:4 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(1, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (use_fused_rtg) {
+                    m4_encode_dense_mm(enc, s, eng->dev, L.sh_down, s->buf_sh_act, 0, s->buf_sh_out, 0, T);
+                } else {
+                    [enc setComputePipelineState:s->pso_shexp_gate];
+                    [enc setBuffer:eng->buf_cur_f32                     offset:0 atIndex:0];
+                    [enc setBuffer:s->dense_bufs[L.sh_gate_inp.buf_idx] offset:L.sh_gate_inp.off atIndex:1];
+                    [enc setBuffer:s->buf_sh_out                        offset:0 atIndex:2];
+                    [enc setBytes:&uT length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
                 m4_conc_barrier(enc);
 
-                // Wave 4: Either direct fused 8-way moe_down (mode 2) OR chunk-4 grouped w64 moe_down (mode 3)!
+                // Wave 4 (CONCURRENT): moe_down_grp_w64_fp || (sh_gate when fused_rtg)!
                 if (gpu_grp_mode == 3 && (eng->pso_moe_down_grp_w64[EL.down_type] || eng->pso_moe_down_grp[EL.down_type])) {
                     MoeArgsHost da = ga;
                     if (down_stride && da.slot_bytes) da.slot_bytes = down_stride;
@@ -9941,6 +9985,14 @@ static void m4_hybrid_run_gpu_layers_impl(
                     [enc setBytes:&da length:sizeof(da) atIndex:7];
                     [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_dn indirectBufferOffset:0
                                           threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    if (use_fused_rtg) {
+                        [enc setComputePipelineState:s->pso_shexp_gate];
+                        [enc setBuffer:eng->buf_cur_f32                     offset:0 atIndex:0];
+                        [enc setBuffer:s->dense_bufs[L.sh_gate_inp.buf_idx] offset:L.sh_gate_inp.off atIndex:1];
+                        [enc setBuffer:s->buf_sh_out                        offset:0 atIndex:2];
+                        [enc setBytes:&uT length:4 atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
                     // Layers 1..39 fuse moe_reduce8 directly into the next layer's mhc_combine_moe8_sh_norm4_f32!
                     // Only layer 0 (followed by layer 1 PLE) still needs standalone moe_reduce8.
                     if (il == 0 || !s->pso_comb_moe8_norm4) {
@@ -11224,8 +11276,8 @@ int q4h_m4_hybrid_mtp_draft_batch(
             m4_conc_barrier(enc);
 
             // Fused argmax_s2 + exact margin + next step's eh_in on GPU!
-            const bool used_1024_am = (m4_use_fused_am() && s->pso_mv_q40_soa_t1_am != nil && !s->draft_vocab.weights);
-            MtpStepPrepArgsHost pa = { (uint32_t)k, (k + 1 < max_drafts) ? 1u : 0u, vocab_rows, total_vocab | (used_1024_am ? 0x80000000u : 0u) };
+            const bool used_2048_am = (m4_use_fused_am(s) && s->pso_mv_q40_soa_t1_am != nil && !s->draft_vocab.weights);
+            MtpStepPrepArgsHost pa = { (uint32_t)k, (k + 1 < max_drafts) ? 1u : 0u, vocab_rows, total_vocab | (used_2048_am ? 0x80000000u : 0u) };
             [enc setComputePipelineState:s->pso_mtp_step_prep];
             [enc setBuffer:s->buf_am_idx            offset:0 atIndex:0];
             [enc setBuffer:s->buf_logits            offset:0 atIndex:1];

@@ -802,28 +802,55 @@ kernel void q4_mma_f16(
         for (short t = 0; t < NT; ++t)
             mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
+    // Software-pipelined F16 MMA (hides DRAM latency on 16 MiB eh_proj!)
+    const int ib0 = min((int)sgitg, nb - 1);
+    float2 b0[RT][2], b1[RT][2];
+    half2  h0[NT], h1[NT], h2[NT], h3[NT];
+    #pragma unroll
+    for (short rt = 0; rt < RT; ++rt) {
+        #pragma unroll
+        for (short e = 0; e < 2; ++e) {
+            b0[rt][e] = y[rt][e][ib0 * 16 + 0];
+            b1[rt][e] = y[rt][e][ib0 * 16 + 2];
+        }
+    }
+    #pragma unroll
+    for (short t = 0; t < NT; ++t) {
+        device const half2 *hp = x[t] + ib0 * 16;
+        h0[t] = hp[0]; h1[t] = hp[1]; h2[t] = hp[2]; h3[t] = hp[3];
+    }
+
     for (int ib = (int)sgitg; ib < nb; ib += NSG) {
-        float2 b0[RT][2], b1[RT][2];
+        float2 b0c[RT][2], b1c[RT][2];
+        half2  h0c[NT], h1c[NT], h2c[NT], h3c[NT];
+        #pragma unroll
+        for (short rt = 0; rt < RT; ++rt)
+            for (short e = 0; e < 2; ++e) { b0c[rt][e] = b0[rt][e]; b1c[rt][e] = b1[rt][e]; }
+        #pragma unroll
+        for (short t = 0; t < NT; ++t) { h0c[t] = h0[t]; h1c[t] = h1[t]; h2c[t] = h2[t]; h3c[t] = h3[t]; }
+
+        const int ibn = min(ib + NSG, nb - 1);
         #pragma unroll
         for (short rt = 0; rt < RT; ++rt) {
             #pragma unroll
             for (short e = 0; e < 2; ++e) {
-                b0[rt][e] = y[rt][e][ib * 16 + 0];
-                b1[rt][e] = y[rt][e][ib * 16 + 2];
+                b0[rt][e] = y[rt][e][ibn * 16 + 0];
+                b1[rt][e] = y[rt][e][ibn * 16 + 2];
             }
         }
         #pragma unroll
         for (short t = 0; t < NT; ++t) {
-            device const half2 *hp = x[t] + ib * 16;
-            half2 h0 = hp[0]; // (4*fn + 0, 4*fn + 1)
-            half2 h1 = hp[1]; // (4*fn + 2, 4*fn + 3)
-            half2 h2 = hp[2]; // (4*fn + 4, 4*fn + 5)
-            half2 h3 = hp[3]; // (4*fn + 6, 4*fn + 7)
+            device const half2 *hp = x[t] + ibn * 16;
+            h0[t] = hp[0]; h1[t] = hp[1]; h2[t] = hp[2]; h3[t] = hp[3];
+        }
+
+        #pragma unroll
+        for (short t = 0; t < NT; ++t) {
             half2 fr[4] = {
-                half2(h0.x, h1.x), // s=0: +0, +2
-                half2(h0.y, h1.y), // s=1: +1, +3
-                half2(h2.x, h3.x), // s=2: +4, +6
-                half2(h2.y, h3.y)  // s=3: +5, +7
+                half2(h0c[t].x, h1c[t].x),
+                half2(h0c[t].y, h1c[t].y),
+                half2(h2c[t].x, h3c[t].x),
+                half2(h2c[t].y, h3c[t].y)
             };
             #pragma unroll
             for (short s = 0; s < 4; ++s) {
@@ -832,8 +859,8 @@ kernel void q4_mma_f16(
                 ma.thread_elements()[1] = fr[s].y;
                 #pragma unroll
                 for (short rt = 0; rt < RT; ++rt) {
-                    const float2 v0 = (s >= 2) ? b1[rt][0] : b0[rt][0];
-                    const float2 v1 = (s >= 2) ? b1[rt][1] : b0[rt][1];
+                    const float2 v0 = (s >= 2) ? b1c[rt][0] : b0c[rt][0];
+                    const float2 v1 = (s >= 2) ? b1c[rt][1] : b0c[rt][1];
                     mma_b_t mb;
                     mb.thread_elements()[0] = mma_b_elem((s & 1) ? v0.y : v0.x);
                     mb.thread_elements()[1] = mma_b_elem((s & 1) ? v1.y : v1.x);
@@ -1980,8 +2007,8 @@ kernel void dense_mv_q8_0_tN(
 }
 
 // Ultra-fast 128B-aligned SoA Q4_0 T=1 MatVec for 0-MB mmap 73K MTP Draft Head!
-// Vectorized uchar4 unpack + precomputed -8*sum(x) per block (ZERO -8.0h subtracts in inner loop!)
-// Grid: ((N + 15) / 16, 1, 1), TG: (32, 4, 1) -> 4 rows/SG = 16 rows/TG sharing 4 KiB shX[512] + shXsum[64]!
+// ZERO threadgroup memory, ZERO barriers: each lane holds ONLY its own 2 blocks (b0=tiisg, b1=tiisg+32) in registers!
+// Grid: ((N + 15) / 16, 1, 1), TG: (32, 4, 1) -> 4 rows/SG = 16 rows/TG!
 kernel void dense_mv_q4_0_soa_t1(
         device const uint8_t *w_base [[buffer(0)]],
         device const float   *X      [[buffer(1)]],
@@ -1990,26 +2017,20 @@ kernel void dense_mv_q4_0_soa_t1(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 shX[512];
-    threadgroup float shXsum[64];
-    const uint tid = (uint)sgitg * 32u + (uint)tiisg;
-    const uint blk_x = tid >> 1;
-    const uint half_x = tid & 1u;
-    const uint base_x = blk_x * 8u + half_x * 4u;
     device const float4 *x4 = (device const float4 *)X;
-    half4 v0 = half4(x4[base_x + 0u]);
-    half4 v1 = half4(x4[base_x + 1u]);
-    half4 v2 = half4(x4[base_x + 2u]);
-    half4 v3 = half4(x4[base_x + 3u]);
-    shX[base_x + 0u] = v0;
-    shX[base_x + 1u] = v1;
-    shX[base_x + 2u] = v2;
-    shX[base_x + 3u] = v3;
-    half4 ps = (v0 + v1) + (v2 + v3);
-    float psum = float(ps.x + ps.y) + float(ps.z + ps.w);
-    float bsum = psum + simd_shuffle_xor(psum, 1);
-    if (half_x == 0u) shXsum[blk_x] = -8.0f * bsum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b0 = (uint)tiisg;
+    const uint b1 = b0 + 32u;
+    const uint o0 = b0 * 8u;
+    const uint o1 = b1 * 8u;
+    half4 x0[8], x1[8];
+    half4 s0 = half4(0.0h), s1 = half4(0.0h);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        x0[i] = half4(x4[o0 + i]); s0 += x0[i];
+        x1[i] = half4(x4[o1 + i]); s1 += x1[i];
+    }
+    const float xsum0 = -8.0f * (float(s0.x + s0.y) + float(s0.z + s0.w));
+    const float xsum1 = -8.0f * (float(s1.x + s1.y) + float(s1.z + s1.w));
 
     #pragma unroll
     for (uint r = 0u; r < 4u; ++r) {
@@ -2019,28 +2040,30 @@ kernel void dense_mv_q4_0_soa_t1(
         device const half    *row_d = (device const half  *)rptr;
         device const uint4   *row_q = (device const uint4 *)(rptr + 128u);
 
-        float acc = 0.0f;
+        const float d0 = float(row_d[b0]);
+        const uint4 q0 = row_q[b0];
+        const float d1 = float(row_d[b1]);
+        const uint4 q1 = row_q[b1];
+
+        float p0 = xsum0;
         #pragma unroll
-        for (uint step = 0u; step < 2u; ++step) {
-            const uint b = tiisg + step * 32u;
-            const float d = float(row_d[b]);
-            const uint4 q = row_q[b];
-            const uint b8 = b * 8u;
-            float s = shXsum[b];
-            #pragma unroll
-            for (uint k = 0u; k < 4u; ++k) {
-                uchar4 c = as_type<uchar4>(q[k]);
-                s += float(dot(half4(c & uchar4(0x0Fu)), shX[b8 + k]) + dot(half4(c >> 4), shX[b8 + 4u + k]));
-            }
-            acc = fma(d, s, acc);
+        for (uint k = 0u; k < 4u; ++k) {
+            uchar4 c = as_type<uchar4>(q0[k]);
+            p0 += float(dot(half4(c & uchar4(0x0Fu)), x0[k]) + dot(half4(c >> 4), x0[4u + k]));
         }
-        float total = simd_sum(acc) * a.alpha;
+        float p1 = xsum1;
+        #pragma unroll
+        for (uint k = 0u; k < 4u; ++k) {
+            uchar4 c = as_type<uchar4>(q1[k]);
+            p1 += float(dot(half4(c & uchar4(0x0Fu)), x1[k]) + dot(half4(c >> 4), x1[4u + k]));
+        }
+        float total = simd_sum(fma(d1, p1, d0 * p0)) * a.alpha;
         if (tiisg == 0) Y[row0] = total;
     }
 }
 
-// Persistent 1024-TG fused Q4_0 SoA T=1 MatVec + 4x256-subblock argmax!
-// Vectorized uchar4 unpack + precomputed shXsum[64] (ZERO -8.0h subtracts in inner loop!)
+// Persistent 2048-TG fused Q4_0 SoA T=1 MatVec + 8x256-subblock exact (top1, top2) argmax!
+// ZERO shX staging, ZERO load barrier, ZERO Y[] DRAM writes, 2-row software prefetch!
 kernel void dense_mv_q4_0_soa_t1_am(
         device const uint8_t *w_base   [[buffer(0)]],
         device const float   *X        [[buffer(1)]],
@@ -2051,79 +2074,152 @@ kernel void dense_mv_q4_0_soa_t1_am(
         uint   blk   [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 shX[512];
-    threadgroup float shXsum[64];
+    (void)Y;
     const uint tid = (uint)sgitg * 32u + (uint)tiisg;
-    const uint blk_x = tid >> 1;
-    const uint half_x = tid & 1u;
-    const uint base_x = blk_x * 8u + half_x * 4u;
     device const float4 *x4 = (device const float4 *)X;
-    half4 v0 = half4(x4[base_x + 0u]);
-    half4 v1 = half4(x4[base_x + 1u]);
-    half4 v2 = half4(x4[base_x + 2u]);
-    half4 v3 = half4(x4[base_x + 3u]);
-    shX[base_x + 0u] = v0;
-    shX[base_x + 1u] = v1;
-    shX[base_x + 2u] = v2;
-    shX[base_x + 3u] = v3;
-    half4 ps = (v0 + v1) + (v2 + v3);
-    float psum = float(ps.x + ps.y) + float(ps.z + ps.w);
-    float bsum = psum + simd_shuffle_xor(psum, 1);
-    if (half_x == 0u) shXsum[blk_x] = -8.0f * bsum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint b0 = (uint)tiisg;
+    const uint b1 = b0 + 32u;
+    const uint o0 = b0 * 8u;
+    const uint o1 = b1 * 8u;
+    half4 x0[8], x1[8];
+    half4 s0 = half4(0.0h), s1 = half4(0.0h);
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        x0[i] = half4(x4[o0 + i]); s0 += x0[i];
+        x1[i] = half4(x4[o1 + i]); s1 += x1[i];
+    }
+    const float xsum0 = -8.0f * (float(s0.x + s0.y) + float(s0.z + s0.w));
+    const float xsum1 = -8.0f * (float(s1.x + s1.y) + float(s1.z + s1.w));
 
     const uint grp = blk & 255u;
-    const uint sub = blk >> 8; // 0..3 -> 64 rows per sub-block of 256
-    float best_v = -1e30f;
-    int   best_i = 0;
-    for (uint base = grp * 256u + sub * 64u; base < a.N; base += 65536u) {
-        const uint end = min(base + 64u, a.N);
-        for (uint row0 = base + (uint)sgitg; row0 < end; row0 += 4u) {
-            device const uint8_t *rptr  = w_base + a.w_off + (size_t)row0 * 1152u;
-            device const half    *row_d = (device const half  *)rptr;
-            device const uint4   *row_q = (device const uint4 *)(rptr + 128u);
+    const uint sub = blk >> 8; // 0..7 -> 32 rows per sub-block of 256
+    float best_v   = -1e30f;
+    float second_v = -1e30f;
+    int   best_i   = 0;
+    for (uint base = grp * 256u + sub * 32u; base < a.N; base += 65536u) {
+        const uint end = min(base + 32u, a.N);
+        uint row0 = base + (uint)sgitg;
+        if (row0 >= end) continue;
 
-            float acc = 0.0f;
-            #pragma unroll
-            for (uint step = 0u; step < 2u; ++step) {
-                const uint b = tiisg + step * 32u;
-                const float d = float(row_d[b]);
-                const uint4 q = row_q[b];
-                const uint b8 = b * 8u;
-                float s = shXsum[b];
-                #pragma unroll
-                for (uint k = 0u; k < 4u; ++k) {
-                    uchar4 c = as_type<uchar4>(q[k]);
-                    s += float(dot(half4(c & uchar4(0x0Fu)), shX[b8 + k]) + dot(half4(c >> 4), shX[b8 + 4u + k]));
-                }
-                acc = fma(d, s, acc);
+        device const uint8_t *rptr = w_base + a.w_off + (size_t)row0 * 1152u;
+        float d0 = float(((device const half  *)rptr)[b0]);
+        uint4 q0 = ((device const uint4 *)(rptr + 128u))[b0];
+        float d1 = float(((device const half  *)rptr)[b1]);
+        uint4 q1 = ((device const uint4 *)(rptr + 128u))[b1];
+
+        for (; row0 < end; row0 += 4u) {
+            const float cd0 = d0, cd1 = d1;
+            const uint4 cq0 = q0, cq1 = q1;
+            const uint next_row = row0 + 4u;
+            if (next_row < end) {
+                device const uint8_t *nptr = w_base + a.w_off + (size_t)next_row * 1152u;
+                d0 = float(((device const half  *)nptr)[b0]);
+                q0 = ((device const uint4 *)(nptr + 128u))[b0];
+                d1 = float(((device const half  *)nptr)[b1]);
+                q1 = ((device const uint4 *)(nptr + 128u))[b1];
             }
-            float total = simd_sum(acc) * a.alpha;
+
+            float p0 = xsum0;
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                uchar4 c = as_type<uchar4>(cq0[k]);
+                p0 += float(dot(half4(c & uchar4(0x0Fu)), x0[k]) + dot(half4(c >> 4), x0[4u + k]));
+            }
+            float p1 = xsum1;
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                uchar4 c = as_type<uchar4>(cq1[k]);
+                p1 += float(dot(half4(c & uchar4(0x0Fu)), x1[k]) + dot(half4(c >> 4), x1[4u + k]));
+            }
+            float total = simd_sum(fma(cd1, p1, cd0 * p0)) * a.alpha;
             if (tiisg == 0) {
-                Y[row0] = total;
                 if (total > best_v || (total == best_v && (int)row0 < best_i)) {
-                    best_v = total;
-                    best_i = (int)row0;
+                    second_v = best_v;
+                    best_v   = total;
+                    best_i   = (int)row0;
+                } else if (total > second_v) {
+                    second_v = total;
                 }
             }
         }
     }
     threadgroup float sg_v[4];
+    threadgroup float sg_s[4];
     threadgroup int   sg_i[4];
     if (tiisg == 0) {
         sg_v[sgitg] = best_v;
+        sg_s[sgitg] = second_v;
         sg_i[sgitg] = best_i;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float bv = sg_v[0]; int bi = sg_i[0];
+        float bv = sg_v[0], sv = sg_s[0];
+        int   bi = sg_i[0];
         for (uint s = 1; s < 4; ++s) {
-            if (sg_v[s] > bv || (sg_v[s] == bv && sg_i[s] < bi)) {
-                bv = sg_v[s]; bi = sg_i[s];
+            float v = sg_v[s], v2 = sg_s[s];
+            int   i = sg_i[s];
+            if (v > bv || (v == bv && i < bi)) {
+                sv = max(bv, v2);
+                bv = v;
+                bi = i;
+            } else {
+                sv = max(sv, v);
             }
         }
-        part_val[blk] = bv;
-        part_idx[blk] = bi;
+        part_val[blk]         = bv;
+        part_val[2048u + blk] = sv;
+        part_idx[blk]         = bi;
+    }
+}
+
+// Dedicated zero-TG-mem, zero-barrier, 2-stage software-pipelined FP16 T=4 MatMul (for MTP eh_proj [2048,4096] @ [4,4096]!).
+// Grid: ((N + 3) / 4, 1, 1), TG: (32, 4, 1) -> 1 output row per SG, coalesced 16B (2x half4) W loads!
+kernel void dense_mv_f16_t4(
+        device const uint8_t *w_base [[buffer(0)]],
+        device const float   *X      [[buffer(1)]],
+        device       float   *Y      [[buffer(2)]],
+        constant     DenseMMArgs &a  [[buffer(3)]],
+        uint   tgid  [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgid * 4u + (uint)sgitg;
+    if (row >= a.N) return;
+    const uint k8 = a.K >> 3; // number of 8-half chunks (512 for K=4096)
+    device const half4  *W  = (device const half4  *)(w_base + a.w_off + (size_t)row * a.row_bytes);
+    device const float4 *X0 = (device const float4 *)(X + (size_t)0 * a.K);
+    device const float4 *X1 = (device const float4 *)(X + (size_t)1 * a.K);
+    device const float4 *X2 = (device const float4 *)(X + (size_t)2 * a.K);
+    device const float4 *X3 = (device const float4 *)(X + (size_t)3 * a.K);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint i = (uint)tiisg;
+    half4 w0 = W[2u * i + 0u];
+    half4 w1 = W[2u * i + 1u];
+    for (; i < k8; i += 32u) {
+        const half4 cw0 = w0, cw1 = w1;
+        const uint ni = i + 32u;
+        if (ni < k8) {
+            w0 = W[2u * ni + 0u];
+            w1 = W[2u * ni + 1u];
+        }
+        const uint o0 = 2u * i;
+        const uint o1 = o0 + 1u;
+        const float4 fw0 = float4(cw0);
+        const float4 fw1 = float4(cw1);
+        a0 += dot(fw0, X0[o0]) + dot(fw1, X0[o1]);
+        a1 += dot(fw0, X1[o0]) + dot(fw1, X1[o1]);
+        a2 += dot(fw0, X2[o0]) + dot(fw1, X2[o1]);
+        a3 += dot(fw0, X3[o0]) + dot(fw1, X3[o1]);
+    }
+    const float s0 = simd_sum(a0) * a.alpha;
+    const float s1 = simd_sum(a1) * a.alpha;
+    const float s2 = simd_sum(a2) * a.alpha;
+    const float s3 = simd_sum(a3) * a.alpha;
+    if (tiisg == 0) {
+        Y[(size_t)0 * a.N + row] = s0;
+        Y[(size_t)1 * a.N + row] = s1;
+        Y[(size_t)2 * a.N + row] = s2;
+        Y[(size_t)3 * a.N + row] = s3;
     }
 }
 
@@ -2348,16 +2444,39 @@ kernel void m4_hc_down_q8_mma(
     #pragma unroll
     for (short rt = 0; rt < RT; ++rt) mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
+    const int ib0 = (int)sgitg;
+    device const ushort *qs0 = x + ib0 * 16;
+    ushort4 qn = ushort4(qs0[0], qs0[1], qs0[2], qs0[3]);
+    float2 b0n[RT][2], b1n[RT][2];
+    #pragma unroll
+    for (short rt = 0; rt < RT; ++rt) {
+        #pragma unroll
+        for (short e = 0; e < 2; ++e) {
+            b0n[rt][e] = y[rt][e][ib0 * 16 + 0];
+            b1n[rt][e] = y[rt][e][ib0 * 16 + 2];
+        }
+    }
+
     for (int ib = (int)sgitg; ib < 256; ib += NSG) {
-        device const ushort *qs = x + ib * 16;
-        ushort4 qc = ushort4(qs[0], qs[1], qs[2], qs[3]) ^ ushort4(0x8080u);
+        const ushort4 qc = qn ^ ushort4(0x8080u);
         float2 b0[RT][2], b1[RT][2];
         #pragma unroll
         for (short rt = 0; rt < RT; ++rt) {
             #pragma unroll
             for (short e = 0; e < 2; ++e) {
-                b0[rt][e] = y[rt][e][ib * 16 + 0];
-                b1[rt][e] = y[rt][e][ib * 16 + 2];
+                b0[rt][e] = b0n[rt][e];
+                b1[rt][e] = b1n[rt][e];
+            }
+        }
+        const int ibn = min(ib + NSG, 255);
+        device const ushort *qsn = x + ibn * 16;
+        qn = ushort4(qsn[0], qsn[1], qsn[2], qsn[3]);
+        #pragma unroll
+        for (short rt = 0; rt < RT; ++rt) {
+            #pragma unroll
+            for (short e = 0; e < 2; ++e) {
+                b0n[rt][e] = y[rt][e][ibn * 16 + 0];
+                b1n[rt][e] = y[rt][e][ibn * 16 + 2];
             }
         }
         #pragma unroll
@@ -3201,19 +3320,42 @@ kernel void m4_hc_down_q41_mma(
     #pragma unroll
     for (short rt = 0; rt < RT; ++rt) mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
 
-    for (int ib = (int)sgitg; ib < 256; ib += NSG) {
-        device const block_q4_1 &blk = row_blks[ib];
-        const half d = blk.d;
-        const half m = blk.m;
-        const uchar4 q4 = *(device const uchar4 *)(blk.qs + 2 * fn);
+    const int ib0 = (int)sgitg;
+    half   dn = row_blks[ib0].d;
+    half   mn = row_blks[ib0].m;
+    uchar4 qn = *(device const uchar4 *)(row_blks[ib0].qs + 2 * fn);
+    float2 b0n[RT][2], b1n[RT][2];
+    #pragma unroll
+    for (short rt = 0; rt < RT; ++rt) {
+        #pragma unroll
+        for (short e = 0; e < 2; ++e) {
+            b0n[rt][e] = y[rt][e][ib0 * 16 + 0];
+            b1n[rt][e] = y[rt][e][ib0 * 16 + 2];
+        }
+    }
 
+    for (int ib = (int)sgitg; ib < 256; ib += NSG) {
+        const half d = dn, m = mn;
+        const uchar4 q4 = qn;
         float2 b0[RT][2], b1[RT][2];
         #pragma unroll
         for (short rt = 0; rt < RT; ++rt) {
             #pragma unroll
             for (short e = 0; e < 2; ++e) {
-                b0[rt][e] = y[rt][e][ib * 16 + 0];
-                b1[rt][e] = y[rt][e][ib * 16 + 2];
+                b0[rt][e] = b0n[rt][e];
+                b1[rt][e] = b1n[rt][e];
+            }
+        }
+        const int ibn = min(ib + NSG, 255);
+        dn = row_blks[ibn].d;
+        mn = row_blks[ibn].m;
+        qn = *(device const uchar4 *)(row_blks[ibn].qs + 2 * fn);
+        #pragma unroll
+        for (short rt = 0; rt < RT; ++rt) {
+            #pragma unroll
+            for (short e = 0; e < 2; ++e) {
+                b0n[rt][e] = y[rt][e][ibn * 16 + 0];
+                b1n[rt][e] = y[rt][e][ibn * 16 + 2];
             }
         }
         #pragma unroll
@@ -4507,52 +4649,90 @@ kernel void mtp_step_prep_gpu_kernel(
         device       float    *out_margs  [[buffer(9)]],
         constant MtpStepPrepArgs &a       [[buffer(10)]],
         uint tid                          [[thread_index_in_threadgroup]]) {
-    // 0. Fused argmax_s2 across 4x256 (1024) or 256 partial maxima!
-    // When am_sub == 4 (1024-TG dense_mv_q4_0_soa_t1_am), fold the 4 sub-blocks per 256-group first.
-    threadgroup float sh[256];
+    // 0. Fused argmax_s2 + exact top1/top2 across 8x256 (2048-TG fused) OR 256 (classic) partial maxima!
+    threadgroup float   sh[256];
+    threadgroup float   sh2[256];
     threadgroup int32_t shi[256];
-    float g_v = maxima[tid];
-    int32_t g_i = am_idx[tid];
-    if (a.total_vocab & 0x80000000u) {
-        for (uint sub = 1u; sub < 4u; ++sub) {
-            float sv = maxima[sub * 256u + tid];
-            int32_t si = am_idx[sub * 256u + tid];
-            if (sv > g_v || (sv == g_v && si < g_i)) { g_v = sv; g_i = si; }
-        }
-    }
-    const float group_max = g_v;
-    sh[tid]  = g_v;
-    shi[tid] = g_i;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            if (sh[tid + s] > sh[tid] || (sh[tid + s] == sh[tid] && shi[tid + s] < shi[tid])) {
-                sh[tid]  = sh[tid + s];
-                shi[tid] = shi[tid + s];
+    const bool fused_2048 = (a.total_vocab & 0x80000000u) != 0u;
+    uint winner = 0u;
+    if (fused_2048) {
+        float   g_v  = maxima[tid];
+        float   g_v2 = maxima[2048u + tid];
+        int32_t g_i  = am_idx[tid];
+        #pragma unroll
+        for (uint sub = 1u; sub < 8u; ++sub) {
+            float   sv  = maxima[sub * 256u + tid];
+            float   sv2 = maxima[2048u + sub * 256u + tid];
+            int32_t si  = am_idx[sub * 256u + tid];
+            if (sv > g_v || (sv == g_v && si < g_i)) {
+                g_v2 = max(g_v, sv2);
+                g_v  = sv;
+                g_i  = si;
+            } else {
+                g_v2 = max(g_v2, sv);
             }
         }
+        sh[tid]  = g_v;
+        sh2[tid] = g_v2;
+        shi[tid] = g_i;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const uint winner = (uint)shi[0];
-    const uint group  = (winner >> 8) & 255u;
-
-    // 1. Exact top-1 minus runner-up margin matching M4DraftVocabulary::margin()
-    float r_up = (tid != group) ? group_max : -1e30f;
-    for (uint base = group * 256u; base < a.vocab_rows; base += 65536u) {
-        uint j = base + tid;
-        if (j < a.vocab_rows && j != winner) {
-            r_up = max(r_up, logits[j]);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                float   rv  = sh[tid + s];
+                float   rv2 = sh2[tid + s];
+                int32_t ri  = shi[tid + s];
+                if (rv > sh[tid] || (rv == sh[tid] && ri < shi[tid])) {
+                    sh2[tid] = max(sh[tid], rv2);
+                    sh[tid]  = rv;
+                    shi[tid] = ri;
+                } else {
+                    sh2[tid] = max(sh2[tid], rv);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-    }
-    sh[tid] = r_up;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        winner = (uint)shi[0];
+        if (tid == 0) {
+            out_toks[a.step]  = (int32_t)winner;
+            out_margs[a.step] = (winner < a.vocab_rows) ? (sh[0] - sh2[0]) : 0.0f;
+        }
+    } else {
+        float   g_v = maxima[tid];
+        int32_t g_i = am_idx[tid];
+        const float group_max = g_v;
+        sh[tid]  = g_v;
+        shi[tid] = g_i;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0) {
-        out_toks[a.step]  = (int32_t)winner;
-        out_margs[a.step] = (winner < a.vocab_rows) ? (logits[winner] - sh[0]) : 0.0f;
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) {
+                if (sh[tid + s] > sh[tid] || (sh[tid + s] == sh[tid] && shi[tid + s] < shi[tid])) {
+                    sh[tid]  = sh[tid + s];
+                    shi[tid] = shi[tid + s];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        winner = (uint)shi[0];
+        const uint group  = (winner >> 8) & 255u;
+
+        // 1. Exact top-1 minus runner-up margin matching M4DraftVocabulary::margin()
+        float r_up = (tid != group) ? group_max : -1e30f;
+        for (uint base = group * 256u; base < a.vocab_rows; base += 65536u) {
+            uint j = base + tid;
+            if (j < a.vocab_rows && j != winner) {
+                r_up = max(r_up, logits[j]);
+            }
+        }
+        sh[tid] = r_up;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) {
+            out_toks[a.step]  = (int32_t)winner;
+            out_margs[a.step] = (winner < a.vocab_rows) ? (logits[winner] - sh[0]) : 0.0f;
+        }
     }
 
     const uint real_vocab = a.total_vocab & 0x7FFFFFFFu;

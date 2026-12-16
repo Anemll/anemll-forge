@@ -1350,17 +1350,15 @@ inline void moe_gu_simd(device const block_t *gate, device const block_t *up,
         }
         #pragma unroll
         for (int r = 0; r < NR_SG; ++r) {
-            half4x4 w;
+            half4x4 wg, wu;
             const uint ib = r * 8 + s * 2 + (lane >> 4);
-            float dg = deq_fn(gate + ib, short(lane & 15), w);
+            const short il = short(lane & 15);
+            float dg = deq_fn(gate + ib, il, wg);
+            float du = deq_fn(up   + ib, il, wu);
             #pragma unroll
             for (int j = 0; j < N; ++j) {
-                g[r][j] = fma(dg, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
-            }
-            float du = deq_fn(up + ib, short(lane & 15), w);
-            #pragma unroll
-            for (int j = 0; j < N; ++j) {
-                u[r][j] = fma(du, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                g[r][j] = fma(dg, dot4_h4(wg, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                u[r][j] = fma(du, dot4_h4(wu, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
             }
         }
     }
@@ -1390,17 +1388,15 @@ inline void moe_gu_simd_f16(device const block_t *gate, device const block_t *up
         }
         #pragma unroll
         for (int r = 0; r < NR_SG; ++r) {
-            half4x4 w;
+            half4x4 wg, wu;
             const uint ib = r * 8 + s * 2 + (lane >> 4);
-            float dg = deq_fn(gate + ib, short(lane & 15), w);
+            const short il = short(lane & 15);
+            float dg = deq_fn(gate + ib, il, wg);
+            float du = deq_fn(up   + ib, il, wu);
             #pragma unroll
             for (int j = 0; j < N; ++j) {
-                g[r][j] = fma(dg, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
-            }
-            float du = deq_fn(up + ib, short(lane & 15), w);
-            #pragma unroll
-            for (int j = 0; j < N; ++j) {
-                u[r][j] = fma(du, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                g[r][j] = fma(dg, dot4_h4(wg, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                u[r][j] = fma(du, dot4_h4(wu, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
             }
         }
     }
@@ -1725,14 +1721,30 @@ inline void moe_down_simd(device const block_t *wd, device const half *act, devi
         v[j] = ((device const half4x4 *)act)[tk[j] * 32 + lane];
         weight[j] = wts[tk[j]];
     }
-    #pragma unroll 2
-    for (int r = 0; r < NR_SG; ++r) {
-        half4x4 w;
-        float scale = deq_fn(wd + (row0 + r) * 2 + (lane >> 4), short(lane & 15), w);
+    const uint ib_off = lane >> 4;
+    const short il = short(lane & 15);
+    half4x4 w_nxt;
+    float sc_nxt = deq_fn(wd + row0 * 2 + ib_off, il, w_nxt);
+    for (int r4 = 0; r4 < NR_SG; r4 += 4) {
+        float4 acc4[N];
         #pragma unroll
-        for (int j = 0; j < N; ++j) {
-            float sum = simd_sum(scale * dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]));
-            if (!lane) out[tk[j] * 2048 + row0 + r] = sum * weight[j];
+        for (int k = 0; k < 4; ++k) {
+            const int r = r4 + k;
+            const half4x4 wc = w_nxt;
+            const float   sc = sc_nxt;
+            if (r + 1 < NR_SG) {
+                sc_nxt = deq_fn(wd + (row0 + r + 1) * 2 + ib_off, il, w_nxt);
+            }
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                acc4[j][k] = simd_sum(sc * dot4_h4(wc, v[j][0], v[j][1], v[j][2], v[j][3]));
+            }
+        }
+        if (!lane) {
+            #pragma unroll
+            for (int j = 0; j < N; ++j) {
+                *(device float4 *)(out + (size_t)tk[j] * 2048 + row0 + r4) = acc4[j] * weight[j];
+            }
         }
     }
 }
@@ -2902,6 +2914,126 @@ kernel void moe_group_routes_gpu4_f16(
     uint32_t g_in = simd_prefix_exclusive_sum(chunks);
     uint32_t t_in = simd_prefix_exclusive_sum(cnt);
     if (ln == 31u) {
+        sh_g_sg[sg] = g_in + chunks;
+        sh_t_sg[sg] = t_in + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t g_base = 0u, t_base = 0u;
+    for (uint32_t s = 0; s < sg; ++s) { g_base += sh_g_sg[s]; t_base += sh_t_sg[s]; }
+    const uint32_t g_idx = g_base + g_in;
+    const uint32_t t_off = t_base + t_in;
+
+    if (chunks > 0u) {
+        for (uint32_t c = 0; c < chunks; ++c) {
+            grp_slots[g_idx + c] = (int32_t)tid;
+            grp_offs[g_idx + c]  = t_off + c * 4u;
+        }
+        uint32_t cur = t_off;
+        for (uint32_t i = 0; i < n_pairs; ++i) {
+            if (sh_ids[i] == (int32_t)tid) grp_tk[cur++] = i;
+        }
+    }
+    if (tid == 255u) {
+        const uint32_t n_chunks = g_idx + chunks;
+        grp_offs[n_chunks] = n_pairs;
+        ind_gu[0] = 64u; ind_gu[1] = n_chunks; ind_gu[2] = 1u;
+        ind_dn[0] = 64u; ind_dn[1] = n_chunks; ind_dn[2] = 1u;
+    }
+}
+
+// Fused 1-TG Router Top-8 Softmax + Chunk-4 Route Grouping + cur_f32->cur_f16 (T <= 8)!
+// Eliminates 40 full-GPU barriers + 40 launches + overlaps sh_down directly with moe_gu!
+kernel void moe_router_topk_group_gpu4_f16(
+        device const float    *logits    [[buffer(0)]], // [T, 256]
+        device       int32_t  *out_ids   [[buffer(1)]], // [T, 8]
+        device       float    *out_wts   [[buffer(2)]], // [T, 8]
+        device       int32_t  *grp_slots [[buffer(3)]], // [256]
+        device       uint32_t *grp_offs  [[buffer(4)]], // [257]
+        device       uint32_t *grp_tk    [[buffer(5)]], // [T * 8]
+        device       uint32_t *ind_gu    [[buffer(6)]], // [3] {64, n_chunks, 1}
+        device       uint32_t *ind_dn    [[buffer(7)]], // [3] {64, n_chunks, 1}
+        device const float4   *cur_f32   [[buffer(8)]], // [T * 512] float4
+        device       half4    *cur_f16   [[buffer(9)]], // [T * 512] half4
+        constant     uint32_t &T         [[buffer(10)]], // 1..8
+        uint tid                         [[thread_index_in_threadgroup]]) {
+    threadgroup int32_t  sh_ids[64];
+    threadgroup uint32_t sh_g_sg[8];
+    threadgroup uint32_t sh_t_sg[8];
+
+    const uint32_t sg   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // 1. Exact deterministic SIMD Top-8 Softmax per token (8 simdgroups = up to 8 tokens in parallel!)
+    if (sg < T) {
+        device const float *lg = logits + (size_t)sg * 256u;
+        float vals[8];
+        float lmax = -1e30f;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            float v = lg[j * 32u + lane];
+            vals[j] = v;
+            lmax = max(lmax, v);
+        }
+        float mx = simd_max(lmax);
+
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            float p = exp(vals[j] - mx);
+            vals[j] = p;
+            lsum += p;
+        }
+        float inv_s = 1.0f / simd_sum(lsum);
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) vals[j] *= inv_s;
+
+        int   best_i[8];
+        float best_v[8];
+        float top_sum = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            float lv = -1.0f;
+            uint  li = 999u;
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                if (vals[j] > lv) {
+                    lv = vals[j];
+                    li = j * 32u + lane;
+                }
+            }
+            float gv = simd_max(lv);
+            uint  gi = simd_min((lv == gv) ? li : 999u);
+            if ((gi & 31u) == lane) vals[gi >> 5] = -2.0f;
+            best_i[r] = (int)gi;
+            best_v[r] = gv;
+            top_sum += gv;
+        }
+        if (lane < 8u) {
+            float inv_top = 1.0f / max(top_sum, 1e-12f);
+            out_ids[(size_t)sg * 8u + lane] = best_i[lane];
+            out_wts[(size_t)sg * 8u + lane] = best_v[lane] * inv_top;
+            sh_ids[sg * 8u + lane]          = best_i[lane];
+        }
+    }
+
+    // 2. Convert cur_f32 -> cur_f16 in parallel across all 256 threads
+    const uint32_t n_vec4 = T * 512u;
+    for (uint32_t i = tid; i < n_vec4; i += 256u) {
+        cur_f16[i] = half4(cur_f32[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. Exact 256-bucket chunk-4 route dedup + indirect dispatch args (reads sh_ids from SRAM!)
+    const uint32_t n_pairs = T * 8u;
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < n_pairs; ++i) {
+        if (sh_ids[i] == (int32_t)tid) ++cnt;
+    }
+    const uint32_t chunks = (cnt + 3u) >> 2;
+    uint32_t g_in = simd_prefix_exclusive_sum(chunks);
+    uint32_t t_in = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31u) {
         sh_g_sg[sg] = g_in + chunks;
         sh_t_sg[sg] = t_in + cnt;
     }
