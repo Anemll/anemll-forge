@@ -915,9 +915,11 @@ actor Qwen4HybridSession {
     private let ctxLimit: Int
     let kvCacheFormat: HybridKVCacheFormat
     nonisolated let liveDecodeProfileLock = OSAllocatedUnfairLock<DecodeCycleProfile?>(initialState: nil)
-    nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int)>(initialState: (false, "off", 0))
+    nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int, budgetSec: Double, allowedBurstSec: Double, zone: String)>(initialState: (false, "off", 0, 15.0, 0.0, "static"))
     private var aneShExpEnabled: Bool = false
     private let adaptiveShExpMode: String
+    private var gpuBurstBudgetSec: Double = 15.0
+    private var adaptiveShExpZone: String = "static"
     private var lastDecodeEndedAt: CFAbsoluteTime = 0
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
     private var pos: Int = 0
@@ -1004,26 +1006,160 @@ actor Qwen4HybridSession {
         return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled)
     }
 
-    private func setAneShExpEnabled(_ enable: Bool, reason: String) {
+    private struct AdaptiveShExpTurnTracker {
+        var switchedAt: CFAbsoluteTime
+        var prevSampleAt: CFAbsoluteTime
+        var prevCyc: Int = 0
+        var prevHeadMs: Double = 0.0
+        var allowedBurstSec: Double = 0.0
+        var floorStreakSec: Double = 0.0
+    }
+
+    private func setAneShExpEnabled(_ enable: Bool, zone: String, reason: String) {
         guard let r = aneShExpRunner else { return }
-        guard enable != aneShExpEnabled else { return }
-        if enable {
-            q4h_m4_hybrid_set_ane_shexp(
-                eng, Unmanaged.passUnretained(r).toOpaque(),
-                q4hAneShExpLaunchTrampoline, q4hAneShExpWaitTrampoline,
-                r.inBuf.baseAddress, Int32(r.inBuf.strideElems(1)),
-                UnsafeRawPointer(r.outBuf.baseAddress), Int32(r.outBuf.strideElems(1))
+        let changed = (enable != aneShExpEnabled)
+        if changed {
+            if enable {
+                q4h_m4_hybrid_set_ane_shexp(
+                    eng, Unmanaged.passUnretained(r).toOpaque(),
+                    q4hAneShExpLaunchTrampoline, q4hAneShExpWaitTrampoline,
+                    r.inBuf.baseAddress, Int32(r.inBuf.strideElems(1)),
+                    UnsafeRawPointer(r.outBuf.baseAddress), Int32(r.outBuf.strideElems(1))
+                )
+            } else {
+                q4h_m4_hybrid_set_ane_shexp(eng, nil, nil, nil, nil, 0, nil, 0)
+            }
+            aneShExpEnabled = enable
+        }
+        adaptiveShExpZone = zone
+        let isActive = aneShExpEnabled
+        let curBudget = gpuBurstBudgetSec
+        liveShExpStateLock.withLock { st in
+            st.active = isActive
+            st.zone = zone
+            st.budgetSec = curBudget
+            if changed { st.switches += 1 }
+        }
+        if changed {
+            print("[AdaptiveShExp] switched -> \(enable ? "40L_ANE" : "GPU") [\(zone)] (\(reason))")
+            fflush(stdout)
+        }
+    }
+
+    /// Computes dynamic GPU ShExp burst budget for a new turn using a leaky-bucket PL2 model:
+    /// - Idle refill: +0.5s budget per 1.0s idle (max 15s)
+    /// - Prefill drain: -0.6s budget per 1.0s prefill
+    /// - Context taper: linearly scales max burst 15s @ 0K -> 0s @ 16K
+    /// - Hysteresis: enters GPU burst only when allowedBurst >= 3.0s and thermal == nominal
+    private func beginAdaptiveShExpTurn(prefillSec: Double, now: CFAbsoluteTime) -> AdaptiveShExpTurnTracker {
+        var tr = AdaptiveShExpTurnTracker(switchedAt: now, prevSampleAt: now)
+        guard adaptiveShExpMode != "off", aneShExpRunner != nil else { return tr }
+        let idleSec = lastDecodeEndedAt > 0 ? max(0.0, now - lastDecodeEndedAt - prefillSec) : 60.0
+        gpuBurstBudgetSec = min(15.0, gpuBurstBudgetSec + idleSec * 0.5)
+        gpuBurstBudgetSec = max(0.0, gpuBurstBudgetSec - prefillSec * 0.6)
+        let isNominal = (ProcessInfo.processInfo.thermalState == .nominal)
+        if !isNominal {
+            gpuBurstBudgetSec = 0.0
+        }
+        let maxBurstForPos = 15.0 * max(0.0, 1.0 - Double(pos) / 16384.0)
+        let rawAllowed: Double = {
+            switch adaptiveShExpMode {
+            case "reactive":
+                return (isNominal && idleSec >= 10.0) ? 15.0 : 0.0
+            case "proactive", "duty":
+                return min(gpuBurstBudgetSec, maxBurstForPos)
+            default:
+                return 0.0
+            }
+        }()
+        let allowed = (rawAllowed >= 3.0) ? rawAllowed : 0.0
+        tr.allowedBurstSec = allowed
+        let curBudget = gpuBurstBudgetSec
+        liveShExpStateLock.withLock { st in
+            st.budgetSec = curBudget
+            st.allowedBurstSec = allowed
+        }
+        if allowed >= 3.0 {
+            setAneShExpEnabled(
+                false,
+                zone: "gpu_burst",
+                reason: String(format: "turn_start(%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs,allow=%.1fs)",
+                               adaptiveShExpMode, idleSec, prefillSec, pos, gpuBurstBudgetSec, allowed)
             )
         } else {
-            q4h_m4_hybrid_set_ane_shexp(eng, nil, nil, nil, nil, 0, nil, 0)
+            setAneShExpEnabled(
+                true,
+                zone: "ane_sustained",
+                reason: String(format: "turn_start_ane(%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs)",
+                               adaptiveShExpMode, idleSec, prefillSec, pos, gpuBurstBudgetSec)
+            )
         }
-        aneShExpEnabled = enable
-        liveShExpStateLock.withLock { st in
-            st.active = enable
-            st.switches += 1
+        return tr
+    }
+
+    /// Updates leaky-bucket budget & 3-zone adaptive ShExp state every 4 MTP cycles.
+    private func stepAdaptiveShExpTurn(_ tr: inout AdaptiveShExpTurnTracker, now: CFAbsoluteTime) {
+        guard adaptiveShExpMode != "off", aneShExpRunner != nil, (mtpCycles - tr.prevCyc) >= 4 else { return }
+        let dc = max(1, mtpCycles - tr.prevCyc)
+        let dt = max(0.0, now - tr.prevSampleAt)
+        let m4Cur = getM4Stats()
+        let headMs4 = (m4Cur.ms_head - tr.prevHeadMs) / Double(dc)
+        tr.prevCyc = mtpCycles
+        tr.prevHeadMs = m4Cur.ms_head
+        tr.prevSampleAt = now
+
+        let thermalNotNominal = (ProcessInfo.processInfo.thermalState != .nominal)
+        let inModeSec = now - tr.switchedAt
+
+        if !aneShExpEnabled {
+            if adaptiveShExpZone == "gpu_burst" {
+                gpuBurstBudgetSec = max(0.0, gpuBurstBudgetSec - dt)
+                // Skip first 16 cycles (~1.5s) for headMs check so cold mmap LM-head page faults
+                // don't prematurely trip GPU -> ANE on short bursts.
+                let hitHead = (mtpCycles >= 16) && (headMs4 >= 7.8)
+                let hitTime = (adaptiveShExpMode == "proactive" || adaptiveShExpMode == "duty") && (inModeSec >= tr.allowedBurstSec)
+                if hitHead || hitTime || thermalNotNominal {
+                    if hitHead || thermalNotNominal {
+                        gpuBurstBudgetSec = 0.0
+                    }
+                    setAneShExpEnabled(
+                        true,
+                        zone: "ane_sustained",
+                        reason: String(format: "%@ t=%.1f/%.1fs head=%.1fms bud=%.1fs",
+                                       adaptiveShExpMode, inModeSec, tr.allowedBurstSec, headMs4, gpuBurstBudgetSec)
+                    )
+                    tr.switchedAt = now
+                    tr.floorStreakSec = 0.0
+                } else {
+                    let curBudget = gpuBurstBudgetSec
+                    liveShExpStateLock.withLock { st in st.budgetSec = curBudget }
+                }
+            }
+        } else {
+            // Zone 3 saturated-floor fallback: if chassis is genuinely saturated at the 17.7 ms
+            // CLPC floor (>= 16.5 ms for >= 10s straight) even on ANE, flip to GPU ShExp to
+            // avoid ANE's 50-105 ms E-core host wait (~10-15% faster cycle time while clamped).
+            if adaptiveShExpMode == "proactive" && mtpCycles >= 24 && headMs4 >= 16.5 {
+                tr.floorStreakSec += dt
+                if tr.floorStreakSec >= 10.0 {
+                    gpuBurstBudgetSec = 0.0
+                    setAneShExpEnabled(
+                        false,
+                        zone: "gpu_floor",
+                        reason: String(format: "zone3_floor head=%.1fms streak=%.1fs", headMs4, tr.floorStreakSec)
+                    )
+                    tr.switchedAt = now
+                    tr.floorStreakSec = 0.0
+                }
+            } else {
+                tr.floorStreakSec = 0.0
+                if adaptiveShExpMode == "duty" && inModeSec >= 40.0 && headMs4 <= 6.0 && !thermalNotNominal && pos < 12288 {
+                    tr.allowedBurstSec = 12.0
+                    setAneShExpEnabled(false, zone: "gpu_burst", reason: String(format: "duty_recover t=%.1fs head=%.1fms", inModeSec, headMs4))
+                    tr.switchedAt = now
+                }
+            }
         }
-        print("[AdaptiveShExp] switched -> \(enable ? "40L_ANE" : "GPU") (\(reason))")
-        fflush(stdout)
     }
 
     func endDecode() {
@@ -1469,12 +1605,17 @@ actor Qwen4HybridSession {
         self.aneShExpRunner = shRunner
         let hasShRunner = (shRunner != nil)
         let effAdaptiveMode = hasShRunner ? adaptiveModeRaw : "off"
+        let initZone = hasShRunner ? (effAdaptiveMode != "off" ? "ane_sustained" : "static_ane") : "static_gpu"
         self.aneShExpEnabled = hasShRunner
         self.adaptiveShExpMode = effAdaptiveMode
+        self.adaptiveShExpZone = initZone
         self.liveShExpStateLock.withLock { st in
             st.active = hasShRunner
             st.mode = effAdaptiveMode
             st.switches = 0
+            st.budgetSec = 15.0
+            st.allowedBurstSec = 0.0
+            st.zone = initZone
         }
         var pfRunner: AneShExpRunner?
         let longDuo = q4h_m4_duo_long_active(e)
@@ -3501,6 +3642,8 @@ actor Qwen4HybridSession {
 
         resetTimersAndStats()
         let tDec0 = CFAbsoluteTimeGetCurrent()
+        defer { lastDecodeEndedAt = CFAbsoluteTimeGetCurrent() }
+        var adaptiveTurn = beginAdaptiveShExpTurn(prefillSec: preMs / 1000.0, now: tDec0)
         var genCount = 0
         var fullText = ""
         var stoppedByTag = false
@@ -3617,7 +3760,9 @@ actor Qwen4HybridSession {
                 if genCount >= maxNewTokens { break }
             }
             if !piece.isEmpty {
-                let elSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+                let now = CFAbsoluteTimeGetCurrent()
+                let elSec = max(now - tDec0, 1e-6)
+                stepAdaptiveShExpTurn(&adaptiveTurn, now: now)
                 let st = getStats()
                 let hitPct = (st.slru_hits + st.slru_misses > 0)
                     ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
@@ -3904,25 +4049,7 @@ actor Qwen4HybridSession {
         liveDecodeProfileLock.withLock { $0 = nil }
         let tDec0 = CFAbsoluteTimeGetCurrent()
         defer { lastDecodeEndedAt = CFAbsoluteTimeGetCurrent() }
-        var adaptiveSwitchedAt = tDec0
-        var adaptivePrevCyc = 0
-        var adaptivePrevHeadMs = 0.0
-        if adaptiveShExpMode != "off", aneShExpRunner != nil {
-            let idleSec = lastDecodeEndedAt > 0 ? (tDec0 - lastDecodeEndedAt) : 999.0
-            let isNominal = ProcessInfo.processInfo.thermalState == .nominal
-            let startOnGpu: Bool = {
-                switch adaptiveShExpMode {
-                case "reactive":
-                    return isNominal && idleSec >= 10.0
-                case "proactive", "duty":
-                    return isNominal && idleSec >= 15.0 && pos < 12288
-                default:
-                    return false
-                }
-            }()
-            setAneShExpEnabled(!startOnGpu, reason: "turn_start(\(adaptiveShExpMode),idle=\(Int(idleSec))s,pos=\(pos))")
-            adaptiveSwitchedAt = tDec0
-        }
+        var adaptiveTurn = beginAdaptiveShExpTurn(prefillSec: preSec, now: tDec0)
         var winT = tDec0
         var winToks = 0
         var winCycles = 0
@@ -4090,30 +4217,7 @@ actor Qwen4HybridSession {
             if !piece.isEmpty {
                 let now = CFAbsoluteTimeGetCurrent()
                 let elSec = max(now - tDec0, 1e-6)
-                if adaptiveShExpMode != "off", aneShExpRunner != nil, (mtpCycles - adaptivePrevCyc) >= 4 {
-                    let dc = max(1, mtpCycles - adaptivePrevCyc)
-                    let m4Cur = getM4Stats()
-                    let headMs4 = (m4Cur.ms_head - adaptivePrevHeadMs) / Double(dc)
-                    adaptivePrevCyc = mtpCycles
-                    adaptivePrevHeadMs = m4Cur.ms_head
-                    let thermalNotNominal = ProcessInfo.processInfo.thermalState != .nominal
-                    let inModeSec = now - adaptiveSwitchedAt
-                    if !aneShExpEnabled {
-                        // Skip first 16 cycles (~1.5s) for headMs check so cold mmap LM-head page faults
-                        // don't prematurely trip GPU -> ANE on short bursts.
-                        let hitHead = (mtpCycles >= 16) && (headMs4 >= 7.5)
-                        let hitTime = (adaptiveShExpMode == "proactive" || adaptiveShExpMode == "duty") && inModeSec >= 15.0
-                        if hitHead || hitTime || thermalNotNominal {
-                            setAneShExpEnabled(true, reason: String(format: "%@ t=%.1fs head=%.1fms", adaptiveShExpMode, inModeSec, headMs4))
-                            adaptiveSwitchedAt = now
-                        }
-                    } else if adaptiveShExpMode == "duty" {
-                        if inModeSec >= 40.0 && headMs4 <= 6.0 && !thermalNotNominal && pos < 12288 {
-                            setAneShExpEnabled(false, reason: String(format: "duty_recover t=%.1fs head=%.1fms", inModeSec, headMs4))
-                            adaptiveSwitchedAt = now
-                        }
-                    }
-                }
+                stepAdaptiveShExpTurn(&adaptiveTurn, now: now)
                 let st = getStats()
                 let hitPct = (st.slru_hits + st.slru_misses > 0)
                     ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
