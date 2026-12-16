@@ -204,8 +204,8 @@ struct HardwareProfile: Sendable {
         // 4. Measured optimal ANE ↔ GPU execution balance per family & power mode:
         //    - M6 Mac (h18g, 32+ GB Resident): Continuous 1-CB Concurrent Resident GPU ShExp + MTP7 wins
         //      (157+ vs 133 t/s ANE ShExp, +18% faster, 8.1x lower CPU)
-        //    - M5 Mac (h17*, 32+ GB Resident): Continuous 1-CB Concurrent Resident GPU ShExp + MTP5 wins
-        //      (106.8 vs 81.7 t/s, +31% faster, 5.5x lower CPU)
+        //    - M5 Mac (h17*, 32+ GB Resident): Continuous 1-CB Concurrent Resident GPU ShExp + MTP7 wins
+        //      (117+ vs 81.7 t/s, +43% faster, 5.5x lower CPU)
         //    - M4 Mac (h16*, Apple9, Mode 1): ANE ShExp wins normal (113.8 vs 109.4 t/s); GPU ShExp wins LPM (87.5 vs 81.3 t/s, -40% CPU)
         //    - M3 Ultra Mac (h15d, Apple9 60-core GPU, 800 GB/s): Continuous 1-CB Concurrent Resident GPU + MTP7
         //      (317.3 tok/s decode, 1,043 t/s 4K / 944 t/s 8K prefill, 0 ANE bundles, 0.3s boot)
@@ -326,7 +326,7 @@ struct HardwareProfile: Sendable {
         //    - 16 GB+ iPads (98-99.5% warm SLRU): 1 (D1 Adaptive — fastest cold, shuts off warm for zero penalty!)
         //    - 8-12 GB iPhones/iPads: 2 (D1 Always 82%)
         let defaultPrefetch: Int = usesZeroCopyMmap ? 0 : (hasExpandedIpadMem ? 1 : 2)
-        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15d" || family == .m6)) ? 7 : 5
+        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15d" || family == .m6 || family == .m5)) ? 7 : 5
 
         return HardwareProfile(
             archRaw: arch,

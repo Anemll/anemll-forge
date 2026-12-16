@@ -2097,6 +2097,7 @@ struct q4_m4_state {
     int                          resident_graph_T   = 0;
     bool                         resident_graph_moe8 = false;
     bool                         is_wide_a9_resident = false;
+    bool                         is_resident_mac     = false;
     id<MTLBuffer>                buf_moe_ind_gu     = nil;
     id<MTLBuffer>                buf_moe_ind_dn     = nil;
     id<MTLBuffer>                buf_tok_embd_bf16  = nil;
@@ -2265,21 +2266,21 @@ static inline void m4_encode_raw_mm(
     static int s_dense_nsg = -1;
     static int s_dense_nt  = -1;
     if (s_head_nsg < 0) {
-        const bool wide_a9 = s->is_wide_a9_resident;
+        const bool res_mac = s->is_resident_mac;
         const char *e = getenv("Q4H_HEAD_NSG");
-        s_head_nsg = e ? atoi(e) : (wide_a9 ? 2 : 8);
+        s_head_nsg = e ? atoi(e) : (res_mac ? 2 : 8);
         if (s_head_nsg != 1 && s_head_nsg != 2 && s_head_nsg != 4 && s_head_nsg != 8 && s_head_nsg != 16) s_head_nsg = 8;
         const char *eh = getenv("Q4H_HEAD_NT");
-        s_head_nt = eh ? atoi(eh) : (wide_a9 ? 1 : 4);
+        s_head_nt = eh ? atoi(eh) : (res_mac ? 1 : 4);
         if (s_head_nt != 1 && s_head_nt != 2 && s_head_nt != 4) s_head_nt = 4;
         const char *eq = getenv("Q4H_Q8_NT");
-        s_q8_nt = eq ? atoi(eq) : (wide_a9 ? 1 : 4);
+        s_q8_nt = eq ? atoi(eq) : (res_mac ? 1 : 4);
         if (s_q8_nt != 1 && s_q8_nt != 2 && s_q8_nt != 4) s_q8_nt = 4;
         const char *edn = getenv("Q4H_DENSE_NSG");
-        s_dense_nsg = edn ? atoi(edn) : (wide_a9 ? 4 : 0);
+        s_dense_nsg = edn ? atoi(edn) : (res_mac ? 4 : 0);
         if (s_dense_nsg != 0 && s_dense_nsg != 1 && s_dense_nsg != 2 && s_dense_nsg != 4 && s_dense_nsg != 8 && s_dense_nsg != 16) s_dense_nsg = 0;
         const char *edt = getenv("Q4H_DENSE_NT");
-        s_dense_nt = edt ? atoi(edt) : (wide_a9 ? 1 : 0);
+        s_dense_nt = edt ? atoi(edt) : (res_mac ? 1 : 0);
         if (s_dense_nt != 0 && s_dense_nt != 1 && s_dense_nt != 2 && s_dense_nt != 4) s_dense_nt = 0;
     }
     int req_nsg = (N_use <= 64) ? 32
@@ -6662,6 +6663,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // tail profile. Keep ordinary sessions and short contexts unchanged.
     s->duo_tail = s->duo_long && accelerate_tail && s->kv_tail;
     s->is_wide_a9_resident = !eng->has_nax && eng->mmap_direct_experts;
+    s->is_resident_mac     = eng->mmap_direct_experts;
     s->compact_drafts = s->duo_tail && compact;
     s->retrieval_drafts = s->duo_tail && profile == Q4H_LONG_DUO_RETRIEVAL;
     if (s->duo_tail) printf("[q4h_m4] Duo Accelerate tail profile active\n");
@@ -9851,12 +9853,12 @@ static void m4_hybrid_run_gpu_layers_impl(
                 static int s_moe_gu_f16 = -1;
                 if (s_moe_gu_f16 < 0) {
                     const char *ef = getenv("Q4H_MOE_GU_F16");
-                    s_moe_gu_f16 = ef ? atoi(ef) : 1;
+                    s_moe_gu_f16 = ef ? atoi(ef) : (!s->has_nax ? 1 : 0);
                 }
                 static int s_moe_dn_fp = -1;
                 if (s_moe_dn_fp < 0) {
                     const char *ed = getenv("Q4H_MOE_DN_FP");
-                    s_moe_dn_fp = ed ? atoi(ed) : (!s->has_nax ? 1 : 0);
+                    s_moe_dn_fp = ed ? atoi(ed) : 1;
                 }
                 const bool use_gu_f16 = (s_moe_gu_f16 > 0 && eng->buf_cur_f16 && eng->pso_moe_group_gpu4_f16 && eng->pso_moe_gu_grp_f16[EL.gate_type]);
                 // Wave 3a (CONCURRENT): GPU chunk-4 route dedup (+ FREE cur_f32->cur_f16!) || ShExp down!
