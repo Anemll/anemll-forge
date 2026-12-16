@@ -7567,6 +7567,286 @@ kernel void gdn_recur_c8_m3u(
 }
 
 // ============================================================================
+// M3 Ultra Software-Pipelined 12-Token Register-Resident FP32-State GDN Recurrence:
+//   - Grid: (8, 32, 1) -> 256 TGs (DB=16 value rows/TG x 32 heads), NT=128 (4 SGs)
+//   - Exact FP32 state in registers (float4 st[4], 8 lanes x 16 = 128 K-dims/row)
+//   - 7.7 KB threadgroup memory (half k_s/q_s[12][128] + float v_s/y_s[12][16])
+//   - Software-pipelined 12-token block prefetch + batched 4-step simd_shuffle_xor!
+// ============================================================================
+#define GDN_PIPE12_LOAD_VEC(ARR, DST, ROW) \
+    DST[0] = float4(*(threadgroup const half4 *)(&(ARR)[(ROW)][4 * (seg + 0)])); \
+    DST[1] = float4(*(threadgroup const half4 *)(&(ARR)[(ROW)][4 * (seg + 8)])); \
+    DST[2] = float4(*(threadgroup const half4 *)(&(ARR)[(ROW)][4 * (seg + 16)])); \
+    DST[3] = float4(*(threadgroup const half4 *)(&(ARR)[(ROW)][4 * (seg + 24)]));
+
+#define GDN_PIPE12_REDUCE4(BASE) { \
+    float4 pqv = float4(pq4[0], pq4[1], pq4[2], pq4[3]); \
+    pqv += simd_shuffle_xor(pqv, 4); \
+    pqv += simd_shuffle_xor(pqv, 2); \
+    pqv += simd_shuffle_xor(pqv, 1); \
+    if (seg == 0) { \
+        y_s[(BASE) + 0][rg] = pqv.x; \
+        y_s[(BASE) + 1][rg] = pqv.y; \
+        y_s[(BASE) + 2][rg] = pqv.z; \
+        y_s[(BASE) + 3][rg] = pqv.w; \
+    } \
+}
+
+#define GDN_PIPE12_STEP(T_IDX, HAS_NEXT) { \
+    const float4 kc0 = k_next[0], kc1 = k_next[1], kc2 = k_next[2], kc3 = k_next[3]; \
+    const float gc = g_next, bc = b_next, vc = v_next; \
+    float2 a2 = float2(0.0f); \
+    st[0] *= gc; a2 = fma(st[0].xy, kc0.xy, a2); a2 = fma(st[0].zw, kc0.zw, a2); \
+    st[1] *= gc; a2 = fma(st[1].xy, kc1.xy, a2); a2 = fma(st[1].zw, kc1.zw, a2); \
+    st[2] *= gc; a2 = fma(st[2].xy, kc2.xy, a2); a2 = fma(st[2].zw, kc2.zw, a2); \
+    st[3] *= gc; a2 = fma(st[3].xy, kc3.xy, a2); a2 = fma(st[3].zw, kc3.zw, a2); \
+    if (HAS_NEXT) { \
+        const int nxt = ((T_IDX) + 1 < 12) ? ((T_IDX) + 1) : 11; \
+        GDN_PIPE12_LOAD_VEC(k_s, k_next, nxt); \
+        g_next = g_s[nxt]; \
+        b_next = b_s[nxt]; \
+        v_next = v_s[nxt][rg]; \
+    } \
+    float p = a2.x + a2.y; \
+    p += simd_shuffle_xor(p, 4); \
+    p += simd_shuffle_xor(p, 2); \
+    p += simd_shuffle_xor(p, 1); \
+    float4 qc[4]; \
+    GDN_PIPE12_LOAD_VEC(q_s, qc, (T_IDX)); \
+    const float delta = (vc - p) * bc; \
+    float2 o2 = float2(0.0f); \
+    st[0] = fma(kc0, float4(delta), st[0]); o2 = fma(st[0].xy, qc[0].xy, o2); o2 = fma(st[0].zw, qc[0].zw, o2); \
+    st[1] = fma(kc1, float4(delta), st[1]); o2 = fma(st[1].xy, qc[1].xy, o2); o2 = fma(st[1].zw, qc[1].zw, o2); \
+    st[2] = fma(kc2, float4(delta), st[2]); o2 = fma(st[2].xy, qc[2].xy, o2); o2 = fma(st[2].zw, qc[2].zw, o2); \
+    st[3] = fma(kc3, float4(delta), st[3]); o2 = fma(st[3].xy, qc[3].xy, o2); o2 = fma(st[3].zw, qc[3].zw, o2); \
+    pq4[(T_IDX) & 3] = o2.x + o2.y; \
+}
+
+#define GDN_PIPE12_STEP_RED(T_IDX, RED_BASE) { \
+    const float4 kc0 = k_next[0], kc1 = k_next[1], kc2 = k_next[2], kc3 = k_next[3]; \
+    const float gc = g_next, bc = b_next, vc = v_next; \
+    float2 a2 = float2(0.0f); \
+    st[0] *= gc; a2 = fma(st[0].xy, kc0.xy, a2); a2 = fma(st[0].zw, kc0.zw, a2); \
+    st[1] *= gc; a2 = fma(st[1].xy, kc1.xy, a2); a2 = fma(st[1].zw, kc1.zw, a2); \
+    st[2] *= gc; a2 = fma(st[2].xy, kc2.xy, a2); a2 = fma(st[2].zw, kc2.zw, a2); \
+    st[3] *= gc; a2 = fma(st[3].xy, kc3.xy, a2); a2 = fma(st[3].zw, kc3.zw, a2); \
+    GDN_PIPE12_LOAD_VEC(k_s, k_next, (T_IDX) + 1); \
+    g_next = g_s[(T_IDX) + 1]; \
+    b_next = b_s[(T_IDX) + 1]; \
+    v_next = v_s[(T_IDX) + 1][rg]; \
+    GDN_PIPE12_REDUCE4((RED_BASE)); \
+    float p = a2.x + a2.y; \
+    p += simd_shuffle_xor(p, 4); \
+    p += simd_shuffle_xor(p, 2); \
+    p += simd_shuffle_xor(p, 1); \
+    float4 qc[4]; \
+    GDN_PIPE12_LOAD_VEC(q_s, qc, (T_IDX)); \
+    const float delta = (vc - p) * bc; \
+    float2 o2 = float2(0.0f); \
+    st[0] = fma(kc0, float4(delta), st[0]); o2 = fma(st[0].xy, qc[0].xy, o2); o2 = fma(st[0].zw, qc[0].zw, o2); \
+    st[1] = fma(kc1, float4(delta), st[1]); o2 = fma(st[1].xy, qc[1].xy, o2); o2 = fma(st[1].zw, qc[1].zw, o2); \
+    st[2] = fma(kc2, float4(delta), st[2]); o2 = fma(st[2].xy, qc[2].xy, o2); o2 = fma(st[2].zw, qc[2].zw, o2); \
+    st[3] = fma(kc3, float4(delta), st[3]); o2 = fma(st[3].xy, qc[3].xy, o2); o2 = fma(st[3].zw, qc[3].zw, o2); \
+    pq4[(T_IDX) & 3] = o2.x + o2.y; \
+}
+
+kernel void gdn_recur_pipe12_m3u(
+        device const float *conv_out [[buffer(0)]],
+        device const float *ba_in    [[buffer(1)]],
+        device const half  *rec_in   [[buffer(2)]],
+        device       half  *rec_out  [[buffer(3)]],
+        device       float *gdn_out  [[buffer(4)]],
+        constant     GdnArgs &a      [[buffer(5)]],
+        uint2  tgid2 [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    constexpr int TB = 12, DB = 16, NT = 128;
+    const uint dv0    = tgid2.x * 16u;
+    const uint h      = tgid2.y;
+    const uint kh_idx = h & 15u;
+    const uint rg     = tid >> 3;
+    const uint seg    = tid & 7u;
+    const int  T      = (int)a.T;
+
+    threadgroup half  k_s[TB][128];
+    threadgroup half  q_s[TB][128];
+    threadgroup float v_s[TB][DB];
+    threadgroup float y_s[TB][DB];
+    threadgroup float g_s[TB];
+    threadgroup float b_s[TB];
+
+    // Coalesced load of S[h][k=0..127][v=dv0..dv0+15] via k_s (first 2048 halfs = 128x16)!
+    device const half *S_src = rec_in  + (size_t)h * 16384u;
+    device       half *S_dst = rec_out + (size_t)h * 16384u;
+    threadgroup half  *s_tmp = &k_s[0][0];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint idx4 = (uint)(m * NT) + (uint)tid;
+        const uint kr   = idx4 >> 2;
+        const uint vc4  = idx4 & 3u;
+        ((threadgroup half4 *)s_tmp)[idx4] = ((device const half4 *)(S_src + (size_t)kr * 128u + dv0))[vc4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 st[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint k0 = 4u * (seg + (uint)(8 * i));
+        st[i] = float4(float(s_tmp[(k0 + 0u) * 16u + rg]),
+                       float(s_tmp[(k0 + 1u) * 16u + rg]),
+                       float(s_tmp[(k0 + 2u) * 16u + rg]),
+                       float(s_tmp[(k0 + 3u) * 16u + rg]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float *q_base = conv_out + (size_t)kh_idx * 128u;
+    device const float *k_base = conv_out + 2048u + (size_t)kh_idx * 128u;
+    device const float *v_base = conv_out + 4096u + (size_t)h * 128u + dv0;
+    device       float *y_base = gdn_out  + (size_t)h * 128u + dv0;
+
+    half4  pk[3], pq[3];
+    float4 pv = float4(0.0f);
+    float  pg = 1.0f, pb = 0.0f;
+
+#define GDN_PIPE12_FETCH(T0N) { \
+    const int ttn = min(TB, T - (T0N)); \
+    const int lim_kq = ttn * 32; \
+    for (int j = 0; j < 3; ++j) { \
+        const int p = (int)tid + j * NT; \
+        if (p < lim_kq) { \
+            const int r = p >> 5, c4 = p & 31; \
+            const size_t off = (size_t)((T0N) + r) * 8192u + (size_t)(4 * c4); \
+            pk[j] = half4(*(device const float4 *)(k_base + off)); \
+            pq[j] = half4(*(device const float4 *)(q_base + off)); \
+        } \
+    } \
+    if ((int)tid < ttn * 4) { \
+        const int r = (int)tid >> 2, c4 = (int)tid & 3; \
+        pv = *(device const float4 *)(v_base + (size_t)((T0N) + r) * 8192u + (size_t)(4 * c4)); \
+    } \
+    if ((int)tid < ttn) { \
+        const size_t boff = (size_t)((T0N) + (int)tid) * 64u + h; \
+        pb = ba_in[boff]; \
+        pg = fast::exp(ba_in[boff + 32u]); \
+    } \
+}
+
+    if (T > 0) GDN_PIPE12_FETCH(0)
+
+    float4 k_next[4];
+    float  g_next = 1.0f, b_next = 0.0f, v_next = 0.0f;
+    float  pq4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int t0 = 0; t0 < T; t0 += TB) {
+        const int tt = min(TB, T - t0);
+        const int lim_kq = tt * 32;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int p = (int)tid + j * NT;
+            if (p < lim_kq) {
+                const int r = p >> 5, c4 = p & 31;
+                *(threadgroup half4 *)(&k_s[r][4 * c4]) = pk[j];
+                *(threadgroup half4 *)(&q_s[r][4 * c4]) = pq[j];
+            }
+        }
+        if ((int)tid < tt * 4) {
+            const int r = (int)tid >> 2, c4 = (int)tid & 3;
+            *(threadgroup float4 *)(&v_s[r][4 * c4]) = pv;
+        }
+        if ((int)tid < tt) {
+            g_s[tid] = pg;
+            b_s[tid] = pb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (t0 + TB < T) GDN_PIPE12_FETCH(t0 + TB)
+
+        GDN_PIPE12_LOAD_VEC(k_s, k_next, 0);
+        g_next = g_s[0];
+        b_next = b_s[0];
+        v_next = v_s[0][rg];
+
+        if (tt == TB) {
+            GDN_PIPE12_STEP(0,  true)
+            GDN_PIPE12_STEP(1,  true)
+            GDN_PIPE12_STEP(2,  true)
+            GDN_PIPE12_STEP(3,  true)
+            GDN_PIPE12_STEP_RED(4, 0)
+            GDN_PIPE12_STEP(5,  true)
+            GDN_PIPE12_STEP(6,  true)
+            GDN_PIPE12_STEP(7,  true)
+            GDN_PIPE12_STEP_RED(8, 4)
+            GDN_PIPE12_STEP(9,  true)
+            GDN_PIPE12_STEP(10, true)
+            GDN_PIPE12_STEP(11, false)
+            GDN_PIPE12_REDUCE4(8)
+        } else {
+            for (int t = 0; t < tt; ++t) {
+                const float4 kc0 = k_next[0], kc1 = k_next[1], kc2 = k_next[2], kc3 = k_next[3];
+                const float gc = g_next, bc = b_next, vc = v_next;
+                float2 a2 = float2(0.0f);
+                st[0] *= gc; a2 = fma(st[0].xy, kc0.xy, a2); a2 = fma(st[0].zw, kc0.zw, a2);
+                st[1] *= gc; a2 = fma(st[1].xy, kc1.xy, a2); a2 = fma(st[1].zw, kc1.zw, a2);
+                st[2] *= gc; a2 = fma(st[2].xy, kc2.xy, a2); a2 = fma(st[2].zw, kc2.zw, a2);
+                st[3] *= gc; a2 = fma(st[3].xy, kc3.xy, a2); a2 = fma(st[3].zw, kc3.zw, a2);
+                if (t + 1 < tt) {
+                    GDN_PIPE12_LOAD_VEC(k_s, k_next, t + 1);
+                    g_next = g_s[t + 1];
+                    b_next = b_s[t + 1];
+                    v_next = v_s[t + 1][rg];
+                }
+                float p = a2.x + a2.y;
+                p += simd_shuffle_xor(p, 4);
+                p += simd_shuffle_xor(p, 2);
+                p += simd_shuffle_xor(p, 1);
+                float4 qc[4];
+                GDN_PIPE12_LOAD_VEC(q_s, qc, t);
+                const float delta = (vc - p) * bc;
+                float2 o2 = float2(0.0f);
+                st[0] = fma(kc0, float4(delta), st[0]); o2 = fma(st[0].xy, qc[0].xy, o2); o2 = fma(st[0].zw, qc[0].zw, o2);
+                st[1] = fma(kc1, float4(delta), st[1]); o2 = fma(st[1].xy, qc[1].xy, o2); o2 = fma(st[1].zw, qc[1].zw, o2);
+                st[2] = fma(kc2, float4(delta), st[2]); o2 = fma(st[2].xy, qc[2].xy, o2); o2 = fma(st[2].zw, qc[2].zw, o2);
+                st[3] = fma(kc3, float4(delta), st[3]); o2 = fma(st[3].xy, qc[3].xy, o2); o2 = fma(st[3].zw, qc[3].zw, o2);
+                float o = o2.x + o2.y;
+                o += simd_shuffle_xor(o, 4);
+                o += simd_shuffle_xor(o, 2);
+                o += simd_shuffle_xor(o, 1);
+                if (seg == 0) y_s[t][rg] = o;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if ((int)tid < tt * 4) {
+            const int r = (int)tid >> 2, c4 = (int)tid & 3;
+            *(device float4 *)(y_base + (size_t)(t0 + r) * 4096u + (size_t)(4 * c4)) =
+                *(threadgroup float4 *)(&y_s[r][4 * c4]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#undef GDN_PIPE12_FETCH
+#undef GDN_PIPE12_STEP
+#undef GDN_PIPE12_STEP_RED
+#undef GDN_PIPE12_REDUCE4
+#undef GDN_PIPE12_LOAD_VEC
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint k0 = 4u * (seg + (uint)(8 * i));
+        s_tmp[(k0 + 0u) * 16u + rg] = half(st[i].x);
+        s_tmp[(k0 + 1u) * 16u + rg] = half(st[i].y);
+        s_tmp[(k0 + 2u) * 16u + rg] = half(st[i].z);
+        s_tmp[(k0 + 3u) * 16u + rg] = half(st[i].w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint idx4 = (uint)(m * NT) + (uint)tid;
+        const uint kr   = idx4 >> 2;
+        const uint vc4  = idx4 & 3u;
+        ((device half4 *)(S_dst + (size_t)kr * 128u + dv0))[vc4] = ((threadgroup half4 *)s_tmp)[idx4];
+    }
+}
+
+// ============================================================================
 // M3 Ultra Fast mHC Mix (FP16 xn_h + MPS mhc_down + vectorized row-major mhc_up_f16)
 //   Halves xn DRAM traffic (66 MB vs 133 MB @ 4K), runs mhc_down on MPS FP16,
 //   and eliminates 16-iter scalar shmem scatter in mhc_up.
@@ -7729,9 +8009,10 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
         device const float *w_up_sc [[buffer(3)]], // [4, 2048] float
         device       float *cur_f32 [[buffer(4)]], // [T, 2048] float
         constant     uint  &T       [[buffer(5)]],
-        threadgroup  char  *shmem   [[threadgroup(0)]], // 8192 bytes
+        threadgroup  char  *shmem   [[threadgroup(0)]], // 8192 bytes (4 TGs/core high occupancy!)
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     constexpr int NR0 = 64, NR1 = 32, NK = 32, NL0 = 2, NL1 = 4;
     threadgroup half *sa = (threadgroup half *)(shmem);
@@ -7751,9 +8032,12 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
     const short ly_b      = (short)(tiitg / NL1) % 8;
     const short iy        = 8 * (short)(tiitg % NL1);
 
-    float4 mix_reg[4];
+    const int row_base = (int)(sgitg >> 1) * 16 + (int)mma_lane_fm(tiisg);
+    const int col_base = (int)(sgitg & 1)  * 32 + (int)mma_lane_fn(tiisg);
+
+    float2 mix_reg[8];
     #pragma unroll
-    for (int m = 0; m < 4; m++) mix_reg[m] = float4(0.0f);
+    for (short i = 0; i < 8; i++) mix_reg[i] = float2(0.0f);
 
     simdgroup_half8x8 ma[4];
     simdgroup_half8x8 mb[2];
@@ -7806,37 +8090,26 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
             }
         }
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup float *temp_str = ((threadgroup float *)shmem) + 32 * (sgitg & 1) + 16 * (sgitg >> 1) * NR0;
+        // Direct register epilogue: ZERO simdgroup_store, ZERO epilogue barriers, 8 KB shmem!
         #pragma unroll
         for (short i = 0; i < 8; i++) {
-            simdgroup_store(mc[i], temp_str + 8 * (i & 3) + 8 * NR0 * (i >> 2), NR0, 0, false);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        threadgroup float4 *base_str4 = (threadgroup float4 *)shmem;
-        #pragma unroll
-        for (int m = 0; m < 4; m++) {
-            int idx4 = (int)tiitg + m * 128;
-            int j    = idx4 >> 4;
-            int col4 = idx4 & 15;
+            const int j = row_base + (int)(i >> 2) * 8;
+            const int c = col_base + (int)(i & 3)  * 8;
             if (j < (int)nr1) {
-                float4 sc4 = *(device const float4 *)(w_up_sc + h * 2048 + r0 + col4 * 4);
-                float4 g4  = base_str4[idx4] * sc4;
-                float4 x4  = float4(*(device const half4 *)(xn_h + ((size_t)(r1 + j) * 4 + h) * 2048 + (r0 + col4 * 4)));
-                mix_reg[m] += x4 / (1.0f + exp(-g4));
+                const float2 sc2 = *(device const float2 *)(w_up_sc + h * 2048 + r0 + c);
+                const float2 g2  = float2(mc[i].thread_elements()[0], mc[i].thread_elements()[1]) * sc2;
+                const float2 x2  = float2(*(device const half2 *)(xn_h + ((size_t)(r1 + j) * 4 + h) * 2048 + r0 + c));
+                mix_reg[i] += x2 / (1.0f + fast::exp(-g2));
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     #pragma unroll
-    for (int m = 0; m < 4; m++) {
-        int idx4 = (int)tiitg + m * 128;
-        int j    = idx4 >> 4;
-        int col4 = idx4 & 15;
+    for (short i = 0; i < 8; i++) {
+        const int j = row_base + (int)(i >> 2) * 8;
+        const int c = col_base + (int)(i & 3)  * 8;
         if (j < (int)nr1) {
-            *(device float4 *)(cur_f32 + (size_t)(r1 + j) * 2048 + (r0 + col4 * 4)) = mix_reg[m] * 0.25f;
+            *(device float2 *)(cur_f32 + (size_t)(r1 + j) * 2048 + r0 + c) = mix_reg[i] * 0.25f;
         }
     }
 }

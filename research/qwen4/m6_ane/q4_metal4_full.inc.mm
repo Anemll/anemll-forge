@@ -2132,6 +2132,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_m3u_qsa_pre     = nil;   // FP16 KV prefill attention, 4 tokens/TG
     id<MTLComputePipelineState>  pso_m3u_gdn_prep    = nil;   // M3U in-place GDN Q/K L2-norm + beta/log_g
     id<MTLComputePipelineState>  pso_m3u_gdn_c8      = nil;   // M3U register-resident C=8 GDN recurrence
+    id<MTLComputePipelineState>  pso_m3u_gdn_pipe12  = nil;   // M3U software-pipelined 12-tok FP32-state GDN recurrence
     id<MTLComputePipelineState>  pso_m3u_mhc_comb_moe    = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_comb_single = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_norm        = nil;
@@ -2608,7 +2609,7 @@ static inline void m4_encode_hc_mix_cb(
             [enc dispatchThreads:MTLSizeMake(260, uT, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
             m4_conc_barrier(enc);
 
-            // 5. Fused vectorized row-major Up + Sigmoid + Mix directly from FP16 xn_h & lo_f16!
+            // 5. Fused direct-register Up + Sigmoid + Mix (8 KB shmem high occupancy!)
             [enc setComputePipelineState:s->pso_m3u_mhc_up];
             [enc setBuffer:s->buf_m3u_x_f16    offset:0               atIndex:0];
             [enc setBuffer:eng->buf_hc_scratch offset:lo_off          atIndex:1];
@@ -5950,7 +5951,7 @@ static void m4_save_prefill_h(q4h_engine_t *eng, q4_m4_state *s, int T) {
 static inline void m4_encode_gdn_recur_chunk(
         q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
         const M4LayerWeights &L, int g, int rd_ping, int wr_ping, const GdnArgsHost &ga) {
-    if (s->m3u_opt && s->pso_m3u_gdn_prep && s->pso_m3u_gdn_c8) {
+    if (s->m3u_opt && s->pso_m3u_gdn_prep && (s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) {
         const uint32_t uT = ga.T;
         [enc setComputePipelineState:s->pso_m3u_gdn_prep];
         [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
@@ -5960,6 +5961,17 @@ static inline void m4_encode_gdn_recur_chunk(
         [enc setBytes:&uT length:4 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(32, uT, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         m4_conc_barrier(enc);
+        if (s->pso_m3u_gdn_pipe12) {
+            [enc setComputePipelineState:s->pso_m3u_gdn_pipe12];
+            [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
+            [enc setBuffer:s->buf_ba                         offset:0 atIndex:1];
+            [enc setBuffer:s->gdn_rec_state[rd_ping][g]      offset:0 atIndex:2];
+            [enc setBuffer:s->gdn_rec_state[wr_ping][g]      offset:0 atIndex:3];
+            [enc setBuffer:s->buf_gdn_out                    offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         [enc setComputePipelineState:s->pso_m3u_gdn_c8];
         [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
         [enc setBuffer:s->buf_ba                         offset:0 atIndex:1];
@@ -7537,13 +7549,18 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     if (s->m3u_opt && !s->has_nax) {
         s->pso_m3u_gdn_prep        = mk("gdn_prep_qk_m3u");
         s->pso_m3u_gdn_c8          = mk("gdn_recur_c8_m3u");
+        const char *m3u_gp_env     = getenv("Q4H_M3U_GDN_PIPE");
+        if (!m3u_gp_env || atoi(m3u_gp_env) != 0)
+            s->pso_m3u_gdn_pipe12  = mk("gdn_recur_pipe12_m3u");
         s->pso_m3u_mhc_comb_moe    = mk("mhc_combine_moe_sh_norm_f16_m3u");
         s->pso_m3u_mhc_comb_single = mk("mhc_combine_single_norm_f16_m3u");
         s->pso_m3u_mhc_norm        = mk("mhc_norm_f16_m3u");
         s->pso_m3u_mhc_deq         = mk("mhc_deq_q8_f16_m3u");
         s->pso_m3u_mhc_act         = mk("mhc_down_act_f16_m3u");
         s->pso_m3u_mhc_up          = mk("m4_hc_up_mix_q8_f16_m3u");
-        if (s->pso_m3u_gdn_prep && s->pso_m3u_gdn_c8)
+        if (s->pso_m3u_gdn_prep && s->pso_m3u_gdn_pipe12)
+            printf("[q4h_m4] M3 Ultra pipelined-12 FP32-state GDN recurrence on (Q4H_M3U_GDN_PIPE=1)\n");
+        else if (s->pso_m3u_gdn_prep && s->pso_m3u_gdn_c8)
             printf("[q4h_m4] M3 Ultra register-resident C=8 GDN recurrence on (Q4H_M3U_OPT=1)\n");
         if (s->pso_m3u_mhc_up && s->pso_m3u_mhc_act)
             printf("[q4h_m4] M3 Ultra FP16+MPS mHC mix on (Q4H_M3U_MPS=1)\n");
@@ -10839,20 +10856,20 @@ static void m4_hybrid_run_gpu_layers_impl(
             });
             t_cb("L0_router", [&](id<MTLCommandBuffer>, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_router(eng, pe, 0, T); });
             t_cb("L0_shexp", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_shexp_cb(eng, s, pcb, pe, 0, T); });
-            const auto &L2 = s->layers[2];
+            const auto &L2 = s->layers[3];
             int q2 = L2.qsa_idx;
             QsaFullArgsHost qa2 = { (uint32_t)pos0, uT, (uint32_t)s->max_ctx };
-            t_cb("L2_qsa_qkv", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) {
+            t_cb("L3_qsa_qkv", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) {
                 m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L2.attn_q, eng->buf_cur_f32, 0, s->buf_q_full, 0, T, 0, 1.0f, false);
                 m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L2.attn_k, eng->buf_cur_f32, 0, s->buf_k_in,   0, T, 0, 1.0f, true);
                 m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L2.attn_v, eng->buf_cur_f32, 0, s->buf_v_in,   0, T, 0, 1.0f, true);
             });
-            t_cb("L2_qsa_prep", [&](id<MTLCommandBuffer>, id<MTLComputeCommandEncoder> __strong &pe) {
-                m4_prepare_qsa_query(s, pe, 2, qa2);
+            t_cb("L3_qsa_prep", [&](id<MTLCommandBuffer>, id<MTLComputeCommandEncoder> __strong &pe) {
+                m4_prepare_qsa_query(s, pe, 3, qa2);
                 m4_encode_qsa_prep_kv(s, pe, L2, q2, qa2);
             });
-            t_cb("L2_qsa_attend", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_attend_qsa_cb(eng, s, pcb, pe, q2, qa2); });
-            t_cb("L2_qsa_out", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L2.attn_output, s->buf_gdn_out, 0, s->buf_attn_out, 0, T); });
+            t_cb("L3_qsa_attend", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_attend_qsa_cb(eng, s, pcb, pe, q2, qa2); });
+            t_cb("L3_qsa_out", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L2.attn_output, s->buf_gdn_out, 0, s->buf_attn_out, 0, T); });
             fflush(stdout);
         }
     }
