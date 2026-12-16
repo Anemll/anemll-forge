@@ -1874,7 +1874,8 @@ final class AnemllServerController: ObservableObject {
             let thermalStr = hybridThermalStrPublic()
             let spinUsEnv = getenv("Q4H_SPIN_US").flatMap { Int(String(cString: $0)) } ?? -1
             let paceMsEnv = getenv("Q4H_DECODE_PACE_MS").flatMap { Int(String(cString: $0)) } ?? 0
-            let aneShExpActive = (await snapshot.session?.getAneTelemetry().shExpActive) ?? false
+            let shState = snapshot.session?.liveShExpStateLock.withLock { $0 } ?? (active: false, mode: "off", switches: 0)
+            let aneShExpActive = shState.active
             let liveBackendSummary: String = {
                 let base = hw.shortProfileSummary
                 if snapshot.session == nil { return base }
@@ -1892,6 +1893,8 @@ final class AnemllServerController: ObservableObject {
                 "spin_us": spinUsEnv,
                 "pace_ms": paceMsEnv,
                 "ane_shexp": aneShExpActive,
+                "adaptive_shexp": shState.mode,
+                "shexp_switches": shState.switches,
                 "context": snapshot.maxCtx,
                 "ctx": snapshot.maxCtx,
                 "active_context_entry": snapshot.maxCtx,
