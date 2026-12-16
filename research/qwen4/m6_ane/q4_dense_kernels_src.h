@@ -1503,6 +1503,53 @@ INST_MM64X64_A9(q8_0,   DeqMmQ80)
 INST_MM64X64_A9(bf16,   DeqMmBf16)
 INST_MM64X64_A9(f16,    DeqMmF16)
 
+#ifndef Q4_HAS_TENSOR
+// M3 Ultra (Apple9, no NAX): Dequantize-once dense weights to FP16 + convert activations to FP16
+// so large prefill GEMMs (T >= 64) run through Apple9 MPSMatrixMultiplication at ~18.8 TFLOPS
+// instead of re-dequantizing weights per 64-token tile (~10.5 TFLOPS).
+kernel void q4_f32_to_f16_m3u(
+        device const float4 *src [[buffer(0)]],
+        device       half4  *dst [[buffer(1)]],
+        constant     uint   &n4  [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid < n4) dst[gid] = half4(src[gid]);
+}
+
+template <typename DEQ>
+kernel void q4_deq_w_f16_m3u_t(
+        device const uint8_t *w_base [[buffer(0)]],
+        device       half4   *dst    [[buffer(1)]],
+        constant     DenseMMArgs &a  [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint k16_n = a.K >> 4;
+    const uint k16 = gid.x;
+    const uint row = gid.y;
+    if (k16 >= k16_n || row >= a.N) return;
+    using block_q = typename DEQ::block_t;
+    constexpr uint NL = (uint)DEQ::NL;
+    device const block_q *xb =
+        (device const block_q *)(w_base + a.w_off + (size_t)row * a.row_bytes) + (k16 / NL);
+    half4x4 ta;
+    DEQ::deq(xb, (short)(k16 % NL), ta);
+    device half4 *out = dst + ((size_t)row * k16_n + k16) * 4;
+    out[0] = ta[0];
+    out[1] = ta[1];
+    out[2] = ta[2];
+    out[3] = ta[3];
+}
+
+#define INST_DEQ_W_F16_M3U(TAG, DEQ) \
+template [[host_name("q4_deq_w_f16_m3u_" #TAG)]] kernel void q4_deq_w_f16_m3u_t<DEQ>( \
+    device const uint8_t *, device half4 *, constant DenseMMArgs &, uint2);
+
+INST_DEQ_W_F16_M3U(q5_K,   DeqMmQ5K)
+INST_DEQ_W_F16_M3U(q4_K,   DeqMmQ4K)
+INST_DEQ_W_F16_M3U(iq4_xs, DeqMmIq4Xs)
+INST_DEQ_W_F16_M3U(q6_K,   DeqMmQ6K)
+INST_DEQ_W_F16_M3U(q8_0,   DeqMmQ80)
+INST_DEQ_W_F16_M3U(bf16,   DeqMmBf16)
+#endif
+
 #ifdef Q4_HAS_TENSOR
 // ============================================================================
 // 1f-3. Metal 4 NAX dense projections. Keep the 4 KiB weight tile and
