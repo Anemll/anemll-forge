@@ -940,6 +940,7 @@ actor Qwen4HybridSession {
     let kvCacheFormat: HybridKVCacheFormat
     nonisolated let liveDecodeProfileLock = OSAllocatedUnfairLock<DecodeCycleProfile?>(initialState: nil)
     nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int, budgetSec: Double, allowedBurstSec: Double, zone: String)>(initialState: (false, "off", 0, 15.0, 0.0, "static"))
+    nonisolated let liveAneCallsLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var aneShExpEnabled: Bool = false
     private let adaptiveShExpMode: String
     private var gpuBurstBudgetSec: Double = 15.0
@@ -1023,11 +1024,17 @@ actor Qwen4HybridSession {
         aneActiveMsTotal += dtMs
     }
 
+    private var totalSessionAneCalls: UInt64 {
+        let tot = aneCallsSession + (aneShExpRunner?.sessionCalls ?? 0) + (prefillShRunner?.sessionCalls ?? 0)
+        liveAneCallsLock.withLock { $0 = tot }
+        return tot
+    }
+
     func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int, gdnLayers: Int, shExpActive: Bool, shExpAdaptive: Bool) {
         let shC = (aneShExpRunner?.calls ?? 0) + (prefillShRunner?.calls ?? 0)
-        let shS = (aneShExpRunner?.sessionCalls ?? 0) + (prefillShRunner?.sessionCalls ?? 0)
         let shW = (aneShExpRunner?.waitMs ?? 0) + (prefillShRunner?.waitMs ?? 0)
-        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled, adaptiveShExpMode != "off")
+        let sessionTot = totalSessionAneCalls
+        return (aneCallsTotal + shC, sessionTot, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled, adaptiveShExpMode != "off")
     }
 
     private struct AdaptiveShExpTurnTracker {
@@ -2881,7 +2888,7 @@ actor Qwen4HybridSession {
                         q4h_m4_hybrid_run_gpu_layers(eng, Int32(cur), Int32(sliceEnd), Int32(T), Int32(pos), saveGdnRb, useSeqPf, false)
                         msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - ts0) * 1e3
                         cur = sliceEnd
-                        onLayerProgress?(cur, aneCallsSession)
+                        onLayerProgress?(cur, totalSessionAneCalls)
                     }
                     prevTileCommitted = nil
                 } else {
@@ -2891,7 +2898,7 @@ actor Qwen4HybridSession {
                 }
                 il = end
                 if !(onLayerProgress != nil && T >= 128 && !canHandoffToAne) {
-                    onLayerProgress?(il, aneCallsSession)
+                    onLayerProgress?(il, totalSessionAneCalls)
                 }
             } else if let L = layers[il], (T <= 6 || T < 1024 || L.fnGdnP128 != nil || !useStreamGdn30) {
                 if T <= 6, let b6 = s6 {
@@ -3055,7 +3062,7 @@ actor Qwen4HybridSession {
                     }
                 }
                 il += 1
-                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
+                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, totalSessionAneCalls) }
             } else {
                 // Streamed GDN30 ANE prefill layer (chunks 1..9: <=2 chunks in RAM, 0 MB kept for decode, exact GDN state sync!)
                 let chunkId = il / 4
@@ -3232,7 +3239,7 @@ actor Qwen4HybridSession {
                     }
                 }
                 il += 1
-                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
+                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, totalSessionAneCalls) }
             }
         }
         syncWaitGroup(gpuPostGroup)
@@ -3284,7 +3291,7 @@ actor Qwen4HybridSession {
         // Signal prefill start immediately so UI reflects work even during first-time p128 resource load.
         onProgress?(PrefillProgress(
             doneTokens: 0, totalTokens: N, tps: 0,
-            chunkIndex: 1, totalChunks: 1, aneCalls: aneCallsSession
+            chunkIndex: 1, totalChunks: 1, aneCalls: totalSessionAneCalls
         ))
 
         if N >= 64 {
@@ -3337,7 +3344,7 @@ actor Qwen4HybridSession {
                 lastEmitLock.withLock { $0 = now }
                 onProgress(PrefillProgress(
                     doneTokens: baseDone, totalTokens: N, tps: tpsNow,
-                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: aneCallsSession
+                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: totalSessionAneCalls
                 ))
             }
 
@@ -3394,7 +3401,7 @@ actor Qwen4HybridSession {
                 lastEmitLock.withLock { $0 = now }
                 onProgress(PrefillProgress(
                     doneTokens: idx, totalTokens: N, tps: Double(idx) / dt,
-                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: aneCallsSession
+                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: totalSessionAneCalls
                 ))
             }
         }
@@ -3695,7 +3702,7 @@ actor Qwen4HybridSession {
             let p0 = decodeUtf8Chunk(detokenizeBytes(nextTok))
             if !p0.isEmpty {
                 fullText += p0
-                onToken(p0, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
+                onToken(p0, 0.0, 0.0, 1.0, totalSessionAneCalls, 0.0)
             }
         }
         var hitEog = q4h_is_eog(eng, nextTok)
@@ -3770,6 +3777,7 @@ actor Qwen4HybridSession {
                 let now = CFAbsoluteTimeGetCurrent()
                 let elSec = max(now - tDec0, 1e-6)
                 stepAdaptiveShExpTurn(&adaptiveTurn, now: now)
+                _ = totalSessionAneCalls
                 let st = getStats()
                 let hitPct = (st.slru_hits + st.slru_misses > 0)
                     ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
@@ -3780,9 +3788,10 @@ actor Qwen4HybridSession {
             }
         }
         let tailFlush = decodeUtf8Chunk([], flush: true)
+        _ = totalSessionAneCalls
         if !tailFlush.isEmpty {
             fullText += tailFlush
-            onToken(tailFlush, 0.0, 0.0, 1.0, aneCallsSession, 0.0)
+            onToken(tailFlush, 0.0, 0.0, 1.0, totalSessionAneCalls, 0.0)
         }
         let decSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
         let nDec = max(0, genCount - 1)
@@ -4050,6 +4059,7 @@ actor Qwen4HybridSession {
         cachedServerTokens = rawToks
         let preSec = max(CFAbsoluteTimeGetCurrent() - tPre0, 1e-6)
         let preTps = Double(deltaToks.count) / preSec
+        _ = totalSessionAneCalls
         onPrefillDone?(rawToks.count, deltaToks.count, reusedToks, preSec, preTps, pos)
 
         resetTimersAndStats()
@@ -4225,6 +4235,7 @@ actor Qwen4HybridSession {
                 let now = CFAbsoluteTimeGetCurrent()
                 let elSec = max(now - tDec0, 1e-6)
                 stepAdaptiveShExpTurn(&adaptiveTurn, now: now)
+                _ = totalSessionAneCalls
                 let st = getStats()
                 let hitPct = (st.slru_hits + st.slru_misses > 0)
                     ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
@@ -4284,6 +4295,7 @@ actor Qwen4HybridSession {
         }
 
         let tailFlush = decodeUtf8Chunk([], flush: true)
+        _ = totalSessionAneCalls
         if !tailFlush.isEmpty {
             fullText += tailFlush
             onChunk(tailFlush, 0.0, pos, 0.0, 1.0, genCount)

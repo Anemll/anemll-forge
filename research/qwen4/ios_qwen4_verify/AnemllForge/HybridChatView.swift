@@ -1048,6 +1048,9 @@ final class HybridChatViewModel: ObservableObject {
         if sample.hitPct > 0 { slruHitPct = sample.hitPct }
         if sample.tokensPerCycle > 0 { mtpTokPerCyc = sample.tokensPerCycle }
         aneCalls = sample.calls
+        if let sess = session {
+            aneShExpActive = sess.liveShExpStateLock.withLock { $0.active }
+        }
         if sample.aneMs > 0 { aneMsPerCyc = sample.aneMs }
     }
 
@@ -4769,13 +4772,15 @@ private struct RamBudgetSheet: View {
                 if ModelWeightsManager.isSupportedIphoneA20 {
                     Section {
                         Picker("Decode shared experts", selection: $draftDecodeSharedMode) {
-                            Text("Adaptive GPU→ANE 40L (Recommended)").tag(HybridDecodeSharedMode.adaptive)
-                            Text("ANE 40L (Sustained)").tag(HybridDecodeSharedMode.ane)
-                            Text("GPU (Short Burst Only)").tag(HybridDecodeSharedMode.gpu)
+                            Text("Adaptive").tag(HybridDecodeSharedMode.adaptive)
+                            Text("ANE 40L").tag(HybridDecodeSharedMode.ane)
+                            Text("GPU").tag(HybridDecodeSharedMode.gpu)
                         }
-                        .pickerStyle(.menu)
+                        .pickerStyle(.segmented)
                         Toggle("Pin hot experts in RAM", isOn: $draftPinExpertCache)
                             .tint(.cyan)
+                    } header: {
+                        Text("Decode Shared Experts")
                     } footer: {
                         Text("Adaptive (Recommended on A20 Pro) runs short 0–15s bursts on GPU (33–39 t/s) using a leaky-bucket thermal budget, then switches in <1 µs to 40L ANE before the ~30s 3.1× GPU thermal cliff (+54% more tokens over 3 min; 16–26 t/s at 28K context). ANE 40L stays on ANE continuously for coolest sustained throughput. GPU stays on Metal GPU only (fastest for brief replies, throttles after ~30s). Pinning hot experts is off by default on 12 GB iPhones.")
                     }

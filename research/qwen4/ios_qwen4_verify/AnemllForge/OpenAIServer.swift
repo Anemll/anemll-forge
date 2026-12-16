@@ -1628,6 +1628,10 @@ final class AnemllServerController: ObservableObject {
         boundViewModel?.coreAiRecompileNotice = nil
         boundViewModel?.prefillTps = preTps
         boundViewModel?.currentCtxPos = ctxUsed
+        if let sess = boundViewModel?.activeSession {
+            boundViewModel?.aneCalls = sess.liveAneCallsLock.withLock { $0 }
+            boundViewModel?.aneShExpActive = sess.liveShExpStateLock.withLock { $0.active }
+        }
         boundViewModel?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
         boundViewModel?.thermal = hybridThermalStrPublic()
         let line = String(format: "Generating · Prefill %d tok @ %.0f t/s", prefilledTokens, preTps)
@@ -1653,9 +1657,18 @@ final class AnemllServerController: ObservableObject {
         boundViewModel?.currentCtxPos = ctxUsed
         boundViewModel?.slruHitPct = hitPct
         boundViewModel?.mtpTokPerCyc = tokPerCyc
+        var shTag = ""
+        if let sess = boundViewModel?.activeSession {
+            boundViewModel?.aneCalls = sess.liveAneCallsLock.withLock { $0 }
+            let shState = sess.liveShExpStateLock.withLock { $0 }
+            boundViewModel?.aneShExpActive = shState.active
+            if shState.mode != "off" {
+                shTag = shState.active ? " · ANE 40L" : " · GPU burst"
+            }
+        }
         boundViewModel?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
         boundViewModel?.thermal = hybridThermalStrPublic()
-        let line = String(format: "Generating · %.1f t/s · %d tok", decTps, genCount)
+        let line = String(format: "Generating · %.1f t/s · %d tok%@", decTps, genCount, shTag)
         activeActivityLine = line
         boundViewModel?.statusText = line
     }
@@ -1698,6 +1711,10 @@ final class AnemllServerController: ObservableObject {
             boundViewModel?.isGenerating = false
             boundViewModel?.isPrefilling = false
             boundViewModel?.coreAiRecompileNotice = nil
+            if let sess = boundViewModel?.activeSession {
+                boundViewModel?.aneCalls = sess.liveAneCallsLock.withLock { $0 }
+                boundViewModel?.aneShExpActive = sess.liveShExpStateLock.withLock { $0.active }
+            }
             boundViewModel?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
             boundViewModel?.thermal = hybridThermalStrPublic()
             if isListening {
