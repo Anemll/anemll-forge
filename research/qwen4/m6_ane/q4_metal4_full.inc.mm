@@ -2098,6 +2098,7 @@ struct q4_m4_state {
     bool                         resident_graph_moe8 = false;
     bool                         is_wide_a9_resident = false;
     bool                         is_resident_mac     = false;
+    bool                         is_wide_gpu         = false;
     id<MTLBuffer>                buf_moe_ind_gu     = nil;
     id<MTLBuffer>                buf_moe_ind_dn     = nil;
     id<MTLBuffer>                buf_tok_embd_bf16  = nil;
@@ -6664,6 +6665,10 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->duo_tail = s->duo_long && accelerate_tail && s->kv_tail;
     s->is_wide_a9_resident = !eng->has_nax && eng->mmap_direct_experts;
     s->is_resident_mac     = eng->mmap_direct_experts;
+    {
+        NSString *gname = eng->dev.name ?: @"";
+        s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
+    }
     s->compact_drafts = s->duo_tail && compact;
     s->retrieval_drafts = s->duo_tail && profile == Q4H_LONG_DUO_RETRIEVAL;
     if (s->duo_tail) printf("[q4h_m4] Duo Accelerate tail profile active\n");
@@ -9853,7 +9858,7 @@ static void m4_hybrid_run_gpu_layers_impl(
                 static int s_moe_gu_f16 = -1;
                 if (s_moe_gu_f16 < 0) {
                     const char *ef = getenv("Q4H_MOE_GU_F16");
-                    s_moe_gu_f16 = ef ? atoi(ef) : (!s->has_nax ? 1 : 0);
+                    s_moe_gu_f16 = ef ? atoi(ef) : (s->is_wide_gpu ? 1 : 0);
                 }
                 static int s_moe_dn_fp = -1;
                 if (s_moe_dn_fp < 0) {
