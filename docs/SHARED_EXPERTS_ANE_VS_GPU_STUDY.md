@@ -201,7 +201,22 @@ During a cold `No Game Mode` turn (`pos = 3.5K`, `allowed_burst_sec = 10.3s`, `s
 | **`t = 38.6s`** (`1,024 tok`) | `ane_sustained` | `nominal` | `8.6 ms` | `22.3 ms` | `20.4 ms` (`94.9%`) | **`85.7 ms` (`4.3×`!)** | **`13.9 tok/s`** |
 
 - **Root Cause:** Without Game Mode pinning foreground tasks to Performance cores, XNU CLPC demoted `AneShExpRunner`'s `.userInitiated` Swift Concurrency tasks (`QOS_CLASS_USER_INITIATED = 25`) onto **Efficiency cores** after ~30s of sustained ANE work — inflating `ane_ms` by **`+66 ms/cycle`** (`19.7 → 85.7 ms`) while `thermal` was still `nominal` and GPU/SSD were fast.
-- **Fix (`bb6e372`):** Enabled the dedicated `com.anemll.qwen4.ane_shexp` serial GCD queue (`qos: .userInteractive`) by default for 40L ANE decode (`Q4H_ANE_SH_QUEUE != "0"`) and promoted `AneShExpRunner` completion tasks, Server HTTP inference dispatch (`OpenAIServer.swift`), and Chat decode tasks (`HybridChatView.swift`) from `.userInitiated` to **`.high` (`QOS_CLASS_USER_INTERACTIVE = 33`)** P-core QoS.
+- **Fix (`bb6e372` + `00392bd`):** Enabled the dedicated `com.anemll.qwen4.ane_shexp` serial GCD queue (`qos: .userInteractive`) by default for 40L ANE decode (`Q4H_ANE_SH_QUEUE != "0"`), promoted `AneShExpRunner` completion tasks, Server HTTP inference dispatch (`OpenAIServer.swift`), and Chat decode tasks (`HybridChatView.swift`) to **`.high` (`QOS_CLASS_USER_INTERACTIVE = 33`)** P-core QoS, and disabled `LSSupportsGameMode` in iOS `Info.plist`.
+
+### 3. Controlled 3-Minute Rerun: Game Mode ON vs. Game Mode OFF + P-Core QoS (`efefd1c`)
+
+Using the identical `max_tokens: 6000` prompt on AlexDuo (`KV8`, `48K` ctx, `Q4H_SPIN_US=1500`; note the 10:43 No-Game-Mode run followed a 35K-context session so the chassis started warm and remained `thermal: serious` across 153s cooldowns):
+
+| Mode (`180s` run, AlexDuo A20 Pro) | **Game Mode ON** *(07:42, cold)* | **Game Mode OFF + P-Core (`efefd1c`)** *(10:43, warm)* | Hardware Takeaway |
+|---|---|---|---|
+| **Adaptive (`GPU→40L ANE`)** | **`4,260 tok` (`23.9 t/s`)** · `head 5.7–17.6 ms` (`≥16.5 ms`: `3/18`) · `ane med 38.5 ms` · `nominal` | **`3,109 tok` (`17.3 t/s`)** · **`head 5.7–11.9 ms` (`≥16.5 ms`: `0/18`!)** · `ane med 42.0 ms` · `nom→serious` | **Adaptive still #1 (`+22%` vs Static ANE, `+26%` @ 80s vs Static GPU); `0/18` floor hits!** |
+| **Static 40L ANE** *(warm/serious)* | `2,663 tok` (`15.0 t/s`) · `head 5.7–18.2 ms` (`≥16.5 ms`: `11/18`) · `ane med 74.4 ms` (peak `105.4 ms`) | `2,550 tok` (`14.2 t/s`, started `serious`) · **`head 5.9–12.2 ms` (`≥16.5 ms`: `0/18`!)** · `ane med 65.7 ms` (peak `87.5 ms`) | **Zero `17.8 ms` floor hits even starting at `serious`; P-core QoS cut `ane_ms` `-9 ms` med / `-18 ms` peak** |
+| **Static GPU ShExp** *(warm/serious)* | `2,760 tok` (`15.5 t/s`, `@80s = 1,479`) · `head 5.7–17.9 ms` (`≥16.5 ms`: `14/18`) | `@80s = 1,160 tok` (`14.5 t/s`, started `serious`) · **`head 10.1–14.4 ms` (`≥16.5 ms`: `0/8`!)** *(unattended suspend @ 85s, 0 crashes)* | **Slowest mode (`-26%` vs Adaptive @ 80s); still `0/8` floor hits** |
+
+**What this proves:**
+1. **`LSSupportsGameMode = false` completely eliminated the `17.8 ms` (3.1×) CLPC floor across every single sample (`0 / 44` vs `28 / 54` with Game Mode ON)** — even when starting runs at `thermal: serious`, GPU clocks stayed smoothly in `8.6–12.2 ms` (`Adaptive` / `40L ANE`) instead of slamming to `17.8 ms`.
+2. **P-core `.userInteractive` / `.high` QoS (`bb6e372`) eliminated the `85 ms` E-core ANE spike in Adaptive mode** (`ane_ms` median `42.0 ms`, `36.2 ms` at `t=180s`, vs `38.5 ms` with Game Mode ON).
+3. **Adaptive (`GPU→40L ANE`) remains the clear winner under both Game Mode ON and Game Mode OFF** (`+54%` cold vs Static GPU; `+22%` warm vs Static 40L ANE and `+26%` @ 80s vs Static GPU).
 
 ---
 
