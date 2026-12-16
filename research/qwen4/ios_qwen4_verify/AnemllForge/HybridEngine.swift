@@ -1012,7 +1012,6 @@ actor Qwen4HybridSession {
         var prevCyc: Int = 0
         var prevHeadMs: Double = 0.0
         var allowedBurstSec: Double = 0.0
-        var floorStreakSec: Double = 0.0
     }
 
     private func setAneShExpEnabled(_ enable: Bool, zone: String, reason: String) {
@@ -1129,35 +1128,18 @@ actor Qwen4HybridSession {
                                        adaptiveShExpMode, inModeSec, tr.allowedBurstSec, headMs4, gpuBurstBudgetSec)
                     )
                     tr.switchedAt = now
-                    tr.floorStreakSec = 0.0
                 } else {
                     let curBudget = gpuBurstBudgetSec
                     liveShExpStateLock.withLock { st in st.budgetSec = curBudget }
                 }
             }
         } else {
-            // Zone 3 saturated-floor fallback: if chassis is genuinely saturated at the 17.7 ms
-            // CLPC floor (>= 16.5 ms for >= 10s straight) even on ANE, flip to GPU ShExp to
-            // avoid ANE's 50-105 ms E-core host wait (~10-15% faster cycle time while clamped).
-            if adaptiveShExpMode == "proactive" && mtpCycles >= 24 && headMs4 >= 16.5 {
-                tr.floorStreakSec += dt
-                if tr.floorStreakSec >= 10.0 {
-                    gpuBurstBudgetSec = 0.0
-                    setAneShExpEnabled(
-                        false,
-                        zone: "gpu_floor",
-                        reason: String(format: "zone3_floor head=%.1fms streak=%.1fs", headMs4, tr.floorStreakSec)
-                    )
-                    tr.switchedAt = now
-                    tr.floorStreakSec = 0.0
-                }
-            } else {
-                tr.floorStreakSec = 0.0
-                if adaptiveShExpMode == "duty" && inModeSec >= 40.0 && headMs4 <= 6.0 && !thermalNotNominal && pos < 12288 {
-                    tr.allowedBurstSec = 12.0
-                    setAneShExpEnabled(false, zone: "gpu_burst", reason: String(format: "duty_recover t=%.1fs head=%.1fms", inModeSec, headMs4))
-                    tr.switchedAt = now
-                }
+            // Stay on 40L ANE ShExp for the rest of sustained/warm turns so GPU wattage stays
+            // lower and CLPC can recover from Mid/Floor back toward Peak P-state.
+            if adaptiveShExpMode == "duty" && inModeSec >= 40.0 && headMs4 <= 6.0 && !thermalNotNominal && pos < 12288 {
+                tr.allowedBurstSec = 12.0
+                setAneShExpEnabled(false, zone: "gpu_burst", reason: String(format: "duty_recover t=%.1fs head=%.1fms", inModeSec, headMs4))
+                tr.switchedAt = now
             }
         }
     }
