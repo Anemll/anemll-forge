@@ -47,7 +47,8 @@ Because `head_ms` (`248K Q5_K` LM Head matvec) is a **100% pure Metal GPU kernel
 |---|---:|---:|---:|---:|
 | **Peak (PL2 Burst)** | **`5.7–6.0 ms`** | `1.00×` | `72–94 ms` | **`28–49 tok/s`** |
 | **Mid (Sustained Warm)** | **`7.4–8.6 ms`** | `~0.72×` | `127–164 ms` | **`18–26 tok/s`** |
-| **Floor (CLPC Power Clamp)** | **`17.4–18.0 ms`** | **`0.32×` (`3.10×` slower)** | `222–264 ms` | **`10–18 tok/s`** |
+| **Low-Mid (No-Game-Mode Sustained)** | **`12.3–13.1 ms`** | `~0.46×` | `265–277 ms` *(30K ctx)* | **`17–20 tok/s`** *(30K, `serious`)* |
+| **Floor (CLPC Power Clamp)** | **`17.3–18.0 ms`** | **`0.32×` (`3.10×` slower)** | `222–286 ms` | **`10–15 tok/s`** |
 
 ### Why We Know It Is Hardware/OS CLPC (Not an App Bug or Leak)
 1. **Survived full process kill & relaunch:** In our `Q4H_SPIN_US=0` vs. `Q4H_WAIT_EVENT=1` A/B test, we terminated and relaunched `com.anemll.forge` (`--terminate-existing`) after a 30s cooldown. The brand-new process immediately started at `t = 10s` in **Mid P-state (`head = 8.3 ms`, `ane = 42.1 ms`)** at `thermal: nominal` and hit **Floor (`17.7 ms`)** at `t = 30s` — proving the throttled state lives in iOS CLPC / SoC power budgeting, not app state.
@@ -79,21 +80,25 @@ In [`q4_metal4_full.inc.mm`](../research/qwen4/m6_ane/q4_metal4_full.inc.mm), ev
 
 ```mermaid
 flowchart LR
-    S["New Decode Turn"] --> C{"thermal == nominal\nAND idle >= 15s\nAND pos < 12,288?"}
-    C -->|"Yes (Cold Short Context)"| G["GPU ShExp Burst\n(33–39 tok/s · 73–83 ms/cyc)"]
-    C -->|"No (Long Context / Warm)"| A["40L ANE ShExp\n(Peak/Mid GPU Clock)"]
-    G --> T{"elapsed >= 15s\nOR (cycles >= 16 AND head_ms >= 7.5 ms)\nOR thermal != nominal?"}
+    S["New Decode Turn\n(Leaky-Bucket PL2 Budget 0..15s)"] --> B["Refill +0.5s/s idle\nDrain -0.6s/s prefill\nContext taper: 15s @ 0K -> 0s @ 16K"]
+    B --> C{"thermal == nominal\nAND allowedBurst >= 3.0s?"}
+    C -->|"Yes (Green ANE Tile)"| G["GPU ShExp Burst\n(33–39 tok/s · 73–83 ms/cyc)"]
+    C -->|"No (Red ANE Tile)"| A["40L ANE ShExp\n(Sustained / Long Context)"]
+    G --> T{"elapsed >= allowedBurst\nOR (cycles >= 16 AND head_ms >= 7.8 ms)\nOR thermal != nominal?"}
     T -->|"No (Short reply finishes!)"| G
     T -->|"Yes (<1 us live switch)"| A
-    A --> D["Sustained Decode\n100s Peak (5.7 ms) + 40s Mid (7.4–8.6 ms)"]
+    A --> D["Sustained Decode\nPeak/Mid/Low-Mid GPU Clock"]
 ```
 
-### Adaptive Policy Comparison (90s Pilot)
-- **`proactive` (Winner — Default on Apple A20 `h19p`):** Starts fresh turns (`pos < 12K`, `idle >= 15s`, `nominal`) on **GPU ShExp**, then proactively flips to **40L ANE ShExp at `t = 15s`** (before CLPC's ~28s cliff) or earlier if post-warmup (`cycles >= 16`) 4-cycle `head_ms >= 7.5 ms` or `thermal != nominal`.
+### Adaptive Policy & Leaky-Bucket Budget (`c3372f0` / `80ebd9e` / `aca5393`)
+- **`proactive` with Leaky-Bucket PL2 Budget (Winner — Default on Apple A20 `h19p`):** Models A20 Pro's short-term GPU thermal/power budget as a `0..15s` bucket (`+0.5s` per idle second, `-0.6s` per prefill second, linearly tapered `15s @ 0K → 0s @ 16K`, zeroed whenever `thermal != nominal`, minimum `3.0s` hysteresis). Starts eligible turns on **GPU ShExp** (UI `ANE` tile **green**, Server banner `· GPU burst`), then proactively flips in `< 1 µs` to **40L ANE ShExp** (UI `ANE` tile **red**, Server banner `· ANE 40L`) when the budget drains, `thermal != nominal`, or post-warmup (`cycles >= 16`) 4-cycle `head_ms >= 7.8 ms`.
   - Verified short burst (`250`-tok C11): **100% GPU ShExp** (`sw=1`, **`33.32 tok/s`**, `head = 6.1 ms`, `ane = 14.9 ms`).
+  - Verified 4-turn `pi` workflow: Turn 4 after a 10s idle pause automatically earned a `5.8s` GPU burst (**`32.9 tok/s`**, `head = 5.8 ms`, `ane = 14.3 ms`) before switching cleanly to 40L ANE.
   - Verified 90s sustained (`3,500`-tok prompt): **`39.4 tok/s`** GPU burst at `t=10s` → seamless switch at `t=15s` → **`2,391 tok` (`27.0 tok/s` avg, `32.7 tok/s` at `t=90s`)**.
 - **`duty` (Rejected):** Flipping *back* from ANE → GPU at `t = 40s` immediately heated the GPU (`head_ms` jumped `5.7 → 8.4 ms`) and cost ~400 tokens vs. staying on ANE.
 - **`reactive` (Rejected):** Waiting until `head_ms` already degraded starts the ANE handoff with an already-depleted PL2 bucket.
+- **Zone 3 `gpu_floor` flip-back (Tested & Rejected in `80ebd9e`):** Switching back to GPU once `head_ms >= 16.5 ms` tied `ane_sustained` (`251.3 ms/cyc` vs. `242–256 ms/cyc`) while keeping the GPU hotter so CLPC could not recover out of the `17.7 ms` floor. Staying on 40L ANE once warm is strictly better.
+- **3-Way UI Control (`Adaptive | ANE 40L | GPU`):** Exposed as a segmented selector in Engine Settings (`HybridDecodeSharedMode`, default `Adaptive` on A20 Pro), with live monotonic `ANE` call telemetry in both Chat Mode and Server Mode (`+6 calls/cyc` on GPU burst → `+46 calls/cyc` on 40L ANE).
 
 ---
 
@@ -160,16 +165,58 @@ Because long-context decode (`pos >= 12K`) already imposes heavy GPU QSA attenti
 
 ---
 
-## Unified 3-Zone Model & Future Work
+## Follow-Up Findings: iOS Game Mode OFF, 30K Multi-Turn Sessions & P-Core ANE Promotion
 
-Our 3-minute data also explains why `v0.1.5` observed GPU ShExp beating 40L ANE ShExp specifically under pre-heated `serious` thermal state:
+Disabling per-app **iOS Game Mode** (via Control Center, required to use iPhone Mirroring while serving `pi` over LAN) revealed two major OS scheduling behaviors on Apple A20 Pro:
 
-1. **Zone 1 (`0–15s`, Cold Burst):** **GPU ShExp** wins (`73–83 ms/cyc`, `33–55 tok/s`).
-2. **Zone 2 (`15–150s`, Sustained Active):** **40L ANE ShExp** wins decisively by keeping GPU below CLPC's sustained power ceiling (`5.7–8.6 ms` head for 140s vs. 35s on GPU, **`+54%` total tokens**, **`1.51×–1.81×` faster task completion**).
-3. **Zone 3 (`> 150s` / Saturated Floor, `head_ms >= 16.5 ms`):** Once the chassis is genuinely thermally saturated at the `17.7 ms` floor, `GPU ShExp` (`220–239 ms/cyc`, `ane = 29–41 ms`) avoids ANE's `50–105 ms` E-core host wait under `40L ANE` (`242–277 ms/cyc`). A future **3-stage adaptive controller** (`GPU 0–15s → 40L ANE 15–150s → GPU if head_ms >= 16.5 ms sustained`) can harvest an additional `+10–15%` past the 2.5-minute mark.
+### 1. Live 30K-Context Multi-Turn Session (`No Game Mode + Adaptive 40L ANE`)
+
+Over a 25+ minute live `pi` coding session on AlexDuo (`KV8`, `48K` max ctx, `pos = 29,848`, `b5d0778` before P-core QoS promotion), **No Game Mode + Adaptive 40L ANE** sustained **`17.1–17.4 tok/s` even at `thermal: serious`**:
+
+| Metric (AlexDuo A20 Pro, `KV8`, `48K` ctx) | **No Game Mode · Prev Turn** (`pos ~28K`, `1,502 tok`, `87.7s`) | **No Game Mode · Live Turn** (`pos 29,848`, `1,755 tok`, `100.6s`) | **Single 8.6-Min Uninterrupted Turn** (`pos 10.1K`, `6,580 tok`, `518s`) | **Game Mode ON · GPU ShExp** (`pos 25.6K`, `3,471 tok`, `321s`) |
+|---|---:|---:|---:|---:|
+| **Decode Speed** | **`17.1 tok/s`** (`MTP5 4.74`) | **`17.4 tok/s`** (`MTP5 4.58`) | `12.7 avg / 14.8 rec` (`MTP5 3.92`) | `10.8 tok/s` |
+| **`head_ms` (GPU Clock)** | **`13.1 ms`** *(Low-Mid DVFS)* | **`12.3 ms`** *(Low-Mid DVFS)* | `17.3–17.8 ms` *(Floor)* | `17.7 ms` *(Floor)* |
+| **`moe_gpu_ms`** | `42.4 ms` | **`39.4 ms`** | `63.8 ms` | `~62 ms` |
+| **`trunk_gpu_ms` (QSA + GDN)** | `102.7 ms` | `97.9 ms` | `94.3 ms` | — |
+| **`mtp_ms`** | `31.0 ms` | `28.4 ms` | `27.4 ms` | — |
+| **`ane_ms` (6L GDN + 40L Sh)** | `40.6 ms` | **`34.7 ms`** | `50.2–62.9 ms` | — |
+| **`moe_io_ms` / SLRU Hit** | `49.4 ms` (`84.9%`) | `53.3 ms` (`83.4%`) | `40.1 ms` (`91.6%`) | — |
+| **`cycle_ms`** | `276.7 ms` | `269.1 ms` | `264.6–273.2 ms` | `286.1 ms` |
+| **Thermal State** | `serious` | **`serious`** | `fair → nominal` *(still floored!)* | `fair` |
+| **Memory (`RAM` / `Avail` / `Comp`)** | `2.79 GB` / `5.80 GB` / `1,043 MB` | `2.79 GB` / `5.80 GB` / `1,043 MB` | `3.54 GB` / `5.05 GB` / `184 MB` | `4.80 GB avail` / `904 MB` |
+
+**Key Takeaways:**
+1. **Smooth intermediate DVFS (`12.3–13.1 ms`) beats hard Game-Mode boost→cliff:** With Game Mode ON, iOS boosts GPU clocks harder upfront, exhausts thermal headroom, and snaps down to the **`17.8 ms` (`0.32×`)** floor. Without Game Mode — combined with Adaptive keeping every turn past `16K` strictly on **40L ANE** (`shexp_switches = 2`, `allowed_burst_sec = 0`) — iOS CLPC settles into a **`12.3–13.1 ms` (`~0.46×`)** intermediate P-state instead of hitting the `17.8 ms` floor (`moe_gpu = 39.4 ms` vs `63.8 ms`, **`1.62×` faster MoE**), delivering **`+60%` higher speed at 30K context under `thermal: serious`** (`17.4 t/s`) than GPU ShExp at 28K under `thermal: fair` (`10.8 t/s`).
+2. **Real tool-turn cadence prevents permanent floor lock-in:** On an uninterrupted **8.6-minute (`518s`, `6,580 tok`)** single turn, CLPC locked the GPU at `17.3–17.8 ms` (`12.7 t/s`) and refused to unclamp even after `thermal` cooled back to `nominal`. In contrast, realistic **`~90–100s` agent turns** separated by `~2s` tool pauses let CLPC stay in the `12.3–13.1 ms` tier across 25+ minutes up to 30K context.
+3. **30K context QSA attention becomes the primary cycle term (`trunk_gpu_ms = 97.9 ms`):** At `pos = 29,848`, KV8 QSA KV uses `~333 MiB`, dynamic KV↔SLRU trimming keeps `3,471 / 4,586` active SLRU slots (`5.80 GB` avail, zero OOM pressure), SSD I/O (`53.3 ms`) overlaps cleanly behind GPU/ANE, and `trunk_gpu_ms` (`97.9 ms` out of `269 ms`) dominates.
+
+### 2. E-Core ANE Runner Demotion Without Game Mode & P-Core QoS Promotion (`bb6e372`)
+
+During a cold `No Game Mode` turn (`pos = 3.5K`, `allowed_burst_sec = 10.3s`, `shexp_switches = 2`), `/health` caught a striking XNU scheduler regression on `b5d0778`:
+
+| Elapsed | Zone | `thermal` | `head_ms` | `moe_gpu_ms` | `moe_io_ms` (Hit) | **`ane_ms`** | Recent Speed |
+|---:|---|---|---:|---:|---:|---:|---:|
+| **`t = 20.4s`** (`699 tok`) | `ane_sustained` | `nominal` | `6.4 ms` | `19.8 ms` | `48.4 ms` (`86.2%`) | **`19.7 ms`** | **`35.3 tok/s`** |
+| **`t = 38.6s`** (`1,024 tok`) | `ane_sustained` | `nominal` | `8.6 ms` | `22.3 ms` | `20.4 ms` (`94.9%`) | **`85.7 ms` (`4.3×`!)** | **`13.9 tok/s`** |
+
+- **Root Cause:** Without Game Mode pinning foreground tasks to Performance cores, XNU CLPC demoted `AneShExpRunner`'s `.userInitiated` Swift Concurrency tasks (`QOS_CLASS_USER_INITIATED = 25`) onto **Efficiency cores** after ~30s of sustained ANE work — inflating `ane_ms` by **`+66 ms/cycle`** (`19.7 → 85.7 ms`) while `thermal` was still `nominal` and GPU/SSD were fast.
+- **Fix (`bb6e372`):** Enabled the dedicated `com.anemll.qwen4.ane_shexp` serial GCD queue (`qos: .userInteractive`) by default for 40L ANE decode (`Q4H_ANE_SH_QUEUE != "0"`) and promoted `AneShExpRunner` completion tasks, Server HTTP inference dispatch (`OpenAIServer.swift`), and Chat decode tasks (`HybridChatView.swift`) from `.userInitiated` to **`.high` (`QOS_CLASS_USER_INTERACTIVE = 33`)** P-core QoS.
+
+---
+
+## Summary Model & Architecture Recommendations
+
+Our full 3-minute, 28K–30K long-context, and Game Mode ON/OFF studies establish the optimal policy for Apple A20 Pro (`h19p`):
+
+1. **Zone 1 (`0–15s`, Cold Short Context, `thermal == nominal`, `pos < 16K`):** **GPU ShExp** wins (`73–83 ms/cyc`, `33–55 tok/s`) via leaky-bucket PL2 burst budgeting (`+0.5s/s` idle refill, `-0.6s/s` prefill drain, linear taper to `0s` at `16K`).
+2. **Zone 2 (`Sustained >15s`, `pos >= 16K`, or `thermal != nominal`):** **40L ANE ShExp** wins decisively — staying on 40L ANE keeps GPU in Peak/Mid (`5.7–8.6 ms`, Game Mode ON) or Low-Mid (`12.3–13.1 ms`, No Game Mode @ 30K `serious`) instead of clamping to `17.8 ms` (`+54%` tokens over 3 min; `+60%` at 30K context).
+3. **No Zone 3 Flip-Back:** Live testing (`80ebd9e`) confirmed switching back to GPU at `17.7 ms` ties `ane_sustained` (`251 ms/cyc` vs `242–256 ms/cyc`) while preventing GPU cooldown recovery.
+4. **Always pin ANE & Decode tasks to `.high` / `.userInteractive` QoS (`bb6e372`):** Prevents XNU E-core demotion (`19.7 → 85.7 ms` `ane_ms` spikes) when running with Game Mode disabled (e.g., iPhone Mirroring + LAN Server Mode).
 
 ### Source References
-- Runtime switcher & rolling 12-cycle telemetry: [`HybridEngine.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift) (`setAneShExpEnabled`, `Q4H_ADAPTIVE_SHEXP=proactive|reactive|duty|off`)
+- Runtime switcher, leaky-bucket budget, `HybridDecodeSharedMode`, P-core `AneShExpRunner` & rolling 12-cycle telemetry: [`HybridEngine.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift) (`setAneShExpEnabled`, `beginAdaptiveShExpTurn`, `stepAdaptiveShExpTurn`, `Q4H_ADAPTIVE_SHEXP`, `Q4H_ANE_SH_QUEUE`)
 - Chip defaults (`defaultGpuDecodeShared = (family == .a20) ? false : true`): [`HardwareProfile.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift)
-- `/health` live per-stage `ms_per_cycle`, `ane_shexp`, `adaptive_shexp`, `shexp_switches`: [`OpenAIServer.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift)
+- `/health` live per-stage `ms_per_cycle`, `ane_shexp`, `adaptive_shexp`, `shexp_zone`, `gpu_budget_sec`, `shexp_switches`, live Server `ANE` telemetry & `.high` dispatch QoS: [`OpenAIServer.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift)
+- 3-way segmented `Decode Shared Experts` UI (`Adaptive | ANE 40L | GPU`) & green/red `ANE` tile indicator: [`HybridChatView.swift`](../research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift)
 - Dynamic runtime ShExp hook (`q4h_m4_hybrid_set_ane_shexp`): [`q4_metal4_full.inc.mm`](../research/qwen4/m6_ane/q4_metal4_full.inc.mm)
