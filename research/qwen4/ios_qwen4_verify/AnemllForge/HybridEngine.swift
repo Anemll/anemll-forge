@@ -914,6 +914,7 @@ actor Qwen4HybridSession {
 
     private let ctxLimit: Int
     let kvCacheFormat: HybridKVCacheFormat
+    nonisolated let liveDecodeProfileLock = OSAllocatedUnfairLock<DecodeCycleProfile?>(initialState: nil)
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
     private var pos: Int = 0
     private var cachedServerTokens: [Int32] = []
@@ -3624,6 +3625,46 @@ actor Qwen4HybridSession {
         let contextLimit: Int
     }
 
+    struct DecodeCycleProfile: Sendable {
+        let cycles: Int
+        let recentTps: Double
+        let recentTokPerCyc: Double
+        let cycleMs: Double
+        let trunkGpuMs: Double
+        let moeGpuMs: Double
+        let moeIoMs: Double
+        let mtpIoMs: Double
+        let headMs: Double
+        let mtpMs: Double
+        let aneMs: Double
+        let gpuWallMs: Double
+        let rollbackMs: Double
+        let trunkReadMB: Double
+        let slruHitPct: Double
+
+        func jsonDict() -> [String: Any] {
+            let r1: (Double) -> Double = { ($0 * 10.0).rounded() / 10.0 }
+            let r2: (Double) -> Double = { ($0 * 100.0).rounded() / 100.0 }
+            return [
+                "cycles": cycles,
+                "recent_tps": r2(recentTps),
+                "tok_per_cyc": r2(recentTokPerCyc),
+                "cycle_ms": r1(cycleMs),
+                "trunk_gpu_ms": r1(trunkGpuMs),
+                "moe_gpu_ms": r1(moeGpuMs),
+                "moe_io_ms": r1(moeIoMs),
+                "mtp_io_ms": r1(mtpIoMs),
+                "head_ms": r1(headMs),
+                "mtp_ms": r1(mtpMs),
+                "ane_ms": r1(aneMs),
+                "gpu_wall_ms": r1(gpuWallMs),
+                "rollback_ms": r1(rollbackMs),
+                "trunk_read_mb": r2(trunkReadMB),
+                "slru_hit_pct": r1(slruHitPct),
+            ]
+        }
+    }
+
     struct ServerTurnResult: Sendable {
         let fullText: String
         let promptTokens: Int
@@ -3642,6 +3683,7 @@ actor Qwen4HybridSession {
         let stoppedBySeq: Bool
         let loopStoppedPeriod: Int
         let thinkForcedAt: Int
+        let cycleProfile: DecodeCycleProfile?
     }
 
     /// Exact port of main-branch `loop_period`: detects a repeating tail of period `minPeriod...maxPeriod`
@@ -3693,7 +3735,8 @@ actor Qwen4HybridSession {
                 fullText: "", promptTokens: 0, prefilledTokens: 0, reusedTokens: 0, completionTokens: 0,
                 prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
                 mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
-                hitEog: true, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+                hitEog: true, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
+                cycleProfile: nil
             )
         }
         defer { endDecode() }
@@ -3761,7 +3804,8 @@ actor Qwen4HybridSession {
                     fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
                     prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
                     mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
-                    hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+                    hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
+                    cycleProfile: nil
                 )
             }
             if q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
@@ -3800,7 +3844,8 @@ actor Qwen4HybridSession {
                 fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
                 prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
                 mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
-                hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+                hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0,
+                cycleProfile: nil
             )
         }
         cachedServerTokens = rawToks
@@ -3809,7 +3854,17 @@ actor Qwen4HybridSession {
         onPrefillDone?(rawToks.count, deltaToks.count, reusedToks, preSec, preTps, pos)
 
         resetTimersAndStats()
+        liveDecodeProfileLock.withLock { $0 = nil }
         let tDec0 = CFAbsoluteTimeGetCurrent()
+        var winT = tDec0
+        var winToks = 0
+        var winCycles = 0
+        var winM4 = getM4Stats()
+        var winSt = getStats()
+        var winMtpMs = 0.0
+        var winAneMs = 0.0
+        var winGpuWallMs = 0.0
+        var winRbMs = 0.0
         var genCount = 0
         var fullText = ""
         var stoppedBySeq = false
@@ -3962,11 +4017,50 @@ actor Qwen4HybridSession {
                 if genCount >= effMaxNew { break }
             }
             if !piece.isEmpty {
-                let elSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+                let now = CFAbsoluteTimeGetCurrent()
+                let elSec = max(now - tDec0, 1e-6)
                 let st = getStats()
                 let hitPct = (st.slru_hits + st.slru_misses > 0)
                     ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
                 let tokPerCyc = mtpCycles > 0 ? Double(mtpAcceptedTotal + mtpCycles) / Double(mtpCycles) : 1.0
+                if (mtpCycles - winCycles) >= 12 || (now - winT) >= 3.0 {
+                    let dc = max(1, mtpCycles - winCycles)
+                    let dt = max(now - winT, 1e-6)
+                    let dtok = max(0, genCount - winToks)
+                    let m4Now = getM4Stats()
+                    let aneNow = msAneGdn + (aneShExpRunner?.waitMs ?? 0.0)
+                    let dHits = st.slru_hits >= winSt.slru_hits ? st.slru_hits - winSt.slru_hits : 0
+                    let dMiss = st.slru_misses >= winSt.slru_misses ? st.slru_misses - winSt.slru_misses : 0
+                    let winHitPct = (dHits + dMiss > 0) ? 100.0 * Double(dHits) / Double(dHits + dMiss) : hitPct
+                    let dRead = m4Now.trunk_read_bytes >= winM4.trunk_read_bytes ? m4Now.trunk_read_bytes - winM4.trunk_read_bytes : 0
+                    let prof = DecodeCycleProfile(
+                        cycles: dc,
+                        recentTps: Double(dtok) / dt,
+                        recentTokPerCyc: Double(dtok) / Double(dc),
+                        cycleMs: (dt * 1000.0) / Double(dc),
+                        trunkGpuMs: (m4Now.ms_trunk_gpu - winM4.ms_trunk_gpu) / Double(dc),
+                        moeGpuMs: ((m4Now.ms_moe_gpu + m4Now.ms_shexp) - (winM4.ms_moe_gpu + winM4.ms_shexp)) / Double(dc),
+                        moeIoMs: (m4Now.ms_moe_io - winM4.ms_moe_io) / Double(dc),
+                        mtpIoMs: (m4Now.ms_mtp_io - winM4.ms_mtp_io) / Double(dc),
+                        headMs: (m4Now.ms_head - winM4.ms_head) / Double(dc),
+                        mtpMs: (msMtpTotal - winMtpMs) / Double(dc),
+                        aneMs: (aneNow - winAneMs) / Double(dc),
+                        gpuWallMs: (msGpuLayersWall - winGpuWallMs) / Double(dc),
+                        rollbackMs: (msRollback - winRbMs) / Double(dc),
+                        trunkReadMB: Double(dRead) / (1e6 * Double(dc)),
+                        slruHitPct: winHitPct
+                    )
+                    liveDecodeProfileLock.withLock { $0 = prof }
+                    winT = now
+                    winToks = genCount
+                    winCycles = mtpCycles
+                    winM4 = m4Now
+                    winSt = st
+                    winMtpMs = msMtpTotal
+                    winAneMs = aneNow
+                    winGpuWallMs = msGpuLayersWall
+                    winRbMs = msRollback
+                }
                 onChunk(piece, Double(max(0, genCount - 1)) / elSec, pos, hitPct, tokPerCyc, genCount)
             }
             if loopGuardReps > 1 && !hitEog && !stoppedBySeq && generatedIds.count >= nextLoopCheck {
@@ -3988,9 +4082,28 @@ actor Qwen4HybridSession {
 
         let decSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
         let st = getStats()
+        let m4End = getM4Stats()
         let hitPct = (st.slru_hits + st.slru_misses > 0)
             ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
         let tokPerCyc = mtpCycles > 0 ? Double(mtpAcceptedTotal + mtpCycles) / Double(mtpCycles) : 1.0
+        let endProfile: DecodeCycleProfile? = mtpCycles > 0 ? DecodeCycleProfile(
+            cycles: mtpCycles,
+            recentTps: Double(max(0, genCount - 1)) / decSec,
+            recentTokPerCyc: tokPerCyc,
+            cycleMs: (decSec * 1000.0) / Double(mtpCycles),
+            trunkGpuMs: m4End.ms_trunk_gpu / Double(mtpCycles),
+            moeGpuMs: (m4End.ms_moe_gpu + m4End.ms_shexp) / Double(mtpCycles),
+            moeIoMs: m4End.ms_moe_io / Double(mtpCycles),
+            mtpIoMs: m4End.ms_mtp_io / Double(mtpCycles),
+            headMs: m4End.ms_head / Double(mtpCycles),
+            mtpMs: msMtpTotal / Double(mtpCycles),
+            aneMs: (msAneGdn + (aneShExpRunner?.waitMs ?? 0.0)) / Double(mtpCycles),
+            gpuWallMs: msGpuLayersWall / Double(mtpCycles),
+            rollbackMs: msRollback / Double(mtpCycles),
+            trunkReadMB: Double(m4End.trunk_read_bytes) / (1e6 * Double(mtpCycles)),
+            slruHitPct: hitPct
+        ) : nil
+        liveDecodeProfileLock.withLock { $0 = nil }
         return ServerTurnResult(
             fullText: fullText,
             promptTokens: rawToks.count,
@@ -4008,7 +4121,8 @@ actor Qwen4HybridSession {
             hitEog: hitEog,
             stoppedBySeq: stoppedBySeq,
             loopStoppedPeriod: loopStoppedPeriod,
-            thinkForcedAt: thinkForcedAt
+            thinkForcedAt: thinkForcedAt,
+            cycleProfile: endProfile
         )
     }
 }

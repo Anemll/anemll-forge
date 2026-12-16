@@ -1301,6 +1301,7 @@ final class AnemllServerController: ObservableObject {
         var lastDecodeTokPerCall: Double = 0
         var lastDecodeSlruHitPct: Double = 0
         var lastDecodeFinishReason: String = ""
+        var lastDecodeProfile: Qwen4HybridSession.DecodeCycleProfile? = nil
         var hasDecodeStats: Bool = false
         var decodeLiveActive: Bool = false
         var decodeLiveTokens: Int = 0
@@ -1677,6 +1678,7 @@ final class AnemllServerController: ObservableObject {
             st.lastDecodeTokPerCall = res.mtpTokPerCyc
             st.lastDecodeSlruHitPct = res.slruHitPct
             st.lastDecodeFinishReason = finishReason
+            st.lastDecodeProfile = res.cycleProfile
         }
     }
 
@@ -1832,7 +1834,7 @@ final class AnemllServerController: ObservableObject {
                 "seconds": hs.prefillStartedAt > 0 ? ((CFAbsoluteTimeGetCurrent() - hs.prefillStartedAt) * 1000).rounded() / 1000 : 0.0,
                 "tokens_per_second": (hs.prefillLiveTps * 100).rounded() / 100,
             ] : NSNull()
-            let decodeObj: Any = hs.hasDecodeStats ? [
+            var decodeDict: [String: Any] = [
                 "tokens": hs.lastDecodeTokens,
                 "seconds": (hs.lastDecodeSeconds * 1000).rounded() / 1000,
                 "tokens_per_second": (hs.lastDecodeTps * 100).rounded() / 100,
@@ -1840,13 +1842,21 @@ final class AnemllServerController: ObservableObject {
                 "tokens_per_call": (hs.lastDecodeTokPerCall * 100).rounded() / 100,
                 "slru_hit_percent": (hs.lastDecodeSlruHitPct * 10).rounded() / 10,
                 "finish_reason": hs.lastDecodeFinishReason,
-            ] : NSNull()
-            let decodeLiveObj: Any = hs.decodeLiveActive ? [
+            ]
+            if let prof = hs.lastDecodeProfile {
+                decodeDict["ms_per_cycle"] = prof.jsonDict()
+            }
+            let decodeObj: Any = hs.hasDecodeStats ? decodeDict : NSNull()
+            var decodeLiveDict: [String: Any] = [
                 "active": true,
                 "tokens": hs.decodeLiveTokens,
                 "seconds": (hs.decodeLiveSeconds * 1000).rounded() / 1000,
                 "tokens_per_second": (hs.decodeLiveTps * 100).rounded() / 100,
-            ] : NSNull()
+            ]
+            if let liveProf = snapshot.session?.liveDecodeProfileLock.withLock({ $0 }) {
+                decodeLiveDict["recent_ms_per_cycle"] = liveProf.jsonDict()
+            }
+            let decodeLiveObj: Any = hs.decodeLiveActive ? decodeLiveDict : NSNull()
             let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.1"
             let kvFmtStr: String
             let slruInfo: (filled: Int, active: Int, total: Int)
@@ -1862,11 +1872,13 @@ final class AnemllServerController: ObservableObject {
             let availMB = hybridAvailMemMBPublic().rounded()
             let wiredPct = (q4h_m4_system_wired_frac() * 1000.0).rounded() / 10.0
             let thermalStr = hybridThermalStrPublic()
+            let spinUsEnv = getenv("Q4H_SPIN_US").flatMap { Int(String(cString: $0)) } ?? -1
             sendJSON(conn: conn, status: 200, statusText: "OK", obj: [
                 "status": statusStr,
                 "model": OpenAIServerHelpers.modelId,
                 "model_release": "qwen4-35b-a3b-v\(appVersion)",
                 "backend": hw.shortProfileSummary,
+                "spin_us": spinUsEnv,
                 "context": snapshot.maxCtx,
                 "ctx": snapshot.maxCtx,
                 "active_context_entry": snapshot.maxCtx,
