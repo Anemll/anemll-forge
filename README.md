@@ -1,8 +1,8 @@
-# Anemll Forge (`v0.2.0`) — Qwen4-35B-A3B Local Chat, Agent & OpenAI Server for iPhone, iPad & Mac
+# Anemll Forge (`v0.2.1`) — Qwen4-35B-A3B Local Chat, Agent & OpenAI Server for iPhone, iPad & Mac
 
-![Anemll Forge v0.2.0: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.1: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.0` (branch `qwen4-35B`).**
+> **Status: `v0.2.1` (branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
 > **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on supported iPhones/iPads (**iOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
@@ -13,7 +13,7 @@
 
 ---
 
-## What's New in `v0.2.0`
+## What's New in `v0.2.1`
 
 - **Built-In OpenAI-Compatible Server Mode (iOS, iPadOS & macOS) for `pi` Coding Agents:**
   - Serve `/v1/chat/completions` (streaming SSE with live reasoning & incremental JSON/XML tool-call deltas), `/v1/models`, and `/health` over localhost or LAN (Bonjour discovery, device-named model IDs, persistent LAN & Prevent Sleep toggles, live prefill/decode telemetry).
@@ -321,7 +321,7 @@ Measured on physical **iPhone 17 Pro (`iPhone18,1`, A19 Pro `h18p`, iOS 27.2)** 
 
 ## Acknowledgements & Upstream Work
 
-Anemll Forge `v0.2.0` builds on prior ANEMLL research and the open-source projects, models, quantizations, and kernel implementations of the following teams and contributors:
+Anemll Forge `v0.2.1` builds on prior ANEMLL research and the open-source projects, models, quantizations, and kernel implementations of the following teams and contributors:
 
 - **GGML / `llama.cpp` — [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp):** Foundational open-source LLM inference ecosystem (MIT). Our original Flash-MoE / SSD-streamed MoE and Layer-Major Dedup work was built and validated on `llama.cpp` (`Anemll/anemll-flash-llama.cpp`), and our standalone Metal 4 runtime relies directly on the GGUF container specification, `IQ2_S` / `IQ4_NL` / `Q4_K` / `Q5_K` / `Q4_0` quantization formats, and Metal dequantization & matrix-kernel design patterns influenced by `llama.cpp` and `ggml`.
 - **Prior ANEMLL Projects — [`Anemll/anemll-flash-llama.cpp`](https://github.com/Anemll/anemll-flash-llama.cpp), [`Anemll/anemll`](https://github.com/Anemll/anemll), & [`Anemll/anemll-forge`](https://github.com/Anemll/anemll-forge):** Prior ANEMLL Flash-MoE NVMe SSD streaming, Layer-Major Dedup-MoE, ClassLRU/SLRU expert caching, CoreAI/ANE conversion workflows, and hybrid ANE + GPU execution research.
