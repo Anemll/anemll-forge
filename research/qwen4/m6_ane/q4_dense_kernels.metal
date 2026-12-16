@@ -6340,6 +6340,201 @@ kernel void qsa_attend_prefill_kernel(
 #endif
 }
 
+#ifndef Q4_HAS_TENSOR
+// ============================================================================
+// M3 Ultra (Apple9, no NAX) FP16-KV QSA prefill attention, selected by the host only on
+// M3 Ultra (Q4H_M3U_OPT). Same per-row arithmetic as the Apple9 branch of
+// qsa_attend_prefill_kernel: 32-key blocks in order, the score sum over d = 0..31 in order,
+// the same online softmax and P.V order. Only staging changes:
+//   TOK     tokens per threadgroup (2 SIMD groups each); key blocks past a row's own length
+//           add exact zeros, as the shared kernel's second token already relies on.
+//   QDEV    read Q from device memory instead of staging it in threadgroup memory.
+//   KVSPLIT stage K and V as two 128-column halves (8 KiB instead of 16 KiB).
+// Less threadgroup memory per thread lets M3's Dynamic Caching keep more threadgroups resident.
+// ============================================================================
+template <int TOK, bool QDEV, bool KVSPLIT>
+kernel void qsa_attend_prefill_m3u_t(
+        device       half  *q_in    [[buffer(0)]], // [T, 16, 256]
+        device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
+        device       half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
+        device const float *g_in    [[buffer(3)]], // [T, 16, 256]
+        device       float *o_out   [[buffer(4)]], // [T, 16, 256]
+        constant     QsaFullArgs &a [[buffer(5)]],
+        threadgroup  char  *shmem   [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int NT   = 64 * TOK;            // threads per threadgroup
+    constexpr int KW   = KVSPLIT ? 128 : 256; // staged K/V columns
+    constexpr int KW4  = KW / 4;
+    const float scale = 1.0f / 16.0f;
+    const int kvh = (int)tgpig.x;
+    const int t0  = (int)tgpig.y * TOK;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+
+    const int  t_local     = (int)(sgitg >> 1);
+    const int  half_id     = (int)(sgitg & 1);
+    const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
+    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
+    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
+    const int  max_seq_len = (int)a.pos_start + min(t0 + TOK - 1, (int)a.T - 1) + 1;
+    const int  d_off       = half_id * 128;
+
+    constexpr int Q_BYTES  = QDEV ? 0 : TOK * 2048 * 2;
+    constexpr int KV_BYTES = 32 * KW * 2;
+    threadgroup half  *sh_q   = (threadgroup half  *)(shmem);
+    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem + Q_BYTES);
+    threadgroup float *sh_s   = (threadgroup float *)(shmem + Q_BYTES + KV_BYTES);
+    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + Q_BYTES + KV_BYTES + TOK * 256 * 4);
+    threadgroup float *sh_s_t = sh_s + t_local * 256;
+    threadgroup half  *sh_p_t = sh_p + t_local * 256;
+    device const half *q_dev_t = q_in + ((size_t)my_t * 16 + (size_t)kvh * 8) * 256;
+    threadgroup half  *sh_q_t = sh_q + t_local * 2048;
+
+    if (!QDEV) {
+        for (int idx4 = (int)tid; idx4 < TOK * 512; idx4 += NT) {
+            int tl  = idx4 >> 9;
+            int rem = idx4 & 511;
+            int qh  = rem >> 6;
+            int c4  = rem & 63;
+            int tok = min(t0 + tl, (int)a.T - 1);
+            ((threadgroup half4 *)sh_q)[idx4] =
+                ((device const half4 *)(q_in + ((size_t)tok * 16 + (size_t)kvh * 8 + (size_t)qh) * 256))[c4];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float m_row[8], l_row[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    simdgroup_float8x8 mo[16];
+    #pragma unroll
+    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const short fm = mma_lane_fm(tiisg);
+    const short fn = mma_lane_fn(tiisg);
+
+    for (int j0 = 0; j0 < max_seq_len; j0 += 32) {
+        simdgroup_float8x8 ms[2];
+        ms[0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        ms[1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        #pragma unroll
+        for (int ph = 0; ph < (KVSPLIT ? 2 : 1); ph++) {
+            const int col0 = ph * KW;
+            for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+                int kr  = idx4 / KW4;
+                int kc4 = idx4 % KW4;
+                int j   = j0 + kr;
+                ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
+                    ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256 + col0))[kc4]
+                    : half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (int bk = 0; bk < 2; bk++) {
+                const int k_row = half_id * 16 + bk * 8;
+                #pragma unroll
+                for (int dd = 0; dd < KW / 8; dd++) {
+                    const int d = ph * (KW / 8) + dd;
+                    simdgroup_half8x8 mq, mk;
+                    if (QDEV) simdgroup_load(mq, q_dev_t + d * 8, 256, 0, false);
+                    else      simdgroup_load(mq, sh_q_t + d * 8, 256, 0, false);
+                    simdgroup_load(mk, sh_kv + k_row * KW + dd * 8, KW, 0, true);
+                    simdgroup_multiply_accumulate(ms[bk], mq, mk, ms[bk]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        #pragma unroll
+        for (int bk = 0; bk < 2; bk++) simdgroup_store(ms[bk], sh_s_t + half_id * 16 + bk * 8, 32, 0, false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool key_valid = (j0 + (int)tiisg < my_seq_len);
+        float exp_row[8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            float sc = key_valid ? (sh_s_t[r * 32 + tiisg] * scale) : -1e30f;
+            float rmax = simd_max(sc);
+            float m_new = max(m_row[r], rmax);
+            float eo = (m_new > -1e29f) ? exp(m_row[r] - m_new) : 0.0f;
+            float w  = key_valid ? exp(sc - m_new) : 0.0f;
+            l_row[r] = l_row[r] * eo + simd_sum(w);
+            m_row[r] = m_new;
+            exp_row[r] = eo;
+            if (half_id == 0) sh_p_t[r * 32 + tiisg] = half(w);
+        }
+        const float eo_my = exp_row[fm];
+        if (eo_my != 1.0f) {
+            #pragma unroll
+            for (int d = 0; d < 16; d++) {
+                mo[d].thread_elements()[0] *= eo_my;
+                mo[d].thread_elements()[1] *= eo_my;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int ph = 0; ph < (KVSPLIT ? 2 : 1); ph++) {
+            const int col0 = ph * KW;
+            for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+                int vr  = idx4 / KW4;
+                int vc4 = idx4 % KW4;
+                int j   = j0 + vr;
+                ((threadgroup half4 *)sh_kv)[idx4] = (j < max_seq_len)
+                    ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256 + col0))[vc4]
+                    : half4(0.0h);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!KVSPLIT || half_id == ph) {
+                simdgroup_half8x8 mp[4];
+                #pragma unroll
+                for (int bk = 0; bk < 4; bk++) simdgroup_load(mp[bk], sh_p_t + bk * 8, 32, 0, false);
+                const int v_off = KVSPLIT ? 0 : d_off;
+                #pragma unroll
+                for (int d = 0; d < 16; d++) {
+                    #pragma unroll
+                    for (int bk = 0; bk < 4; bk++) {
+                        simdgroup_half8x8 mv;
+                        simdgroup_load(mv, sh_kv + (bk * 8) * KW + v_off + d * 8, KW, 0, false);
+                        simdgroup_multiply_accumulate(mo[d], mp[bk], mv, mo[d]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (t0 + t_local < (int)a.T) {
+        const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
+        const int qh = kvh * 8 + (int)fm;
+        device const float *g_row = g_in  + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        device       float *o_row = o_out + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        #pragma unroll
+        for (int d = 0; d < 16; d++) {
+            int c0 = d * 8 + (int)fn;
+            float2 g2 = *(device const float2 *)(g_row + c0);
+            float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
+            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+        }
+    }
+}
+
+#define INSTANTIATE_QSA_M3U(TOK, QDEV, KVSPLIT) \
+template [[host_name("qsa_attend_prefill_m3u_t" #TOK "_q" #QDEV "_s" #KVSPLIT)]] \
+kernel void qsa_attend_prefill_m3u_t<TOK, (QDEV != 0), (KVSPLIT != 0)>( \
+    device half *, device half *, device half *, device const float *, device float *, \
+    constant QsaFullArgs &, threadgroup char *, uint3, ushort, ushort);
+INSTANTIATE_QSA_M3U(2, 0, 0)
+INSTANTIATE_QSA_M3U(2, 1, 0)
+INSTANTIATE_QSA_M3U(2, 1, 1)
+INSTANTIATE_QSA_M3U(4, 0, 1)
+INSTANTIATE_QSA_M3U(4, 1, 0)
+INSTANTIATE_QSA_M3U(4, 1, 1)
+INSTANTIATE_QSA_M3U(8, 1, 1)
+INSTANTIATE_QSA_M3U(3, 1, 0)
+INSTANTIATE_QSA_M3U(6, 1, 0)
+INSTANTIATE_QSA_M3U(8, 1, 0)
+#endif // !Q4_HAS_TENSOR
+
 // ============================================================================
 // 4b. Compressed QSA KV Cache Kernels: BF16, K8 (INT8 K + FP16 V), KV8 (INT8 K + INT8 V)
 // ============================================================================

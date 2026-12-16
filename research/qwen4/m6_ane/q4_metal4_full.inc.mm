@@ -2102,7 +2102,9 @@ struct q4_m4_state {
     bool                         is_wide_gpu         = false;
     // M3 Ultra only (Apple9, no NAX): split routed-MoE prefill gate/up, Q4H_M3U_OPT=0 disables.
     bool                         is_m3_ultra         = false;
+    bool                         m3u_opt             = false; // is_m3_ultra && Q4H_M3U_OPT != 0
     bool                         m3u_moe_prefill     = false;
+    id<MTLComputePipelineState>  pso_m3u_qsa_pre     = nil;   // FP16 KV prefill attention, 4 tokens/TG
     id<MTLComputePipelineState>  pso_m3u_x_to_half   = nil;
     id<MTLComputePipelineState>  pso_m3u_swiglu      = nil;
     id<MTLComputePipelineState>  pso_m3u_gu_split[32] = {};
@@ -5562,7 +5564,8 @@ static inline void m4_attend_qsa(q4h_engine_t *eng, q4_m4_state *s, id<MTLComput
     const uint32_t uT = qa.T;
     if (uT >= 16 && s->pso_qsa_attend_pre) {
         // The dynamic allocation must match the key tile selected at library compile time.
-        [enc setComputePipelineState:s->pso_qsa_attend_pre];
+        const bool m3u_qsa = s->pso_m3u_qsa_pre && !s->has_nax && s->kv_fmt == Q4H_KV_FP16;
+        [enc setComputePipelineState:(m3u_qsa ? s->pso_m3u_qsa_pre : s->pso_qsa_attend_pre)];
         [enc setBuffer:s->buf_q_fp16  offset:0 atIndex:0];
         [enc setBuffer:s->qsa_k[q]    offset:0 atIndex:1];
         [enc setBuffer:s->qsa_v[q]    offset:0 atIndex:2];
@@ -5573,7 +5576,13 @@ static inline void m4_attend_qsa(q4h_engine_t *eng, q4_m4_state *s, id<MTLComput
             [enc setBuffer:(s->qsa_ks[q] ?: s->buf_dummy_ane) offset:0 atIndex:6];
             [enc setBuffer:(s->qsa_vs[q] ?: s->buf_dummy_ane) offset:0 atIndex:7];
         }
-        m4_dispatch_prefill_attention(enc, s, uT);
+        if (m3u_qsa) {
+            // qsa_attend_prefill_m3u_t4_q1_s0: 16 KiB K/V tile + 4 x 1.5 KiB scores/probabilities.
+            [enc setThreadgroupMemoryLength:22528 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 3) / 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        } else {
+            m4_dispatch_prefill_attention(enc, s, uT);
+        }
     } else {
         m4_encode_qsa_decode(eng, s, enc, q, qa);
     }
@@ -6854,7 +6863,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // every M3 Ultra dispatch on the shared kernels for A/B runs.
     if (s->is_m3_ultra && !s->has_nax) {
         const char *m3u_env = getenv("Q4H_M3U_OPT");
-        s->m3u_moe_prefill = !m3u_env || atoi(m3u_env) != 0;
+        s->m3u_opt = !m3u_env || atoi(m3u_env) != 0;
+        s->m3u_moe_prefill = s->m3u_opt;
     }
     if (s->m3u_moe_prefill) {
         const double tc0 = CFAbsoluteTimeGetCurrent();
@@ -6999,6 +7009,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         : mk((std::string("qsa_prep_kv") + kv_sfx + "_kernel").c_str());
     s->pso_qsa_attend         = mk_kv("qsa_attend_gate_kernel", "qsa_attend_gate");
     s->pso_qsa_attend_pre     = mk_kv("qsa_attend_prefill_kernel", "qsa_attend_prefill");
+    if (s->m3u_opt && !s->has_nax && s->kv_fmt == Q4H_KV_FP16) {
+        // M3 Ultra only: Q read from device, 4 tokens per threadgroup (q4_dense_kernels.metal *_m3u).
+        if (id<MTLFunction> fn = [lib newFunctionWithName:@"qsa_attend_prefill_m3u_t4_q1_s0"]) {
+            NSError *e = nil;
+            s->pso_m3u_qsa_pre = [eng->dev newComputePipelineStateWithFunction:fn error:&e];
+        }
+        if (!s->pso_m3u_qsa_pre) fprintf(stderr, "[q4h_m4] WARN: M3 Ultra QSA prefill kernel unavailable, using shared kernel\n");
+    }
     const char *split = getenv("Q4H_QSA_SPLIT");
     if ((!split || atoi(split) != 0) && eng->qsa_buf_splitk_o && eng->qsa_buf_splitk_ml) {
         s->pso_gate_split_part = mk_kv("qsa_gate_split_part", "qsa_gate_split_part");
