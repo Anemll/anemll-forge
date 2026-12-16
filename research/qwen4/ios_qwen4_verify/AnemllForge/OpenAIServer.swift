@@ -1873,12 +1873,25 @@ final class AnemllServerController: ObservableObject {
             let wiredPct = (q4h_m4_system_wired_frac() * 1000.0).rounded() / 10.0
             let thermalStr = hybridThermalStrPublic()
             let spinUsEnv = getenv("Q4H_SPIN_US").flatMap { Int(String(cString: $0)) } ?? -1
+            let paceMsEnv = getenv("Q4H_DECODE_PACE_MS").flatMap { Int(String(cString: $0)) } ?? 0
+            let aneShExpActive = (await snapshot.session?.getAneTelemetry().shExpActive) ?? false
+            let liveBackendSummary: String = {
+                let base = hw.shortProfileSummary
+                if snapshot.session == nil { return base }
+                if aneShExpActive {
+                    return base.replacingOccurrences(of: "GPU ShExp", with: "40L ANE ShExp")
+                } else {
+                    return base.replacingOccurrences(of: "40L ANE ShExp", with: "GPU ShExp")
+                }
+            }()
             sendJSON(conn: conn, status: 200, statusText: "OK", obj: [
                 "status": statusStr,
                 "model": OpenAIServerHelpers.modelId,
                 "model_release": "qwen4-35b-a3b-v\(appVersion)",
-                "backend": hw.shortProfileSummary,
+                "backend": liveBackendSummary,
                 "spin_us": spinUsEnv,
+                "pace_ms": paceMsEnv,
+                "ane_shexp": aneShExpActive,
                 "context": snapshot.maxCtx,
                 "ctx": snapshot.maxCtx,
                 "active_context_entry": snapshot.maxCtx,

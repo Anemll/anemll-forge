@@ -1379,6 +1379,7 @@ actor Qwen4HybridSession {
         let shArgs = ProcessInfo.processInfo.arguments
         let wantAneShExp: Bool = {
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
+            if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
             return !gpuDecodeShared
         }()
         let shDir = ModelWeightsManager.activeShExp40Dir()
@@ -3923,6 +3924,10 @@ actor Qwen4HybridSession {
             }
         }
 
+        let decodePaceMs: Int = {
+            if let e = getenv("Q4H_DECODE_PACE_MS"), let v = Int(String(cString: e)), v > 0 { return min(v, 500) }
+            return 0
+        }()
         var decodeLoopIdx = 0
         let effMaxNew = max(1, min(maxNewTokens, max(1, ctxLimit - pos)))
         while genCount < effMaxNew && !hitEog && !stoppedBySeq && pos < ctxLimit {
@@ -4071,6 +4076,9 @@ actor Qwen4HybridSession {
                     stoppedBySeq = true
                     break
                 }
+            }
+            if decodePaceMs > 0 && !hitEog && !stoppedBySeq {
+                try? await Task.sleep(nanoseconds: UInt64(decodePaceMs) * 1_000_000)
             }
         }
 

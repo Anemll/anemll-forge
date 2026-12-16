@@ -75,8 +75,8 @@ final class HybridChatViewModel: ObservableObject {
     @Published var gpuDecodeShared: Bool = {
         let p = HardwareProfile.current()
         guard p.isSupported else { return false }
-        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v3") != nil {
-            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v3")
+        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v4") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v4")
         }
         return p.defaultGpuDecodeShared
     }()
@@ -638,7 +638,7 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
         UserDefaults.standard.set(effKvFmt.rawValue, forKey: "q4_kv_cache_format")
-        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v3")
+        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v4")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
         UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode_v2")
 

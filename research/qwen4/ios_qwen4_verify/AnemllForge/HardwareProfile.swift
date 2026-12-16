@@ -211,7 +211,10 @@ struct HardwareProfile: Sendable {
         //    - M4 Mac (h16*, Apple9, Mode 1): ANE ShExp wins normal (113.8 vs 109.4 t/s); GPU ShExp wins LPM (87.5 vs 81.3 t/s, -40% CPU)
         //    - M3 Ultra Mac (h15d, Apple9 60-core GPU, 800 GB/s): Continuous 1-CB Concurrent Resident GPU + MTP7
         //      (317.3 tok/s decode, 1,043 t/s 4K / 944 t/s 8K prefill, 0 ANE bundles, 0.3s boot)
-        //    - Fanless iOS/iPadOS (M4/M5 iPad & A18/A19 Pro/A20 iPhone): Chained Metal GPU ShExp default
+        //    - Fanless Apple A20 (h19p, dual Mode-2 ANE): 40L ANE Shared Experts default — shifting 40L
+        //      ShExp off GPU avoids iOS CLPC's ~30s 3.1x GPU clock cliff (head_ms stays 5.7-7.5 ms vs
+        //      17.7 ms floor across 4+ min Server/Agent runs; 27.7-42.2 t/s short, 16-26 t/s at 28K ctx)
+        //    - Other fanless iOS/iPadOS (M4 iPad, A17P, A19P): default GPU ShExp (A19P overrides to 0L+40Sh)
         let defaultGpuDecodeShared: Bool
         #if os(macOS)
         switch family {
@@ -221,7 +224,7 @@ struct HardwareProfile: Sendable {
             defaultGpuDecodeShared = true
         }
         #else
-        defaultGpuDecodeShared = true
+        defaultGpuDecodeShared = (family == .a20) ? false : true
         #endif
 
         // Apple9 M4/A18/A17P (no NAX): offload 30L GDN prefill to ANE p128 when installed on disk.
