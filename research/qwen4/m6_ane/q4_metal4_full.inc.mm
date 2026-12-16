@@ -8493,6 +8493,7 @@ double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {
 
     double t0 = CFAbsoluteTimeGetCurrent();
     std::atomic<size_t> reclaimed_bytes{0};
+    std::atomic<size_t> unlocked_bytes{0};
     std::atomic<int>    evicted_slots_total{0};
 
     if (need_evict) {
@@ -8506,12 +8507,16 @@ double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {
         }
         if (s->pending_shexp_cb) { [s->pending_shexp_cb waitUntilCompleted]; s->pending_shexp_cb = nil; }
         if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
-        // Unpin slab if mlock'd so MADV_FREE_REUSABLE actually reclaims the evicted tail pages.
-        if (s->lock_active.load(std::memory_order_acquire) || s->lock_bytes > 0) {
-            m4_unlock_slab_now(eng, s, /*pause_until_prefill=*/false);
-        }
+
+        // Keep active hot SLRU slots pinned: only munlock the evicted tail page range [p0, p1)
+        // right before MADV_FREE_REUSABLE instead of unpinning the entire SLRU slab.
+        const bool whole_slab_locked = ((s->lock_slab & 2) != 0) &&
+            s->lock_active.load(std::memory_order_acquire);
+        const uintptr_t page_sz = (vm_page_size > 0) ? (uintptr_t)vm_page_size : 16384ULL;
+        const uintptr_t page_mask = page_sz - 1ULL;
 
         std::atomic<size_t> *rec_p = &reclaimed_bytes;
+        std::atomic<size_t> *ul_p  = &unlocked_bytes;
         std::atomic<int>    *ev_p  = &evicted_slots_total;
         const int *caps_p = target_caps;
         dispatch_apply(40, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t il_sz) {
@@ -8589,15 +8594,41 @@ double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {
             }
             lru.n_filled = keep_n;
 
-            uintptr_t p0 = ((uintptr_t)(slab + (size_t)keep_n * sb) + 16383ULL) & ~16383ULL;
-            uintptr_t p1 = ((uintptr_t)(slab + (size_t)old_filled * sb)) & ~16383ULL;
+            uintptr_t p0 = ((uintptr_t)(slab + (size_t)keep_n * sb) + page_mask) & ~page_mask;
+            uintptr_t p1 = ((uintptr_t)(slab + (size_t)old_filled * sb)) & ~page_mask;
+            const int prev_locked = s->lock_slots[il];
             if (p1 > p0) {
                 size_t len = (size_t)(p1 - p0);
+                if (whole_slab_locked || prev_locked > keep_n) {
+                    uintptr_t p_lock_end = whole_slab_locked
+                        ? p1
+                        : std::min(p1, ((uintptr_t)(slab + (size_t)prev_locked * sb) + page_mask) & ~page_mask);
+                    if (p_lock_end > p0) {
+                        size_t ul_len = (size_t)(p_lock_end - p0);
+                        ::munlock((void *)p0, ul_len);
+                        ul_p->fetch_add(ul_len, std::memory_order_relaxed);
+                    }
+                }
                 ::madvise((void *)p0, len, MADV_FREE_REUSABLE);
                 rec_p->fetch_add(len, std::memory_order_relaxed);
             }
+            if (prev_locked > keep_n) {
+                s->lock_slots[il] = keep_n;
+            }
             ev_p->fetch_add(old_filled - keep_n, std::memory_order_relaxed);
         });
+
+        const size_t ul_total = unlocked_bytes.load(std::memory_order_relaxed);
+        if (ul_total > 0) {
+            s->lock_bytes = (ul_total < s->lock_bytes) ? (s->lock_bytes - ul_total) : 0;
+            bool any_locked_slots = false;
+            for (int il = 0; il < 40; il++) {
+                if (s->lock_slots[il] > 0) { any_locked_slots = true; break; }
+            }
+            if (s->lock_bytes == 0 && !any_locked_slots && !whole_slab_locked) {
+                s->lock_active.store(false, std::memory_order_release);
+            }
+        }
     }
 
     int active_total = 0;
@@ -8618,9 +8649,10 @@ double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {
 
     const double dt_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     const double rec_mb = reclaimed_bytes.load() / 1048576.0;
-    printf("[q4h_kv_share] pos=%d (extra_kv=%.0f MiB) -> SLRU active=%d/%d slots (evicted=%d, reclaimed=%.0f MiB in %.1f ms)\n",
+    const double ul_mb = unlocked_bytes.load() / 1048576.0;
+    printf("[q4h_kv_share] pos=%d (extra_kv=%.0f MiB) -> SLRU active=%d/%d slots (evicted=%d, unlocked=%.0f MiB, reclaimed=%.0f MiB in %.1f ms)\n",
            clamped_pos, extra_kv_bytes / 1048576.0, active_total, total_slots,
-           evicted_slots_total.load(), rec_mb, dt_ms);
+           evicted_slots_total.load(), ul_mb, rec_mb, dt_ms);
     fflush(stdout);
     return rec_mb;
 }

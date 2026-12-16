@@ -797,6 +797,7 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
     private var jsonEsc = false
     private var jsonActiveIndex = -1
     private var isXmlToolMode = false
+    private var lastXmlScanAt: CFAbsoluteTime = 0
 
     private static let nameRegex = try? NSRegularExpression(pattern: "\"name\"\\s*:\\s*\"([^\"]+)\"")
     private static let argsRegex = try? NSRegularExpression(pattern: "\"arguments\"\\s*:\\s*\\{")
@@ -1050,6 +1051,11 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
 
     private func collectXmlToolCallDeltasLocked(final: Bool) -> [StreamedToolCallDelta] {
         guard let start = toolCallStartIdx, start < rawContentAccum.endIndex else { return [] }
+        if !final {
+            let now = CFAbsoluteTimeGetCurrent()
+            if (now - lastXmlScanAt) < 0.10 { return [] }
+            lastXmlScanAt = now
+        }
         let region = String(rawContentAccum[start...])
         let parsed = Self.extractIncrementalXmlToolCalls(region: region, tools: tools, final: final)
         var deltas: [StreamedToolCallDelta] = []
@@ -1171,18 +1177,25 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
     }
 
     private static func jsonEncodedString(_ s: String) -> String {
-        if let d = try? JSONSerialization.data(withJSONObject: [s], options: []),
-           let arr = String(data: d, encoding: .utf8),
-           arr.count >= 2 {
-            return String(arr.dropFirst().dropLast())
+        var out = "\""
+        out.reserveCapacity(s.utf8.count + 16)
+        for scalar in s.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out += "\\\""
+            case 0x5C: out += "\\\\"
+            case 0x08: out += "\\b"
+            case 0x0C: out += "\\f"
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x09: out += "\\t"
+            case 0x00..<0x20:
+                out += String(format: "\\u%04x", scalar.value)
+            default:
+                out.unicodeScalars.append(scalar)
+            }
         }
-        let escaped = s
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\t", with: "\\t")
-        return "\"\(escaped)\""
+        out += "\""
+        return out
     }
 
     private static func partialSuffixMatch(_ text: String, tag: String) -> Int {
@@ -1272,6 +1285,7 @@ final class AnemllServerController: ObservableObject {
     private let inferenceGate = AsyncSerialGate()
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private weak var boundViewModel: HybridChatViewModel?
+    private var inferenceActivityToken: NSObjectProtocol?
     #if os(macOS)
     private var activityToken: NSObjectProtocol?
     #endif
@@ -1457,6 +1471,10 @@ final class AnemllServerController: ObservableObject {
         activeConnections.removeAll()
         isListening = false
         statusLine = "Server stopped"
+        if let tok = inferenceActivityToken {
+            ProcessInfo.processInfo.endActivity(tok)
+            inferenceActivityToken = nil
+        }
         applySleepAssertion(active: false)
     }
 
@@ -1490,6 +1508,12 @@ final class AnemllServerController: ObservableObject {
         }
         activeRequests += 1
         totalRequests += 1
+        if inferenceActivityToken == nil {
+            inferenceActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "Anemll Forge Server Inference"
+            )
+        }
         isPrefilling = true
         prefillDoneTokens = 0
         prefillTotalTokens = 0
@@ -1633,6 +1657,10 @@ final class AnemllServerController: ObservableObject {
         activeRequests = max(0, activeRequests - 1)
         isPrefilling = false
         if activeRequests == 0 {
+            if let tok = inferenceActivityToken {
+                ProcessInfo.processInfo.endActivity(tok)
+                inferenceActivityToken = nil
+            }
             activeActivityLine = ""
             boundViewModel?.isGenerating = false
             boundViewModel?.isPrefilling = false
@@ -1701,7 +1729,7 @@ final class AnemllServerController: ObservableObject {
             case .invalid(let msg):
                 self.sendJSON(conn: conn, status: 400, statusText: "Bad Request", obj: ["error": ["message": msg, "type": "invalid_request_error"]])
             case .complete(let req):
-                Task {
+                Task(priority: .userInitiated) {
                     await self.dispatchHTTPRequest(req, conn: conn, cancelToken: cancelToken)
                 }
             }
@@ -2014,7 +2042,7 @@ final class AnemllServerController: ObservableObject {
                             if decTps > 0 {
                                 let now = CFAbsoluteTimeGetCurrent()
                                 let shouldUi = lastDecUi.withLock { last -> Bool in
-                                    if (now - last) < 0.15 { return false }
+                                    if (now - last) < 0.5 { return false }
                                     last = now
                                     return true
                                 }
@@ -2176,7 +2204,7 @@ final class AnemllServerController: ObservableObject {
                         if decTps > 0 {
                             let now = CFAbsoluteTimeGetCurrent()
                             let shouldUi = lastDecUi.withLock { last -> Bool in
-                                if (now - last) < 0.15 { return false }
+                                if (now - last) < 0.5 { return false }
                                 last = now
                                 return true
                             }
