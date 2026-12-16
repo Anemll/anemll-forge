@@ -2190,7 +2190,7 @@ final class AnemllServerController: ObservableObject {
                         stopSequences: stopSeqs,
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
-                        snapshotTrimSuffix: enableThinking ? "\n<think>\n" : "\n<think></think>",
+                        snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
                             Task { @MainActor in
@@ -2334,7 +2334,7 @@ final class AnemllServerController: ObservableObject {
                     stopSequences: stopSeqs,
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
-                    snapshotTrimSuffix: enableThinking ? "\n<think>\n" : "\n<think></think>",
+                    snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
                         Task { @MainActor in

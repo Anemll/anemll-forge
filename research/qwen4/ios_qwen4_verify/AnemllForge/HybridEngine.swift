@@ -3978,15 +3978,17 @@ actor Qwen4HybridSession {
             deltaToks = rawToks
         }
 
-        // If the prompt ends with a transient suffix (e.g. `<think>\n` in thinking mode that `pi` omits when
-        // re-sending prior assistant turns), snapshot the GDN+PLE state right BEFORE that suffix so Turn 2+
-        // still gets 100% KV-cache reuse!
-        let trimSuffixToks: [Int32] = {
+        // If the prompt ends with a transient suffix (e.g. `<|im_start|>assistant\n<think>\n` that `pi` omits
+        // or replaces with `<|im_start|>user\n...` when a turn is ESC-aborted), snapshot the GDN+PLE state
+        // right BEFORE that suffix so both normal follow-ups AND ESC-aborted retries get 100% KV-cache reuse!
+        let matchedSuffixToks: [Int32] = {
             guard let suf = snapshotTrimSuffix, !suf.isEmpty else { return [] }
             let t = tokenize(suf)
-            guard !t.isEmpty, deltaToks.count > t.count, rawToks.suffix(t.count).elementsEqual(t) else { return [] }
+            guard !t.isEmpty, rawToks.suffix(t.count).elementsEqual(t) else { return [] }
             return t
         }()
+        let trimSuffixToks: [Int32] = (deltaToks.count > matchedSuffixToks.count) ? matchedSuffixToks : []
+        let keepExistingPreSuffixSnap = canRewindPromptSnap && !matchedSuffixToks.isEmpty && (deltaToks.count == matchedSuffixToks.count)
 
         let basePos = pos
         let tPre0 = CFAbsoluteTimeGetCurrent()
@@ -4005,9 +4007,11 @@ actor Qwen4HybridSession {
             )
             if midTok < 0 {
                 cachedServerTokens.removeAll(keepingCapacity: true)
-                cachedServerPromptTokens.removeAll(keepingCapacity: true)
-                cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
-                q4h_m4_clear_prompt_snapshot(eng)
+                if !canRewindPromptSnap {
+                    cachedServerPromptTokens.removeAll(keepingCapacity: true)
+                    cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+                    q4h_m4_clear_prompt_snapshot(eng)
+                }
                 return ServerTurnResult(
                     fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
                     prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
@@ -4037,17 +4041,19 @@ actor Qwen4HybridSession {
                     }
                 }
             )
-            if nextTok >= 0 && q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
+            if nextTok >= 0 && !keepExistingPreSuffixSnap && q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
                 cachedServerPromptTokens = rawToks
                 cachedServerPromptAneBlob = packAneGdnStateBlob()
             }
         }
         if nextTok < 0 {
-            // Cancelled or truncated during prefill — reset cache tracking so next turn is clean.
+            // Cancelled or truncated during prefill — keep any valid pre-suffix snapshot intact!
             cachedServerTokens.removeAll(keepingCapacity: true)
-            cachedServerPromptTokens.removeAll(keepingCapacity: true)
-            cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
-            q4h_m4_clear_prompt_snapshot(eng)
+            if !canRewindPromptSnap && trimSuffixToks.isEmpty {
+                cachedServerPromptTokens.removeAll(keepingCapacity: true)
+                cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+                q4h_m4_clear_prompt_snapshot(eng)
+            }
             return ServerTurnResult(
                 fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
                 prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
