@@ -307,6 +307,14 @@ typedef enum {
     Q4H_LONG_AUTO, Q4H_LONG_DUO, Q4H_LONG_DUO_TAIL, Q4H_LONG_DUO_COMPACT,
     Q4H_LONG_DUO_RETRIEVAL
 } q4h_long_profile_t;
+typedef enum {
+    Q4H_KV_FP16 = 0,
+    Q4H_KV_K8   = 2,
+    Q4H_KV_KV8  = 3
+} q4h_kv_fmt_t;
+void         q4h_m4_set_kv_fmt(q4h_engine_t *eng, q4h_kv_fmt_t fmt);
+q4h_kv_fmt_t q4h_m4_get_kv_fmt(const q4h_engine_t *eng);
+
 bool    q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_layer_mask, bool duo,
                                       q4h_long_profile_t profile);
 // Lets the CoreAI loader select the matching shared-expert bundle for this session.
@@ -389,6 +397,9 @@ void    q4h_m4_hybrid_commit_gpu_gdn(q4h_engine_t *eng, int n_keep, bool full_ac
 int32_t q4h_m4_hybrid_mtp_draft_t1(
     q4h_engine_t *eng, int32_t tok, int pos,
     int h_src, int trunk_idx, float *out_margin);
+int     q4h_m4_hybrid_mtp_draft_batch(
+    q4h_engine_t *eng, int32_t last_tok, int pos0,
+    int max_drafts, int32_t *out_drafts, float *out_margins);
 void    q4h_m4_hybrid_mtp_catchup(
     q4h_engine_t *eng, const int32_t *toks, int T, int pos0,
     bool use_pending_t0, bool from_prefill_step);
@@ -443,9 +454,23 @@ bool    q4h_m4_load_prefix_state(
     void *ane_blob_out, size_t expected_ane_blob_bytes,
     int *out_pos);
 
+// Fast in-RAM prompt-end GDN/PLE snapshot for OpenAI Server Mode (`pi` tool-loop prefix reuse):
+// Snapshots only the ~33 MiB recurrent GDN + PLE + token_history state (~1 ms memcpy, 0 bytes KV copied)
+// so follow-up turns that re-render the previous assistant message still reuse 100% of the prompt KV cache!
+bool    q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos);
+bool    q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos);
+void    q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng);
+
 // Reactive emergency cold-tail SLRU trim (keeps full SLRU capacity untouched; MADV_FREE_REUSABLE only on coldest CRF tail).
 // Returns reclaimed MiB (0.0 if available memory already >= target_avail_mb or nothing to trim).
 double  q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac);
+
+// Dynamic KV-cache <-> Streaming SLRU cache sharing:
+// Keeps 100% SLRU capacity while context pos <= 16384; as pos grows past 16K in 4K steps,
+// proportionally trims & MADV_FREE_REUSABLEs only the coldest SLRU tail slots to offset
+// demand-paged QSA KV growth (22 KiB/tok). Restores 100% SLRU capacity on q4h_m4_reset().
+// Returns reclaimed MiB (0.0 on fast-path no-op).
+double  q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos);
 
 // Relaxes any post-trim soft slot cap once cooldown has elapsed and iOS memory headroom is healthy.
 void    q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng);

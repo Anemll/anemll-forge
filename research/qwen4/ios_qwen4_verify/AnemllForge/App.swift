@@ -12,6 +12,23 @@ import AppKit
 
 #if os(macOS)
 final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
+    nonisolated(unsafe) static var cliBenchStarted = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
+            Self.cliBenchStarted = true
+            Task.detached(priority: .userInitiated) {
+                await runFullHybridQwen4Engine { line in
+                    print(line)
+                    fflush(stdout)
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                exit(0)
+            }
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
     }
@@ -82,6 +99,10 @@ struct VerifyView: View {
             }
         }
         .task {
+            #if os(macOS)
+            let macArgs = ProcessInfo.processInfo.arguments
+            if AnemllForgeMacAppDelegate.cliBenchStarted || (macArgs.contains("-hybrid_full") && macArgs.contains("-autoexit")) { return }
+            #endif
             guard !started else { return }
             started = true
             PlatformApp.setIdleTimerDisabled(true)

@@ -17,6 +17,8 @@
 		A10000990000000000000001 /* ChatStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001000000000000000001 /* ChatStream.swift */; };
 		A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001010000000000000001 /* MTPDraftBudget.swift */; };
 		A100009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
+		A100009C0000000000000001 /* HardwareProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001060000000000000001 /* HardwareProfile.swift */; };
+		A100009D0000000000000001 /* OpenAIServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001070000000000000001 /* OpenAIServer.swift */; };
 		A20000010000000000000001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000010000000000000001 /* App.swift */; };
 		A20000930000000000000001 /* HybridEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000940000000000000001 /* HybridEngine.swift */; };
 		A20000940000000000000001 /* qwen4_m6_hybrid_engine.mm in Sources */ = {isa = PBXBuildFile; fileRef = B10000950000000000000001 /* qwen4_m6_hybrid_engine.mm */; };
@@ -27,6 +29,8 @@
 		A20000990000000000000001 /* ChatStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001000000000000000001 /* ChatStream.swift */; };
 		A200009A0000000000000001 /* MTPDraftBudget.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001010000000000000001 /* MTPDraftBudget.swift */; };
 		A200009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
+		A200009C0000000000000001 /* HardwareProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001060000000000000001 /* HardwareProfile.swift */; };
+		A200009D0000000000000001 /* OpenAIServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001070000000000000001 /* OpenAIServer.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -47,6 +51,8 @@
 		B10001030000000000000001 /* Info-macOS.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info-macOS.plist"; sourceTree = "<group>"; };
 		B10001040000000000000001 /* AnemllForgeMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AnemllForgeMac.entitlements; sourceTree = "<group>"; };
 		B10001050000000000000001 /* AnemllForgeMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AnemllForgeMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B10001060000000000000001 /* HardwareProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareProfile.swift; sourceTree = "<group>"; };
+		B10001070000000000000001 /* OpenAIServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAIServer.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -88,6 +94,8 @@
 				B10001000000000000000001 /* ChatStream.swift */,
 				B10001010000000000000001 /* MTPDraftBudget.swift */,
 				B10001020000000000000001 /* PlatformSupport.swift */,
+				B10001060000000000000001 /* HardwareProfile.swift */,
+				B10001070000000000000001 /* OpenAIServer.swift */,
 				B10000040000000000000001 /* Info.plist */,
 				B10001030000000000000001 /* Info-macOS.plist */,
 				B10000050000000000000001 /* AnemllForge.entitlements */,
@@ -203,6 +211,8 @@
 				A10000990000000000000001 /* ChatStream.swift in Sources */,
 				A100009A0000000000000001 /* MTPDraftBudget.swift in Sources */,
 				A100009B0000000000000001 /* PlatformSupport.swift in Sources */,
+				A100009C0000000000000001 /* HardwareProfile.swift in Sources */,
+				A100009D0000000000000001 /* OpenAIServer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -219,6 +229,8 @@
 				A20000990000000000000001 /* ChatStream.swift in Sources */,
 				A200009A0000000000000001 /* MTPDraftBudget.swift in Sources */,
 				A200009B0000000000000001 /* PlatformSupport.swift in Sources */,
+				A200009C0000000000000001 /* HardwareProfile.swift in Sources */,
+				A200009D0000000000000001 /* OpenAIServer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -251,7 +263,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				OTHER_LDFLAGS = (
 					"-lc++",
 					"-framework",
@@ -268,7 +280,7 @@
 				SDKROOT = iphoneos;
 				SWIFT_OBJC_BRIDGING_HEADER = "AnemllForge/Qwen4PhoneVerify-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -288,7 +300,7 @@
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 27.0;
-				MARKETING_VERSION = 0.1.5;
+				MARKETING_VERSION = 0.1.6;
 				OTHER_LDFLAGS = (
 					"-lc++",
 					"-framework",

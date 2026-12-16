@@ -67,19 +67,28 @@ static void q4h_force_ane_bonded_mode2(void) {
         char machine[64] = {0};
         size_t sz = sizeof(machine) - 1;
         if (sysctlbyname("hw.machine", machine, &sz, nullptr, 0) == 0) {
-            // iPhone18,* = iPhone 17 / 17 Pro / 17 Pro Max (A19 / A19 Pro, h18p single-ANE -> Mode 1)
-            // iPhone17,* = iPhone 16 / 16 Pro (A18 / A18 Pro, h17p single-ANE -> Mode 1)
-            // iPhone19,*+ = iPhone 18 Pro / Max / Duo (A20 / A20 Pro, h19p dual-ANE -> Mode 2)
-            if (strncmp(machine, "iPhone18,", 9) == 0 || strncmp(machine, "iPhone17,", 9) == 0) {
+            // Single-ANE iOS/iPadOS devices -> Mode 1:
+            //   iPhone16,* = iPhone 15 Pro / 15 Pro Max (A17 Pro, h16p)
+            //   iPhone17,* = iPhone 16 / 16 Pro (A18 / A18 Pro, h17p)
+            //   iPhone18,* = iPhone 17 / 17 Pro / 17 Pro Max (A19 / A19 Pro, h18p)
+            //   iPad15,*/iPad16,*/iPad17,* = M2/M3/M4/M5 iPad (h15/h16/h17 single-ANE)
+            // Dual-ANE devices (iPhone19,*+ A20/A20 Pro h19p, future M6+ iPad) -> Mode 2.
+            if (strncmp(machine, "iPhone16,", 9) == 0 ||
+                strncmp(machine, "iPhone17,", 9) == 0 ||
+                strncmp(machine, "iPhone18,", 9) == 0 ||
+                strncmp(machine, "iPad15,", 7) == 0 ||
+                strncmp(machine, "iPad16,", 7) == 0 ||
+                strncmp(machine, "iPad17,", 7) == 0) {
                 mode = "1";
             }
         }
 #else
-        // macOS Apple Silicon: M5 family (H17 single-ANE) -> Mode 1; M6 family (H18g dual-ANE) & H19+ -> Mode 2.
+        // macOS Apple Silicon: M4 (H16) & M5 (H17) single-ANE -> Mode 1; M6 (H18g) & H19+ -> Mode 2.
         char brand[128] = {0};
         size_t sz = sizeof(brand) - 1;
         if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
-            if (strstr(brand, "Apple M5") != nullptr) {
+            if ((strstr(brand, "Apple M3") != nullptr && strstr(brand, "Ultra") == nullptr) ||
+                strstr(brand, "Apple M4") != nullptr || strstr(brand, "Apple M5") != nullptr) {
                 mode = "1";
             }
         }
@@ -405,6 +414,7 @@ struct q4h_engine {
     id<MTLBuffer>               buf_small = nil;
     id<MTLBuffer>               buf_res_hc = nil;   // [Q4_MAX_T, 4, 2048] f32
     id<MTLBuffer>               buf_cur_f32 = nil;  // [Q4_MAX_T, 2048] f32
+    id<MTLBuffer>               buf_cur_f16 = nil;  // [Q4_MAX_T, 2048] f16 (pre-converted for moe_gu_grp_f16)
     id<MTLBuffer>               buf_inject = nil;   // [Q4_MAX_T, 4] f32
     id<MTLBuffer>               buf_r_ids = nil;    // [Q4_MAX_T, 8] i32
     id<MTLBuffer>               buf_r_wts = nil;    // [Q4_MAX_T, 8] f32
@@ -499,7 +509,10 @@ struct q4h_engine {
     bool                        has_nax               = false;
     id<MTLComputePipelineState> pso_moe_gu[32]        = {};
     id<MTLComputePipelineState> pso_moe_gu_grp[32]    = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_f16[32] = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_nr4[32] = {};
     id<MTLComputePipelineState> pso_moe_gu_grp8[32]   = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp8reg[32] = {};
     id<MTLComputePipelineState> pso_moe_gu_mm[32]     = {};
     id<MTLComputePipelineState> pso_moe_pack = nil;
     id<MTLComputePipelineState> pso_moe_gu_packed[32] = {};
@@ -507,11 +520,17 @@ struct q4h_engine {
     id<MTLComputePipelineState> pso_moe_gu_nax[32]    = {};
     id<MTLComputePipelineState> pso_moe_down[32]      = {};
     id<MTLComputePipelineState> pso_moe_down_grp[32]  = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64[32] = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64_fp[32] = {};
     id<MTLComputePipelineState> pso_moe_down_grp8[32] = {};
+    id<MTLComputePipelineState> pso_moe_down_grp8_w64[32] = {};
     id<MTLComputePipelineState> pso_moe_down_mm[32]   = {};
     id<MTLComputePipelineState> pso_moe_down_nax[32]  = {};
     id<MTLComputePipelineState> pso_moe_reduce8       = nil;
     id<MTLComputePipelineState> pso_moe_reduce8_f16   = nil;
+    id<MTLComputePipelineState> pso_moe_group_gpu     = nil;
+    id<MTLComputePipelineState> pso_moe_group_gpu4    = nil;
+    id<MTLComputePipelineState> pso_moe_group_gpu4_f16 = nil;
     int                   scratch_cap_T               = Q4_MAX_T;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
@@ -536,6 +555,7 @@ struct q4h_engine {
     id<MTLCommandBuffer>  pending_moe_cb    = nil;
     bool                  all_experts_resident = false;
     bool                  mmap_direct_experts  = false;
+    int                   kv_fmt               = Q4H_KV_FP16;
 
     // 96K Metal QSA Sparse Block-4 Attention state (10 trunk QSA + 1 MTP blk.40)
     int                   qsa_max_ctx = 0;
@@ -1555,10 +1575,11 @@ kernel void router_logits_vec_kernel(
         device float       *logits   [[buffer(2)]], // [T, 256]
         constant uint      &T        [[buffer(3)]],
         uint  tgid                   [[threadgroup_position_in_grid]],
-        uint  tid                    [[thread_index_in_threadgroup]]) {
-    uint sg   = tid >> 5;   // 0..3
-    uint lane = tid & 31u;  // 0..31
-    uint e    = tgid * 4 + sg;
+        uint  tid                    [[thread_index_in_threadgroup]],
+        uint  tptg                   [[threads_per_threadgroup]]) {
+    uint sg   = tid >> 5;
+    uint lane = tid & 31u;
+    uint e    = tgid * (tptg >> 5) + sg;
     if (e >= 256) return;
     device const float4 *w4 = (device const float4 *)(w_router + (size_t)e * 2048);
     if (T == 1) {
@@ -1567,21 +1588,23 @@ kernel void router_logits_vec_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(w4[k], x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
-    } else if (T <= 6) {
+    } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
         device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
         device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
         device const float4 *x4 = (device const float4 *)(cur_f32 + min(4u, T - 1) * 2048);
         device const float4 *x5 = (device const float4 *)(cur_f32 + min(5u, T - 1) * 2048);
-        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
+        device const float4 *x6 = (device const float4 *)(cur_f32 + min(6u, T - 1) * 2048);
+        device const float4 *x7 = (device const float4 *)(cur_f32 + min(7u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
         for (uint k = lane; k < 512; k += 32) {
             float4 wv = w4[k];
-            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]);
-            a3 += dot(wv, x3[k]); a4 += dot(wv, x4[k]); a5 += dot(wv, x5[k]);
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+            a4 += dot(wv, x4[k]); a5 += dot(wv, x5[k]); a6 += dot(wv, x6[k]); a7 += dot(wv, x7[k]);
         }
-        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
-        a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
         if (lane == 0) {
             logits[0 * 256 + e] = a0;
             if (T > 1) logits[1 * 256 + e] = a1;
@@ -1589,6 +1612,8 @@ kernel void router_logits_vec_kernel(
             if (T > 3) logits[3 * 256 + e] = a3;
             if (T > 4) logits[4 * 256 + e] = a4;
             if (T > 5) logits[5 * 256 + e] = a5;
+            if (T > 6) logits[6 * 256 + e] = a6;
+            if (T > 7) logits[7 * 256 + e] = a7;
         }
     } else {
         for (uint t = 0; t < T; t++) {
@@ -1669,10 +1694,11 @@ kernel void router_logits_vec_f16_kernel(
         device float       *logits   [[buffer(2)]], // [T, 256]
         constant uint      &T        [[buffer(3)]],
         uint  tgid                   [[threadgroup_position_in_grid]],
-        uint  tid                    [[thread_index_in_threadgroup]]) {
+        uint  tid                    [[thread_index_in_threadgroup]],
+        uint  tptg                   [[threads_per_threadgroup]]) {
     uint sg   = tid >> 5;
     uint lane = tid & 31u;
-    uint e    = tgid * 4 + sg;
+    uint e    = tgid * (tptg >> 5) + sg;
     if (e >= 256) return;
     device const half4 *w4 = (device const half4 *)(w_router + (size_t)e * 2048);
     if (T == 1) {
@@ -1681,21 +1707,23 @@ kernel void router_logits_vec_f16_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(float4(w4[k]), x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
-    } else if (T <= 6) {
+    } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
         device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
         device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
         device const float4 *x4 = (device const float4 *)(cur_f32 + min(4u, T - 1) * 2048);
         device const float4 *x5 = (device const float4 *)(cur_f32 + min(5u, T - 1) * 2048);
-        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
+        device const float4 *x6 = (device const float4 *)(cur_f32 + min(6u, T - 1) * 2048);
+        device const float4 *x7 = (device const float4 *)(cur_f32 + min(7u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
         for (uint k = lane; k < 512; k += 32) {
             float4 wv = float4(w4[k]);
-            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]);
-            a3 += dot(wv, x3[k]); a4 += dot(wv, x4[k]); a5 += dot(wv, x5[k]);
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+            a4 += dot(wv, x4[k]); a5 += dot(wv, x5[k]); a6 += dot(wv, x6[k]); a7 += dot(wv, x7[k]);
         }
-        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2);
-        a3 = simd_sum(a3); a4 = simd_sum(a4); a5 = simd_sum(a5);
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);
         if (lane == 0) {
             logits[0 * 256 + e] = a0;
             if (T > 1) logits[1 * 256 + e] = a1;
@@ -1703,6 +1731,8 @@ kernel void router_logits_vec_f16_kernel(
             if (T > 3) logits[3 * 256 + e] = a3;
             if (T > 4) logits[4 * 256 + e] = a4;
             if (T > 5) logits[5 * 256 + e] = a5;
+            if (T > 6) logits[6 * 256 + e] = a6;
+            if (T > 7) logits[7 * 256 + e] = a7;
         }
     } else {
         for (uint t = 0; t < T; t++) {
@@ -2081,6 +2111,7 @@ kernel void mtp_eh_proj_f16_nax_kernel(
 #endif
 
 // Parallel Router Pass 2: Softmax + exact deterministic top-8 per token (1 simdgroup per token!)
+// Parallel 32-lane SIMD Top-8 Router Selection (0 TG-mem, 0 barriers, 8 simd_max iterations!)
 kernel void router_topk_kernel(
         device const float *logits   [[buffer(0)]], // [T, 256]
         device int         *out_ids  [[buffer(1)]], // [T, 8]
@@ -2090,46 +2121,55 @@ kernel void router_topk_kernel(
         uint  lane                   [[thread_index_in_simdgroup]]) {
     if (tg_t >= T) return;
     device const float *lg = logits + (size_t)tg_t * 256;
-    threadgroup float probs[256];
 
+    float vals[8];
     float lmax = -1e30f;
-    for (uint e = lane; e < 256; e += 32) lmax = max(lmax, lg[e]);
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        float v = lg[j * 32u + lane];
+        vals[j] = v;
+        lmax = max(lmax, v);
+    }
     float mx = simd_max(lmax);
 
     float lsum = 0.0f;
-    for (uint e = lane; e < 256; e += 32) {
-        float p = exp(lg[e] - mx);
-        probs[e] = p;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        float p = exp(vals[j] - mx);
+        vals[j] = p;
         lsum += p;
     }
     float inv_s = 1.0f / simd_sum(lsum);
-    for (uint e = lane; e < 256; e += 32) probs[e] *= inv_s;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) vals[j] *= inv_s;
 
-    if (lane == 0) {
-        int   best_i[8];
-        float best_v[8];
-        for (int r = 0; r < 8; r++) { best_i[r] = -1; best_v[r] = -1.0f; }
-        for (int e = 0; e < 256; e++) {
-            float v = probs[e];
-            if (v > best_v[7]) {
-                int p = 7;
-                while (p > 0 && v > best_v[p - 1]) {
-                    best_v[p] = best_v[p - 1];
-                    best_i[p] = best_i[p - 1];
-                    p--;
-                }
-                best_v[p] = v;
-                best_i[p] = e;
+    int   best_i[8];
+    float best_v[8];
+    float top_sum = 0.0f;
+    #pragma unroll
+    for (uint r = 0; r < 8; ++r) {
+        float lv = -1.0f;
+        uint  li = 999u;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            if (vals[j] > lv) {
+                lv = vals[j];
+                li = j * 32u + lane;
             }
         }
-        float top_sum = 0.0f;
-        for (int r = 0; r < 8; r++) top_sum += best_v[r];
-        float inv_top = 1.0f / max(top_sum, 1e-12f);
-        for (int r = 0; r < 8; r++) {
-            out_ids[tg_t * 8 + r] = best_i[r];
-            out_wts[tg_t * 8 + r] = best_v[r] * inv_top;
+        float gv = simd_max(lv);
+        uint  gi = simd_min((lv == gv) ? li : 999u);
+        if ((gi & 31u) == lane) {
+            vals[gi >> 5] = -2.0f;
         }
+        best_i[r] = (int)gi;
+        best_v[r] = gv;
+        top_sum += gv;
+    }
+    if (lane < 8u) {
+        float inv_top = 1.0f / max(top_sum, 1e-12f);
+        out_ids[(size_t)tg_t * 8 + lane] = best_i[lane];
+        out_wts[(size_t)tg_t * 8 + lane] = best_v[lane] * inv_top;
     }
 }
 static inline half2 h8_1024_plus(ushort2 q) {
@@ -2876,7 +2916,8 @@ q4h_engine_t *q4h_init(
     NSError *err = nil;
     id<MTLLibrary> lib = nil;
     bool hybrid_nax = false;
-    {
+    const bool dev_has_nax = [eng->dev supportsFamily:(MTLGPUFamily)5002] && [eng->dev supportsFamily:(MTLGPUFamily)1010];
+    if (dev_has_nax) {
         MTLCompileOptions *hopts = [MTLCompileOptions new];
         hopts.languageVersion = (MTLLanguageVersion)(4 << 16);
         hopts.preprocessorMacros = @{ @"Q4_HAS_TENSOR": @(1) };
@@ -2886,8 +2927,10 @@ q4h_engine_t *q4h_init(
         } else {
             fprintf(stderr, "[q4h] WARN Metal 4 NAX hybrid mHC compile failed (%s), falling back to Metal 3\n",
                     err ? err.localizedDescription.UTF8String : "");
-            lib = [eng->dev newLibraryWithSource:kHybridMetalSource options:nil error:&err];
         }
+    }
+    if (!lib) {
+        lib = [eng->dev newLibraryWithSource:kHybridMetalSource options:nil error:&err];
     }
     if (!lib) {
         fprintf(stderr, "[q4h] FATAL: Metal shader compile failed: %s\n", err.localizedDescription.UTF8String);
@@ -2936,6 +2979,7 @@ q4h_engine_t *q4h_init(
     fflush(stdout);
     eng->buf_res_hc     = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_HC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
     eng->buf_cur_f32    = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_D * sizeof(float)      options:MTLResourceStorageModeShared];
+    eng->buf_cur_f16    = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_D * sizeof(uint16_t)   options:MTLResourceStorageModeShared];
     eng->buf_inject     = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_HC * sizeof(float)     options:MTLResourceStorageModeShared];
     eng->buf_r_ids      = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_TOP_K * sizeof(int32_t) options:MTLResourceStorageModeShared];
     eng->buf_r_wts      = [eng->dev newBufferWithLength:Q4_MAX_T * Q4_TOP_K * sizeof(float)   options:MTLResourceStorageModeShared];
@@ -2993,12 +3037,16 @@ q4h_engine_t *q4h_init(
         NSString *moeSrc = [NSString stringWithUTF8String:kQ4MoeMetalSource];
         id<MTLLibrary> moe_lib = nil;
         const char *grid = getenv("Q4H_MOE_FP_GRID");
-        const bool fp_grid = grid && !strcmp(grid, "1");
+        const int fp_grid_mode = grid ? atoi(grid) : 0;
+        const bool fp_grid = (fp_grid_mode >= 1);
+        const bool sign_xor = (fp_grid_mode >= 2);
         if (want_nax) {
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.languageVersion = (MTLLanguageVersion)(4 << 16);
-            opts.preprocessorMacros = fp_grid ? @{ @"Q4_HAS_TENSOR": @1, @"Q4_IQ_FP16": @1 }
-                                              : @{ @"Q4_HAS_TENSOR": @1 };
+            NSMutableDictionary *macros = [NSMutableDictionary dictionaryWithObject:@1 forKey:@"Q4_HAS_TENSOR"];
+            if (fp_grid)  macros[@"Q4_IQ_FP16"] = @1;
+            if (sign_xor) macros[@"Q4_SIGN_XOR"] = @1;
+            opts.preprocessorMacros = macros;
             moe_lib = [eng->dev newLibraryWithSource:moeSrc options:opts error:&err];
             if (!moe_lib && fp_grid) {
                 fprintf(stderr, "[q4h] MoE FP16 grid unavailable: %s\n", err.localizedDescription.UTF8String);
@@ -3011,10 +3059,13 @@ q4h_engine_t *q4h_init(
                 want_nax = false;
             }
         }
-        if (fp_grid && !want_nax) {
-            fprintf(stderr, "[q4h] MoE FP16 grid requires Metal 4 NAX\n");
-            q4h_free(eng);
-            return nullptr;
+        if (!moe_lib && (fp_grid || sign_xor)) {
+            MTLCompileOptions *opts = [MTLCompileOptions new];
+            NSMutableDictionary *macros = [NSMutableDictionary dictionary];
+            if (fp_grid)  macros[@"Q4_IQ_FP16"] = @1;
+            if (sign_xor) macros[@"Q4_SIGN_XOR"] = @1;
+            opts.preprocessorMacros = macros;
+            moe_lib = [eng->dev newLibraryWithSource:moeSrc options:opts error:&err];
         }
         if (!moe_lib) {
             moe_lib = [eng->dev newLibraryWithSource:moeSrc options:nil error:&err];
@@ -3039,6 +3090,15 @@ q4h_engine_t *q4h_init(
         };
         eng->pso_moe_reduce8     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_kernel"] error:&err];
         eng->pso_moe_reduce8_f16 = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:@"moe_reduce_8_f16_kernel"] error:&err];
+        if (id<MTLFunction> fn_grp = [moe_lib newFunctionWithName:@"moe_group_routes_gpu"]) {
+            eng->pso_moe_group_gpu = [eng->dev newComputePipelineStateWithFunction:fn_grp error:nil];
+        }
+        if (id<MTLFunction> fn_grp4 = [moe_lib newFunctionWithName:@"moe_group_routes_gpu4"]) {
+            eng->pso_moe_group_gpu4 = [eng->dev newComputePipelineStateWithFunction:fn_grp4 error:nil];
+        }
+        if (id<MTLFunction> fn_grp4f = [moe_lib newFunctionWithName:@"moe_group_routes_gpu4_f16"]) {
+            eng->pso_moe_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_grp4f error:nil];
+        }
         const char *pack = getenv("Q4H_MOE_PACKED");
         if (eng->has_nax && (pack ? atoi(pack) != 0 : TARGET_OS_IOS)) {
             auto build = [&](NSString *name) -> id<MTLComputePipelineState> {
@@ -3067,11 +3127,26 @@ q4h_engine_t *q4h_init(
             NSString *n_down_mm   = [NSString stringWithFormat:@"moe_down_mm_%s",   e.tag];
             eng->pso_moe_gu[e.tp]        = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu]        error:&err];
             eng->pso_moe_gu_grp[e.tp]    = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp]    error:&err];
+            NSString *n_gu_grp_f16 = [NSString stringWithFormat:@"moe_gu_grp_f16_%s", e.tag];
+            eng->pso_moe_gu_grp_f16[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp_f16] error:nil];
+            NSString *n_gu_grp_nr4 = [NSString stringWithFormat:@"moe_gu_grp_nr4_%s", e.tag];
+            eng->pso_moe_gu_grp_nr4[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp_nr4] error:nil];
             eng->pso_moe_gu_grp8[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp8]   error:&err];
+            NSString *n_gu_grp8reg = [NSString stringWithFormat:@"moe_gu_grp8reg_%s", e.tag];
+            eng->pso_moe_gu_grp8reg[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_grp8reg] error:nil];
             eng->pso_moe_gu_mm[e.tp]     = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_gu_mm]     error:&err];
             eng->pso_moe_down[e.tp]      = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down]      error:&err];
+            NSString *n_down_grp_w64 = [NSString stringWithFormat:@"moe_down_grp_w64_%s", e.tag];
+            NSString *n_down_grp_w64_fp = [NSString stringWithFormat:@"moe_down_grp_w64_fp_%s", e.tag];
+            NSString *n_down_grp8_w64 = [NSString stringWithFormat:@"moe_down_grp8_w64_%s", e.tag];
             eng->pso_moe_down_grp[e.tp]  = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp]  error:&err];
+            if (id<MTLFunction> fn_w64 = [moe_lib newFunctionWithName:n_down_grp_w64])
+                eng->pso_moe_down_grp_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64 error:nil];
+            if (id<MTLFunction> fn_w64fp = [moe_lib newFunctionWithName:n_down_grp_w64_fp])
+                eng->pso_moe_down_grp_w64_fp[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64fp error:nil];
             eng->pso_moe_down_grp8[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp8] error:&err];
+            if (id<MTLFunction> fn_d8w64 = [moe_lib newFunctionWithName:n_down_grp8_w64])
+                eng->pso_moe_down_grp8_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_d8w64 error:nil];
             eng->pso_moe_down_mm[e.tp]   = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_mm]   error:&err];
             if (eng->has_nax) {
                 NSString *n_gu_nax   = [NSString stringWithFormat:@"moe_gu_nax_%s",   e.tag];
@@ -3187,8 +3262,10 @@ q4h_engine_t *q4h_init(
     // On macOS, when all 256/256 experts fit, use true zero-copy mmap(PROT_READ, MAP_SHARED)
     // Metal views directly over the GGUF + MTP files instead of copying 10 GB into posix_memalign:
     //   - 0 MB dirty anonymous expert RAM (eliminates 20 GB UBC + anonymous double-buffering!)
-    //   - Instant boot (~2s instead of ~37s scatter-copy)
+    //   - Instant boot (~0.2s when warm in OS UBC; ~3s sequential warm-up when cold)
     //   - Cached pages persist in macOS Unified Buffer Cache across app restarts!
+    // NOTE: Kept strictly macOS-only: iPadOS aggressively purges clean file-backed UBC pages
+    // (~26% wired), causing 8.5 s/cyc GPU page-fault stalls (0.62 t/s vs 68 t/s with ClassLRU).
     bool use_mmap_direct = false;
 #if !TARGET_OS_IPHONE
     if (slots_per_layer == Q4_N_EXP && getenv("Q4H_MAC_PRELOAD_COPY") == nullptr) {

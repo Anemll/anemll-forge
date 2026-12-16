@@ -64,50 +64,25 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showWeightsSheet: Bool = false
     @Published var showRamSheet: Bool = false
     @Published var targetTotalRamGB: Double = {
-        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        #if os(macOS)
-        let initCap = physGB >= 24.0
-            ? min(18.0, (physGB * 0.58 * 4.0).rounded(.down) / 4.0)
-            : max(5.25, min(12.50, (physGB * 0.55 * 4.0).rounded(.down) / 4.0))
+        let b = HardwareProfile.current().ramBudget
         let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
-        if saved >= 4.0 { return min(initCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        let suggestedGB = physGB >= 24.0 ? 12.00 : 8.00
-        return min(initCap, suggestedGB)
-        #else
-        // On 12 GB iPhones, >5.75 GB triggers XNU compressor thrashing / vm-pageshortage even under
-        // Game Mode (8.00 GiB per-process cap). Unlock up to 7.25 GB only on >=16 GB physical RAM devices.
-        let initCap = physGB >= 15.0 ? 7.25 : max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
-        let saved = UserDefaults.standard.double(forKey: "q4_ane_target_total_ram_gb")
-        if saved >= 4.0 { return min(initCap, max(4.25, (saved * 4.0).rounded() / 4.0)) }
-        // 5.25 GB sits right below the 12 GB iOS XNU compression / CLPC throttling cliff (~5.50 GB / 77% wired).
-        let suggestedGB = physGB >= 15.0 ? 5.75 : 5.25
-        return physGB >= 10.0 ? min(initCap, suggestedGB) : 4.25
-        #endif
+        if saved >= b.minGB { return min(b.maxGB, max(b.minGB, (saved * 4.0).rounded() / 4.0)) }
+        return b.recommendedGB
     }()
     @Published var longPrefill = HybridLongPrefill(
         rawValue: UserDefaults.standard.string(forKey: "q4_ane_long_prefill") ?? ""
     ) ?? .automatic
     @Published var gpuDecodeShared: Bool = {
-        guard ModelWeightsManager.isSupportedIphoneA20 else { return false }
+        let p = HardwareProfile.current()
+        guard p.isSupported else { return false }
         if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v3") != nil {
             return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v3")
         }
-        #if os(macOS)
-        // On Apple Silicon Macs (M5/M6), 40L ANE Shared Expert overlapped with 40L Metal 4 NAX
-        // beats GPU ShExp on all-resident decode (~133.4 vs ~128.7 tok/s) with live Mode-2 ANE.
-        return false
-        #else
-        // Default GPU shared experts on ALL supported chips (A19 Pro h18p + A20 Pro h19p):
-        // With v0.1.5 chained GPU trunks + demand-fenced D1 adaptive prefetch, GPU ShExp wins
-        // across A19 Pro (+36% Tetris / +22% heavy-SSD), A20 Max (2.18x), and A20 Duo (+50%,
-        // and faster even at serious thermal), saving 126-135 MB RAM and 2-5x CPU.
-        return true
-        #endif
+        return p.defaultGpuDecodeShared
     }()
     @Published var pinExpertCache: Bool = {
-        guard ModelWeightsManager.isSupportedIphoneA20,
-              !ModelWeightsManager.isSingleAneChip,
-              ProcessInfo.processInfo.physicalMemory >= 10_000_000_000 else { return false }
+        let p = HardwareProfile.current()
+        guard p.isSupported, !p.isSingleAne, p.physicalRamGB >= 10.0 else { return false }
         // Default OFF on iOS 27.x: mlock()ing 3+ GB of SLRU slabs pushed system-wide wired RAM
         // past 9.5 GB / 12 GB on Duo (vm-pageshortage Jetsam). Opt-in uses safe 1.6 GB + wired-RAM guard.
         if UserDefaults.standard.object(forKey: "q4_pin_expert_cache_v2") != nil {
@@ -116,24 +91,16 @@ final class HybridChatViewModel: ObservableObject {
         return false
     }()
     /// Preemptible speculative expert prefetch:
-    /// 0 = Off, 1 = D1 Adaptive (91% pure-EMA, default), 2 = D1 Always (82% + vacant zero-copy), 3 = D2 Wide (Experimental).
+    /// 0 = Off, 1 = D1 Adaptive (91% pure-EMA), 2 = D1 Always (82% + vacant zero-copy), 3 = D2 Wide (Experimental).
     @Published var preemptPrefetchMode: Int = {
         if UserDefaults.standard.object(forKey: "q4_preempt_prefetch_mode_v2") != nil {
             let saved = UserDefaults.standard.integer(forKey: "q4_preempt_prefetch_mode_v2")
-            return (0...3).contains(saved) ? saved : 1
+            return (0...3).contains(saved) ? saved : HardwareProfile.current().defaultPreemptPrefetchMode
         }
-        return 1
+        return HardwareProfile.current().defaultPreemptPrefetchMode
     }()
     nonisolated static var selectableContextOptions: [Int] {
-        #if os(macOS)
-        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        var opts = [8192, 16384, 32768, 49152, 65536]
-        if physGB >= 22.0 { opts.append(98304) }   // 96K on 24 GB+ Macs
-        if physGB >= 30.0 { opts.append(131072) }  // 128K on 32 GB+ Macs
-        return opts
-        #else
-        return [8192, 16384, 32768, 49152, 65536]
-        #endif
+        HardwareProfile.current().selectableContextOptions
     }
 
     @Published var maxContextTokens: Int = {
@@ -142,6 +109,13 @@ final class HybridChatViewModel: ObservableObject {
         allowed.append(5120)
         if allowed.contains(saved) { return saved }
         return 16384 // Lazy mmap QSA KV (22 MiB/1K only when filled; 0 MB extra on short chats!)
+    }()
+    @Published var kvCacheFormat: HybridKVCacheFormat = {
+        if let raw = UserDefaults.standard.string(forKey: "q4_kv_cache_format"),
+           let fmt = HybridKVCacheFormat(rawValue: raw) {
+            return fmt
+        }
+        return .fp16
     }()
     /// `0` = Auto (scales dynamically with Context Window and Thinking Level); otherwise explicit token cap (128...16384).
     @Published var maxOutputTokens: Int = {
@@ -189,6 +163,11 @@ final class HybridChatViewModel: ObservableObject {
     @Published var pendingToolApprovalId: UUID? = nil
     @Published var decodeTps: Double = 0.0
     @Published var prefillTps: Double = 0.0
+    @Published var isPrefilling: Bool = false
+    @Published var prefillDoneTokens: Int = 0
+    @Published var prefillTotalTokens: Int = 0
+    @Published var prefillChunkIndex: Int = 0
+    @Published var prefillTotalChunks: Int = 0
     @Published var ramGB: Double = 0.0
     @Published var slruHitPct: Double = 0.0
     @Published var mtpTokPerCyc: Double = 0.0
@@ -200,6 +179,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
     @Published var coreAiCacheError: String? = nil
+    @Published var folderAccessError: String? = nil
     @Published var coreAiRecompileNotice: String? = nil
     @Published var isRebuildingCache: Bool = false
     @Published var rebuildCacheStep: Int = 0
@@ -217,6 +197,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showAboutSheet: Bool = false
 
     private var session: Qwen4HybridSession? = nil
+    var activeSession: Qwen4HybridSession? { session }
     private var genTask: Task<Void, Never>? = nil
     private var trickleTask: Task<Void, Never>? = nil
     private var monitorTask: Task<Void, Never>? = nil
@@ -515,41 +496,37 @@ final class HybridChatViewModel: ObservableObject {
         processMemoryCeilingGB >= 7.5
     }
 
+    var activeHardwareProfile: HardwareProfile {
+        HardwareProfile.current(processMemoryCeilingGB: processMemoryCeilingGB)
+    }
+
+    var minSelectableTotalRamGB: Double {
+        activeHardwareProfile.ramBudget.minGB
+    }
+
     var maxSelectableTotalRamGB: Double {
-        #if os(macOS)
-        if devicePhysicalRamGB >= 24.0 {
-            // 24 GB+ Apple Silicon Macs: allow up to ~58% physical RAM (capped at 18 GB) so 64K/96K contexts
-            // always fit comfortably alongside zero-copy mmap MoE (256/256 experts).
-            return min(18.0, (devicePhysicalRamGB * 0.58 * 4.0).rounded(.down) / 4.0)
-        }
-        let macCap = (devicePhysicalRamGB * 0.55 * 4.0).rounded(.down) / 4.0
-        return max(5.25, min(12.50, macCap))
-        #else
-        if devicePhysicalRamGB >= 15.0 && isGameModeExpandedMemory {
-            // >=16 GB physical RAM + Game Mode (8.00 GiB per-process ceiling): safely allow up to 7.25 GB.
-            let gmCap = ((processMemoryCeilingGB - 1.30) * 4.0).rounded(.down) / 4.0
-            return max(5.75, min(7.25, gmCap))
-        }
-        // On 12 GB iPhones, 5.50-5.75 GB + Game Mode (8.00 GiB cap) is the peak-speed, zero-crash sweet spot;
-        // >=6.0 GB fills physical 12 GB RAM and triggers 5-16x XNU decompressions or vm-pageshortage.
-        let cap = (devicePhysicalRamGB * 0.53 * 4.0).rounded(.down) / 4.0
-        return max(4.25, min(5.75, cap))
-        #endif
+        activeHardwareProfile.ramBudget.maxGB
     }
 
     static func moeCacheMiB(forTotalRamGB totalGB: Double, maxCtx: Int) -> Int {
-        #if os(macOS)
         // On 20 GB+ Macs, >=12.0 GB target selects full 256/256 zero-copy mmap MoE (0 MB dirty anonymous expert RAM)
-        // regardless of 16K/32K/64K/96K context window so increasing context never silently disables mmap MoE.
-        if totalGB >= 12.0 && ProcessInfo.processInfo.physicalMemory >= 20_000_000_000 {
+        // regardless of 16K/32K/64K/96K/128K context window so increasing context never silently disables mmap MoE.
+        if HardwareProfile.current().ramBudget.usesZeroCopyMmapMoe && totalGB >= 12.0 {
             return 10240
         }
-        #endif
+        // Dynamic KV <-> SLRU sharing: QSA KV is lazy demand-paged mmap (0 MB wired for untouched tail).
+        // Start with full SLRU capacity for pos <= 16K and dynamically yield cold SLRU tail slots via
+        // q4h_m4_sync_kv_slru_budget() only as context actually grows past 16K (22 MiB per 1K tokens).
+        _ = maxCtx
         let baseCacheGB = max(1.25, totalGB - Self.baseEngineRamGB)
-        let extraKvMiB = max(0, ((maxCtx - 16384) / 1024) * 22)
-        let rawMiB = Int(baseCacheGB * (1000.0 / 1.048576)) - extraKvMiB
+        let rawMiB = Int(baseCacheGB * (1000.0 / 1.048576))
         let mib = Int((Double(rawMiB) / 64.0).rounded() * 64.0)
+        #if os(macOS)
         return max(1280, min(10240, mib))
+        #else
+        // Stay safely under iOS/iPadOS Metal single-buffer maxBufferLength (8 GiB = 8192 MiB).
+        return max(1280, min(8000, mib))
+        #endif
     }
 
     var computedMoeCacheMiB: Int {
@@ -623,20 +600,23 @@ final class HybridChatViewModel: ObservableObject {
         maxOut newMaxOut: Int,
         thinking newThinking: Qwen4ThinkingLevel,
         longPrefill newPrefill: HybridLongPrefill,
+        kvCacheFormat newKvFormat: HybridKVCacheFormat? = nil,
         gpuDecodeShared newGpuDecodeShared: Bool,
         pinExpertCache newPinExpertCache: Bool,
         preemptPrefetchMode newPreemptPrefetchMode: Int? = nil,
         reloadIfNeeded: Bool
     ) {
-        let clampedRam = max(4.25, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
+        let clampedRam = max(minSelectableTotalRamGB, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
         var allowedCtx = Self.selectableContextOptions
         allowedCtx.append(5120)
         let validCtx = allowedCtx.contains(newMaxCtx) ? newMaxCtx : 16384
         let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
         let clampedPrefetch = max(0, min(3, newPreemptPrefetchMode ?? preemptPrefetchMode))
+        let effKvFmt = newKvFormat ?? kvCacheFormat
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
+            || effKvFmt != kvCacheFormat
             || newGpuDecodeShared != gpuDecodeShared
         let thinkingChanged = (newThinking != thinkingLevel)
         let pinChanged = (newPinExpertCache != pinExpertCache)
@@ -647,6 +627,7 @@ final class HybridChatViewModel: ObservableObject {
         maxOutputTokens = clampedOut
         thinkingLevel = newThinking
         longPrefill = newPrefill
+        kvCacheFormat = effKvFmt
         gpuDecodeShared = newGpuDecodeShared
         pinExpertCache = newPinExpertCache
         preemptPrefetchMode = clampedPrefetch
@@ -656,6 +637,7 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(clampedOut, forKey: "q4_ane_max_out_tokens")
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
+        UserDefaults.standard.set(effKvFmt.rawValue, forKey: "q4_kv_cache_format")
         UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v3")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
         UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode_v2")
@@ -709,7 +691,8 @@ final class HybridChatViewModel: ObservableObject {
         }
         guard session == nil, !isLoading else { return }
         guard ModelWeightsManager.isSupportedIphoneChip else {
-            statusText = "Apple A19 Pro (h18p) or A20 (h19p) required — detected \(ModelWeightsManager.detectedDeviceArch)"
+            let hw = HardwareProfile.current()
+            statusText = "\(hw.unsupportedChipTitle) — detected \(hw.archRaw)"
             return
         }
         guard ModelWeightsManager.isSupportedIOSVersion else {
@@ -719,6 +702,12 @@ final class HybridChatViewModel: ObservableObject {
         if !ModelWeightsManager.isIOS27_2OrLater && !ModelWeightsManager.findIncompatible27_2Bundles().isEmpty {
             statusText = "Incompatible iOS 27.2 ANE bundles detected on iOS \(ModelWeightsManager.detectedIOSVersion) — clearing caches and prompting '27.0' branch download..."
             showWeightsSheet = true
+            return
+        }
+        if ModelWeightsManager.hasMacWeightsFolderPermissionError {
+            let path = ModelWeightsManager.documentsDir.path
+            statusText = "Folder access needed — click Grant Access to select \(path) once."
+            folderAccessError = "macOS Sandbox cannot read \(path) until you select it once."
             return
         }
         if !ModelWeightsManager.hasAllRequiredWeights() {
@@ -735,12 +724,15 @@ final class HybridChatViewModel: ObservableObject {
         prevBootTask?.cancel()
         bootGeneration &+= 1
         let myGen = bootGeneration
+        coreAiCacheError = nil
+        folderAccessError = nil
         coreAiRecompileNotice = nil
         PlatformApp.setIdleTimerDisabled(true)
         aneBundlesLoaded = 0
         let cacheMiB = computedMoeCacheMiB
         let ctxToks = maxContextTokens
         let prefill = longPrefill
+        let kvFmt = kvCacheFormat
         let gpuShared = gpuDecodeShared
         let pinCache = pinExpertCache
         let prefetchMode = preemptPrefetchMode
@@ -803,6 +795,7 @@ final class HybridChatViewModel: ObservableObject {
                     moeCacheMiB: cacheMiB,
                     maxCtx: ctxToks,
                     longPrefill: prefill,
+                    kvCacheFormat: kvFmt,
                     gpuDecodeShared: gpuShared,
                     pinExpertCache: pinCache,
                     preemptPrefetchMode: prefetchMode,
@@ -843,17 +836,19 @@ final class HybridChatViewModel: ObservableObject {
                     vm.cacheSchemaVersion = cacheInfo.schema
                     vm.cacheOsVersion = cacheInfo.osVersion
                     vm.cacheEntryCount = cacheInfo.entryCount
+                    let gpuTag = HardwareProfile.current().gpuEngineLabel
                     let engineDesc: String
                     if tel.gdnLayers == 0 && !tel.shExpActive {
-                        engineDesc = "Metal 4 NAX 40/40L (Chained)"
+                        engineDesc = "\(gpuTag) 40/40L (Chained)"
                     } else if tel.gdnLayers == 0 && tel.shExpActive {
-                        engineDesc = "ANE \(tel.arch) 40L ShExp + Metal 4 NAX"
+                        engineDesc = "ANE \(tel.arch) 40L ShExp + \(gpuTag)"
                     } else if tel.shExpActive {
                         engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)L GDN+40L ShExp"
                     } else {
                         engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)/40L + GPU ShExp"
                     }
-                    vm.statusText = String(format: "Ready · %@ · %dK ctx · MTP5", engineDesc, tel.ctxLimit / 1024)
+                    let lpmSuffix = ProcessInfo.processInfo.isLowPowerModeEnabled ? " · LPM" : ""
+                    vm.statusText = String(format: "Ready · %@ · %dK ctx · MTP5%@", engineDesc, tel.ctxLimit / 1024, lpmSuffix)
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
                 }
@@ -880,8 +875,19 @@ final class HybridChatViewModel: ObservableObject {
                     vm.loadProgress = nil
                     vm.loadStageDetail = ""
                     vm.aneBundlesLoaded = 0
-                    vm.statusText = "ANE Load failed: \(error.localizedDescription)"
-                    vm.coreAiCacheError = error.localizedDescription
+                    let desc = error.localizedDescription
+                    let lower = desc.lowercased()
+                    if ModelWeightsManager.hasMacWeightsFolderPermissionError
+                        || lower.contains("operation not permitted")
+                        || lower.contains("permission")
+                    {
+                        let path = ModelWeightsManager.documentsDir.path
+                        vm.statusText = "Folder access needed — select \(path) once to grant macOS sandbox permission."
+                        vm.folderAccessError = "macOS Sandbox cannot read \(path): \(desc)"
+                    } else {
+                        vm.statusText = "Load failed: \(desc)"
+                        vm.coreAiCacheError = desc
+                    }
                 }
             }
         }
@@ -903,11 +909,18 @@ final class HybridChatViewModel: ObservableObject {
 
     func rebuildAneCacheAndReboot() {
         guard !isGenerating && !isRebuildingCache else { return }
+        if ModelWeightsManager.hasMacWeightsFolderPermissionError {
+            let path = ModelWeightsManager.documentsDir.path
+            statusText = "Folder access needed — click Grant Access to select \(path) once."
+            folderAccessError = "macOS Sandbox cannot read \(path) until you select it once."
+            return
+        }
         isRebuildingCache = true
         rebuildCacheStep = 0
         rebuildCacheTotal = 0
         rebuildCacheDetail = "Purging old CoreAI & Metal caches..."
         coreAiCacheError = nil
+        folderAccessError = nil
         coreAiRecompileNotice = nil
         unloadEngine()
         PlatformApp.setIdleTimerDisabled(true)
@@ -1323,19 +1336,33 @@ final class HybridChatViewModel: ObservableObject {
                                 || runawayToolGuard.withLock { $0.aborted }
                                 || thinkCapGuard.withLock { $0.capped }
                         },
-                        onPrefillProgress: { doneToks, totalToks, tpsSoFar, aneCallsSoFar in
+                        onPrefillProgress: { p in
                             Task { @MainActor in
                                 guard let vm = box.vm, vm.activeReply === reply else { return }
-                                vm.prefillTps = tpsSoFar
-                                vm.aneCalls = aneCallsSoFar
+                                vm.isPrefilling = true
+                                vm.prefillDoneTokens = p.doneTokens
+                                vm.prefillTotalTokens = p.totalTokens
+                                vm.prefillChunkIndex = p.chunkIndex
+                                vm.prefillTotalChunks = p.totalChunks
+                                if p.tps > 0 { vm.prefillTps = p.tps }
+                                vm.currentCtxPos = posBefore + p.doneTokens
+                                vm.aneCalls = p.aneCalls
                                 vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                                 vm.thermal = hybridThermalStrPublic()
-                                vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)...", doneToks, totalToks, tpsSoFar)
+                                let chunkTag = p.totalChunks > 1 ? " · chunk \(p.chunkIndex)/\(p.totalChunks)" : ""
+                                if p.tps > 0 {
+                                    vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)%@...", p.doneTokens, p.totalTokens, p.tps, chunkTag)
+                                } else {
+                                    vm.statusText = "Prefilling \(p.doneTokens) / \(p.totalTokens) tok\(chunkTag)..."
+                                }
                             }
                         },
                         onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                             Task { @MainActor in
                                 guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                vm.isPrefilling = false
+                                vm.prefillDoneTokens = nTok
+                                vm.prefillTotalTokens = nTok
                                 vm.coreAiRecompileNotice = nil
                                 vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                 vm.prefillTps = preTps
@@ -1624,6 +1651,7 @@ final class HybridChatViewModel: ObservableObject {
                             ? "[Do NOT emit <tool_call>. Answer the user directly in clean Markdown (use a fenced ```html code block for any HTML/CSS/JS).]"
                             : "[Tool limit reached. Do NOT emit <tool_call>. Write the final Markdown answer directly for the user based on all tool results above, with clickable [title](url) links.]"
                         let synthPrompt = "\(closePrev)<|im_start|>tool\n\(synthHint)\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
+                        let synthPosBefore = await sess.currentPos
                         let synthRes = try await sess.generateTurnWithResult(
                             promptText: synthPrompt,
                             maxNewTokens: maxOut,
@@ -1632,13 +1660,35 @@ final class HybridChatViewModel: ObservableObject {
                             shouldStop: {
                                 reply.stopped || Task.isCancelled
                             },
-                            onPrefillProgress: nil,
+                            onPrefillProgress: { p in
+                                Task { @MainActor in
+                                    guard let vm = box.vm, vm.activeReply === reply else { return }
+                                    vm.isPrefilling = true
+                                    vm.prefillDoneTokens = p.doneTokens
+                                    vm.prefillTotalTokens = p.totalTokens
+                                    vm.prefillChunkIndex = p.chunkIndex
+                                    vm.prefillTotalChunks = p.totalChunks
+                                    if p.tps > 0 { vm.prefillTps = p.tps }
+                                    vm.currentCtxPos = synthPosBefore + p.doneTokens
+                                    vm.aneCalls = p.aneCalls
+                                    let chunkTag = p.totalChunks > 1 ? " · chunk \(p.chunkIndex)/\(p.totalChunks)" : ""
+                                    if p.tps > 0 {
+                                        vm.statusText = String(format: "Prefilling %d / %d tok (%.0f t/s)%@...", p.doneTokens, p.totalTokens, p.tps, chunkTag)
+                                    } else {
+                                        vm.statusText = "Prefilling \(p.doneTokens) / \(p.totalTokens) tok\(chunkTag)..."
+                                    }
+                                }
+                            },
                             onPrefillDone: { preTps, preMs, nTok, aneCallsNow in
                                 Task { @MainActor in
                                     guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
+                                    vm.isPrefilling = false
+                                    vm.prefillDoneTokens = nTok
+                                    vm.prefillTotalTokens = nTok
                                     vm.startStreaming(reply, into: vm.messages[assistantIdx])
                                     vm.prefillTps = preTps
                                     vm.aneCalls = aneCallsNow
+                                    vm.currentCtxPos = synthPosBefore + nTok
                                     vm.statusText = String(format: "Writing final answer · %d tok @ %.0f t/s", nTok, preTps)
                                 }
                             },
@@ -1709,6 +1759,7 @@ final class HybridChatViewModel: ObservableObject {
                     }
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
+                    vm.isPrefilling = false
                     vm.isGenerating = false
                     vm.savePersistedChat()
                 }
@@ -1736,6 +1787,7 @@ final class HybridChatViewModel: ObservableObject {
         session = nil
         isLoaded = false
         isLoading = false
+        isPrefilling = false
         isGenerating = false
         coreAiRecompileNotice = nil
         aneBundlesLoaded = 0
@@ -1758,6 +1810,9 @@ final class HybridChatViewModel: ObservableObject {
         currentCtxPos = 0
         decodeTps = 0
         prefillTps = 0
+        isPrefilling = false
+        prefillDoneTokens = 0
+        prefillTotalTokens = 0
         if let sess = session {
             let box = WeakVMBox(self)
             Task.detached {
@@ -2311,6 +2366,7 @@ private enum InAppHTMLSharePresenter {
 struct HybridChatView: View {
     @StateObject private var vm = HybridChatViewModel()
     @StateObject private var weightsMgr = ModelWeightsManager()
+    @StateObject private var server = AnemllServerController()
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -2444,10 +2500,11 @@ struct HybridChatView: View {
                 Text("Anemll Forge")
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .foregroundColor(.white)
-                Text("Apple A19 Pro or A20 Required")
+                let hw = HardwareProfile.current()
+                Text(hw.unsupportedChipTitle)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.orange)
-                Text("This build uses h18p / h19p Mode-2 CoreAI ANE bundles optimized for Apple A19 Pro & A20 silicon.\n\nDetected chip: \(ModelWeightsManager.detectedDeviceArch)")
+                Text(hw.unsupportedChipDetail)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(.gray)
                     .multilineTextAlignment(.center)
@@ -2647,7 +2704,7 @@ struct HybridChatView: View {
                         vm.showRamSheet = true
                     }) {
                         HStack(spacing: 4) {
-                            if vm.isLoading {
+                            if vm.isLoading || vm.isPrefilling {
                                 ProgressView()
                                     .progressViewStyle(.circular)
                                     .tint(.yellow)
@@ -2656,7 +2713,7 @@ struct HybridChatView: View {
                             }
                             Text(vm.statusText)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                .foregroundColor((!vm.isLoaded || vm.isPrefilling) ? .yellow : (vm.isGenerating ? .cyan : .green))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Spacer(minLength: 0)
@@ -2724,13 +2781,31 @@ struct HybridChatView: View {
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Settings")
                                 .disabled(vm.isGenerating)
+                                if server.isServerMode {
+                                    Button(action: { server.exitServerMode() }) {
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(server.isListening ? Color.green : Color.orange)
+                                                .frame(width: 6, height: 6)
+                                            Text("SERVER :\(String(server.port))")
+                                                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                        }
+                                        .padding(.horizontal, 7)
+                                        .frame(height: 22)
+                                        .background((server.isListening ? Color.green : Color.orange).opacity(0.20))
+                                        .foregroundColor(server.isListening ? .green : .orange)
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke((server.isListening ? Color.green : Color.orange).opacity(0.45), lineWidth: 0.7))
+                                        .cornerRadius(6)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                             Button(action: {
                                 isInputFocused = false
                                 vm.showRamSheet = true
                             }) {
                                 HStack(spacing: 5) {
-                                    if vm.isLoading {
+                                    if vm.isLoading || vm.isPrefilling {
                                         ProgressView()
                                             .progressViewStyle(.circular)
                                             .tint(.yellow)
@@ -2739,7 +2814,7 @@ struct HybridChatView: View {
                                     }
                                     Text(vm.statusText)
                                         .font(.system(size: isLandscape ? 10 : 11, design: .monospaced))
-                                        .foregroundColor(vm.isLoaded ? .green : .yellow)
+                                        .foregroundColor((!vm.isLoaded || vm.isPrefilling) ? .yellow : (vm.isGenerating ? .cyan : .green))
                                         .lineLimit(1)
                                 }
                             }
@@ -2820,11 +2895,11 @@ struct HybridChatView: View {
                     scrollable: isCompactPortrait
                 )
                 let prefillTile = metricPill(
-                    "Prefill",
+                    vm.isPrefilling ? "Prefill ●" : "Prefill",
                     vm.prefillTps >= 100
                         ? String(format: "%.0f", vm.prefillTps)
                         : String(format: "%.1f", vm.prefillTps),
-                    vm.prefillTps > 0 ? .yellow : .gray,
+                    vm.prefillTps > 0 || vm.isPrefilling ? .yellow : .gray,
                     valSize: valSzSm,
                     labelSize: lblSz,
                     scrollable: isCompactPortrait
@@ -2913,6 +2988,24 @@ struct HybridChatView: View {
                         aneTile
                     }
                 }
+                if vm.isPrefilling && vm.prefillTotalTokens > 0 {
+                    let frac = min(1.0, max(0.0, Double(vm.prefillDoneTokens) / Double(max(1, vm.prefillTotalTokens))))
+                    HStack(spacing: 8) {
+                        ProgressView(value: frac)
+                            .progressViewStyle(.linear)
+                            .tint(.yellow)
+                        let pct = Int((frac * 100.0).rounded())
+                        let chunkNote = vm.prefillTotalChunks > 1 ? " · c\(vm.prefillChunkIndex)/\(vm.prefillTotalChunks)" : ""
+                        let tpsNote = vm.prefillTps > 0
+                            ? (vm.prefillTps >= 100 ? String(format: " · %.0f t/s", vm.prefillTps) : String(format: " · %.1f t/s", vm.prefillTps))
+                            : ""
+                        Text("\(vm.prefillDoneTokens)/\(vm.prefillTotalTokens) (\(pct)%)\(tpsNote)\(chunkNote)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.yellow)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.top, 2)
+                }
                 }
             }
             .padding(.horizontal, isCompactPortrait ? 10 : 12)
@@ -2952,6 +3045,56 @@ struct HybridChatView: View {
                 .background(Color.cyan.opacity(0.15))
             }
 
+            if let folderErr = vm.folderAccessError {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Weights folder access required")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.orange)
+                        Text(folderErr)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                    #if os(macOS)
+                    Button {
+                        if let chosen = PlatformApp.chooseDirectory(
+                            initialURL: ModelWeightsManager.documentsDir,
+                            prompt: "Grant Access to Weights Folder"
+                        ) {
+                            weightsMgr.setCustomWeightsFolder(chosen) {
+                                vm.folderAccessError = nil
+                                vm.unloadEngine()
+                                if ModelWeightsManager.hasAllRequiredWeights() {
+                                    vm.boot()
+                                }
+                            }
+                        }
+                    } label: {
+                        Text("Grant Access…")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.orange)
+                            .foregroundColor(.black)
+                            .cornerRadius(7)
+                    }
+                    #endif
+                    Button(action: { vm.folderAccessError = nil }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.gray)
+                            .padding(4)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.16))
+            }
+
             if let cacheErr = vm.coreAiCacheError {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -2988,6 +3131,9 @@ struct HybridChatView: View {
                 .background(Color.orange.opacity(0.16))
             }
 
+            if server.isServerMode {
+                ServerModeDashboardView(vm: vm, server: server)
+            } else {
             // Preset Demo Chips (Agent quick chips appear first when Agent Mode is active; toggleable in Settings & hidden while typing on compact screens)
             if vm.showQuickPrompts && !hideChromeForKeyboard {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -3404,6 +3550,7 @@ struct HybridChatView: View {
             .padding(.horizontal, compactBar ? 9 : 12)
             .padding(.vertical, compactBar ? 8 : 12)
             .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+            }
         }
         .animation(.easeInOut(duration: 0.20), value: hideChromeForKeyboard)
         .preferredColorScheme(.dark)
@@ -3424,9 +3571,36 @@ struct HybridChatView: View {
             }
         }
         .onAppear {
+            server.bind(viewModel: vm)
             Task { @MainActor in
                 let purgedIncompatible = await weightsMgr.checkAndPurgeIncompatible27_2BundlesIfNeeded()
                 weightsMgr.refreshLocalStatus()
+                let launchArgs = ProcessInfo.processInfo.arguments
+                let env = ProcessInfo.processInfo.environment
+                if launchArgs.contains("-server") || env["ANEMLL_SERVER_MODE"] == "1" {
+                    let envPort = env["ANEMLL_SERVER_PORT"].flatMap(Int.init)
+                    let argPort: Int? = {
+                        if let pi = launchArgs.firstIndex(of: "-server_port"), pi + 1 < launchArgs.count {
+                            return Int(launchArgs[pi + 1])
+                        }
+                        return nil
+                    }()
+                    let lanOverride: Bool? = {
+                        if let v = env["ANEMLL_SERVER_LAN"] { return v != "0" }
+                        if launchArgs.contains("-server_lan") { return true }
+                        return nil
+                    }()
+                    if envPort != nil || argPort != nil || lanOverride != nil {
+                        server.updateConfig(
+                            port: envPort ?? argPort ?? server.port,
+                            allowLan: lanOverride ?? server.allowLanAccess
+                        )
+                    }
+                    server.enterServerMode(viewModel: vm)
+                } else if server.isServerMode {
+                    // Auto-resume Server Mode with retained LAN / Prevent Sleep / Port settings across relaunches
+                    server.enterServerMode(viewModel: vm)
+                }
                 if purgedIncompatible {
                     vm.statusText = "Cleared iOS 27.2 ANE bundles & CoreAI/Metal caches — download the '27.0' branch model"
                     vm.showWeightsSheet = true
@@ -3448,7 +3622,7 @@ struct HybridChatView: View {
             )
         }
         .sheet(isPresented: $vm.showRamSheet) {
-            RamBudgetSheet(vm: vm, weightsMgr: weightsMgr)
+            RamBudgetSheet(vm: vm, weightsMgr: weightsMgr, server: server)
         }
         .sheet(isPresented: $vm.showAboutSheet) {
             AboutAnemllForgeSheet(vm: vm)
@@ -4319,11 +4493,13 @@ private struct MarkdownAnswerView: View {
 private struct RamBudgetSheet: View {
     @ObservedObject var vm: HybridChatViewModel
     @ObservedObject var weightsMgr: ModelWeightsManager
+    @ObservedObject var server: AnemllServerController
     @Environment(\.dismiss) private var dismiss
     @State private var draftTotalGB: Double = 5.75
     @State private var draftMaxCtx: Int = 16384
     @State private var draftMaxOut: Int = 0
     @State private var draftLongPrefill: HybridLongPrefill = .automatic
+    @State private var draftKvFormat: HybridKVCacheFormat = .fp16
     @State private var draftGpuDecodeShared = false
     @State private var draftPinExpertCache = true
     @State private var draftPreemptPrefetchMode = 0
@@ -4338,8 +4514,7 @@ private struct RamBudgetSheet: View {
     }
 
     private var previewKvMiB: Int {
-        // 11 QSA layers × 2 (K+V) × 2 KV heads × 256 dim × 2B FP16 = 22 MiB per 1,024 tokens (lazy mmap!)
-        (draftMaxCtx / 1024) * 22
+        Int((Double(draftMaxCtx / 1024) * draftKvFormat.mibPer1K).rounded())
     }
 
     private var availGB: Double {
@@ -4349,6 +4524,7 @@ private struct RamBudgetSheet: View {
     private var needsEngineReload: Bool {
         (abs(draftTotalGB - vm.targetTotalRamGB) > 0.01) || (draftMaxCtx != vm.maxContextTokens)
             || (draftMaxCtx > 16384 && draftLongPrefill != vm.longPrefill)
+            || draftKvFormat != vm.kvCacheFormat
             || draftGpuDecodeShared != vm.gpuDecodeShared
     }
 
@@ -4369,6 +4545,7 @@ private struct RamBudgetSheet: View {
             maxOut: draftMaxOut,
             thinking: draftThinking,
             longPrefill: draftLongPrefill,
+            kvCacheFormat: draftKvFormat,
             gpuDecodeShared: draftGpuDecodeShared,
             pinExpertCache: draftPinExpertCache,
             preemptPrefetchMode: draftPreemptPrefetchMode,
@@ -4410,6 +4587,59 @@ private struct RamBudgetSheet: View {
                         .tint(.cyan)
                     Toggle("Show Quick Shortcuts", isOn: $vm.showQuickPrompts)
                         .tint(.cyan)
+                }
+
+                Section {
+                    if server.isServerMode {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(server.isListening ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(server.statusLine)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundColor(server.isListening ? .green : .orange)
+                            Spacer()
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                dismiss()
+                            } label: {
+                                Label("Server Dashboard", systemImage: "server.rack")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+
+                            Button(role: .destructive) {
+                                server.exitServerMode()
+                                dismiss()
+                            } label: {
+                                Label("Switch to Chat Mode", systemImage: "bubble.left.and.bubble.right")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        Button {
+                            server.enterServerMode(viewModel: vm)
+                            dismiss()
+                        } label: {
+                            Label("Switch to Server Mode (OpenAI API / pi)", systemImage: "server.rack")
+                                .frame(maxWidth: .infinity)
+                                .font(.headline)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .disabled(vm.isGenerating)
+                    }
+                } header: {
+                    Text("Local OpenAI Server Mode")
+                } footer: {
+                    #if os(macOS)
+                    Text("Starts a local OpenAI-compatible HTTP/SSE server on your network (port \(String(server.port))) with Prevent Sleep and one-click pi connect commands. Settings are retained across relaunches.")
+                    #else
+                    Text("Starts a local OpenAI-compatible HTTP/SSE server on your local network (port \(String(server.port))) and requests iOS Local Network permission so pi on your Mac can connect directly. Settings are retained across relaunches.")
+                    #endif
                 }
 
                 Section {
@@ -4489,13 +4719,19 @@ private struct RamBudgetSheet: View {
                             .frame(maxWidth: .infinity)
                         }
                     }
+                    Picker("KV Cache Compression", selection: $draftKvFormat) {
+                        ForEach(HybridKVCacheFormat.allCases) { fmt in
+                            Text(fmt.label).tag(fmt)
+                        }
+                    }
+                    .pickerStyle(.segmented)
                     HStack {
-                        Text("Max QSA KV Cache (Lazy mmap)")
+                        Text("Max QSA KV Cache (Lazy mmap · \(draftKvFormat.label))")
                             .font(.subheadline).foregroundColor(.secondary)
                         Spacer()
                         Text("\(previewKvMiB) MiB @ \(draftMaxCtx / 1024)K")
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundColor(draftMaxCtx >= 49152 ? .orange : .cyan)
+                            .foregroundColor(draftMaxCtx >= 49152 && draftKvFormat == .fp16 ? .orange : .cyan)
                     }
                 } header: {
                     Text("Context Window (No ANE Recompile Needed)")
@@ -4503,7 +4739,7 @@ private struct RamBudgetSheet: View {
                     #if os(macOS)
                     Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). 96K unlocks on 24 GB+ Macs and 128K unlocks on 32 GB+ Macs.")
                     #else
-                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, MoE SLRU cache auto-reserves KV headroom to stay safely under iOS jetsam limits.")
+                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, KV cache and MoE SLRU dynamically share RAM as context actually grows — keeping full SLRU speed in the first 16K–32K and reclaiming 100% on Reset.")
                     #endif
                 }
 
@@ -4597,59 +4833,48 @@ private struct RamBudgetSheet: View {
                                 .foregroundColor(.orange)
                         }
 
+                        let hwBudget = vm.activeHardwareProfile.ramBudget
                         Slider(
                             value: $draftTotalGB,
-                            in: 4.25...vm.maxSelectableTotalRamGB,
+                            in: hwBudget.minGB...max(hwBudget.minGB + 0.25, hwBudget.maxGB),
                             step: 0.25
                         )
                         .tint(.orange)
 
-                        let recGB: Double = {
-                            #if os(macOS)
-                            return vm.maxSelectableTotalRamGB >= 12.0 ? 12.0 : 8.0
-                            #else
-                            return vm.maxSelectableTotalRamGB >= 7.0 ? 5.75 : 5.25
-                            #endif
-                        }()
+                        let recGB = hwBudget.recommendedGB
 
                         HStack {
-                            Text("4.25 GB (Safe)")
+                            Text(String(format: "%.2f GB (Safe)", hwBudget.minGB))
                                 .font(.caption2).foregroundColor(.gray)
                             Spacer()
                             Text(String(format: "%.2f GB ★ Recommended", recGB))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundColor(.green)
                             Spacer()
-                            Text(String(format: "%.2f GB (Max)", vm.maxSelectableTotalRamGB))
+                            Text(String(format: "%.2f GB (Max)", hwBudget.maxGB))
                                 .font(.caption2).foregroundColor(.gray)
                         }
 
                         HStack(spacing: 8) {
-                            let presets: [Double] = {
-                                #if os(macOS)
-                                return vm.maxSelectableTotalRamGB >= 12.0
-                                    ? [6.0, 8.0, 10.0, 12.0]
-                                    : [5.0, 6.0, 8.0, 10.0]
-                                #else
-                                return vm.maxSelectableTotalRamGB >= 7.0
-                                    ? [5.0, 5.75, 6.5, 7.25]
-                                    : [4.5, 5.0, 5.25, 5.75]
-                                #endif
-                            }()
+                            let presets = hwBudget.presetsGB
                             ForEach(presets.filter { $0 <= vm.maxSelectableTotalRamGB }, id: \.self) { preset in
                                 let isSel = abs(draftTotalGB - preset) < 0.05
                                 let isRec = abs(preset - recGB) < 0.05
+                                let isResidentPreset = hwBudget.supportsHardwiredResident && abs(preset - hwBudget.maxGB) < 0.05
                                 Button {
                                     draftTotalGB = preset
                                 } label: {
-                                    Text(isRec ? String(format: "%.3g GB ★", preset) : String(format: "%.3g GB", preset))
-                                        .font(.system(size: 13, weight: isRec ? .semibold : .regular))
+                                    let label = isResidentPreset
+                                        ? "Resident ★"
+                                        : (isRec ? String(format: "%.3g GB ★", preset) : String(format: "%.3g GB", preset))
+                                    Text(label)
+                                        .font(.system(size: 13, weight: (isRec || isResidentPreset) ? .semibold : .regular))
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.75)
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(isSel ? .orange : (isRec ? .green : .gray))
+                                .tint(isSel ? .orange : ((isRec || isResidentPreset) ? .green : .gray))
                             }
                         }
 
@@ -4676,7 +4901,7 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Total RAM & MoE Cache Allocation")
                 } footer: {
-                    Text("5.25 GB is the recommended peak-speed sweet spot on 12 GB iPhones (stays below XNU memory compression). Higher values (5.50–5.75 GB) cache more experts but can trigger iOS compression throttling under load.")
+                    Text(vm.activeHardwareProfile.ramBudgetFooterNote)
                 }
 
                 Section("Live Device Memory") {
@@ -4691,7 +4916,8 @@ private struct RamBudgetSheet: View {
                         HStack {
                             Text("App Memory Limit")
                             Spacer()
-                            Text(String(format: "%.2f GB%@", vm.processMemoryCeilingGB, vm.isGameModeExpandedMemory ? " (Game Mode)" : ""))
+                            let extLabel = vm.processMemoryCeilingGB >= 10.0 ? " (Extended)" : (vm.isGameModeExpandedMemory ? " (Game Mode)" : "")
+                            Text(String(format: "%.2f GB%@", vm.processMemoryCeilingGB, extLabel))
                                 .font(.system(.body, design: .monospaced))
                                 .foregroundColor(vm.isGameModeExpandedMemory ? .green : .secondary)
                         }
@@ -4866,11 +5092,12 @@ private struct RamBudgetSheet: View {
                 }
             }
             .onAppear {
-                draftTotalGB = min(vm.maxSelectableTotalRamGB, max(4.25, vm.targetTotalRamGB))
+                draftTotalGB = min(vm.maxSelectableTotalRamGB, max(vm.minSelectableTotalRamGB, vm.targetTotalRamGB))
                 draftMaxCtx = vm.maxContextTokens
                 draftMaxOut = vm.maxOutputTokens
                 draftThinking = vm.thinkingLevel
                 draftLongPrefill = vm.longPrefill
+                draftKvFormat = vm.kvCacheFormat
                 draftGpuDecodeShared = vm.gpuDecodeShared
                 draftPinExpertCache = vm.pinExpertCache
                 draftPreemptPrefetchMode = vm.preemptPrefetchMode
@@ -4969,7 +5196,7 @@ private struct AboutAnemllForgeSheet: View {
                         Text("Qwen4-35B-A3B (56.4B total params w/ Engram) · Alpha Research Preview")
                             .font(.caption)
                             .foregroundColor(.orange)
-                        Text("On-device CoreAI ANE (Mode-2 INT8) + Metal 4.0 NAX GPU + 8-Lane NVMe SSD Streaming + ANEMLL Dedup-MoE + Adaptive MTP5 Drafter on Apple A19 Pro / A20 Pro.")
+                        Text("On-device CoreAI ANE (Mode-\(ModelWeightsManager.aneBondedMode) INT8) + Metal 4 GPU + 8-Lane NVMe SSD Streaming + ANEMLL Dedup-MoE + Adaptive MTP5 Drafter on Apple Silicon (A18–A20 / M4–M6).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -4977,16 +5204,17 @@ private struct AboutAnemllForgeSheet: View {
                     .padding(.vertical, 4)
 
                     HStack {
-                        Text("Silicon / Arch")
+                        Text("Hardware Profile")
                         Spacer()
-                        Text("\(ModelWeightsManager.detectedChipDisplayName) (\(ModelWeightsManager.detectedDeviceArch))")
-                            .font(.system(.caption, design: .monospaced))
+                        Text(vm.activeHardwareProfile.shortProfileSummary)
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundColor(.green)
+                            .multilineTextAlignment(.trailing)
                     }
                     HStack {
                         Text("CoreAI Cache Schema")
                         Spacer()
-                        Text("\(vm.cacheSchemaVersion) (Mode-2)")
+                        Text("\(vm.cacheSchemaVersion) (Mode-\(ModelWeightsManager.aneBondedMode))")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundColor(.cyan)
                     }
@@ -5078,5 +5306,418 @@ private struct AboutAnemllForgeSheet: View {
         .frame(minWidth: 480, minHeight: 520)
         #endif
         .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Server Mode Dashboard (OpenAI-Compatible HTTP/SSE Server + Easy `pi` Connect)
+
+private struct ServerModeDashboardView: View {
+    @ObservedObject var vm: HybridChatViewModel
+    @ObservedObject var server: AnemllServerController
+    @State private var portText: String = ""
+    @State private var copiedTag: String? = nil
+    @State private var showModelsJson: Bool = false
+
+    private var activeBaseURL: String {
+        server.primaryConnectBaseURL
+    }
+
+    private var quickPiCmd: String {
+        OpenAIServerHelpers.piQuickConnectCommand(
+            baseURL: activeBaseURL,
+            maxCtx: vm.maxContextTokens,
+            maxOut: vm.effectiveMaxOutputTokens
+        )
+    }
+
+    private var launchPiCmd: String {
+        OpenAIServerHelpers.piLaunchOnlyCommand()
+    }
+
+    private var modelsJsonSnippet: String {
+        OpenAIServerHelpers.piProviderJSON(
+            baseURL: activeBaseURL,
+            maxCtx: vm.maxContextTokens,
+            maxOut: vm.effectiveMaxOutputTokens
+        )
+    }
+
+    private var curlCmd: String {
+        OpenAIServerHelpers.curlQuickTestCommand(baseURL: activeBaseURL)
+    }
+
+    private func copyWithFeedback(_ text: String, tag: String) {
+        PlatformPasteboard.copy(text)
+        copiedTag = tag
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if copiedTag == tag { copiedTag = nil }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                // 1. Live Server Status & Controls Card
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill((server.isListening ? Color.green : Color.orange).opacity(0.22))
+                                .frame(width: 34, height: 34)
+                            Image(systemName: server.isListening ? "antenna.radiowaves.left.and.right" : "server.rack")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(server.isListening ? .green : .orange)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Anemll Forge · Server Mode")
+                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                                .foregroundColor(.white)
+                            Text(server.statusLine)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(server.isListening ? .green : .orange)
+                        }
+                        Spacer()
+                        Button {
+                            server.exitServerMode()
+                        } label: {
+                            Label("Chat Mode", systemImage: "bubble.left.and.bubble.right")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                    }
+
+                    if !vm.isLoaded {
+                        HStack(spacing: 8) {
+                            if vm.isLoading {
+                                ProgressView()
+                                    .tint(.yellow)
+                                    .scaleEffect(0.8)
+                                Text(vm.loadStageDetail.isEmpty ? vm.statusText : vm.loadStageDetail)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(.yellow)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                Text("Model not loaded yet — requests return 503 until weights are loaded.")
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundColor(.orange)
+                                Spacer()
+                                Button("Load Model") { vm.boot() }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.blue)
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.yellow.opacity(0.10))
+                        .cornerRadius(8)
+                    }
+
+                    if server.activeRequests > 0 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .tint(server.isPrefilling ? .yellow : .cyan)
+                                    .scaleEffect(0.75)
+                                Text(server.activeActivityLine.isEmpty ? "Processing request..." : server.activeActivityLine)
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(server.isPrefilling ? .yellow : .cyan)
+                                    .lineLimit(2)
+                                Spacer(minLength: 4)
+                                if server.isPrefilling && server.lastPrefillTps > 0 {
+                                    Text(server.lastPrefillTps >= 100
+                                         ? String(format: "%.0f t/s", server.lastPrefillTps)
+                                         : String(format: "%.1f t/s", server.lastPrefillTps))
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.yellow)
+                                } else if !server.isPrefilling && server.lastDecodeTps > 0 {
+                                    Text(String(format: "%.1f t/s", server.lastDecodeTps))
+                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.cyan)
+                                }
+                            }
+                            if server.isPrefilling && server.prefillTotalTokens > 0 {
+                                let frac = min(1.0, max(0.0, Double(server.prefillDoneTokens) / Double(max(1, server.prefillTotalTokens))))
+                                ProgressView(value: frac)
+                                    .progressViewStyle(.linear)
+                                    .tint(.yellow)
+                            }
+                        }
+                        .padding(10)
+                        .background((server.isPrefilling ? Color.yellow : Color.cyan).opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke((server.isPrefilling ? Color.yellow : Color.cyan).opacity(0.35), lineWidth: 1))
+                        .cornerRadius(8)
+                    }
+
+                    if let err = server.lastError {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.octagon.fill")
+                                .foregroundColor(.red)
+                            Text(err)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.red.opacity(0.95))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(8)
+                        .background(Color.red.opacity(0.14))
+                        .cornerRadius(8)
+                    }
+
+                    // Endpoint & Model Info
+                    VStack(alignment: .leading, spacing: 6) {
+                        endpointRow(label: "API Base URL", value: activeBaseURL, copyTag: "url")
+                        if server.allowLanAccess, let lan = server.lanBaseURL, lan != server.localhostBaseURL {
+                            endpointRow(label: "Localhost URL", value: server.localhostBaseURL, copyTag: "local")
+                        }
+                        endpointRow(label: "Model ID", value: OpenAIServerHelpers.modelId, copyTag: "model")
+                    }
+                    .padding(10)
+                    .background(Color.black.opacity(0.35))
+                    .cornerRadius(9)
+
+                    // Network Scope & Port Controls
+                    VStack(alignment: .leading, spacing: 10) {
+                        Toggle(isOn: Binding(
+                            get: { server.allowLanAccess },
+                            set: { newVal in server.updateConfig(port: server.port, allowLan: newVal) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Allow Local Network (LAN) Access")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text(server.allowLanAccess
+                                     ? "Bound to 0.0.0.0:\(String(server.port)) (Bonjour advertised — requests OS local network / firewall permission)"
+                                     : "Bound to 127.0.0.1:\(String(server.port)) (this device only — enable LAN to connect from another Mac)")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .tint(.green)
+
+                        Toggle(isOn: Binding(
+                            get: { server.preventSleep },
+                            set: { newVal in server.setPreventSleep(newVal) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Prevent Sleep while Serving")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                #if os(macOS)
+                                Text(server.preventSleep
+                                     ? "System & display sleep disabled while server is listening"
+                                     : "System may sleep when idle — enable for unattended pi sessions")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                                #else
+                                Text(server.preventSleep
+                                     ? "Auto-lock disabled while server is listening (recommended for LAN serving)"
+                                     : "Screen may auto-lock and suspend incoming requests when idle")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                                #endif
+                            }
+                        }
+                        .tint(.orange)
+
+                        HStack(spacing: 8) {
+                            Text("Port:")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.secondary)
+                            ForEach([8081, 8080, 11434], id: \.self) { preset in
+                                Button(String(preset)) {
+                                    portText = String(preset)
+                                    server.updateConfig(port: preset, allowLan: server.allowLanAccess)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(server.port == preset ? .green : .gray)
+                                .controlSize(.small)
+                            }
+                            TextField("Port", text: $portText)
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .frame(width: 68)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.08))
+                                .cornerRadius(6)
+                                .onSubmit {
+                                    if let p = Int(portText.trimmingCharacters(in: .whitespaces)) {
+                                        server.updateConfig(port: p, allowLan: server.allowLanAccess)
+                                    }
+                                }
+                            Spacer()
+                            Button {
+                                if server.isListening { server.stop() } else { server.start() }
+                            } label: {
+                                Label(server.isListening ? "Stop Server" : "Start Server",
+                                      systemImage: server.isListening ? "stop.fill" : "play.fill")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(server.isListening ? .red : .green)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.white.opacity(0.06))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                .cornerRadius(12)
+
+                // 2. Easy `pi` Connect Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Connect in pi (Coding Agent)", systemImage: "terminal.fill")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.cyan)
+                        Spacer()
+                        Text("OpenAI API · Tools · Thinking · KV Reuse")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(.gray)
+                    }
+
+                    Text("1. One-click setup + launch (registers `\(OpenAIServerHelpers.providerId)` in ~/.pi/agent/models.json and starts pi):")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.88))
+
+                    copyableCommandBlock(text: quickPiCmd, tag: "pi-quick", buttonLabel: "Copy Setup + Launch")
+
+                    Text("2. Launch pi again anytime once configured:")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.88))
+
+                    copyableCommandBlock(text: launchPiCmd, tag: "pi-launch", buttonLabel: "Copy Launch")
+
+                    Text("3. Quick curl verification:")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.white.opacity(0.88))
+
+                    copyableCommandBlock(text: curlCmd, tag: "curl", buttonLabel: "Copy curl")
+
+                    DisclosureGroup(isExpanded: $showModelsJson) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            copyableCommandBlock(text: modelsJsonSnippet, tag: "models-json", buttonLabel: "Copy JSON")
+                        }
+                        .padding(.top, 6)
+                    } label: {
+                        Text("Show ~/.pi/agent/models.json provider snippet")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.cyan.opacity(0.9))
+                    }
+                }
+                .padding(14)
+                .background(Color.cyan.opacity(0.07))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.cyan.opacity(0.28), lineWidth: 1))
+                .cornerRadius(12)
+
+                // 3. Live Request Log Card
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Live Server Activity", systemImage: "list.bullet.rectangle")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                        Spacer()
+                        Text("Requests: \(server.totalRequests) · Active: \(server.activeRequests)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.gray)
+                    }
+
+                    if server.recentLogs.isEmpty {
+                        Text("Waiting for requests on \(activeBaseURL)…")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.gray)
+                            .padding(.vertical, 8)
+                    } else {
+                        ForEach(server.recentLogs) { entry in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(entry.timestamp, style: .time)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.gray)
+                                Text(String(entry.statusCode))
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(entry.statusCode < 300 ? .green : (entry.statusCode < 500 ? .orange : .red))
+                                Text("\(entry.method) \(entry.path)")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                Text(entry.summary)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.85))
+                                    .lineLimit(2)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.vertical, 3)
+                            Divider().background(Color.white.opacity(0.08))
+                        }
+                    }
+                }
+                .padding(14)
+                .background(Color.white.opacity(0.05))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.12), lineWidth: 1))
+                .cornerRadius(12)
+            }
+            .padding(14)
+        }
+        .background(Color.black)
+        .onAppear {
+            portText = "\(server.port)"
+            server.refreshNetworkInfo()
+        }
+    }
+
+    private func endpointRow(label: String, value: String, copyTag: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.gray)
+                .frame(width: 96, alignment: .leading)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundColor(.green)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            Button {
+                copyWithFeedback(value, tag: copyTag)
+            } label: {
+                Label(copiedTag == copyTag ? "Copied" : "Copy",
+                      systemImage: copiedTag == copyTag ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(copiedTag == copyTag ? .green : .gray)
+            .controlSize(.mini)
+        }
+    }
+
+    private func copyableCommandBlock(text: String, tag: String, buttonLabel: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(text)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.92))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.55))
+            .cornerRadius(7)
+
+            HStack {
+                Spacer()
+                Button {
+                    copyWithFeedback(text, tag: tag)
+                } label: {
+                    Label(copiedTag == tag ? "Copied!" : buttonLabel,
+                          systemImage: copiedTag == tag ? "checkmark.circle.fill" : "doc.on.doc")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(copiedTag == tag ? .green : .cyan)
+                .controlSize(.small)
+            }
+        }
     }
 }

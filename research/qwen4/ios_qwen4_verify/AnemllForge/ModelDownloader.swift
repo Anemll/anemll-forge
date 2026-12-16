@@ -1144,32 +1144,25 @@ private final class ParallelRangeFileDownloader: @unchecked Sendable {
 @MainActor
 final class ModelWeightsManager: ObservableObject {
     nonisolated static var aneArchTag: String {
-        let arch = AIModel.deviceArchitectureName.lowercased()
-        if arch == "h18p" { return "h18p" }
-        if arch.hasPrefix("h18") || arch.hasPrefix("h17") { return arch }
-        return "h19p"
+        HardwareProfile.current().aneArchTag
     }
-    /// Single-ANE A19 Pro (h18p) / M5 (h17*) use Mode 1 (non-bonded, 1x RAM);
+    /// Single-ANE A18/A18 Pro (h17*), A19 Pro (h18p), M4 (h16*), and M5 (h17*) use Mode 1 (non-bonded, 1x RAM);
     /// Dual-ANE A20 / A20 Pro (h19*) / M6 (h18g) use Mode 2 (bonded, 1x RAM). Never Mode 0!
     nonisolated static var aneBondedMode: String {
-        let arch = AIModel.deviceArchitectureName.lowercased()
-        if arch == "h18p" || arch.hasPrefix("h17") { return "1" }
-        return "2"
+        HardwareProfile.current().aneBondedMode
     }
-    /// True on single-ANE chips (A19 Pro h18p / M5 h17*), where Metal 4 NAX 40L + ANE 40L ShExp
-    /// outperforms serial ANE GDN on both decode and 4K/8K prefill while saving ~1.4 GB download & ~3.5 min compile.
+    /// True on single-ANE chips (A18 / A19 Pro / M4 / M5).
     nonisolated static var isSingleAneChip: Bool {
-        aneBondedMode == "1"
+        HardwareProfile.current().isSingleAne
     }
-    /// True when the engine runs 40/40L Metal 4 NAX GPU GDN+QSA paired with 40L ANE Shared Expert
-    /// instead of 6L ANE GDN (single-ANE iOS chips and Apple Silicon Macs, where Metal 4 NAX 40L + Mode-2 ANE ShExp
-    /// reaches ~133 tok/s all-resident and avoids macOS 27.3 h18g ANECompiler GDN hangs).
+    /// True when the chip runs 100% pure Metal 4 GPU and requires zero CoreAI ANE bundles (M3 Macs).
+    nonisolated static var usesZeroAne: Bool {
+        HardwareProfile.current().usesZeroAne
+    }
+    /// True when the engine runs 40/40L Metal GPU GDN+QSA paired with 40L ANE Shared Expert
+    /// (single-ANE iOS chips and Apple Silicon Macs).
     nonisolated static var usesShExpOnlyAne: Bool {
-        #if os(macOS)
-        return true
-        #else
-        return isSingleAneChip
-        #endif
+        HardwareProfile.current().usesShExpOnlyAne
     }
     /// Universal OS- & chip-independent CoreAI `.aimodel` source packages (preferred on HF `main`).
     nonisolated static let universalAneSubdirP128 = "ane_universal_p128_int8"
@@ -1229,6 +1222,7 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     nonisolated static func hasAllUniversalAneBundles() -> Bool {
+        if usesZeroAne { return true }
         let docs = documentsDir
         let sh   = docs.appendingPathComponent(universalAneSubdirShExp40)
         if usesShExpOnlyAne {
@@ -1274,35 +1268,15 @@ final class ModelWeightsManager: ObservableObject {
     }
 
     static var detectedDeviceArch: String {
-        AIModel.deviceArchitectureName
+        HardwareProfile.current().archRaw
     }
 
     static var detectedChipDisplayName: String {
-        #if os(macOS)
-        let brand = PlatformDevice.cpuBrandString
-        if !brand.isEmpty { return brand }
-        let arch = detectedDeviceArch.lowercased()
-        if arch.hasPrefix("h18") { return "Apple M6" }
-        if arch.hasPrefix("h17") { return "Apple M5" }
-        return "Apple Silicon"
-        #else
-        let arch = detectedDeviceArch.lowercased()
-        if arch.hasPrefix("h19") { return "Apple A20" }
-        if arch.hasPrefix("h18") { return "Apple A19 Pro" }
-        return "Apple Silicon"
-        #endif
+        HardwareProfile.current().displayName
     }
 
-    // Supported chips:
-    // - iOS: Apple A19 Pro (h18p) and Apple A20 / A20 Pro (h19p)
-    // - macOS: Apple M5 (h17*), M6 (h18*), and newer Apple Silicon Macs with Metal 4 NAX + CoreAI
     static var isSupportedIphoneChip: Bool {
-        let arch = detectedDeviceArch.lowercased()
-        #if os(macOS)
-        return arch.hasPrefix("h19") || arch.hasPrefix("h18") || arch.hasPrefix("h17")
-        #else
-        return arch.hasPrefix("h19") || arch.hasPrefix("h18")
-        #endif
+        HardwareProfile.current().isSupported
     }
 
     static var isSupportedIphoneA20: Bool {
@@ -1544,6 +1518,44 @@ final class ModelWeightsManager: ObservableObject {
         return false
     }
 
+    /// True on sandboxed macOS when a custom weights folder path is stored in preferences
+    /// but lacks a valid security-scoped bookmark (e.g. written via CLI or external volume remounted),
+    /// causing the macOS App Sandbox to deny `open()` read access (`EPERM`).
+    nonisolated static var hasMacWeightsFolderPermissionError: Bool {
+        #if os(macOS)
+        if isUsingEnvDataDirOverride { return false }
+        guard let custom = resolveActiveMacCustomURL() else { return false }
+        let fm = FileManager.default
+        let items: [String]
+        do {
+            items = try fm.contentsOfDirectory(atPath: custom.path)
+        } catch {
+            let ns = error as NSError
+            return (ns.domain == NSCocoaErrorDomain && ns.code == NSFileReadNoPermissionError)
+                || (ns.domain == NSPOSIXErrorDomain && (ns.code == Int(EPERM) || ns.code == Int(EACCES)))
+        }
+        // macOS App Sandbox can allow stat()/readdir() while denying open() on files inside an un-bookmarked folder.
+        let probeNames = ["small_weights_manifest.json", "small_weights.bin"]
+            + items.filter { $0.hasSuffix(".gguf") || $0.hasSuffix(".gguf_file") }
+        for name in probeNames {
+            let p = custom.appendingPathComponent(name).path
+            if fm.fileExists(atPath: p) {
+                let fd = Darwin.open(p, O_RDONLY)
+                if fd >= 0 {
+                    Darwin.close(fd)
+                    return false
+                }
+                if errno == EPERM || errno == EACCES {
+                    return true
+                }
+            }
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
     nonisolated static var documentsDir: URL {
         #if os(macOS)
         if let envDir = ProcessInfo.processInfo.environment["ANEMLL_FORGE_DATA_DIR"], !envDir.isEmpty {
@@ -1633,15 +1645,17 @@ final class ModelWeightsManager: ObservableObject {
         let shDir = activeShExp40Dir()
         let smallDir = activeSmallWeightsDir()
 
-        if !usesShExpOnlyAne {
-            for stem in aneBundleStems {
-                if !hasBundle(in: aneDir, stem: stem) { return false }
+        if !usesZeroAne {
+            if !usesShExpOnlyAne {
+                for stem in aneBundleStems {
+                    if !hasBundle(in: aneDir, stem: stem) { return false }
+                }
+                for stem in aneT6DecodeStems {
+                    if !hasBundle(in: t6Dir, stem: stem) { return false }
+                }
             }
-            for stem in aneT6DecodeStems {
-                if !hasBundle(in: t6Dir, stem: stem) { return false }
-            }
+            if !hasBundle(in: shDir, stem: "shexp_all40_t6") { return false }
         }
-        if !hasBundle(in: shDir, stem: "shexp_all40_t6") { return false }
 
         let smallBin = smallDir.appendingPathComponent("small_weights.bin")
         let smallMan = smallDir.appendingPathComponent("small_weights_manifest.json")
@@ -1783,7 +1797,9 @@ final class ModelWeightsManager: ObservableObject {
         let mtpOK = mtpBytes > 1_000_000_000
 
         var list: [WeightComponentStatus] = []
-        if Self.usesShExpOnlyAne {
+        if Self.usesZeroAne {
+            // Pure Metal 4 GPU (M3 Macs): zero CoreAI ANE bundles needed.
+        } else if Self.usesShExpOnlyAne {
             #if os(macOS)
             let shSubtitle = "40L INT8 Mode-\(Self.aneBondedMode) ShExp || Metal 4 NAX 40L"
             #else
@@ -1926,8 +1942,9 @@ final class ModelWeightsManager: ObservableObject {
     func startDownload(onComplete: @escaping () -> Void) {
         guard !isDownloading else { return }
         guard Self.isSupportedIphoneChip else {
-            errorMessage = "Unsupported iPhone chip (\(Self.detectedDeviceArch)). Anemll Forge requires Apple A19 Pro (h18p) or A20 / A20 Pro (h19p) for CoreAI ANE Mode-2."
-            statusLine = "Apple A19 Pro (h18p) or A20 (h19p) required."
+            let hw = HardwareProfile.current()
+            errorMessage = "\(hw.unsupportedChipTitle) (\(hw.archRaw)). \(hw.unsupportedChipDetail)"
+            statusLine = "\(hw.unsupportedChipTitle)."
             return
         }
         guard Self.isSupportedIOSVersion else {
@@ -2000,7 +2017,9 @@ final class ModelWeightsManager: ObservableObject {
                 // On single-ANE A19 Pro (h18p), only `shexp_all40_t6.aimodel` (~126 MB) is needed because
                 // Metal 4 NAX 40L + ANE 40L ShExp beats serial ANE GDN on both decode and 4K/8K prefill.
                 // Gracefully fall back to legacy precompiled `ane_h19p_m2_*` on h19p + iOS 27.2+ if universal folders are not uploaded yet.
-                if Self.usesShExpOnlyAne {
+                if Self.usesZeroAne {
+                    // Pure Metal 4 GPU (M3 Macs): skip CoreAI ANE bundles entirely.
+                } else if Self.usesShExpOnlyAne {
                     try await enqueueTree(Self.universalAneSubdirShExp40, filterPrefix: ["shexp_all40_t6.aimodel"])
                 } else {
                     do {

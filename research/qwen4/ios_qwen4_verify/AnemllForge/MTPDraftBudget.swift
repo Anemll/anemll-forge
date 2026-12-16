@@ -6,9 +6,10 @@ struct MTPDraftBudget {
     let limit: Int
     private let remaining: Int
 
-    init(remaining: Int, context: Int, maxDrafts: Int, splitANE: Bool = false) {
+    init(remaining: Int, context: Int, maxDrafts: Int, splitANE: Bool = false, gpuMaxDrafts: Int = 5) {
         self.remaining = remaining
-        limit = max(0, min(splitANE ? Self.splitMax : 5, maxDrafts, max(1, remaining) - 1, max(1, context) - 1))
+        let cap = splitANE ? Self.splitMax : max(5, gpuMaxDrafts)
+        limit = max(0, min(cap, maxDrafts, max(1, remaining) - 1, max(1, context) - 1))
     }
 
     // After two full batches' worth of accepted proposals without a miss,

@@ -39,6 +39,15 @@ func hybridAvailMemMBPublic() -> Double {
     PlatformMemory.availableMemoryMB()
 }
 
+struct PrefillProgress: Sendable {
+    let doneTokens: Int
+    let totalTokens: Int
+    let tps: Double
+    let chunkIndex: Int
+    let totalChunks: Int
+    let aneCalls: UInt64
+}
+
 // Share the actual shortcut text with the CLI. Preserve the historical
 // longer benchmark under -prompt tetris so old results stay comparable.
 let hybridTetrisShortcut = "Make a game of tetris in HTML"
@@ -767,6 +776,39 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
     }
 }
 
+enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
+    case fp16 = "fp16"
+    case k8   = "k8"
+    case kv8  = "kv8"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .fp16: return "FP16"
+        case .k8:   return "K8"
+        case .kv8:  return "KV8"
+        }
+    }
+
+    var cValue: q4h_kv_fmt_t {
+        switch self {
+        case .fp16: return Q4H_KV_FP16
+        case .k8:   return Q4H_KV_K8
+        case .kv8:  return Q4H_KV_KV8
+        }
+    }
+
+    /// Exact QSA KV MiB per 1,024 tokens across all 11 QSA layers.
+    var mibPer1K: Double {
+        switch self {
+        case .fp16: return 22.0
+        case .k8:   return 16.59
+        case .kv8:  return 11.17
+        }
+    }
+}
+
 // Session-scoped choices for the settings sheet and device benchmark.
 enum HybridLongPrefill: String, Sendable {
     case automatic
@@ -809,10 +851,10 @@ actor Qwen4HybridSession {
     /// - Dual-ANE A20 / A20 Pro (h19p, Mode 2): 6L t6-only ANE GDN (L00..02, L16..18) + 40L ANE ShExp + 30L p128 prefill
     ///   (791 t/s 4K prefill, 42+ t/s warm decode).
     static var defaultAneLayers: Int {
-        ModelWeightsManager.usesShExpOnlyAne ? 0 : 6
+        HardwareProfile.current().defaultAneGdnLayers
     }
     static var expectedBundles: Int {
-        ModelWeightsManager.usesShExpOnlyAne ? 1 : 3
+        HardwareProfile.current().expectedAneBundles
     }
     static let draftVocabSize = 73728
 
@@ -871,8 +913,12 @@ actor Qwen4HybridSession {
     private var lastTop5: [(Int, Float, String)] = []
 
     private let ctxLimit: Int
+    let kvCacheFormat: HybridKVCacheFormat
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
     private var pos: Int = 0
+    private var cachedServerTokens: [Int32] = []
+    private var cachedServerPromptTokens: [Int32] = []
+    private var cachedServerPromptAneBlob: Data = Data()
     var contextTokens: Int { pos }
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
@@ -984,7 +1030,9 @@ actor Qwen4HybridSession {
         var targets: [(label: String, url: URL, probeFn: String)] = []
         let shDir = ModelWeightsManager.activeShExp40Dir()
         let shURL = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_t6")
-        if ModelWeightsManager.usesShExpOnlyAne {
+        if ModelWeightsManager.usesZeroAne {
+            // Pure Metal 4 GPU (M3 Macs): zero CoreAI ANE bundles to compile.
+        } else if ModelWeightsManager.usesShExpOnlyAne {
             if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
                 targets.append(("ShExp 40L (decode)", shURL, "L00_sh_t6"))
             }
@@ -1096,19 +1144,22 @@ actor Qwen4HybridSession {
         }
         print(String(format: "[ANE_MEM] after %d INT8 ANE layers (%d GDN + %d QSA bufs): fp=%.1f MB | avail=%.1f MB",
                      nGdnLoaded + nQsaLoaded, nGdnLoaded, nQsaLoaded, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
-        onProgress(String(format: "Loaded %d/40L INT8 Mode-2 ANE + %d/40L Metal 4 NAX | fp=%.0f MB | avail=%.0f MB",
-                          nGdnLoaded + nQsaLoaded, 40 - (nGdnLoaded + nQsaLoaded), hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
+        let hwLoad = HardwareProfile.current()
+        onProgress(String(format: "Loaded %d/40L INT8 Mode-%@ ANE + %d/40L %@ | fp=%.0f MB | avail=%.0f MB",
+                          nGdnLoaded + nQsaLoaded, hwLoad.aneBondedMode, 40 - (nGdnLoaded + nQsaLoaded), hwLoad.gpuEngineLabel,
+                          hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic()))
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, gpuDecodeShared: Bool = true, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = true, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+        let hwProfile = HardwareProfile.current()
         // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
-        // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs
-        // (spin_us=0 caused ANE host wait 12.2 -> 41.5 ms/c, PLE 3x slower, Tetris 55.2 -> 30.5 tok/s on Duo).
+        // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs;
+        // automatically drops to 0 us in Low Power Mode to save battery/CPU.
         // Explicit Q4H_SPIN_US env or CLI -spin_us still overrides.
-        setenv("Q4H_SPIN_US", "1500", 0)
+        setenv("Q4H_SPIN_US", "\(hwProfile.defaultSpinUs)", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", hwProfile.aneBondedMode, 1)
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
         for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
@@ -1222,6 +1273,7 @@ actor Qwen4HybridSession {
         }
         let duo = (archLower.hasPrefix("h19") || archLower.hasPrefix("h18")) && useT6DecodeDir && hasP128Bundle &&
             (mask == 0x70007 || reducedT6) && settings["Q4H_DUO_AUTO"] != "0"
+        q4h_m4_set_kv_fmt(e, kvCacheFormat.cValue)
         guard q4h_m4_init_hybrid_configured(e, Int32(maxCtx), mask, duo, longPrefill.profile) else {
             q4h_free(e)
             if Task.isCancelled { throw CancellationError() }
@@ -1379,7 +1431,7 @@ actor Qwen4HybridSession {
         var pfRunner: AneShExpRunner?
         let longDuo = q4h_m4_duo_long_active(e)
         let sharedMode = settings["Q4H_ANE_PF_SH"] ?? (longDuo ? "1" : "0")
-        if duo && (sharedMode == "1" || sharedMode == "2") {
+        if (duo || settings["Q4H_ANE_PF_SH"] != nil) && (sharedMode == "1" || sharedMode == "2") {
             let block = settings["Q4H_ANE_PF_SH_BLOCK"] ?? (longDuo ? "3072" : "512")
             let rows = block == "3072" ? 3072 : 512
             let url = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_p\(rows)")
@@ -1398,6 +1450,13 @@ actor Qwen4HybridSession {
         self.prefillShRunner = pfRunner
 
         self.eng = e
+        self.kvCacheFormat = HybridKVCacheFormat(rawValue: {
+            switch q4h_m4_get_kv_fmt(e) {
+            case Q4H_KV_K8:   return "k8"
+            case Q4H_KV_KV8:  return "kv8"
+            default:          return "fp16"
+            }
+        }()) ?? kvCacheFormat
         self.mtlDev = dev
         self.mtlQueue = queue
         self.stream = cs
@@ -1439,20 +1498,22 @@ actor Qwen4HybridSession {
             }
         } else {
             self.s6 = nil
+            self.anePfStep = hasP128Bundle ? 128 : 64
         }
 
         let t6Tag = useT6DecodeDir ? "t6-only+" : ""
-        let modeStr = ModelWeightsManager.aneBondedMode
+        let modeStr = hwProfile.aneBondedMode
+        let gpuLabel = hwProfile.gpuEngineLabel
         let readySummary: String
         if self.aneLayerCount == 0 && self.aneShExpRunner == nil {
-            readySummary = String(format: "Ready: 40/40L Chained Metal 4 NAX (GPU ShExp) in %.2fs | fp=%.0f MB | avail=%.0f MB",
-                                  CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
+            readySummary = String(format: "Ready: 40/40L Chained %@ (GPU ShExp) in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                                  gpuLabel, CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
         } else if self.aneLayerCount == 0 && self.aneShExpRunner != nil {
-            readySummary = String(format: "Ready: 40/40L Metal 4 NAX + 40/40L INT8 Mode-%@ ANE ShExp in %.2fs | fp=%.0f MB | avail=%.0f MB",
-                                  modeStr, CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
+            readySummary = String(format: "Ready: 40/40L %@ + 40/40L INT8 Mode-%@ ANE ShExp in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                                  gpuLabel, modeStr, CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
         } else {
-            readySummary = String(format: "Ready: %d/40L INT8 Mode-%@ ANE (%@p%d) + %d/40L Metal 4 NAX in %.2fs | fp=%.0f MB | avail=%.0f MB",
-                                  self.aneLayerCount, modeStr, t6Tag, self.anePfStep, 40 - self.aneLayerCount,
+            readySummary = String(format: "Ready: %d/40L INT8 Mode-%@ ANE (%@p%d) + %d/40L %@ in %.2fs | fp=%.0f MB | avail=%.0f MB",
+                                  self.aneLayerCount, modeStr, t6Tag, self.anePfStep, 40 - self.aneLayerCount, gpuLabel,
                                   CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
         }
         // Discard any transient memory-pressure warning fired during first-time CoreAI compilation or download
@@ -1471,6 +1532,9 @@ actor Qwen4HybridSession {
 
     func resetConversation() {
         pos = 0
+        cachedServerTokens.removeAll(keepingCapacity: true)
+        cachedServerPromptTokens.removeAll(keepingCapacity: true)
+        cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
         useRetrievalDrafts = false
         q4h_m4_reset(eng)
         q4h_qsa_reset(eng)
@@ -1580,6 +1644,7 @@ actor Qwen4HybridSession {
         q4h_qsa_reset(eng)
         unpackAneGdnStateBlob(aneBlob)
         pos = Int(outPos)
+        _ = q4h_m4_sync_kv_slru_budget(eng, outPos)
         useRetrievalDrafts = false
         resetTimersAndStats()
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
@@ -1645,6 +1710,12 @@ actor Qwen4HybridSession {
         prefillShRunner?.resetStats()
     }
 
+    func getSlruFillInfo() -> (filled: Int, active: Int, total: Int) {
+        var f: Int32 = 0, a: Int32 = 0, t: Int32 = 0
+        q4h_m4_slru_fill_info(eng, &f, &a, &t)
+        return (Int(f), Int(a), Int(t))
+    }
+
     func getStats() -> q4h_stats_t {
         var st = q4h_stats_t()
         q4h_get_stats(eng, &st)
@@ -1669,7 +1740,19 @@ actor Qwen4HybridSession {
         let cap = max(ctxLimit, 8192)
         var buf = [Int32](repeating: 0, count: cap)
         let n = Int(q4h_tokenize(eng, text, &buf, Int32(cap)))
+        if n < 0 {
+            let need = -n
+            var big = [Int32](repeating: 0, count: need)
+            let n2 = Int(q4h_tokenize(eng, text, &big, Int32(need)))
+            return Array(big.prefix(max(0, n2)))
+        }
         return Array(buf.prefix(max(0, n)))
+    }
+
+    func countTokens(_ text: String) -> Int {
+        var dummy: Int32 = 0
+        let n = Int(q4h_tokenize(eng, text, &dummy, 0))
+        return n < 0 ? -n : n
     }
 
     func detokenizeBytes(_ tok: Int32) -> [UInt8] {
@@ -1837,27 +1920,31 @@ actor Qwen4HybridSession {
         }
     }
 
-    private func ensurePfStreamStateBufs() {
-        guard pfStreamConv.isEmpty else { return }
-        guard let firstGdn = layers.compactMap({ ($0 != nil && !$0!.isQSA) ? $0! : nil }).first,
-              let f6 = firstGdn.fnGdnT6 else { return }
-        pfStreamConv = [
-            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "conv_state")),
-            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "conv_state")),
-        ]
-        pfStreamRec = [
-            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "rec_state")),
-            HybridBuf(dev: mtlDev, eng: eng, desc: descIn(f6, "rec_state")),
-        ]
-        pfStreamConvAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "conv_all"))
-        if f6.descriptor.outputDescriptor(of: "new_rec") != nil {
-            pfStreamHasRecNext = true
-            pfStreamKh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "kh_out"))
-            pfStreamVh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "vh_out"))
-            pfStreamBg6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "bg_out"))
-        } else {
-            pfStreamHasRecNext = false
-            pfStreamRecAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "rec_all"))
+    private func ensurePfStreamStateBufs(sampleP128: InferenceFunction? = nil, sampleT6: InferenceFunction? = nil) {
+        let baseFn = sampleT6 ?? layers.compactMap({ ($0 != nil && !$0!.isQSA) ? $0!.fnGdnT6 : nil }).first ?? sampleP128
+        guard let fn = baseFn else { return }
+        if pfStreamConv.isEmpty {
+            pfStreamConv = [
+                HybridBuf(dev: mtlDev, eng: eng, desc: descIn(fn, "conv_state")),
+                HybridBuf(dev: mtlDev, eng: eng, desc: descIn(fn, "conv_state")),
+            ]
+            pfStreamRec = [
+                HybridBuf(dev: mtlDev, eng: eng, desc: descIn(fn, "rec_state")),
+                HybridBuf(dev: mtlDev, eng: eng, desc: descIn(fn, "rec_state")),
+            ]
+        }
+        let t6Fn = sampleT6 ?? layers.compactMap({ ($0 != nil && !$0!.isQSA) ? $0!.fnGdnT6 : nil }).first
+        if pfStreamConvAll6 == nil, let f6 = t6Fn {
+            pfStreamConvAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "conv_all"))
+            if f6.descriptor.outputDescriptor(of: "new_rec") != nil {
+                pfStreamHasRecNext = true
+                pfStreamKh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "kh_out"))
+                pfStreamVh6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "vh_out"))
+                pfStreamBg6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "bg_out"))
+            } else {
+                pfStreamHasRecNext = false
+                pfStreamRecAll6 = HybridBuf(dev: mtlDev, eng: eng, desc: descOut(f6, "rec_all"))
+            }
         }
     }
 
@@ -2461,11 +2548,26 @@ actor Qwen4HybridSession {
         let pfUseCross = pfTileMode.hasSuffix("_x")
         let pfUseZC    = (pfTileMode != "2half_sync") && (pfArgInt("-pf_zc", 1) != 0)
         let pfStreamOn = (pfArgInt("-pf_stream_gdn30", 1) != 0)
-        let pfGpuTailArg = pfArgInt("-pf_gpu_tail", 0)
+        let hwPfProfile = HardwareProfile.current()
+        let allowZeroLayerStream: Bool = {
+            if let i = pfArgs.firstIndex(of: "-pf_stream_0l"), i + 1 < pfArgs.count, let v = Int(pfArgs[i + 1]) {
+                return v != 0
+            }
+            return hwPfProfile.autoStreamZeroLayerP128Prefill
+        }()
+        let pfGpuTailArg: Int = {
+            if let i = pfArgs.firstIndex(of: "-pf_gpu_tail"), i + 1 < pfArgs.count, let v = Int(pfArgs[i + 1]) {
+                return v
+            }
+            // When streaming 30L p128 prefill from a 0L decode session (no resident t6 slots),
+            // route <32 remainder tail tokens to Metal GPU instead of loading t6 functions from p128 bundles.
+            return (aneLayerCount == 0 && allowZeroLayerStream) ? 1 : 0
+        }()
         let availMemMB = hybridAvailMemMBPublic()
         let hasT6OnlyResident = layers.contains(where: { $0 != nil && !$0!.isQSA && $0!.fnGdnP128 == nil })
-        let useStreamGdn30 = useSeqPf && T >= 1024 && pfUseZC && pfUseCross &&
-            hasAll10AneChunks && aneLayerCount > 0 && (aneLayerCount < 30 || hasT6OnlyResident) && pfStreamOn &&
+        let allowResidentStream = !useSeqPf && (aneLayerCount > 0 || allowZeroLayerStream)
+        let useStreamGdn30 = (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
+            hasAll10AneChunks && (aneLayerCount > 0 || allowZeroLayerStream) && (aneLayerCount < 30 || hasT6OnlyResident) && pfStreamOn &&
             (availMemMB >= 1550.0)
         let streamPreloadAhead = (availMemMB >= 2200.0)
         // Interleaved ANE+GPU split for streamed GDN layers (L04..L38):
@@ -2481,7 +2583,7 @@ actor Qwen4HybridSession {
             return max(pfStep, (wantAne / pfStep) * pfStep)
         }()
 
-        if useSeqPf && T >= 1024 && pfUseZC && !gdnLayerIndices.isEmpty {
+        if (useSeqPf || useStreamGdn30) && T >= 1024 && pfUseZC && !gdnLayerIndices.isEmpty {
             ensurePfZeroCopyPool(nP64: T / pfStep)
         }
         if useStreamGdn30 {
@@ -2525,7 +2627,7 @@ actor Qwen4HybridSession {
                 var end = il + 1
                 while end < 40 && !isAneLayer(end) { end += 1 }
                 let nextSupportsZC = useStreamGdn30 || (end < 40 && layers[end]?.fnGdnP128 != nil)
-                let canHandoffToAne = useSeqPf && T >= 1024 && pfUseCross &&
+                let canHandoffToAne = (useSeqPf || useStreamGdn30) && T >= 1024 && pfUseCross &&
                     end >= 2 && end < 40 && isAneGdnLayer(end) && nextSupportsZC
                 let tg0 = CFAbsoluteTimeGetCurrent()
                 if canHandoffToAne {
@@ -2574,14 +2676,28 @@ actor Qwen4HybridSession {
                         }
                     }
                     prevTileCommitted = curSems
+                } else if onLayerProgress != nil && T >= 128 && (end - il) > 4 {
+                    var cur = il
+                    while cur < end {
+                        if let stop = shouldStop, await stop() { return [] }
+                        let sliceEnd = min(end, cur + 4)
+                        let ts0 = CFAbsoluteTimeGetCurrent()
+                        q4h_m4_hybrid_run_gpu_layers(eng, Int32(cur), Int32(sliceEnd), Int32(T), Int32(pos), saveGdnRb, useSeqPf, false)
+                        msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - ts0) * 1e3
+                        cur = sliceEnd
+                        onLayerProgress?(cur, aneCallsSession)
+                    }
+                    prevTileCommitted = nil
                 } else {
                     q4h_m4_hybrid_run_gpu_layers(eng, Int32(il), Int32(end), Int32(T), Int32(pos), saveGdnRb, useSeqPf, false)
                     msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tg0) * 1e3
                     prevTileCommitted = nil
                 }
                 il = end
-                onLayerProgress?(il, aneCallsSession)
-            } else if let L = layers[il], (T <= 6 || !useSeqPf || T < 1024 || L.fnGdnP128 != nil || !useStreamGdn30) {
+                if !(onLayerProgress != nil && T >= 128 && !canHandoffToAne) {
+                    onLayerProgress?(il, aneCallsSession)
+                }
+            } else if let L = layers[il], (T <= 6 || T < 1024 || L.fnGdnP128 != nil || !useStreamGdn30) {
                 if T <= 6, let b6 = s6 {
                     let tp0 = CFAbsoluteTimeGetCurrent()
                     q4h_m4_hybrid_ane_pre(eng, Int32(il), Int32(T), saveGdnRb, Int32(b6.cur.strideElems(1)), b6.cur.baseAddress)
@@ -2743,7 +2859,7 @@ actor Qwen4HybridSession {
                     }
                 }
                 il += 1
-                if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
+                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
             } else {
                 // Streamed GDN30 ANE prefill layer (chunks 1..9: <=2 chunks in RAM, 0 MB kept for decode, exact GDN state sync!)
                 let chunkId = il / 4
@@ -2760,6 +2876,9 @@ actor Qwen4HybridSession {
                 let fnP64 = scChunk.gdnP64[il]!
                 let fnP32 = scChunk.gdnP32[il]
                 let fnT6  = scChunk.gdnT6[il]
+                if pfStreamConv.isEmpty || (fnT6 != nil && pfStreamConvAll6 == nil) {
+                    ensurePfStreamStateBufs(sampleP128: fnP64, sampleT6: fnT6)
+                }
                 if pfCurP64.count < (T / pfStep) {
                     ensurePfZeroCopyPool(nP64: T / pfStep, sampleP64: fnP64, sampleP32: fnP32)
                 }
@@ -2917,7 +3036,7 @@ actor Qwen4HybridSession {
                     }
                 }
                 il += 1
-                if il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
+                if T >= 128 || il % 4 == 0 { onLayerProgress?(il, aneCallsSession) }
             }
         }
         syncWaitGroup(gpuPostGroup)
@@ -2957,7 +3076,7 @@ actor Qwen4HybridSession {
         _ ptoks: [Int32],
         enableMtp: Bool,
         shouldStop: (@Sendable () async -> Bool)? = nil,
-        onProgress: (@Sendable (Int, Int, Double, UInt64) -> Void)? = nil
+        onProgress: (@Sendable (PrefillProgress) -> Void)? = nil
     ) async throws -> Int32 {
         useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
@@ -2966,11 +3085,19 @@ actor Qwen4HybridSession {
         let N = effToks.count
         guard N > 0 else { return -1 }
 
+        // Signal prefill start immediately so UI reflects work even during first-time p128 resource load.
+        onProgress?(PrefillProgress(
+            doneTokens: 0, totalTokens: N, tps: 0,
+            chunkIndex: 1, totalChunks: 1, aneCalls: aneCallsSession
+        ))
+
         if N >= 64 {
             try loadP128Resources()
         }
 
         let tStart = CFAbsoluteTimeGetCurrent()
+        // Dynamic KV <-> SLRU sharing: trim cold SLRU tail slots BEFORE faulting in KV pages past 16K.
+        _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos + N))
         var useSeqPf = false
         let rawStepCap = Int(q4h_m4_hybrid_prefill_begin(eng, Int32(N), &useSeqPf))
         if useSeqPf {
@@ -2988,21 +3115,35 @@ actor Qwen4HybridSession {
         let balanced = ((N + passes - 1) / passes + 127) & ~127
         let stepCap = maxPfStepArg.map { min(rawStepCap, max(1, $0)) }
             ?? (useSeqPf ? min(balanced, rawStepCap) : rawStepCap)
+        let totalChunks = max(1, (N + stepCap - 1) / stepCap)
+        let lastEmitLock = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
         defer {
             q4h_m4_hybrid_prefill_end(eng, Int32(N))
             useRetrievalDrafts = q4h_m4_hybrid_retrieval_drafts(eng)
         }
 
         var idx = 0
+        var chunkIdx = 0
         var nextTok: Int32 = -1
         while idx < N {
             if let stop = shouldStop, await stop() { return -1 }
+            chunkIdx += 1
+            let curChunk = chunkIdx
             let step = min(stepCap, N - idx)
             let chunk = Array(effToks[idx..<(idx + step)])
             let startPos = pos
             let isLast = (idx + step == N)
             let chunkPf = useSeqPf && (step >= 192)
             let baseDone = idx
+            if let onProgress {
+                let now = CFAbsoluteTimeGetCurrent()
+                let tpsNow = baseDone > 0 ? Double(baseDone) / max(now - tStart, 1e-6) : 0.0
+                lastEmitLock.withLock { $0 = now }
+                onProgress(PrefillProgress(
+                    doneTokens: baseDone, totalTokens: N, tps: tpsNow,
+                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: aneCallsSession
+                ))
+            }
 
             let preds = try await forwardTrunkHybrid(
                 tokens: chunk,
@@ -3015,9 +3156,20 @@ actor Qwen4HybridSession {
                 shouldStop: shouldStop,
                 onLayerProgress: onProgress.map { cb in
                     { @Sendable doneLayers, liveAneCalls in
-                        let dt = max(CFAbsoluteTimeGetCurrent() - tStart, 1e-6)
-                        let est = min(N, baseDone + (step * doneLayers) / 40)
-                        cb(est, N, Double(est) / dt, liveAneCalls)
+                        let now = CFAbsoluteTimeGetCurrent()
+                        let shouldEmit = lastEmitLock.withLock { last -> Bool in
+                            if doneLayers < 40 && (now - last) < 0.15 { return false }
+                            last = now
+                            return true
+                        }
+                        guard shouldEmit else { return }
+                        let dt = max(now - tStart, 1e-6)
+                        let layerToks = max(doneLayers > 0 ? 1 : 0, (step * doneLayers) / 40)
+                        let est = min(N, baseDone + layerToks)
+                        cb(PrefillProgress(
+                            doneTokens: est, totalTokens: N, tps: Double(est) / dt,
+                            chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: liveAneCalls
+                        ))
                     }
                 }
             )
@@ -3041,8 +3193,13 @@ actor Qwen4HybridSession {
             pos += step
             idx += step
             if let onProgress {
-                let dt = max(CFAbsoluteTimeGetCurrent() - tStart, 1e-6)
-                onProgress(idx, N, Double(idx) / dt, aneCallsSession)
+                let now = CFAbsoluteTimeGetCurrent()
+                let dt = max(now - tStart, 1e-6)
+                lastEmitLock.withLock { $0 = now }
+                onProgress(PrefillProgress(
+                    doneTokens: idx, totalTokens: N, tps: Double(idx) / dt,
+                    chunkIndex: curChunk, totalChunks: totalChunks, aneCalls: aneCallsSession
+                ))
             }
         }
         return nextTok
@@ -3056,12 +3213,14 @@ actor Qwen4HybridSession {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
         // draft work and the committed prefix within the remaining budget.
-        let split = MTPDraftBudget.splitModes.contains(maxDrafts)
+        // Pure-GPU 40L sessions (aneLayerMask == 0) verify up to T=12 natively without ANE splitting.
+        let gpuNativeWide = (aneLayerMask == 0 && maxDrafts >= 6 && maxDrafts <= MTPDraftBudget.splitMax)
+        let split = !gpuNativeWide && MTPDraftBudget.splitModes.contains(maxDrafts)
         if split && (gdnLayerIndices != [0] || !q4h_m4_hybrid_split_verify(eng, Int32(maxDrafts + 1))) {
             throw NSError(domain: "Qwen4Hybrid", code: 16, userInfo: [NSLocalizedDescriptionKey:
                 "Split verification requires ANE mask 0x1, GPU shared experts, NAX and enough routed expert slots."])
         }
-        let budget = MTPDraftBudget(remaining: remaining, context: ctxLimit - pos, maxDrafts: maxDrafts, splitANE: split)
+        let budget = MTPDraftBudget(remaining: remaining, context: ctxLimit - pos, maxDrafts: maxDrafts, splitANE: split, gpuMaxDrafts: gpuNativeWide ? MTPDraftBudget.splitMax : 5)
         let capDrafts = budget.limit
 
         let pos0 = pos
@@ -3085,6 +3244,29 @@ actor Qwen4HybridSession {
         var finishStep: Int?
         var copied = 0
         var prevMargin = Float.infinity
+        var batchedDone = false
+        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+            var bDrafts = [Int32](repeating: 0, count: capDrafts)
+            var bMargins = [Float](repeating: 0, count: capDrafts)
+            let got = Int(q4h_m4_hybrid_mtp_draft_batch(eng, lastTok, Int32(pos0), Int32(capDrafts), &bDrafts, &bMargins))
+            if got == capDrafts {
+                batchedDone = true
+                for k in 0..<capDrafts {
+                    let mThresh = (k >= 3) ? hiMargin : minMargin
+                    if mThresh > 0.0 && prevMargin < mThresh {
+                        guard allowFinish, budget.canFinish(step: k, drafted: mtpDraftedTotal,
+                                                            accepted: mtpAcceptedTotal) else { break }
+                        finishStep = k
+                    }
+                    ranDraft = true
+                    let dk = bDrafts[k]
+                    if q4h_is_eog(eng, dk) { break }
+                    verifyBatch.append(dk)
+                    prevMargin = bMargins[k]
+                }
+            }
+        }
+        if !batchedDone {
         for k in 0..<capDrafts {
             // For repeated text, complete the proposal from an earlier
             // matching span. Every token still goes through the verifier.
@@ -3120,6 +3302,7 @@ actor Qwen4HybridSession {
             verifyBatch.append(dk)
             prevMargin = mk
         }
+        }
         msMtpTotal += (CFAbsoluteTimeGetCurrent() - tm0) * 1e3
         let nDrafts = verifyBatch.count - 1
         let tgtPreds = try await forwardTrunkHybrid(
@@ -3148,7 +3331,7 @@ actor Qwen4HybridSession {
         lookupAccepted += max(0, nAcc - (nDrafts - copied))
 
         let nKeep = nAcc + 1
-        if verifyBatch.count <= 6 {
+        if verifyBatch.count <= 6 || gdnLayerIndices.isEmpty {
             commitGdnT6(nAcc: nAcc)
         } else {
             let layer = layers[0]!
@@ -3217,7 +3400,7 @@ actor Qwen4HybridSession {
         maxNewTokens: Int,
         enableMtp: Bool = true,
         shouldStop: @escaping @Sendable () async -> Bool,
-        onPrefillProgress: (@Sendable (Int, Int, Double, UInt64) -> Void)? = nil,
+        onPrefillProgress: (@Sendable (PrefillProgress) -> Void)? = nil,
         onPrefillDone: @escaping @Sendable (Double, Double, Int, UInt64) -> Void,
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> String {
@@ -3240,7 +3423,7 @@ actor Qwen4HybridSession {
         enableMtp: Bool = true,
         stopOnSubstrings: [String] = [],
         shouldStop: @escaping @Sendable () async -> Bool,
-        onPrefillProgress: (@Sendable (Int, Int, Double, UInt64) -> Void)? = nil,
+        onPrefillProgress: (@Sendable (PrefillProgress) -> Void)? = nil,
         onPrefillDone: @escaping @Sendable (Double, Double, Int, UInt64) -> Void,
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> (text: String, summary: String, hitEog: Bool, stoppedByTag: Bool) {
@@ -3345,6 +3528,7 @@ actor Qwen4HybridSession {
                 let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72)
                 if rec > 0 { turnTrimCount += 1; turnTrimMB += rec }
             } else if (decodeLoopIdx & 7) == 7 {
+                _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos))
                 let avNow = hybridAvailMemMBPublic()
                 if avNow < minAvailMB { minAvailMB = avNow }
                 if (decodeLoopIdx & 63) == 63 && HybridMemoryPressureMonitor.shared.hasBeenCalm(forSec: 60.0) {
@@ -3358,7 +3542,7 @@ actor Qwen4HybridSession {
             decodeLoopIdx += 1
             let newToks: [Int32]
             if enableMtp {
-                newToks = try await decodeCycleMtp5(lastTok: nextTok, remaining: maxNewTokens - genCount)
+                newToks = try await decodeCycleMtp5(lastTok: nextTok, remaining: maxNewTokens - genCount, maxDrafts: HardwareProfile.current().defaultMtpDrafts)
             } else {
                 let t = try await forwardBatch(tokens: [nextTok], computeLogits: true)
                 newToks = [t]
@@ -3433,6 +3617,399 @@ actor Qwen4HybridSession {
             sFilled, sActive, sTotal
         )
         return (fullText, summary, hitEog, stoppedByTag)
+    }
+
+    struct ServerContextLengthExceededError: Error, Sendable {
+        let promptTokens: Int
+        let contextLimit: Int
+    }
+
+    struct ServerTurnResult: Sendable {
+        let fullText: String
+        let promptTokens: Int
+        let prefilledTokens: Int
+        let reusedTokens: Int
+        let completionTokens: Int
+        let prefillSeconds: Double
+        let prefillTps: Double
+        let decodeSeconds: Double
+        let decodeTps: Double
+        let decodeCycles: Int
+        let mtpTokPerCyc: Double
+        let slruHitPct: Double
+        let ctxUsed: Int
+        let hitEog: Bool
+        let stoppedBySeq: Bool
+        let loopStoppedPeriod: Int
+        let thinkForcedAt: Int
+    }
+
+    /// Exact port of main-branch `loop_period`: detects a repeating tail of period `minPeriod...maxPeriod`
+    /// occurring `reps` consecutive times inside the trailing `span` tokens.
+    private static func detectLoopPeriod(_ out: [Int32], reps: Int, span: Int = 1536, minPeriod: Int = 4, maxPeriod: Int = 1024) -> Int {
+        guard reps > 1 else { return 0 }
+        let n = out.count
+        guard n >= minPeriod * reps else { return 0 }
+        let start = max(0, n - span)
+        let tailCount = n - start
+        let maxP = min(maxPeriod, tailCount / reps)
+        guard maxP >= minPeriod else { return 0 }
+        for p in minPeriod...maxP {
+            let need = p * reps
+            let base = n - need
+            var ok = true
+            for i in 0..<(need - p) {
+                if out[base + i] != out[base + i + p] {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return p }
+        }
+        return 0
+    }
+
+    /// OpenAI Server Mode turn with exact KV/GDN prefix-continuation reuse across multi-turn `pi` tool loops.
+    func generateServerTurn(
+        promptText: String,
+        maxNewTokens: Int,
+        stopSequences: [String] = [],
+        enableMtp: Bool = true,
+        thinkingBudget: Int = 0,
+        loopGuardReps: Int = 6,
+        snapshotTrimSuffix: String? = nil,
+        shouldStop: @escaping @Sendable () async -> Bool,
+        onPrefillProgress: (@Sendable (PrefillProgress, Int) -> Void)? = nil,
+        onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
+        onChunk: @escaping @Sendable (String, Double, Int, Double, Double, Int) -> Void
+    ) async throws -> ServerTurnResult {
+        let rawToks = tokenize(promptText)
+        let maxPrompt = max(1, ctxLimit - 32)
+        if rawToks.count > maxPrompt {
+            throw ServerContextLengthExceededError(promptTokens: rawToks.count, contextLimit: ctxLimit)
+        }
+        guard !rawToks.isEmpty else {
+            return ServerTurnResult(
+                fullText: "", promptTokens: 0, prefilledTokens: 0, reusedTokens: 0, completionTokens: 0,
+                prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
+                mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
+                hitEog: true, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+            )
+        }
+        defer { endDecode() }
+
+        let canContinueExact = !cachedServerTokens.isEmpty
+            && pos == cachedServerTokens.count
+            && rawToks.count > cachedServerTokens.count
+            && rawToks.prefix(cachedServerTokens.count).elementsEqual(cachedServerTokens)
+
+        let canRewindPromptSnap = !canContinueExact
+            && !cachedServerPromptTokens.isEmpty
+            && rawToks.count > cachedServerPromptTokens.count
+            && rawToks.prefix(cachedServerPromptTokens.count).elementsEqual(cachedServerPromptTokens)
+            && q4h_m4_restore_prompt_state(eng, Int32(cachedServerPromptTokens.count))
+
+        let deltaToks: [Int32]
+        let reusedToks: Int
+        if canContinueExact {
+            reusedToks = cachedServerTokens.count
+            deltaToks = Array(rawToks.dropFirst(cachedServerTokens.count))
+        } else if canRewindPromptSnap {
+            if !cachedServerPromptAneBlob.isEmpty {
+                unpackAneGdnStateBlob(cachedServerPromptAneBlob)
+            }
+            pos = cachedServerPromptTokens.count
+            reusedToks = cachedServerPromptTokens.count
+            deltaToks = Array(rawToks.dropFirst(cachedServerPromptTokens.count))
+        } else {
+            resetConversation()
+            reusedToks = 0
+            deltaToks = rawToks
+        }
+
+        // If the prompt ends with a transient suffix (e.g. `<think>\n` in thinking mode that `pi` omits when
+        // re-sending prior assistant turns), snapshot the GDN+PLE state right BEFORE that suffix so Turn 2+
+        // still gets 100% KV-cache reuse!
+        let trimSuffixToks: [Int32] = {
+            guard let suf = snapshotTrimSuffix, !suf.isEmpty else { return [] }
+            let t = tokenize(suf)
+            guard !t.isEmpty, deltaToks.count > t.count, rawToks.suffix(t.count).elementsEqual(t) else { return [] }
+            return t
+        }()
+
+        let basePos = pos
+        let tPre0 = CFAbsoluteTimeGetCurrent()
+        var nextTok: Int32
+        if !trimSuffixToks.isEmpty {
+            let mainDelta = Array(deltaToks.dropLast(trimSuffixToks.count))
+            let midTok = try await prefillTokens(
+                mainDelta,
+                enableMtp: enableMtp,
+                shouldStop: shouldStop,
+                onProgress: onPrefillProgress.map { cb in
+                    { @Sendable p in
+                        cb(p, basePos + p.doneTokens)
+                    }
+                }
+            )
+            if midTok < 0 {
+                cachedServerTokens.removeAll(keepingCapacity: true)
+                cachedServerPromptTokens.removeAll(keepingCapacity: true)
+                cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+                q4h_m4_clear_prompt_snapshot(eng)
+                return ServerTurnResult(
+                    fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
+                    prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
+                    mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
+                    hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+                )
+            }
+            if q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
+                cachedServerPromptTokens = Array(rawToks.dropLast(trimSuffixToks.count))
+                cachedServerPromptAneBlob = packAneGdnStateBlob()
+            }
+            nextTok = try await prefillTokens(
+                trimSuffixToks,
+                enableMtp: enableMtp,
+                shouldStop: shouldStop,
+                onProgress: nil
+            )
+        } else {
+            nextTok = try await prefillTokens(
+                deltaToks,
+                enableMtp: enableMtp,
+                shouldStop: shouldStop,
+                onProgress: onPrefillProgress.map { cb in
+                    { @Sendable p in
+                        cb(p, basePos + p.doneTokens)
+                    }
+                }
+            )
+            if nextTok >= 0 && q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
+                cachedServerPromptTokens = rawToks
+                cachedServerPromptAneBlob = packAneGdnStateBlob()
+            }
+        }
+        if nextTok < 0 {
+            // Cancelled or truncated during prefill — reset cache tracking so next turn is clean.
+            cachedServerTokens.removeAll(keepingCapacity: true)
+            cachedServerPromptTokens.removeAll(keepingCapacity: true)
+            cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+            q4h_m4_clear_prompt_snapshot(eng)
+            return ServerTurnResult(
+                fullText: "", promptTokens: rawToks.count, prefilledTokens: deltaToks.count, reusedTokens: reusedToks, completionTokens: 0,
+                prefillSeconds: 0, prefillTps: 0, decodeSeconds: 0, decodeTps: 0, decodeCycles: 0,
+                mtpTokPerCyc: 1, slruHitPct: 0, ctxUsed: pos,
+                hitEog: false, stoppedBySeq: false, loopStoppedPeriod: 0, thinkForcedAt: 0
+            )
+        }
+        cachedServerTokens = rawToks
+        let preSec = max(CFAbsoluteTimeGetCurrent() - tPre0, 1e-6)
+        let preTps = Double(deltaToks.count) / preSec
+        onPrefillDone?(rawToks.count, deltaToks.count, reusedToks, preSec, preTps, pos)
+
+        resetTimersAndStats()
+        let tDec0 = CFAbsoluteTimeGetCurrent()
+        var genCount = 0
+        var fullText = ""
+        var stoppedBySeq = false
+        var loopStoppedPeriod = 0
+        var thinkForcedAt = 0
+        var thinkClosed = (thinkingBudget <= 0)
+        var generatedIds: [Int32] = []
+        generatedIds.reserveCapacity(min(maxNewTokens, 4096))
+        var nextLoopCheck = 32
+        var utf8Pending: [UInt8] = []
+
+        func decodeUtf8Chunk(_ newBytes: [UInt8], flush: Bool = false) -> String {
+            utf8Pending.append(contentsOf: newBytes)
+            guard !utf8Pending.isEmpty else { return "" }
+            if flush {
+                let s = String(decoding: utf8Pending, as: UTF8.self)
+                utf8Pending.removeAll()
+                return s
+            }
+            let n = utf8Pending.count
+            var safeLen = n
+            var back = 1
+            while back <= min(3, n) {
+                let b = utf8Pending[n - back]
+                if (b & 0x80) == 0 {
+                    break
+                } else if (b & 0xC0) == 0xC0 {
+                    let expectedLen: Int
+                    if (b & 0xE0) == 0xC0 { expectedLen = 2 }
+                    else if (b & 0xF0) == 0xE0 { expectedLen = 3 }
+                    else if (b & 0xF8) == 0xF0 { expectedLen = 4 }
+                    else { expectedLen = 1 }
+                    if back < expectedLen { safeLen = n - back }
+                    break
+                }
+                back += 1
+            }
+            guard safeLen > 0 else { return "" }
+            let s = String(decoding: utf8Pending[0..<safeLen], as: UTF8.self)
+            utf8Pending.removeFirst(safeLen)
+            return s
+        }
+
+        var hitEog = q4h_is_eog(eng, nextTok)
+        if !hitEog {
+            genCount = 1
+            generatedIds.append(nextTok)
+            let p0 = decodeUtf8Chunk(detokenizeBytes(nextTok))
+            if !p0.isEmpty {
+                fullText += p0
+                if !thinkClosed && fullText.contains("</think>") { thinkClosed = true }
+                onChunk(p0, 0.0, pos, 0.0, 1.0, genCount)
+            }
+            if !stopSequences.isEmpty && stopSequences.contains(where: { !$0.isEmpty && fullText.contains($0) }) {
+                stoppedBySeq = true
+            }
+        }
+
+        var decodeLoopIdx = 0
+        let effMaxNew = max(1, min(maxNewTokens, max(1, ctxLimit - pos)))
+        while genCount < effMaxNew && !hitEog && !stoppedBySeq && pos < ctxLimit {
+            if await shouldStop() { break }
+
+            // Thinking budget closure (matches main branch THINK_STOP): cleanly close thinking so the answer still runs.
+            if !thinkClosed && thinkingBudget > 0 && genCount >= thinkingBudget && !fullText.contains("</think>") {
+                let thinkStopStr = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
+                let stopToks = tokenize(thinkStopStr)
+                let seq = [nextTok] + stopToks
+                if pos + seq.count < ctxLimit - 4 {
+                    thinkClosed = true
+                    thinkForcedAt = genCount
+                    let fedNext = try await prefillTokens(seq, enableMtp: enableMtp, shouldStop: shouldStop, onProgress: nil)
+                    if fedNext < 0 { break }
+                    cachedServerTokens.append(contentsOf: seq)
+                    generatedIds.append(contentsOf: stopToks)
+                    genCount += stopToks.count
+                    fullText += thinkStopStr
+                    let elSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+                    onChunk(thinkStopStr, Double(max(0, genCount - 1)) / elSec, pos, 0.0, 1.0, genCount)
+                    if q4h_is_eog(eng, fedNext) {
+                        hitEog = true
+                        break
+                    }
+                    nextTok = fedNext
+                    let sNext = decodeUtf8Chunk(detokenizeBytes(fedNext))
+                    generatedIds.append(fedNext)
+                    genCount += 1
+                    if !sNext.isEmpty {
+                        fullText += sNext
+                        onChunk(sNext, Double(max(0, genCount - 1)) / max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6), pos, 0.0, 1.0, genCount)
+                    }
+                    continue
+                } else {
+                    thinkClosed = true
+                }
+            }
+
+            let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
+            if pLvl >= 2 {
+                unlockSlab()
+                _ = trimColdSlru(targetAvailMB: 1650.0, minKeepFrac: 0.55)
+            } else if pLvl == 1 {
+                unlockSlab()
+                _ = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72)
+            } else if (decodeLoopIdx & 7) == 7 {
+                _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos))
+                if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 15.0) {
+                    _ = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.68)
+                }
+            }
+            decodeLoopIdx += 1
+
+            let committedIn = nextTok
+            let newToks: [Int32]
+            if enableMtp {
+                newToks = try await decodeCycleMtp5(lastTok: committedIn, remaining: effMaxNew - genCount, maxDrafts: HardwareProfile.current().defaultMtpDrafts)
+            } else {
+                let t = try await forwardBatch(tokens: [committedIn], computeLogits: true)
+                newToks = [t]
+            }
+            if newToks.isEmpty { break }
+            // Keep cachedServerTokens strictly synchronized with KV/GDN `pos`!
+            cachedServerTokens.append(committedIn)
+            if newToks.count > 1 {
+                cachedServerTokens.append(contentsOf: newToks.dropLast())
+            }
+
+            var piece = ""
+            for tok in newToks {
+                if q4h_is_eog(eng, tok) {
+                    hitEog = true
+                    break
+                }
+                let s = decodeUtf8Chunk(detokenizeBytes(tok))
+                piece += s
+                fullText += s
+                generatedIds.append(tok)
+                genCount += 1
+                nextTok = tok
+                if !thinkClosed && fullText.suffix(64).contains("</think>") {
+                    thinkClosed = true
+                }
+                if !stopSequences.isEmpty {
+                    let tail = fullText.suffix(64)
+                    if stopSequences.contains(where: { !$0.isEmpty && tail.contains($0) }) {
+                        stoppedBySeq = true
+                        break
+                    }
+                }
+                if genCount >= effMaxNew { break }
+            }
+            if !piece.isEmpty {
+                let elSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+                let st = getStats()
+                let hitPct = (st.slru_hits + st.slru_misses > 0)
+                    ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
+                let tokPerCyc = mtpCycles > 0 ? Double(mtpAcceptedTotal + mtpCycles) / Double(mtpCycles) : 1.0
+                onChunk(piece, Double(max(0, genCount - 1)) / elSec, pos, hitPct, tokPerCyc, genCount)
+            }
+            if loopGuardReps > 1 && !hitEog && !stoppedBySeq && generatedIds.count >= nextLoopCheck {
+                nextLoopCheck = generatedIds.count + 32
+                let per = Self.detectLoopPeriod(generatedIds, reps: loopGuardReps)
+                if per > 0 {
+                    loopStoppedPeriod = per
+                    stoppedBySeq = true
+                    break
+                }
+            }
+        }
+
+        let tailFlush = decodeUtf8Chunk([], flush: true)
+        if !tailFlush.isEmpty {
+            fullText += tailFlush
+            onChunk(tailFlush, 0.0, pos, 0.0, 1.0, genCount)
+        }
+
+        let decSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+        let st = getStats()
+        let hitPct = (st.slru_hits + st.slru_misses > 0)
+            ? 100.0 * Double(st.slru_hits) / Double(st.slru_hits + st.slru_misses) : 0.0
+        let tokPerCyc = mtpCycles > 0 ? Double(mtpAcceptedTotal + mtpCycles) / Double(mtpCycles) : 1.0
+        return ServerTurnResult(
+            fullText: fullText,
+            promptTokens: rawToks.count,
+            prefilledTokens: deltaToks.count,
+            reusedTokens: reusedToks,
+            completionTokens: genCount,
+            prefillSeconds: preSec,
+            prefillTps: preTps,
+            decodeSeconds: decSec,
+            decodeTps: Double(max(0, genCount - 1)) / decSec,
+            decodeCycles: mtpCycles,
+            mtpTokPerCyc: tokPerCyc,
+            slruHitPct: hitPct,
+            ctxUsed: pos,
+            hitEog: hitEog,
+            stoppedBySeq: stoppedBySeq,
+            loopStoppedPeriod: loopStoppedPeriod,
+            thinkForcedAt: thinkForcedAt
+        )
     }
 }
 
@@ -3520,9 +4097,9 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         return
     }
     let maxCtxArg   = argInt("-max_ctx", 16384)
-    let extraKvMiB  = max(0, ((maxCtxArg - 16384) / 1024) * 22)
-    let autoMoeMiB  = max(2400, hybridDefaultExpertCapMiB - extraKvMiB)
-    let moeCacheMiB = argInt("-moe_cache_mib", autoMoeMiB)
+    // Dynamic KV <-> SLRU sharing automatically trims cold SLRU tail slots as pos grows past 16K,
+    // so 32K/64K contexts start with full SLRU capacity instead of statically subtracting KV upfront.
+    let moeCacheMiB = argInt("-moe_cache_mib", hybridDefaultExpertCapMiB)
     let aneLayers   = argInt("-ane_layers", Qwen4HybridSession.defaultAneLayers)
     let aneMaskStr  = argStr("-ane_mask", "")
     let aneMaskOv: UInt64? = {
@@ -3534,22 +4111,26 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let aneQuant    = argStr("-ane_quant", "int8")
     let nGen        = argInt("-n_gen", 128)
     let nRuns       = argInt("-runs", 2)
-    let mtpMode     = argInt("-mtp", 5)
+    let mtpMode     = argInt("-mtp", HardwareProfile.current().defaultMtpDrafts)
     let promptKind  = argStr("-prompt", "c11")
     let spinUs      = argInt("-spin_us", 1500)
     let pollNs      = argInt("-poll_ns", 6000)
     let headMvTn    = argInt("-head_mvtn", 0)
+    let hasHeadNsg  = args.contains("-head_nsg")
+    let hasHeadNt   = args.contains("-head_nt")
+    let hasQ8Nt     = args.contains("-q8_nt")
     let headNsg     = argInt("-head_nsg", 8)
     let headNt      = argInt("-head_nt", 4)
     let q8Nt        = argInt("-q8_nt", 4)
     let mtpSlots    = argInt("-mtp_slots", 0)
     let thinkEffort = argStr("-think", "off")
+    let kvFmtArg    = HybridKVCacheFormat(rawValue: argStr("-kv_fmt", "fp16").lowercased()) ?? .fp16
     setenv("Q4H_SPIN_US", "\(spinUs)", 1)
     setenv("Q4H_POLL_NS", "\(pollNs)", 1)
     setenv("Q4H_HEAD_MVTN", "\(headMvTn)", 1)
-    setenv("Q4H_HEAD_NSG", "\(headNsg)", 1)
-    setenv("Q4H_HEAD_NT", "\(headNt)", 1)
-    setenv("Q4H_Q8_NT", "\(q8Nt)", 1)
+    if hasHeadNsg { setenv("Q4H_HEAD_NSG", "\(headNsg)", 1) }
+    if hasHeadNt  { setenv("Q4H_HEAD_NT",  "\(headNt)",  1) }
+    if hasQ8Nt    { setenv("Q4H_Q8_NT",    "\(q8Nt)",    1) }
     if mtpSlots >= 32 { setenv("Q4H_MTP_SLOTS", "\(mtpSlots)", 1) }
     if args.contains("-debug_layers") { setenv("Q4H_DEBUG_LAYERS", "1", 1) }
     if args.contains("-debug_mem") { setenv("Q4H_DEBUG_MEM", "1", 1) }
@@ -3557,7 +4138,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         emit("ERROR: unsupported draft cap")
         return
     }
-    if mtpMode > 7 {
+    if mtpMode > 5 {
         // The cache is partitioned at session creation. A control may request
         // the same floor explicitly even when its own batches are smaller.
         setenv("Q4H_VERIFY_ROWS", String(mtpMode + 1), 1)
@@ -3565,7 +4146,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let enableMtp   = (mtpMode > 0)
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
-    emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-2 + \(40 - effAneL)/40L Metal 4 NAX) ===")
+    let hwBench = HardwareProfile.current()
+    emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-\(hwBench.aneBondedMode) + \(40 - effAneL)/40L \(hwBench.gpuEngineLabel)) ===")
     emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB max_ctx=%d think=%@ mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
                 ProcessInfo.processInfo.operatingSystemVersionString, AIModel.deviceArchitectureName,
                 hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic(), hybridThermalStrPublic(),
@@ -3574,6 +4156,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     do {
         let sess = try await Qwen4HybridSession(moeCacheMiB: moeCacheMiB, maxCtx: maxCtxArg, aneLayers: aneLayers, aneMaskOverride: aneMaskOv, aneQuant: aneQuant,
             longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic,
+            kvCacheFormat: kvFmtArg,
             pinExpertCache: args.contains("-pin_slab"),
             preemptPrefetchMode: argInt("-preempt_prefetch", 0)) { msg in
             emit("  \(msg)")
