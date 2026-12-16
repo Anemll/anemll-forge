@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="920" viewBox="0 0 1440 920">
+<defs><style>text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", Arial, sans-serif; }</style></defs>
+<rect width="1440" height="920" fill="#0D1117" rx="12"/>
+<text x="44" y="44" fill="#F0F6FC" font-size="23" font-weight="700">Anemll Forge v0.2.1 — 3-Minute Sustained Decode: Adaptive (GPU→40L ANE) vs. Static GPU ShExp</text>
+<text x="44" y="70" fill="#9FB0C4" font-size="14">Apple A20 Pro (h19p, AlexDuo) · Qwen4-35B-A3B (56.4B, KV8, 48K ctx) · Identical 6,000-token coding prompt · Sampled every 10s</text>
+<line x1="44" y1="97" x2="70" y2="97" stroke="#10B981" stroke-width="3.5"/>
+<circle cx="57" cy="97" r="3.8" fill="#10B981"/>
+<text x="78" y="102" fill="#F0F6FC" font-size="13.5" font-weight="600">Adaptive GPU→40L ANE (GPU 0–15s → ANE 15–180s) — 4,260 tok (23.9 t/s avg, thermal: nominal)</text>
+<line x1="44" y1="121" x2="70" y2="121" stroke="#F97316" stroke-width="3.5"/>
+<circle cx="57" cy="121" r="3.8" fill="#F97316"/>
+<text x="78" y="126" fill="#F0F6FC" font-size="13.5" font-weight="600">Static GPU ShExp — 2,760 tok (15.5 t/s avg, hit fair @ 40s)</text>
+<line x1="660" y1="121" x2="686" y2="121" stroke="#22D3EE" stroke-width="3.5" stroke-dasharray="6,4"/>
+<circle cx="673" cy="121" r="3.8" fill="#22D3EE"/>
+<text x="694" y="126" fill="#F0F6FC" font-size="13.5" font-weight="600">Cold Static 40L ANE (0–90s cold ref) — 2,410 tok (27.7 t/s)</text>
+<rect x="92" y="148" width="1300" height="376" fill="#131922" stroke="#212A36" stroke-width="1" rx="6"/>
+<text x="106" y="172" fill="#9FB0C4" font-size="13.5" font-weight="700">A. Cumulative Average Decode Speed (tok/s) — Higher Is Faster</text>
+<line x1="92" y1="524.0" x2="1392" y2="524.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="528.0" fill="#7A8B9E" font-size="12" text-anchor="end">0</text>
+<line x1="92" y1="479.2" x2="1392" y2="479.2" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="483.2" fill="#7A8B9E" font-size="12" text-anchor="end">5</text>
+<line x1="92" y1="434.5" x2="1392" y2="434.5" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="438.5" fill="#7A8B9E" font-size="12" text-anchor="end">10</text>
+<line x1="92" y1="389.7" x2="1392" y2="389.7" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="393.7" fill="#7A8B9E" font-size="12" text-anchor="end">15</text>
+<line x1="92" y1="345.0" x2="1392" y2="345.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="349.0" fill="#7A8B9E" font-size="12" text-anchor="end">20</text>
+<line x1="92" y1="300.2" x2="1392" y2="300.2" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="304.2" fill="#7A8B9E" font-size="12" text-anchor="end">25</text>
+<line x1="92" y1="255.4" x2="1392" y2="255.4" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="259.4" fill="#7A8B9E" font-size="12" text-anchor="end">30</text>
+<line x1="92" y1="210.7" x2="1392" y2="210.7" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="214.7" fill="#7A8B9E" font-size="12" text-anchor="end">35</text>
+<line x1="92" y1="165.9" x2="1392" y2="165.9" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="169.9" fill="#7A8B9E" font-size="12" text-anchor="end">40</text>
+<text x="32" y="336.0" fill="#9FB0C4" font-size="13" font-weight="600" text-anchor="middle" transform="rotate(-90 32 336.0)">Avg Speed (tok/s)</text>
+<line x1="92.0" y1="148" x2="92.0" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="92.0" y1="590" x2="92.0" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="92.0" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">0s</text>
+<line x1="236.4" y1="148" x2="236.4" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="236.4" y1="590" x2="236.4" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="236.4" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">20s</text>
+<line x1="380.9" y1="148" x2="380.9" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="380.9" y1="590" x2="380.9" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="380.9" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">40s</text>
+<line x1="525.3" y1="148" x2="525.3" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="525.3" y1="590" x2="525.3" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="525.3" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">60s</text>
+<line x1="669.8" y1="148" x2="669.8" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="669.8" y1="590" x2="669.8" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="669.8" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">80s</text>
+<line x1="814.2" y1="148" x2="814.2" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="814.2" y1="590" x2="814.2" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="814.2" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">100s</text>
+<line x1="958.7" y1="148" x2="958.7" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="958.7" y1="590" x2="958.7" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="958.7" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">120s</text>
+<line x1="1103.1" y1="148" x2="1103.1" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="1103.1" y1="590" x2="1103.1" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="1103.1" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">140s</text>
+<line x1="1247.6" y1="148" x2="1247.6" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="1247.6" y1="590" x2="1247.6" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="1247.6" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">160s</text>
+<line x1="1392.0" y1="148" x2="1392.0" y2="524" stroke="#212A36" stroke-width="1"/>
+<line x1="1392.0" y1="590" x2="1392.0" y2="846" stroke="#212A36" stroke-width="1"/>
+<text x="1392.0" y="868" fill="#9FB0C4" font-size="12.5" text-anchor="middle">180s</text>
+<text x="742.0" y="894" fill="#9FB0C4" font-size="13.5" font-weight="600" text-anchor="middle">Elapsed Decode Time (seconds)</text>
+<line x1="200.3" y1="180" x2="200.3" y2="524" stroke="#10B981" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<line x1="200.3" y1="618" x2="200.3" y2="846" stroke="#10B981" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<rect x="206.3" y="186.0" width="132" height="35" fill="#0D1117" fill-opacity="0.92" stroke="#10B981" stroke-opacity="0.6" rx="4"/>
+<text x="214.3" y="200.0" fill="#10B981" font-size="11.5" font-weight="700">t=15s Handoff</text>
+<text x="214.3" y="214.0" fill="#9FB0C4" font-size="10.5">GPU→40L ANE (&lt;1 µs)</text>
+<line x1="344.8" y1="180" x2="344.8" y2="524" stroke="#F97316" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<line x1="344.8" y1="618" x2="344.8" y2="846" stroke="#F97316" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<rect x="352.8" y="186.0" width="178" height="35" fill="#0D1117" fill-opacity="0.92" stroke="#F97316" stroke-opacity="0.6" rx="4"/>
+<text x="360.8" y="200.0" fill="#F97316" font-size="11.5" font-weight="700">t≈35s Static GPU Cliff</text>
+<text x="360.8" y="214.0" fill="#9FB0C4" font-size="10.5">hits 3.1× CLPC floor + fair</text>
+<line x1="1175.3" y1="180" x2="1175.3" y2="524" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<line x1="1175.3" y1="618" x2="1175.3" y2="846" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="5,4" opacity="0.72"/>
+<rect x="991.3" y="186.0" width="178" height="35" fill="#0D1117" fill-opacity="0.92" stroke="#F59E0B" stroke-opacity="0.6" rx="4"/>
+<text x="999.3" y="200.0" fill="#F59E0B" font-size="11.5" font-weight="700">t=150s Adaptive Floor</text>
+<text x="999.3" y="214.0" fill="#9FB0C4" font-size="10.5">4× longer before 17.6 ms</text>
+<polygon points="308.7,275.6 380.9,254.9 453.1,256.3 525.3,268.9 597.6,270.6 669.8,272.6 742.0,276.8 814.2,282.6 886.4,289.5 958.7,297.4 1030.9,300.7 1103.1,303.9 1175.3,303.3 1247.6,305.3 1319.8,308.3 1392.0,310.2 1392.0,385.6 1319.8,387.5 1247.6,388.6 1175.3,388.1 1103.1,386.7 1030.9,388.8 958.7,385.9 886.4,380.2 814.2,372.3 742.0,364.0 669.8,352.7 597.6,345.1 525.3,326.6 453.1,300.4 380.9,265.1 308.7,259.7" fill="#10B981" fill-opacity="0.12"/>
+<text x="886.4" y="337.8" fill="#10B981" font-size="14" font-weight="700" text-anchor="middle">+54% Total Tokens in 3 min (+1,500 tok)</text>
+<polyline fill="none" stroke="#22D3EE" stroke-width="2.5" stroke-dasharray="6,4" points="164.2,282.3 236.4,270.6 308.7,275.1 380.9,282.3 453.1,282.3 525.3,284.1 597.6,285.9 669.8,285.0 742.0,276.0"/>
+<polyline fill="none" stroke="#F97316" stroke-width="3.2" points="164.2,212.5 236.4,254.5 308.7,259.7 380.9,265.1 453.1,300.4 525.3,326.6 597.6,345.1 669.8,352.7 742.0,364.0 814.2,372.3 886.4,380.2 958.7,385.9 1030.9,388.8 1103.1,386.7 1175.3,388.1 1247.6,388.6 1319.8,387.5 1392.0,385.6"/>
+<polyline fill="none" stroke="#10B981" stroke-width="3.8" points="164.2,229.2 236.4,265.4 308.7,275.6 380.9,254.9 453.1,256.3 525.3,268.9 597.6,270.6 669.8,272.6 742.0,276.8 814.2,282.6 886.4,289.5 958.7,297.4 1030.9,300.7 1103.1,303.9 1175.3,303.3 1247.6,305.3 1319.8,308.3 1392.0,310.2"/>
+<circle cx="164.2" cy="282.3" r="3.4" fill="#22D3EE"/>
+<circle cx="236.4" cy="270.6" r="3.4" fill="#22D3EE"/>
+<circle cx="308.7" cy="275.1" r="3.4" fill="#22D3EE"/>
+<circle cx="380.9" cy="282.3" r="3.4" fill="#22D3EE"/>
+<circle cx="453.1" cy="282.3" r="3.4" fill="#22D3EE"/>
+<circle cx="525.3" cy="284.1" r="3.4" fill="#22D3EE"/>
+<circle cx="597.6" cy="285.9" r="3.4" fill="#22D3EE"/>
+<circle cx="669.8" cy="285.0" r="3.4" fill="#22D3EE"/>
+<circle cx="742.0" cy="276.0" r="3.4" fill="#22D3EE"/>
+<rect x="160.7" y="209.0" width="7" height="7" fill="#F97316"/>
+<text x="164.2" y="202.5" fill="#F97316" font-size="11.5" font-weight="700" text-anchor="middle">34.8</text>
+<rect x="232.9" y="251.0" width="7" height="7" fill="#F97316"/>
+<rect x="305.2" y="256.2" width="7" height="7" fill="#F97316"/>
+<rect x="377.4" y="261.6" width="7" height="7" fill="#F97316"/>
+<rect x="449.6" y="296.9" width="7" height="7" fill="#F97316"/>
+<text x="453.1" y="318.4" fill="#F97316" font-size="11.5" font-weight="700" text-anchor="middle">25.0</text>
+<rect x="521.8" y="323.1" width="7" height="7" fill="#F97316"/>
+<rect x="594.1" y="341.6" width="7" height="7" fill="#F97316"/>
+<rect x="666.3" y="349.2" width="7" height="7" fill="#F97316"/>
+<rect x="738.5" y="360.5" width="7" height="7" fill="#F97316"/>
+<text x="742.0" y="382.0" fill="#F97316" font-size="11.5" font-weight="700" text-anchor="middle">17.9</text>
+<rect x="810.7" y="368.8" width="7" height="7" fill="#F97316"/>
+<rect x="882.9" y="376.7" width="7" height="7" fill="#F97316"/>
+<rect x="955.2" y="382.4" width="7" height="7" fill="#F97316"/>
+<rect x="1027.4" y="385.3" width="7" height="7" fill="#F97316"/>
+<rect x="1099.6" y="383.2" width="7" height="7" fill="#F97316"/>
+<text x="1103.1" y="404.7" fill="#F97316" font-size="11.5" font-weight="700" text-anchor="middle">15.3</text>
+<rect x="1171.8" y="384.6" width="7" height="7" fill="#F97316"/>
+<rect x="1244.1" y="385.1" width="7" height="7" fill="#F97316"/>
+<rect x="1316.3" y="384.0" width="7" height="7" fill="#F97316"/>
+<rect x="1388.5" y="382.1" width="7" height="7" fill="#F97316"/>
+<text x="1392.0" y="403.6" fill="#F97316" font-size="11.5" font-weight="700" text-anchor="middle">15.5</text>
+<polygon points="164.2,224.2 169.2,229.2 164.2,234.2 159.2,229.2" fill="#10B981"/>
+<text x="164.2" y="247.2" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">32.9</text>
+<polygon points="236.4,260.4 241.4,265.4 236.4,270.4 231.4,265.4" fill="#10B981"/>
+<polygon points="308.7,270.6 313.7,275.6 308.7,280.6 303.7,275.6" fill="#10B981"/>
+<polygon points="380.9,249.9 385.9,254.9 380.9,259.9 375.9,254.9" fill="#10B981"/>
+<text x="380.9" y="243.9" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">30.1</text>
+<polygon points="453.1,251.3 458.1,256.3 453.1,261.3 448.1,256.3" fill="#10B981"/>
+<polygon points="525.3,263.9 530.3,268.9 525.3,273.9 520.3,268.9" fill="#10B981"/>
+<polygon points="597.6,265.6 602.6,270.6 597.6,275.6 592.6,270.6" fill="#10B981"/>
+<polygon points="669.8,267.6 674.8,272.6 669.8,277.6 664.8,272.6" fill="#10B981"/>
+<polygon points="742.0,271.8 747.0,276.8 742.0,281.8 737.0,276.8" fill="#10B981"/>
+<text x="742.0" y="265.8" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">27.6</text>
+<polygon points="814.2,277.6 819.2,282.6 814.2,287.6 809.2,282.6" fill="#10B981"/>
+<polygon points="886.4,284.5 891.4,289.5 886.4,294.5 881.4,289.5" fill="#10B981"/>
+<polygon points="958.7,292.4 963.7,297.4 958.7,302.4 953.7,297.4" fill="#10B981"/>
+<polygon points="1030.9,295.7 1035.9,300.7 1030.9,305.7 1025.9,300.7" fill="#10B981"/>
+<polygon points="1103.1,298.9 1108.1,303.9 1103.1,308.9 1098.1,303.9" fill="#10B981"/>
+<text x="1103.1" y="292.9" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">24.6</text>
+<polygon points="1175.3,298.3 1180.3,303.3 1175.3,308.3 1170.3,303.3" fill="#10B981"/>
+<polygon points="1247.6,300.3 1252.6,305.3 1247.6,310.3 1242.6,305.3" fill="#10B981"/>
+<polygon points="1319.8,303.3 1324.8,308.3 1319.8,313.3 1314.8,308.3" fill="#10B981"/>
+<polygon points="1392.0,305.2 1397.0,310.2 1392.0,315.2 1387.0,310.2" fill="#10B981"/>
+<text x="1392.0" y="299.2" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">23.9</text>
+<rect x="1182.0" y="246.0" width="198" height="42" fill="#0A261E" stroke="#10B981" stroke-width="1.2" rx="5"/>
+<text x="1281.0" y="264.0" fill="#10B981" font-size="12.5" font-weight="700" text-anchor="middle">Adaptive: 4,260 tok (23.9 t/s)</text>
+<text x="1281.0" y="280.0" fill="#9FB0C4" font-size="11" text-anchor="middle">thermal: nominal all 180s</text>
+<rect x="1182.0" y="407.2" width="198" height="42" fill="#2A170C" stroke="#F97316" stroke-width="1.2" rx="5"/>
+<text x="1281.0" y="425.2" fill="#F97316" font-size="12.5" font-weight="700" text-anchor="middle">Static GPU: 2,760 tok (15.5 t/s)</text>
+<text x="1281.0" y="441.2" fill="#9FB0C4" font-size="11" text-anchor="middle">hit thermal: fair at t=40s</text>
+<rect x="92" y="590" width="1300" height="256" fill="#131922" stroke="#212A36" stroke-width="1" rx="6"/>
+<text x="106" y="613" fill="#9FB0C4" font-size="13.5" font-weight="700">B. Pure GPU LM-Head Latency (head_ms) — Hardware Proof of Apple A20's 3 Discrete GPU P-States (Lower Is Faster)</text>
+<line x1="92" y1="846.0" x2="1392" y2="846.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="850.0" fill="#7A8B9E" font-size="12" text-anchor="end">0 ms</text>
+<line x1="92" y1="782.0" x2="1392" y2="782.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="786.0" fill="#7A8B9E" font-size="12" text-anchor="end">5 ms</text>
+<line x1="92" y1="718.0" x2="1392" y2="718.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="722.0" fill="#7A8B9E" font-size="12" text-anchor="end">10 ms</text>
+<line x1="92" y1="654.0" x2="1392" y2="654.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="658.0" fill="#7A8B9E" font-size="12" text-anchor="end">15 ms</text>
+<line x1="92" y1="590.0" x2="1392" y2="590.0" stroke="#212A36" stroke-width="1"/>
+<text x="80" y="594.0" fill="#7A8B9E" font-size="12" text-anchor="end">20 ms</text>
+<text x="32" y="718.0" fill="#9FB0C4" font-size="13" font-weight="600" text-anchor="middle" transform="rotate(-90 32 718.0)">head_ms (ms)</text>
+<line x1="92" y1="773.0" x2="1392" y2="773.0" stroke="#10B981" stroke-width="1" stroke-dasharray="3,4" opacity="0.45"/>
+<text x="1380" y="768.0" fill="#10B981" font-size="11" font-weight="600" text-anchor="end" opacity="0.92">Peak GPU Clock (5.7 ms)</text>
+<line x1="92" y1="743.6" x2="1392" y2="743.6" stroke="#F59E0B" stroke-width="1" stroke-dasharray="3,4" opacity="0.45"/>
+<text x="1380" y="738.6" fill="#F59E0B" font-size="11" font-weight="600" text-anchor="end" opacity="0.92">Mid P-State (7.4–8.6 ms)</text>
+<line x1="92" y1="619.4" x2="1392" y2="619.4" stroke="#F97316" stroke-width="1" stroke-dasharray="3,4" opacity="0.45"/>
+<text x="1380" y="614.4" fill="#F97316" font-size="11" font-weight="600" text-anchor="end" opacity="0.92">CLPC Floor (17.7 ms · exact 3.10× slower)</text>
+<polyline fill="none" stroke="#22D3EE" stroke-width="2.2" stroke-dasharray="6,4" points="164.2,770.5 236.4,773.0 308.7,773.0 380.9,773.0 453.1,773.0 525.3,773.0 597.6,741.0 669.8,773.0 742.0,770.5"/>
+<polyline fill="none" stroke="#F97316" stroke-width="3.2" points="164.2,773.0 236.4,766.6 308.7,773.0 380.9,696.2 453.1,619.4 525.3,619.4 597.6,622.0 669.8,624.6 742.0,618.2 814.2,620.7 886.4,619.4 958.7,619.4 1030.9,619.4 1103.1,623.3 1175.3,619.4 1247.6,616.9 1319.8,619.4 1392.0,616.9"/>
+<polyline fill="none" stroke="#10B981" stroke-width="3.6" points="164.2,773.0 236.4,773.0 308.7,773.0 380.9,769.2 453.1,773.0 525.3,771.8 597.6,773.0 669.8,773.0 742.0,773.0 814.2,773.0 886.4,735.9 958.7,750.0 1030.9,737.2 1103.1,751.3 1175.3,643.8 1247.6,623.3 1319.8,623.3 1392.0,620.7"/>
+<rect x="161.0" y="769.8" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="233.2" y="763.4" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="305.5" y="769.8" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="377.7" y="693.0" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="449.9" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="522.1" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="594.4" y="618.8" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="666.6" y="621.4" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="738.8" y="615.0" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="811.0" y="617.5" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="883.2" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="955.5" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1027.7" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1099.9" y="620.1" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1172.1" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1244.4" y="613.7" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1316.6" y="616.2" width="6.4" height="6.4" fill="#F97316"/>
+<rect x="1388.8" y="613.7" width="6.4" height="6.4" fill="#F97316"/>
+<polygon points="164.2,768.5 168.7,773.0 164.2,777.5 159.7,773.0" fill="#10B981"/>
+<polygon points="236.4,768.5 240.9,773.0 236.4,777.5 231.9,773.0" fill="#10B981"/>
+<polygon points="308.7,768.5 313.2,773.0 308.7,777.5 304.2,773.0" fill="#10B981"/>
+<polygon points="380.9,764.7 385.4,769.2 380.9,773.7 376.4,769.2" fill="#10B981"/>
+<polygon points="453.1,768.5 457.6,773.0 453.1,777.5 448.6,773.0" fill="#10B981"/>
+<polygon points="525.3,767.3 529.8,771.8 525.3,776.3 520.8,771.8" fill="#10B981"/>
+<polygon points="597.6,768.5 602.1,773.0 597.6,777.5 593.1,773.0" fill="#10B981"/>
+<polygon points="669.8,768.5 674.3,773.0 669.8,777.5 665.3,773.0" fill="#10B981"/>
+<polygon points="742.0,768.5 746.5,773.0 742.0,777.5 737.5,773.0" fill="#10B981"/>
+<polygon points="814.2,768.5 818.7,773.0 814.2,777.5 809.7,773.0" fill="#10B981"/>
+<polygon points="886.4,731.4 890.9,735.9 886.4,740.4 881.9,735.9" fill="#10B981"/>
+<polygon points="958.7,745.5 963.2,750.0 958.7,754.5 954.2,750.0" fill="#10B981"/>
+<polygon points="1030.9,732.7 1035.4,737.2 1030.9,741.7 1026.4,737.2" fill="#10B981"/>
+<polygon points="1103.1,746.8 1107.6,751.3 1103.1,755.8 1098.6,751.3" fill="#10B981"/>
+<polygon points="1175.3,639.3 1179.8,643.8 1175.3,648.3 1170.8,643.8" fill="#10B981"/>
+<polygon points="1247.6,618.8 1252.1,623.3 1247.6,627.8 1243.1,623.3" fill="#10B981"/>
+<polygon points="1319.8,618.8 1324.3,623.3 1319.8,627.8 1315.3,623.3" fill="#10B981"/>
+<polygon points="1392.0,616.2 1396.5,620.7 1392.0,625.2 1387.5,620.7" fill="#10B981"/>
+<text x="496.4" y="801.2" fill="#10B981" font-size="12" font-weight="700" text-anchor="middle">100s locked at Peak (5.7 ms)</text>
+<text x="994.8" y="710.3" fill="#10B981" font-size="11.5" font-weight="700" text-anchor="middle">40s in Mid (7.4–8.6 ms)</text>
+<text x="778.1" y="646.3" fill="#F97316" font-size="12" font-weight="700" text-anchor="middle">Static GPU trapped at 17.7 ms floor for 140s</text>
+</svg>
