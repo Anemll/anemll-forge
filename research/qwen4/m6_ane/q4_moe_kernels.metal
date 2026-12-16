@@ -2287,6 +2287,160 @@ kernel void moe_down_mm64x32_t(
     }
 }
 
+#ifndef Q4_HAS_TENSOR
+// ============================================================================
+// M3 Ultra (Apple9, no NAX) routed-MoE prefill, selected only when the host sets
+// is_m3_ultra (Q4H_M3U_OPT). moe_gu_mm64x32_t runs gate and up in one K loop with
+// 16 accumulators and 8 column tiles per route group; here each threadgroup runs one
+// projection exactly as moe_down_mm64x32_t does (16 column tiles per group), on
+// activations converted to half once per layer. Same per-output accumulation order,
+// same half(float) input rounding and the same SwiGLU expression -> bit-identical act.
+// ============================================================================
+kernel void moe_x_to_half_m3u(
+        device const float4 *X  [[buffer(0)]], // [T, 2048]
+        device       half4  *Xh [[buffer(1)]], // [T, 2048]
+        constant     uint   &n4 [[buffer(2)]],
+        uint i [[thread_position_in_grid]]) {
+    if (i < n4) Xh[i] = half4(X[i]);
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+kernel void moe_gu_split_mm64x32_m3u_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const half     *Xh          [[buffer(1)]], // [T, 2048] fp16
+        device const int32_t  *act_slots   [[buffer(2)]],
+        device const uint32_t *pair_offs   [[buffer(3)]], // each chunk <= 32 routes
+        device const uint32_t *pair_tk     [[buffer(4)]], // (t << 3) | k
+        device       float    *gu_tmp      [[buffer(5)]], // [T * 8, 1024]: gate 0..511, up 512..1023
+        constant     MoeMmArgs &a          [[buffer(6)]],
+        threadgroup  char     *shmem       [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 64, NK = 32, NL0 = 2, NL1 = 4;
+    const uint ai    = tgpig.x;
+    const uint which = tgpig.y >> 3;          // 0 = gate, 1 = up
+    const int  r0    = (int)(tgpig.y & 7) * NR0;
+    if (ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0) return;
+
+    threadgroup uint sh_tk[32];
+    if (tiitg < cnt) sh_tk[tiitg] = pair_tk[p0 + tiitg];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup half *sa = (threadgroup half *)(shmem);
+    threadgroup half *sb = (threadgroup half *)(shmem + NR0 * NK * sizeof(half));
+
+    const short lr0 = (short)(tiitg / NL0);
+    const short il0 = (short)(tiitg % NL0);
+    const short lr1 = ((short)(tiitg / NL1) < (short)cnt) ? (short)(tiitg / NL1) : (short)(cnt - 1);
+    const short iy  = 8 * (short)(tiitg % NL1);
+
+    const int32_t  slot   = act_slots[ai];
+    const uint64_t off    = which ? a.off_up : a.off_gate;
+    const uint64_t stride = which ? a.stride_up : a.stride_gate;
+    device const block_t *xw = (device const block_t *)(slab + off + (size_t)slot * stride) + (size_t)(r0 + lr0) * 8;
+    device const half    *y  = Xh + (size_t)(sh_tk[lr1] >> 3) * 2048 + iy;
+
+    const bool sg_active = (cnt > 16) || (sgitg < 2);
+
+    simdgroup_half8x8  ma[4];
+    simdgroup_half8x8  mb[2];
+    simdgroup_float8x8 mc[8];
+    #pragma unroll
+    for (short i = 0; i < 8; i++) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    const short sx_a_base = 2 * il0;
+    const short sy_a      = lr0 / 8;
+    const short lx_a      = lr0 % 8;
+    const short ib_b      = 4 * (short)(tiitg % NL1) + (short)(tiitg / NL1) / 8;
+    const short ly_b      = (short)(tiitg / NL1) % 8;
+
+    short il = il0;
+    for (int loop_k = 0; loop_k < 2048; loop_k += NK) {
+        half4x4 tw;
+        float dl = deq_fn(xw, il, tw);
+        if (dl != 1.0f) {
+            tw[0] = half4(float4(tw[0]) * dl);
+            tw[1] = half4(float4(tw[1]) * dl);
+            tw[2] = half4(float4(tw[2]) * dl);
+            tw[3] = half4(float4(tw[3]) * dl);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (short i = 0; i < 16; i++) {
+            const short sx = sx_a_base + (i >> 3);
+            const short ly = i & 7;
+            const short ib = 8 * sx + sy_a;
+            *(sa + 64 * ib + 8 * ly + lx_a) = tw[i >> 2][i & 3];
+        }
+        device const half4 *y4 = (device const half4 *)y;
+        *(threadgroup half4 *)(sb + 64 * ib_b + 8 * ly_b + 0) = y4[0];
+        *(threadgroup half4 *)(sb + 64 * ib_b + 8 * ly_b + 4) = y4[1];
+        y += NK;
+
+        il = (il + 2 < 16) ? (il + 2) : (il & 1);
+        if (il < 2) xw += 1;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_active) {
+            threadgroup const half *lsma = sa + 4 * 64 * (sgitg & 1);
+            threadgroup const half *lsmb = sb + 2 * 64 * (sgitg >> 1);
+            #pragma unroll
+            for (short ik = 0; ik < NK / 8; ik++) {
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (short i = 0; i < 4; i++) simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (short i = 0; i < 2; i++) simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma unroll
+                for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3], mc[i]);
+                lsma += 8 * 64;
+                lsmb += 4 * 64;
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_active) {
+        threadgroup float *temp_str = ((threadgroup float *)shmem) + 32 * (sgitg & 1) + 16 * (sgitg >> 1) * NR0;
+        #pragma unroll
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8 * (i & 3) + 8 * NR0 * (i >> 2), NR0, 0, false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float *base_str = (threadgroup float *)shmem;
+    for (int idx = (int)tiitg; idx < (int)cnt * NR0; idx += 128) {
+        int j   = idx >> 6;
+        int col = idx & 63;
+        gu_tmp[(size_t)sh_tk[j] * 1024 + which * 512 + (r0 + col)] = base_str[idx];
+    }
+}
+
+// SwiGLU over the split gate/up results, the expression moe_gu_mm64x32_t applies in registers.
+kernel void moe_swiglu_m3u(
+        device const float  *gu_tmp  [[buffer(0)]], // [T * 8, 1024]
+        device       half   *act_out [[buffer(1)]], // [T, 8, 512]
+        constant     uint   &n_pairs [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.y >= n_pairs || gid.x >= 512) return;
+    const float g = gu_tmp[(size_t)gid.y * 1024 + gid.x];
+    const float u = gu_tmp[(size_t)gid.y * 1024 + 512 + gid.x];
+    act_out[(size_t)gid.y * 512 + gid.x] = half((g / (1.0f + exp(-g))) * u);
+}
+#endif // !Q4_HAS_TENSOR
+
 #ifdef Q4_HAS_TENSOR
 // ============================================================================
 // 6. Metal 4 Hardware NAX (mpp::tensor_ops::matmul2d) 64x32 Grouped MoE Kernels!
@@ -2766,6 +2920,21 @@ INSTANTIATE_MOE_DN_FP(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs_fp)
 INSTANTIATE_MOE_DN_FP(iq2_s,   block_iq2_s,   dequantize_iq2_s_fp)
 INSTANTIATE_MOE_DN_FP(iq3_xxs, block_iq3_xxs, dequantize_iq3_xxs_fp)
 INSTANTIATE_MOE_DN_FP(iq3_s,   block_iq3_s,   dequantize_iq3_s_fp)
+
+#ifndef Q4_HAS_TENSOR
+#define INSTANTIATE_MOE_M3U(TAG, BLOCK_T, DEQ_FN) \
+template [[host_name("moe_gu_split_mm_m3u_" #TAG)]] \
+kernel void moe_gu_split_mm64x32_m3u_t<BLOCK_T, DEQ_FN>( \
+    device const uint8_t *, device const half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort);
+INSTANTIATE_MOE_M3U(q4_K,    block_q4_K,    dequantize_q4_K)
+INSTANTIATE_MOE_M3U(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs)
+INSTANTIATE_MOE_M3U(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs)
+INSTANTIATE_MOE_M3U(iq2_s,   block_iq2_s,   dequantize_iq2_s)
+INSTANTIATE_MOE_M3U(iq3_xxs, block_iq3_xxs, dequantize_iq3_xxs)
+INSTANTIATE_MOE_M3U(iq3_s,   block_iq3_s,   dequantize_iq3_s)
+INSTANTIATE_MOE_M3U(iq1_s,   block_iq1_s,   dequantize_iq1_s)
+INSTANTIATE_MOE_M3U(iq1_m,   block_iq1_m,   dequantize_iq1_m)
+#endif // !Q4_HAS_TENSOR
 
 // 1-threadgroup GPU router deduplicator for continuous single-CB Resident MoE decode (T <= 8, n_pairs <= 64).
 // Deduplicates shared experts across the speculative verification batch entirely on GPU (~2 us) and

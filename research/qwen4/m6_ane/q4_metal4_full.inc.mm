@@ -2100,6 +2100,13 @@ struct q4_m4_state {
     bool                         is_wide_a9_resident = false;
     bool                         is_resident_mac     = false;
     bool                         is_wide_gpu         = false;
+    // M3 Ultra only (Apple9, no NAX): split routed-MoE prefill gate/up, Q4H_M3U_OPT=0 disables.
+    bool                         is_m3_ultra         = false;
+    bool                         m3u_moe_prefill     = false;
+    id<MTLComputePipelineState>  pso_m3u_x_to_half   = nil;
+    id<MTLComputePipelineState>  pso_m3u_swiglu      = nil;
+    id<MTLComputePipelineState>  pso_m3u_gu_split[32] = {};
+    id<MTLBuffer>                buf_m3u_xh          = nil; // [T, 2048] half, grown on demand
     id<MTLBuffer>                buf_moe_ind_gu     = nil;
     id<MTLBuffer>                buf_moe_ind_dn     = nil;
     id<MTLBuffer>                buf_tok_embd_bf16  = nil;
@@ -3083,6 +3090,42 @@ static inline void m4_encode_moe_mm_slice(
         const int gu_rows = packed ? 32 : 64;
         auto gu = use_nax ? eng->pso_moe_gu_nax[L.gate_type] : eng->pso_moe_gu_mm[L.gate_type];
         auto down = use_nax ? eng->pso_moe_down_nax[L.down_type] : eng->pso_moe_down_mm[L.down_type];
+        // M3 Ultra: complete resident slices only. Split hit/miss batches keep earlier partial
+        // results in buf_moe_down_tmp, which the split path borrows as its gate/up scratch.
+        const size_t m3u_xh_len = (size_t)T * Q4_D * sizeof(uint16_t);
+        const bool m3u = s->m3u_moe_prefill && !use_nax && !packed && grp_start == 0 && do_reduce &&
+                         eng->all_experts_resident && s->pso_m3u_gu_split[L.gate_type] &&
+                         eng->buf_moe_down_tmp.length >= (size_t)T * Q4_TOP_K * 2 * Q4_FF * sizeof(float);
+        if (m3u && (!s->buf_m3u_xh || s->buf_m3u_xh.length < m3u_xh_len))
+            s->buf_m3u_xh = [eng->dev newBufferWithLength:m3u_xh_len options:MTLResourceStorageModePrivate];
+        if (m3u && s->buf_m3u_xh) {
+            const uint32_t n4 = (uint32_t)((size_t)T * Q4_D / 4);
+            const uint32_t n_pairs = (uint32_t)T * Q4_TOP_K;
+            [enc setComputePipelineState:s->pso_m3u_x_to_half];
+            [enc setBuffer:eng->buf_cur_f32 offset:cur_off atIndex:0];
+            [enc setBuffer:s->buf_m3u_xh    offset:0       atIndex:1];
+            [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            m4_conc_barrier(enc);
+            [enc setComputePipelineState:s->pso_m3u_gu_split[L.gate_type]];
+            [enc setBuffer:slab_buf               offset:0     atIndex:0];
+            [enc setBuffer:s->buf_m3u_xh          offset:0     atIndex:1];
+            [enc setBuffer:eng->buf_moe_grp_slots offset:s_off atIndex:2];
+            [enc setBuffer:eng->buf_moe_grp_offs  offset:o_off atIndex:3];
+            [enc setBuffer:eng->buf_moe_grp_tk    offset:0     atIndex:4];
+            [enc setBuffer:eng->buf_moe_down_tmp  offset:0     atIndex:5];
+            [enc setBytes:&a length:sizeof(a) atIndex:6];
+            [enc setThreadgroupMemoryLength:8192 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_grp, 2 * Q4_FF / 64, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            m4_conc_barrier(enc);
+            [enc setComputePipelineState:s->pso_m3u_swiglu];
+            [enc setBuffer:eng->buf_moe_down_tmp offset:0 atIndex:0];
+            [enc setBuffer:eng->buf_moe_act      offset:0 atIndex:1];
+            [enc setBytes:&n_pairs length:sizeof(n_pairs) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(Q4_FF, n_pairs, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            m4_conc_barrier(enc);
+        } else {
         [enc setComputePipelineState:(packed ? eng->pso_moe_gu_packed[L.gate_type] : gu)];
         [enc setBuffer:slab_buf               offset:0       atIndex:0];
         [enc setBuffer:(packed ? down_buf : eng->buf_cur_f32) offset:(packed ? 0 : cur_off) atIndex:1];
@@ -3094,6 +3137,7 @@ static inline void m4_encode_moe_mm_slice(
         [enc setThreadgroupMemoryLength:(use_nax ? 16384 : 8192) atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_grp, Q4_FF / gu_rows, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        }
 
         [enc setComputePipelineState:(packed ? eng->pso_moe_down_packed[L.down_type] : down)];
         [enc setBuffer:slab_buf               offset:0      atIndex:0];
@@ -6680,6 +6724,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     {
         NSString *gname = eng->dev.name ?: @"";
         s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
+        // M3 Ultra alone: M3 base/Pro/Max and M4-family GPUs are also non-NAX but far smaller.
+        s->is_m3_ultra = !eng->has_nax && [gname containsString:@"M3"] && [gname containsString:@"Ultra"];
     }
     s->compact_drafts = s->duo_tail && compact;
     s->retrieval_drafts = s->duo_tail && profile == Q4H_LONG_DUO_RETRIEVAL;
@@ -6802,6 +6848,41 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_mm64x64_a9[Q4_TYPE_Q8_0]   = mk("q4_mm64x64_a9_q8_0");
         s->pso_mm64x64_a9[Q4_TYPE_IQ4_XS] = mk("q4_mm64x64_a9_iq4_xs");
         s->pso_mm64x64_a9[Q4_TYPE_BF16]   = mk("q4_mm64x64_a9_bf16");
+    }
+    // M3 Ultra-only routed-MoE prefill kernels (q4_moe_kernels.metal *_m3u, compiled out under
+    // Q4_HAS_TENSOR). Built from the embedded MoE source only on M3 Ultra; Q4H_M3U_OPT=0 keeps
+    // every M3 Ultra dispatch on the shared kernels for A/B runs.
+    if (s->is_m3_ultra && !s->has_nax) {
+        const char *m3u_env = getenv("Q4H_M3U_OPT");
+        s->m3u_moe_prefill = !m3u_env || atoi(m3u_env) != 0;
+    }
+    if (s->m3u_moe_prefill) {
+        const double tc0 = CFAbsoluteTimeGetCurrent();
+        NSError *me = nil;
+        id<MTLLibrary> mlib = [eng->dev newLibraryWithSource:[NSString stringWithUTF8String:kQ4MoeMetalSource]
+                                                     options:nil error:&me];
+        auto mk_moe = [&](NSString *name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = mlib ? [mlib newFunctionWithName:name] : nil;
+            if (!fn) return nil;
+            NSError *e = nil;
+            return [eng->dev newComputePipelineStateWithFunction:fn error:&e];
+        };
+        s->pso_m3u_x_to_half = mk_moe(@"moe_x_to_half_m3u");
+        s->pso_m3u_swiglu    = mk_moe(@"moe_swiglu_m3u");
+        static const struct { int tp; const char *tag; } m3u_types[] = {
+            {Q4_TYPE_Q4_K, "q4_K"}, {Q4_TYPE_IQ2_XXS, "iq2_xxs"}, {Q4_TYPE_IQ2_XS, "iq2_xs"},
+            {Q4_TYPE_IQ2_S, "iq2_s"}, {Q4_TYPE_IQ3_XXS, "iq3_xxs"}, {Q4_TYPE_IQ3_S, "iq3_s"},
+            {Q4_TYPE_IQ1_S, "iq1_s"}, {Q4_TYPE_IQ1_M, "iq1_m"}};
+        for (const auto &t : m3u_types)
+            s->pso_m3u_gu_split[t.tp] = mk_moe([NSString stringWithFormat:@"moe_gu_split_mm_m3u_%s", t.tag]);
+        if (!s->pso_m3u_x_to_half || !s->pso_m3u_swiglu) {
+            fprintf(stderr, "[q4h_m4] WARN: M3 Ultra MoE prefill kernels unavailable (%s), using shared kernels\n",
+                    me ? me.localizedDescription.UTF8String : "missing function");
+            s->m3u_moe_prefill = false;
+        } else {
+            printf("[q4h_m4] M3 Ultra split MoE prefill on (Q4H_M3U_OPT=1, %.0f ms compile)\n",
+                   (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0);
+        }
     }
     if (s->has_nax) {
         s->pso_mm_nax[Q4_TYPE_F16]    = mk("q4_mm_nax_f16");
