@@ -35,6 +35,12 @@ Shifting the 40 Shared Expert layers off the GPU onto the dual bonded **CoreAI A
 
 *(Vector SVG also available: [`shexp_fixed_tokens_ttc.svg`](images/shexp_fixed_tokens_ttc.svg))*
 
+### 3. Game Mode OFF + P-Core QoS vs. Game Mode ON (`head_ms` Floor Elimination & 3-Minute Throughput)
+
+![Game Mode OFF + P-Core QoS vs Game Mode ON 3-Minute Sustained Decode](images/shexp_gamemode_on_vs_off_pcore.png)
+
+*(Vector SVG also available: [`shexp_gamemode_on_vs_off_pcore.svg`](images/shexp_gamemode_on_vs_off_pcore.svg))*
+
 ---
 
 ## Root-Cause Diagnosis: Apple A20's Three Discrete GPU P-States
