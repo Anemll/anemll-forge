@@ -7840,6 +7840,433 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
         }
     }
 }
+
+// ============================================================================
+// M3 Ultra Native Qwen4 QSA Top-512 Block-4 Sparse Attention (Prefill + Decode)
+//   Keeps QSA O(N) past 2K context (top-512 blocks of 4 = 2048 keys + local causal block).
+// ============================================================================
+struct QsaIdxBatchArgs {
+    uint pos_start;
+    uint T;
+    uint n_qblk;
+    uint n_kblk;
+};
+
+kernel void qsa_index_query_batch_m3u(
+        device const float *raw   [[buffer(0)]], // [T, 4, 128]
+        device const float *norm  [[buffer(1)]], // [128]
+        device       half  *query [[buffer(2)]], // [T, 4, 128]
+        constant     QsaFullArgs &a [[buffer(3)]],
+        uint2 group [[threadgroup_position_in_grid]], // (h=0..3, t=0..T-1)
+        uint  d     [[thread_index_in_threadgroup]]) {
+    const uint h = group.x;
+    const uint t = group.y;
+    if (h >= 4u || t >= a.T) return;
+    threadgroup float scratch[68];
+    const size_t i = ((size_t)t * 4u + h) * 128u + d;
+    query[i] = qsa_index_norm(raw[i], norm, a.pos_start + t, d, scratch);
+}
+
+// 4-SG simdgroup_half8x8 block-4 query x block-4 key indexer scoring:
+// Grid: (ceil(n_kblk / 64), n_qblk, 1), TG: (32, 4, 1), shmem = 8192 B.
+kernel void qsa_index_scores_blk4_m3u(
+        device const half *query  [[buffer(0)]], // [T, 4, 128] = [n_qblk, 16, 128]
+        device const half *pool   [[buffer(1)]], // [n_kblk, 128]
+        device       uint *scores [[buffer(2)]], // [n_qblk, n_kblk]
+        constant QsaIdxBatchArgs &a [[buffer(3)]],
+        threadgroup  char *shmem  [[threadgroup(0)]], // 8192 B
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint kb0 = tgpig.x * 64u;
+    const uint qb  = tgpig.y;
+    if (qb >= a.n_qblk) return;
+    const uint t0 = qb * 4u;
+    const uint n_vis = (a.pos_start + t0) / 4u;
+    if (n_vis <= 512u || kb0 >= n_vis) return;
+
+    const uint valid_qrows = min(16u, (a.T - t0) * 4u);
+    threadgroup half *sh_q = (threadgroup half *)(shmem);         // 16 * 128 * 2 = 4096 B
+    threadgroup half *sh_k = (threadgroup half *)(shmem + 4096);  // 64 * 32  * 2 = 4096 B
+
+    // Load Q[16, 128] once (512 half4s / 128 threads = 4 half4 loads/thread)
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint idx4 = (uint)(m * 128) + (uint)tiitg;
+        const uint qr   = idx4 >> 5;
+        const uint c4   = idx4 & 31u;
+        ((threadgroup half4 *)sh_q)[idx4] = (qr < valid_qrows)
+            ? ((device const half4 *)(query + ((size_t)t0 * 4u + qr) * 128u))[c4]
+            : half4(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short sg_row = (short)(sgitg >> 1); // 0..1 (8 query rows)
+    const short sg_col = (short)(sgitg & 1);  // 0..1 (32 key blocks)
+    simdgroup_float8x8 mc[4];
+    #pragma unroll
+    for (short c = 0; c < 4; ++c) mc[c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    #pragma unroll
+    for (short d0 = 0; d0 < 128; d0 += 32) {
+        // Load K_pool[kb0..kb0+63, d0..d0+31] (512 half4s / 128 threads = 4 half4s/thread)
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint idx4 = (uint)(m * 128) + (uint)tiitg;
+            const uint kr   = idx4 >> 3; // 0..63
+            const uint kc4  = idx4 & 7u; // 0..7
+            const uint kb   = kb0 + kr;
+            ((threadgroup half4 *)sh_k)[idx4] = (kb < n_vis)
+                ? ((device const half4 *)(pool + (size_t)kb * 128u + d0))[kc4]
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (short dk = 0; dk < 4; ++dk) {
+            simdgroup_half8x8 mq;
+            simdgroup_load(mq, sh_q + (sg_row * 8) * 128 + d0 + dk * 8, 128, 0, false);
+            #pragma unroll
+            for (short c = 0; c < 4; ++c) {
+                simdgroup_half8x8 mk;
+                simdgroup_load(mk, sh_k + (sg_col * 32 + c * 8) * 32 + dk * 8, 32, 0, true);
+                simdgroup_multiply_accumulate(mc[c], mq, mk, mc[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // ReLU in registers and store to sh_s[16, 64] (4096 B float, reuses sh_q!)
+    threadgroup float *sh_s = (threadgroup float *)(shmem);
+    #pragma unroll
+    for (short c = 0; c < 4; ++c) {
+        mc[c].thread_elements()[0] = max(0.0f, mc[c].thread_elements()[0]);
+        mc[c].thread_elements()[1] = max(0.0f, mc[c].thread_elements()[1]);
+        simdgroup_store(mc[c], sh_s + (sg_row * 8) * 64 + sg_col * 32 + c * 8, 64, 0, false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg < 64u) {
+        const uint kb = kb0 + (uint)tiitg;
+        if (kb < n_vis) {
+            float total = 0.0f;
+            for (uint r = 0; r < valid_qrows; ++r) total += sh_s[r * 64u + tiitg];
+            scores[(size_t)qb * a.n_kblk + kb] = (total > 0.0f) ? as_type<uint>(total) : 0u;
+        }
+    }
+}
+
+// Batched 4-pass radix top-512 block selector for prefill (1 TG/qblk) or decode (1 TG/token).
+// When IS_DEC == 0: stride=512, n_vis = (pos_start + idx*4)/4.
+// When IS_DEC == 1: stride=513, n_vis = (pos_start + idx)/4, writes blocks[512] = n_vis.
+template <bool IS_DEC>
+kernel void qsa_index_select_batch_m3u_t(
+        device const uint *scores_all [[buffer(0)]],
+        device       uint *blocks_all [[buffer(1)]],
+        constant QsaIdxBatchArgs &a   [[buffer(2)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint tid  [[thread_index_in_threadgroup]]) {
+    const uint n = IS_DEC ? ((a.pos_start + tgid) / 4u) : ((a.pos_start + tgid * 4u) / 4u);
+    if (n <= 512u) return;
+
+    device const uint *scores = scores_all + (size_t)tgid * a.n_kblk;
+    device       uint *blocks = blocks_all + (size_t)tgid * (IS_DEC ? 513u : 512u);
+
+    threadgroup atomic_uint bins[256];
+    threadgroup uint threshold, remaining;
+    threadgroup uint2 counts[256];
+    if (tid == 0) { threshold = 0; remaining = 512; }
+    uint mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&bins[tid], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint prefix = threshold;
+        for (uint i = tid; i < n; i += 256) {
+            uint v = scores[i];
+            if ((v & mask) == prefix)
+                atomic_fetch_add_explicit(&bins[(v >> shift) & 255], 1, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint rank = remaining;
+            for (int k = 255; k >= 0; --k) {
+                uint count = atomic_load_explicit(&bins[k], memory_order_relaxed);
+                if (rank <= count) {
+                    threshold = prefix | (uint(k) << shift);
+                    remaining = rank;
+                    break;
+                }
+                rank -= count;
+            }
+        }
+        mask |= 255u << shift;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint start = n * tid / 256, end = n * (tid + 1) / 256;
+    uint2 localCount = 0;
+    for (uint i = start; i < end; ++i) {
+        localCount.x += uint(scores[i] > threshold);
+        localCount.y += uint(scores[i] == threshold);
+    }
+    counts[tid] = localCount;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint2 prior = 0;
+        for (uint i = 0; i < 256; ++i) {
+            uint2 cur = counts[i];
+            counts[i] = prior;
+            prior += cur;
+        }
+        if (IS_DEC) blocks[512] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset = counts[tid].x + min(remaining, counts[tid].y);
+    uint tied = counts[tid].y;
+    for (uint i = start; i < end; ++i) {
+        if (scores[i] > threshold || (scores[i] == threshold && tied++ < remaining))
+            blocks[offset++] = i;
+    }
+}
+
+template [[host_name("qsa_index_select_pf_m3u")]]
+kernel void qsa_index_select_batch_m3u_t<false>(device const uint *, device uint *, constant QsaIdxBatchArgs &, uint, uint);
+template [[host_name("qsa_index_select_dec_m3u")]]
+kernel void qsa_index_select_batch_m3u_t<true>(device const uint *, device uint *, constant QsaIdxBatchArgs &, uint, uint);
+
+// Decode batch indexer scoring (T = 1..8): Grid (n_kblk, T, 1), TG (32, 1, 1).
+kernel void qsa_index_scores_dec_m3u(
+        device const half4 *query  [[buffer(0)]], // [T, 4, 32] half4
+        device const half4 *pool   [[buffer(1)]], // [n_kblk, 32] half4
+        device       uint  *scores [[buffer(2)]], // [T, n_kblk]
+        constant QsaIdxBatchArgs &a [[buffer(3)]],
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint  d     [[thread_index_in_threadgroup]]) {
+    const uint b = tgpig.x;
+    const uint t = tgpig.y;
+    const uint n_vis = (a.pos_start + t) / 4u;
+    if (t >= a.T || b >= n_vis) return;
+    float4 k = float4(pool[(size_t)b * 32u + d]);
+    float total = 0.0f;
+    #pragma unroll
+    for (uint h = 0; h < 4u; ++h)
+        total += max(0.0f, simd_sum(dot(float4(query[((size_t)t * 4u + h) * 32u + d]), k)));
+    if (d == 0) scores[(size_t)t * a.n_kblk + b] = (total > 0.0f) ? as_type<uint>(total) : 0u;
+}
+
+// Sparse+Dense Zero-Spill M3U Prefill QSA Attention (TOK=4, QDEV=1, mo[16], 22.5 KiB shmem):
+// Dense for n_vis_blk <= 512 (<= 2K); top-512 block-4 sparse (64 tiles + 1 local tile) past 2K!
+kernel void qsa_attend_sparse_prefill_m3u(
+        device       half  *q_in    [[buffer(0)]], // [T, 16, 256]
+        device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
+        device       half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
+        device const float *g_in    [[buffer(3)]], // [T, 16, 256]
+        device       float *o_out   [[buffer(4)]], // [T, 16, 256]
+        constant     QsaFullArgs &a [[buffer(5)]],
+        device const uint  *blocks  [[buffer(6)]], // [n_qblk, 512]
+        threadgroup  char  *shmem   [[threadgroup(0)]], // 22528 B
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpg   [[threadgroups_per_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int TOK = 4, NT = 256, KW = 256, KW4 = 64;
+    const float scale_log2e = (1.0f / 16.0f) * 1.4426950408889634f;
+    const int kvh = (int)tgpig.x;
+    const int yb  = (int)(tpg.y - 1u - tgpig.y);
+    const int t0  = yb * TOK;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+
+    const int  t_local     = (int)(sgitg >> 1);
+    const int  half_id     = (int)(sgitg & 1);
+    const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
+    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
+    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
+    const int  max_seq_len = (int)a.pos_start + min(t0 + TOK - 1, (int)a.T - 1) + 1;
+    const int  d_off       = half_id * 128;
+
+    const int  n_vis_blk = ((int)a.pos_start + t0) / 4;
+    const bool is_sparse = (n_vis_blk > 512);
+    const int  n_tiles   = is_sparse ? 65 : ((max_seq_len + 31) / 32);
+
+    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem);
+    threadgroup float *sh_s   = (threadgroup float *)(shmem + 16384);
+    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + 16384 + TOK * 256 * 4);
+    threadgroup float *sh_s_t = sh_s + t_local * 256;
+    threadgroup half  *sh_p_t = sh_p + t_local * 256;
+    threadgroup uint  sh_blk[8];
+    device const half *q_dev_t = q_in + ((size_t)my_t * 16 + (size_t)kvh * 8) * 256;
+    device const uint *blk_row = blocks + (size_t)yb * 512u;
+
+    float m_row[8], l_row[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    simdgroup_float8x8 mo[16];
+    #pragma unroll
+    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const short fm = mma_lane_fm(tiisg);
+    const short fn = mma_lane_fn(tiisg);
+
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const bool sparse_main  = is_sparse && (tile < 64);
+        const bool sparse_local = is_sparse && (tile == 64);
+        const int  j_base       = sparse_local ? (n_vis_blk * 4) : (tile * 32);
+        if (sparse_main) {
+            if (tid < 8u) sh_blk[tid] = blk_row[tile * 8 + (int)tid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+            int kr  = idx4 >> 6;
+            int kc4 = idx4 & 63;
+            int j   = sparse_main ? (int)(sh_blk[kr >> 2] * 4u + (uint)(kr & 3)) : (j_base + kr);
+            ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
+                ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc4]
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 ms[2];
+        ms[0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        ms[1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        #pragma unroll
+        for (int dd = 0; dd < 32; dd++) {
+            simdgroup_half8x8 mq, mk0, mk1;
+            simdgroup_load(mq,  q_dev_t + dd * 8, 256, 0, false);
+            simdgroup_load(mk0, sh_kv + (half_id * 16 + 0) * KW + dd * 8, KW, 0, true);
+            simdgroup_load(mk1, sh_kv + (half_id * 16 + 8) * KW + dd * 8, KW, 0, true);
+            simdgroup_multiply_accumulate(ms[0], mq, mk0, ms[0]);
+            simdgroup_multiply_accumulate(ms[1], mq, mk1, ms[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (int bk = 0; bk < 2; bk++) simdgroup_store(ms[bk], sh_s_t + half_id * 16 + bk * 8, 32, 0, false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool key_valid = sparse_main || (j_base + (int)tiisg < my_seq_len);
+        float exp_row[8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            float sc = key_valid ? (sh_s_t[r * 32 + tiisg] * scale_log2e) : -1e30f;
+            float rmax = simd_max(sc);
+            float m_new = max(m_row[r], rmax);
+            float eo = (m_new > -1e29f) ? fast::exp2(m_row[r] - m_new) : 0.0f;
+            float w  = key_valid ? fast::exp2(sc - m_new) : 0.0f;
+            l_row[r] = l_row[r] * eo + simd_sum(w);
+            m_row[r] = m_new;
+            exp_row[r] = eo;
+            if (half_id == 0) sh_p_t[r * 32 + tiisg] = half(w);
+        }
+        const float eo_my = exp_row[fm];
+        if (eo_my != 1.0f) {
+            #pragma unroll
+            for (int d = 0; d < 16; d++) {
+                mo[d].thread_elements()[0] *= eo_my;
+                mo[d].thread_elements()[1] *= eo_my;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+            int vr  = idx4 >> 6;
+            int vc4 = idx4 & 63;
+            int j   = sparse_main ? (int)(sh_blk[vr >> 2] * 4u + (uint)(vr & 3)) : (j_base + vr);
+            ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
+                ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[vc4]
+                : half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 mp[4];
+        #pragma unroll
+        for (int bk = 0; bk < 4; bk++) simdgroup_load(mp[bk], sh_p_t + bk * 8, 32, 0, false);
+        #pragma unroll
+        for (int d = 0; d < 16; d++) {
+            #pragma unroll
+            for (int bk = 0; bk < 4; bk++) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, sh_kv + (bk * 8) * KW + d_off + d * 8, KW, 0, false);
+                simdgroup_multiply_accumulate(mo[d], mp[bk], mv, mo[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (t0 + t_local < (int)a.T) {
+        const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
+        const int qh = kvh * 8 + (int)fm;
+        device const float *g_row = g_in  + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        device       float *o_row = o_out + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        #pragma unroll
+        for (int d = 0; d < 16; d++) {
+            int c0 = d * 8 + (int)fn;
+            float2 g2 = *(device const float2 *)(g_row + c0);
+            float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
+            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+        }
+    }
+}
+
+// Batched Sparse Decode QSA Split-K (T = 1..8, Grid (2, T, splits), TG (256, 1, 1)):
+// Each token t uses its own top-512 block list blocks[t * 513 + 0..512]!
+kernel void qsa_gate_split_indexed_batch_m3u(
+        device const half   *q       [[buffer(0)]],
+        device const half   *k       [[buffer(1)]],
+        device const half   *v       [[buffer(2)]],
+        device       float4 *partial [[buffer(3)]],
+        device       float2 *ml      [[buffer(4)]],
+        constant     QsaFullArgs &a  [[buffer(5)]],
+        device const uint   *blocks  [[buffer(6)]], // [T, 513]
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 grid  [[threadgroups_per_grid]],
+        uint  tid   [[thread_index_in_threadgroup]]) {
+    const uint t = group.y;
+    if (t >= a.T) return;
+    const uint my_pos = a.pos_start + t;
+    const uint total  = 2048u + (my_pos & 3u) + 1u;
+    const uint begin  = (total / 4u) * group.z / grid.z * 4u;
+    const uint end    = (group.z + 1u < grid.z) ? ((total / 4u) * (group.z + 1u) / grid.z * 4u) : total;
+    const uint head   = t * 16u + group.x * 8u + (tid >> 5);
+    const uint lane   = tid & 31u;
+    device const uint *blks = blocks + (size_t)t * 513u;
+
+    device const half4 *query = (device const half4 *)q + (size_t)head * 64u + lane * 2u;
+    half4 q0 = query[0], q1 = query[1];
+    QsaPartial part = QsaPartial{float4(0), float4(0), -1e30f, 0.0f};
+
+    for (uint j = begin; j < end; j += 4u) {
+        float4 logits;
+        half4 v0[4], v1[4];
+        const uint blk = blks[j >> 2];
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            uint pos = min(blk * 4u + i, my_pos);
+            size_t off = ((size_t)pos * 2u + group.x) * 64u + lane * 2u;
+            device const half4 *key   = (device const half4 *)k + off;
+            device const half4 *value = (device const half4 *)v + off;
+            logits[i] = float(dot(q0, key[0])) + float(dot(q1, key[1]));
+            v0[i] = value[0];
+            v1[i] = value[1];
+        }
+        float4 scores = simd_sum(logits) * (1.0f / 16.0f);
+        scores = select(float4(-1e30f), scores, j + uint4(0, 1, 2, 3) < end);
+        float m = max(part.m, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+        float sc = exp(part.m - m);
+        float4 w = exp(scores - m);
+        part.l = part.l * sc + dot(w, float4(1));
+        part.m = m;
+        part.acc0 *= sc;
+        part.acc1 *= sc;
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            part.acc0 += w[i] * float4(v0[i]);
+            part.acc1 += w[i] * float4(v1[i]);
+        }
+    }
+    uint idx = head * grid.z + group.z;
+    partial[(size_t)idx * 64u + lane * 2u]      = part.acc0;
+    partial[(size_t)idx * 64u + lane * 2u + 1u] = part.acc1;
+    if (lane == 0) ml[idx] = float2(part.m, part.l);
+}
 #endif // !Q4_HAS_TENSOR
 
 )Q4DENSE";
