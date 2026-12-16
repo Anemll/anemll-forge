@@ -1788,7 +1788,7 @@ final class AnemllServerController: ObservableObject {
                 "seconds": (hs.decodeLiveSeconds * 1000).rounded() / 1000,
                 "tokens_per_second": (hs.decodeLiveTps * 100).rounded() / 100,
             ] : NSNull()
-            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.6"
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
             let kvFmtStr: String
             let slruInfo: (filled: Int, active: Int, total: Int)
             if let sess = snapshot.session {
