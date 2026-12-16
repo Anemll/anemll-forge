@@ -2472,7 +2472,7 @@ kernel void moe_gu_split_f16_mm64x32_m3u_t(
     const uint ai    = tgpig.x;
     const uint which = tgpig.y >> 3;
     const int  r0    = (int)(tgpig.y & 7) * NR0;
-    if (ai >= a.n_active) return;
+    if (a.n_active != 0u && ai >= a.n_active) return;
 
     const uint p0  = pair_offs[ai];
     const uint p1  = pair_offs[ai + 1];
@@ -2597,7 +2597,7 @@ kernel void moe_down_mm64x32_f16_m3u_t(
     constexpr int NR0 = 64, NK = 32, NL0 = 2, NL1 = 4;
     const uint ai = tgpig.x;
     const int  r0 = (int)tgpig.y * NR0;
-    if (ai >= a.n_active || r0 >= 2048) return;
+    if ((a.n_active != 0u && ai >= a.n_active) || r0 >= 2048) return;
 
     const uint p0  = pair_offs[ai];
     const uint p1  = pair_offs[ai + 1];
@@ -2704,6 +2704,69 @@ kernel void moe_down_mm64x32_f16_m3u_t(
         int j    = idx4 >> 4;
         int col4 = idx4 & 15;
         *(device half4 *)(down_tmp + (size_t)sh_tk[j] * 2048 + (r0 + col4 * 4)) = half4(base_str4[idx4] * sh_wt[j]);
+    }
+}
+
+// 1-TG GPU prefill route grouper (chunk size 32) for zero-sync M3 Ultra resident prefill!
+// Eliminates all 40 per-layer CPU-GPU sync bubbles by writing indirect dispatch args on GPU (~10 us @ 4K).
+kernel void moe_group_prefill_m3u(
+        device const int32_t  *r_ids     [[buffer(0)]], // [T * 8]
+        device       int32_t  *grp_slots [[buffer(1)]], // [max_groups]
+        device       uint32_t *grp_offs  [[buffer(2)]], // [max_groups + 1]
+        device       uint32_t *grp_tk    [[buffer(3)]], // [T * 8]
+        device       uint32_t *ind_gu    [[buffer(4)]], // [3] {n_chunks, 16, 1}
+        device       uint32_t *ind_dn    [[buffer(5)]], // [3] {n_chunks, 32, 1}
+        constant     uint32_t &n_pairs   [[buffer(6)]], // T * 8
+        uint tid                         [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint cursor[256];
+    threadgroup uint32_t    sh_g_sg[8];
+    threadgroup uint32_t    sh_t_sg[8];
+
+    atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < n_pairs; i += 256u) {
+        uint e = (uint)r_ids[i];
+        atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t cnt    = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+    const uint32_t chunks = (cnt + 31u) >> 5;
+    const uint32_t sg     = tid >> 5;
+    const uint32_t lane   = tid & 31u;
+
+    uint32_t g_in = simd_prefix_exclusive_sum(chunks);
+    uint32_t t_in = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31u) {
+        sh_g_sg[sg] = g_in + chunks;
+        sh_t_sg[sg] = t_in + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t g_base = 0u, t_base = 0u;
+    for (uint32_t s = 0; s < sg; ++s) { g_base += sh_g_sg[s]; t_base += sh_t_sg[s]; }
+    const uint32_t g_idx = g_base + g_in;
+    const uint32_t t_off = t_base + t_in;
+
+    atomic_store_explicit(&cursor[tid], t_off, memory_order_relaxed);
+    for (uint32_t c = 0; c < chunks; ++c) {
+        grp_slots[g_idx + c] = (int32_t)tid;
+        grp_offs[g_idx + c]  = t_off + c * 32u;
+    }
+    if (tid == 255u) {
+        const uint32_t n_chunks = g_idx + chunks;
+        grp_offs[n_chunks] = n_pairs;
+        ind_gu[0] = n_chunks; ind_gu[1] = 16u; ind_gu[2] = 1u;
+        ind_dn[0] = n_chunks; ind_dn[1] = 32u; ind_dn[2] = 1u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = tid; i < n_pairs; i += 256u) {
+        uint e = (uint)r_ids[i];
+        uint pos = atomic_fetch_add_explicit(&cursor[e], 1u, memory_order_relaxed);
+        grp_tk[pos] = i;
     }
 }
 #endif // !Q4_HAS_TENSOR
