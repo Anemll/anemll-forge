@@ -7311,3 +7311,255 @@ kernel void argmax_f32_s2(
     }
     if (lid == 0) out_idx[t] = sh_i[0];
 }
+
+#ifndef Q4_HAS_TENSOR
+// ============================================================================
+// M3 Ultra (Apple9, no NAX) Register-Resident C=8 GDN Recurrence (zero shmem, zero TG barriers)
+//   Stage 1 (gdn_prep_qk_m3u): in-place L2-norm Q (with 1/sqrt(128)) & K in conv_out,
+//                              and compute beta & log_g in ba_in once across all 16 dv_tiles.
+//   Stage 2 (gdn_recur_c8_m3u): 1 simdgroup per (head, dv_tile=8) = 512 SGs, S_tile[16]
+//                              kept 100% in registers, Neumann (I+M)(I+M^2)(I+M^4) inverse.
+// ============================================================================
+kernel void gdn_prep_qk_m3u(
+        device       float *conv_out [[buffer(0)]], // [T, 8192]: Q[0..2047], K[2048..4095], V[4096..8191]
+        device       float *ba_in    [[buffer(1)]], // [T, 64]: beta[0..31], log_g[32..63]
+        device const float *ssm_a    [[buffer(2)]], // [32]
+        device const float *ssm_dt   [[buffer(3)]], // [32]
+        constant     uint  &T        [[buffer(4)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint h = tgpig.x; // 0..31: 0..15 -> Q, 16..31 -> K
+    const uint t = tgpig.y;
+    if (t >= T) return;
+
+    if (h < 16u) {
+        device float4 *qp = (device float4 *)(conv_out + (size_t)t * 8192 + h * 128 + tiisg * 4);
+        float4 qv = *qp;
+        float q2 = simd_sum(dot(qv, qv));
+        *qp = qv * (rsqrt(q2 + 1e-6f) * rsqrt(128.0f));
+        if (h == 0u) {
+            float b_raw = ba_in[(size_t)t * 64 + tiisg];
+            float a_raw = ba_in[(size_t)t * 64 + 32 + tiisg];
+            float x_sp  = a_raw + ssm_dt[tiisg];
+            float sp    = (x_sp > 20.0f) ? x_sp : log(1.0f + exp(x_sp));
+            ba_in[(size_t)t * 64 + tiisg]      = 1.0f / (1.0f + exp(-b_raw));
+            ba_in[(size_t)t * 64 + 32 + tiisg] = clamp(sp * ssm_a[tiisg], -20.0f, 0.0f);
+        }
+    } else {
+        const uint kh = h - 16u;
+        device float4 *kp = (device float4 *)(conv_out + (size_t)t * 8192 + 2048 + kh * 128 + tiisg * 4);
+        float4 kv = *kp;
+        float k2 = simd_sum(dot(kv, kv));
+        *kp = kv * rsqrt(k2 + 1e-6f);
+    }
+}
+
+static inline simdgroup_half8x8 f32_to_f16_sg(simdgroup_float8x8 m) {
+    simdgroup_half8x8 h;
+    h.thread_elements()[0] = half(m.thread_elements()[0]);
+    h.thread_elements()[1] = half(m.thread_elements()[1]);
+    return h;
+}
+
+template <bool CHECK_BOUNDS>
+static inline void gdn_c8_step_m3u(
+        device const float *conv_out,
+        device const float *ba_in,
+        device       float *gdn_out,
+        threadgroup  half  *sh_k,
+        threadgroup  half  *sh_q,
+        thread simdgroup_float8x8 *S_tile,
+        uint h, uint kh_idx, uint dv_idx,
+        int t0, short valid_rows,
+        ushort tid, ushort tiisg, short fm, short fn) {
+    // Coalesced load of K[8, 128] and Q[8, 128] -> half in 4 KB shmem (64 threads, 4 float4 loads each!)
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int idx4 = m * 64 + (int)tid; // 0..255
+        const int row  = idx4 >> 5;         // 0..7
+        const int col4 = idx4 & 31;         // 0..31
+        if (!CHECK_BOUNDS || row < valid_rows) {
+            const size_t base = (size_t)(t0 + row) * 8192 + kh_idx * 128 + col4 * 4;
+            ((threadgroup half4 *)sh_q)[idx4] = half4(*(device const float4 *)(conv_out + base));
+            ((threadgroup half4 *)sh_k)[idx4] = half4(*(device const float4 *)(conv_out + base + 2048));
+        } else {
+            ((threadgroup half4 *)sh_q)[idx4] = half4(0.0h);
+            ((threadgroup half4 *)sh_k)[idx4] = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float g_val = (tiisg < (ushort)valid_rows) ? ba_in[(size_t)(t0 + (int)tiisg) * 64 + 32 + h] : 0.0f;
+    float gamma_val = simd_prefix_inclusive_sum(g_val);
+    float gamma_fm   = simd_shuffle(gamma_val, (ushort)fm);
+    float gamma_fn   = simd_shuffle(gamma_val, (ushort)fn);
+    float gamma_fn1  = simd_shuffle(gamma_val, (ushort)(fn + 1));
+    float gamma_last = simd_shuffle(gamma_val, (ushort)(valid_rows - 1));
+
+    float beta_val = (tiisg < (ushort)valid_rows) ? ba_in[(size_t)(t0 + (int)tiisg) * 64 + h] : 0.0f;
+    float beta_fm  = simd_shuffle(beta_val, (ushort)fm);
+
+    const float exp_fm           = fast::exp(gamma_fm);
+    const float exp_last         = fast::exp(gamma_last);
+    const float exp_fmdfn_str    = (fm >  fn)     ? fast::exp(gamma_fm - gamma_fn)  : 0.0f;
+    const float exp_fmdfn1_str   = (fm >  fn + 1) ? fast::exp(gamma_fm - gamma_fn1) : 0.0f;
+    const float exp_fmdfn_inc    = (fm >= fn)     ? fast::exp(gamma_fm - gamma_fn)  : 0.0f;
+    const float exp_fmdfn1_inc   = (fm >= fn + 1) ? fast::exp(gamma_fm - gamma_fn1) : 0.0f;
+    const half  exp_ldfn_h       = half((fn     < valid_rows) ? fast::exp(gamma_last - gamma_fn)  : 0.0f);
+    const half  exp_ldfn1_h      = half((fn + 1 < valid_rows) ? fast::exp(gamma_last - gamma_fn1) : 0.0f);
+
+    device const float *v_base = conv_out + (size_t)t0 * 8192 + 4096 + h * 128 + dv_idx;
+
+    // 1. K @ K^T using 2x-rate simdgroup_half8x8 -> float8x8 directly from sh_k!
+    simdgroup_float8x8 KKt = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        simdgroup_half8x8 kh, kth;
+        simdgroup_load(kh,  sh_k + dt * 8, 128, 0, false);
+        simdgroup_load(kth, sh_k + dt * 8, 128, 0, true);
+        simdgroup_multiply_accumulate(KKt, kh, kth, KKt);
+    }
+
+    // 2. Invert (I + A) = (I - M)^-1 = (I + M)(I + M^2)(I + M^4) in FP32
+    simdgroup_float8x8 M_t;
+    M_t.thread_elements()[0] = -KKt.thread_elements()[0] * beta_fm * exp_fmdfn_str;
+    M_t.thread_elements()[1] = -KKt.thread_elements()[1] * beta_fm * exp_fmdfn1_str;
+    simdgroup_float8x8 M1 = M_t;
+    M1.thread_elements()[0] += (fm == fn)     ? 1.0f : 0.0f;
+    M1.thread_elements()[1] += (fm == fn + 1) ? 1.0f : 0.0f;
+    simdgroup_float8x8 M2;
+    simdgroup_multiply(M2, M_t, M_t);
+    simdgroup_float8x8 M2pI = M2;
+    M2pI.thread_elements()[0] += (fm == fn)     ? 1.0f : 0.0f;
+    M2pI.thread_elements()[1] += (fm == fn + 1) ? 1.0f : 0.0f;
+    simdgroup_float8x8 T2;
+    simdgroup_multiply(T2, M1, M2pI);
+    simdgroup_float8x8 M4;
+    simdgroup_multiply(M4, M2, M2);
+    M4.thread_elements()[0] += (fm == fn)     ? 1.0f : 0.0f;
+    M4.thread_elements()[1] += (fm == fn + 1) ? 1.0f : 0.0f;
+    simdgroup_float8x8 Tinv;
+    simdgroup_multiply(Tinv, T2, M4);
+    const simdgroup_half8x8 Tinv_h = f32_to_f16_sg(Tinv);
+
+    // 3. WS = (Tinv @ diag(beta * exp(gamma)) @ K) @ S using half8x8 MMA!
+    const half be_fm_h = half(beta_fm * exp_fm);
+    simdgroup_float8x8 WS = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        simdgroup_half8x8 kh, wh;
+        simdgroup_load(kh, sh_k + dt * 8, 128, 0, false);
+        kh.thread_elements()[0] *= be_fm_h;
+        kh.thread_elements()[1] *= be_fm_h;
+        simdgroup_multiply(wh, Tinv_h, kh);
+        simdgroup_multiply_accumulate(WS, wh, f32_to_f16_sg(S_tile[dt]), WS);
+    }
+
+    // 4. delta = Tinv @ (beta * V) - WS
+    simdgroup_half8x8 V_h;
+    if (CHECK_BOUNDS) {
+        if (fm < valid_rows) {
+            float2 vv = *(device const float2 *)(v_base + (size_t)fm * 8192 + fn) * beta_fm;
+            V_h.thread_elements()[0] = half(vv.x);
+            V_h.thread_elements()[1] = half(vv.y);
+        } else {
+            V_h.thread_elements()[0] = 0.0h;
+            V_h.thread_elements()[1] = 0.0h;
+        }
+    } else {
+        float2 vv = *(device const float2 *)(v_base + (size_t)fm * 8192 + fn) * beta_fm;
+        V_h.thread_elements()[0] = half(vv.x);
+        V_h.thread_elements()[1] = half(vv.y);
+    }
+    simdgroup_float8x8 U_t = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_multiply_accumulate(U_t, Tinv_h, V_h, U_t);
+    simdgroup_float8x8 delta;
+    delta.thread_elements()[0] = U_t.thread_elements()[0] - WS.thread_elements()[0];
+    delta.thread_elements()[1] = U_t.thread_elements()[1] - WS.thread_elements()[1];
+    const simdgroup_half8x8 delta_h = f32_to_f16_sg(delta);
+
+    // 5. O = (exp(gamma) * Q) @ S + tril_incl(Q @ K^T * exp(gamma_i - gamma_j)) @ delta
+    const half exp_fm_h = half(exp_fm);
+    simdgroup_float8x8 tmp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_float8x8 QKt = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        simdgroup_half8x8 qh, kth;
+        simdgroup_load(qh,  sh_q + dt * 8, 128, 0, false);
+        simdgroup_load(kth, sh_k + dt * 8, 128, 0, true);
+        simdgroup_multiply_accumulate(QKt, qh, kth, QKt);
+        qh.thread_elements()[0] *= exp_fm_h;
+        qh.thread_elements()[1] *= exp_fm_h;
+        simdgroup_multiply_accumulate(tmp, qh, f32_to_f16_sg(S_tile[dt]), tmp);
+    }
+    simdgroup_half8x8 QKt_h;
+    QKt_h.thread_elements()[0] = half(QKt.thread_elements()[0] * exp_fmdfn_inc);
+    QKt_h.thread_elements()[1] = half(QKt.thread_elements()[1] * exp_fmdfn1_inc);
+    simdgroup_multiply_accumulate(tmp, QKt_h, delta_h, tmp);
+    if (!CHECK_BOUNDS || fm < valid_rows) {
+        *(device float2 *)(gdn_out + (size_t)(t0 + (int)fm) * 4096 + h * 128 + dv_idx + fn) =
+            float2(tmp.thread_elements()[0], tmp.thread_elements()[1]);
+    }
+
+    // 6. S = exp(gamma_last) * S + (exp(gamma_last - gamma_j) * K^T) @ delta (FP32 state accumulation!)
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        simdgroup_half8x8 kth;
+        simdgroup_load(kth, sh_k + dt * 8, 128, 0, true);
+        kth.thread_elements()[0] *= exp_ldfn_h;
+        kth.thread_elements()[1] *= exp_ldfn1_h;
+        S_tile[dt].thread_elements()[0] *= exp_last;
+        S_tile[dt].thread_elements()[1] *= exp_last;
+        simdgroup_multiply_accumulate(S_tile[dt], kth, delta_h, S_tile[dt]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void gdn_recur_c8_m3u(
+        device const float *conv_out [[buffer(0)]],
+        device const float *ba_in    [[buffer(1)]],
+        device const half  *rec_in   [[buffer(2)]],
+        device       half  *rec_out  [[buffer(3)]],
+        device       float *gdn_out  [[buffer(4)]],
+        constant     GdnArgs &a      [[buffer(5)]],
+        threadgroup  half  *shmem    [[threadgroup(0)]], // 2 * 8 * 128 = 2048 halfs = 4096 bytes
+        uint2  tgid2 [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint h      = tgid2.x; // 0..31
+    const uint dv_idx = (tgid2.y * 2u + (uint)sgitg) * 8u; // 0..120 step 8 (2 SGs/TG -> 256 TGs!)
+    const uint kh_idx = h & 15u;
+    const ushort tid  = (ushort)sgitg * 32u + tiisg;
+    const short fm    = mma_lane_fm(tiisg);
+    const short fn    = mma_lane_fn(tiisg);
+
+    threadgroup half *sh_k = shmem;
+    threadgroup half *sh_q = shmem + 1024;
+
+    device const half *S_src = rec_in  + (size_t)h * 16384;
+    device       half *S_dst = rec_out + (size_t)h * 16384;
+
+    simdgroup_float8x8 S_tile[16];
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        half2 s2 = *(device const half2 *)(S_src + (size_t)(dt * 8 + fm) * 128 + dv_idx + fn);
+        S_tile[dt].thread_elements()[0] = float(s2.x);
+        S_tile[dt].thread_elements()[1] = float(s2.y);
+    }
+
+    const int n_tok = (int)a.T;
+    int t0 = 0;
+    for (; t0 + 8 <= n_tok; t0 += 8) {
+        gdn_c8_step_m3u<false>(conv_out, ba_in, gdn_out, sh_k, sh_q, S_tile, h, kh_idx, dv_idx, t0, 8, tid, tiisg, fm, fn);
+    }
+    if (t0 < n_tok) {
+        gdn_c8_step_m3u<true>(conv_out, ba_in, gdn_out, sh_k, sh_q, S_tile, h, kh_idx, dv_idx, t0, (short)(n_tok - t0), tid, tiisg, fm, fn);
+    }
+
+    #pragma unroll
+    for (short dt = 0; dt < 16; ++dt) {
+        *(device half2 *)(S_dst + (size_t)(dt * 8 + fm) * 128 + dv_idx + fn) =
+            half2(S_tile[dt].thread_elements()[0], S_tile[dt].thread_elements()[1]);
+    }
+}
+#endif // !Q4_HAS_TENSOR
