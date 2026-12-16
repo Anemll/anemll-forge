@@ -72,14 +72,22 @@ final class HybridChatViewModel: ObservableObject {
     @Published var longPrefill = HybridLongPrefill(
         rawValue: UserDefaults.standard.string(forKey: "q4_ane_long_prefill") ?? ""
     ) ?? .automatic
-    @Published var gpuDecodeShared: Bool = {
+    @Published var decodeSharedMode: HybridDecodeSharedMode = {
         let p = HardwareProfile.current()
-        guard p.isSupported else { return false }
-        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v4") != nil {
-            return UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v4")
+        guard p.isSupported else { return .ane }
+        if let raw = UserDefaults.standard.string(forKey: "q4_decode_shared_mode_v1"),
+           let saved = HybridDecodeSharedMode(rawValue: raw) {
+            return saved
         }
-        return p.defaultGpuDecodeShared
+        if UserDefaults.standard.object(forKey: "q4_gpu_decode_shared_v4") != nil {
+            let legacyGpu = UserDefaults.standard.bool(forKey: "q4_gpu_decode_shared_v4")
+            if legacyGpu { return .gpu }
+            return (p.family == .a20) ? .adaptive : .ane
+        }
+        if p.family == .a20 { return .adaptive }
+        return p.defaultGpuDecodeShared ? .gpu : .ane
     }()
+    var gpuDecodeShared: Bool { decodeSharedMode == .gpu }
     @Published var pinExpertCache: Bool = {
         let p = HardwareProfile.current()
         guard p.isSupported, !p.isSingleAne, p.physicalRamGB >= 10.0 else { return false }
@@ -175,6 +183,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneBundlesLoaded: Int = 0
     @Published var aneGdnLayers: Int = 0
     @Published var aneShExpActive: Bool = false
+    @Published var aneShExpAdaptive: Bool = false
     @Published var aneArch: String = ""
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
@@ -534,8 +543,11 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     var decodeSharedLabel: String {
-        if isLoaded { return aneShExpActive ? "ANE" : "GPU" }
-        return gpuDecodeShared ? "GPU" : "ANE when available"
+        if isLoaded {
+            if aneShExpAdaptive { return "Adaptive (GPU→ANE 40L)" }
+            return aneShExpActive ? "ANE 40L" : "GPU"
+        }
+        return decodeSharedMode.shortLabel
     }
 
     var estimatedExpertsPerLayer: Int {
@@ -601,7 +613,7 @@ final class HybridChatViewModel: ObservableObject {
         thinking newThinking: Qwen4ThinkingLevel,
         longPrefill newPrefill: HybridLongPrefill,
         kvCacheFormat newKvFormat: HybridKVCacheFormat? = nil,
-        gpuDecodeShared newGpuDecodeShared: Bool,
+        decodeSharedMode newDecodeSharedMode: HybridDecodeSharedMode,
         pinExpertCache newPinExpertCache: Bool,
         preemptPrefetchMode newPreemptPrefetchMode: Int? = nil,
         reloadIfNeeded: Bool
@@ -617,7 +629,7 @@ final class HybridChatViewModel: ObservableObject {
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
             || effKvFmt != kvCacheFormat
-            || newGpuDecodeShared != gpuDecodeShared
+            || newDecodeSharedMode != decodeSharedMode
         let thinkingChanged = (newThinking != thinkingLevel)
         let pinChanged = (newPinExpertCache != pinExpertCache)
         let prefetchChanged = (clampedPrefetch != preemptPrefetchMode)
@@ -628,7 +640,7 @@ final class HybridChatViewModel: ObservableObject {
         thinkingLevel = newThinking
         longPrefill = newPrefill
         kvCacheFormat = effKvFmt
-        gpuDecodeShared = newGpuDecodeShared
+        decodeSharedMode = newDecodeSharedMode
         pinExpertCache = newPinExpertCache
         preemptPrefetchMode = clampedPrefetch
 
@@ -638,7 +650,8 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(newThinking.rawValue, forKey: "q4_ane_thinking_level")
         UserDefaults.standard.set(newPrefill.rawValue, forKey: "q4_ane_long_prefill")
         UserDefaults.standard.set(effKvFmt.rawValue, forKey: "q4_kv_cache_format")
-        UserDefaults.standard.set(newGpuDecodeShared, forKey: "q4_gpu_decode_shared_v4")
+        UserDefaults.standard.set(newDecodeSharedMode.rawValue, forKey: "q4_decode_shared_mode_v1")
+        UserDefaults.standard.set(newDecodeSharedMode == .gpu, forKey: "q4_gpu_decode_shared_v4")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
         UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode_v2")
 
@@ -670,7 +683,7 @@ final class HybridChatViewModel: ObservableObject {
             maxOut: maxOutputTokens,
             thinking: thinkingLevel,
             longPrefill: longPrefill,
-            gpuDecodeShared: gpuDecodeShared,
+            decodeSharedMode: decodeSharedMode,
             pinExpertCache: pinExpertCache,
             reloadIfNeeded: reloadNow
         )
@@ -733,7 +746,8 @@ final class HybridChatViewModel: ObservableObject {
         let ctxToks = maxContextTokens
         let prefill = longPrefill
         let kvFmt = kvCacheFormat
-        let gpuShared = gpuDecodeShared
+        let sharedMode = decodeSharedMode
+        let gpuShared = (sharedMode == .gpu)
         let pinCache = pinExpertCache
         let prefetchMode = preemptPrefetchMode
         statusText = String(format: "Loading Qwen4-35B-A3B Engine (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
@@ -797,6 +811,7 @@ final class HybridChatViewModel: ObservableObject {
                     longPrefill: prefill,
                     kvCacheFormat: kvFmt,
                     gpuDecodeShared: gpuShared,
+                    decodeSharedMode: sharedMode,
                     pinExpertCache: pinCache,
                     preemptPrefetchMode: prefetchMode,
                     onProgress: { progress in
@@ -831,6 +846,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.aneBundlesLoaded = tel.bundles
                     vm.aneGdnLayers = tel.gdnLayers
                     vm.aneShExpActive = tel.shExpActive
+                    vm.aneShExpAdaptive = tel.shExpAdaptive
                     vm.aneArch = tel.arch
                     vm.aneCalls = tel.sessionCalls
                     vm.cacheSchemaVersion = cacheInfo.schema
@@ -841,9 +857,13 @@ final class HybridChatViewModel: ObservableObject {
                     if tel.gdnLayers == 0 && !tel.shExpActive {
                         engineDesc = "\(gpuTag) 40/40L (Chained)"
                     } else if tel.gdnLayers == 0 && tel.shExpActive {
-                        engineDesc = "ANE \(tel.arch) 40L ShExp + \(gpuTag)"
+                        engineDesc = tel.shExpAdaptive
+                            ? "ANE \(tel.arch) Adaptive ShExp + \(gpuTag)"
+                            : "ANE \(tel.arch) 40L ShExp + \(gpuTag)"
                     } else if tel.shExpActive {
-                        engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)L GDN+40L ShExp"
+                        engineDesc = tel.shExpAdaptive
+                            ? "ANE \(tel.arch) \(tel.gdnLayers)L GDN + Adaptive ShExp"
+                            : "ANE \(tel.arch) \(tel.gdnLayers)L GDN+40L ShExp"
                     } else {
                         engineDesc = "ANE \(tel.arch) \(tel.gdnLayers)/40L + GPU ShExp"
                     }
@@ -1791,6 +1811,8 @@ final class HybridChatViewModel: ObservableObject {
         isGenerating = false
         coreAiRecompileNotice = nil
         aneBundlesLoaded = 0
+        aneShExpActive = false
+        aneShExpAdaptive = false
         aneCalls = 0
         aneMsPerCyc = 0
         statusText = "Engine unloaded — CoreAI cache / weights ready to manage."
@@ -2542,9 +2564,10 @@ struct HybridChatView: View {
                 let pureMetalNax = vm.isLoaded && !aneActive && vm.gpuDecodeShared && vm.aneGdnLayers == 0
                 let aneBadgeDetail: String = {
                     if vm.aneGdnLayers > 0 {
+                        if vm.aneShExpAdaptive { return "\(vm.aneGdnLayers)L+Auto" }
                         return vm.aneShExpActive ? "\(vm.aneGdnLayers)L+40Sh" : "\(vm.aneGdnLayers)L"
                     }
-                    return "40Sh"
+                    return vm.aneShExpAdaptive ? "AutoSh" : "40Sh"
                 }()
                 let isPreloadingExperts = vm.isLoading && vm.loadProgress != nil
                 let aneBadgeText = vm.isLoading
@@ -4500,7 +4523,7 @@ private struct RamBudgetSheet: View {
     @State private var draftMaxOut: Int = 0
     @State private var draftLongPrefill: HybridLongPrefill = .automatic
     @State private var draftKvFormat: HybridKVCacheFormat = .fp16
-    @State private var draftGpuDecodeShared = false
+    @State private var draftDecodeSharedMode: HybridDecodeSharedMode = .adaptive
     @State private var draftPinExpertCache = true
     @State private var draftPreemptPrefetchMode = 0
     @State private var draftThinking: Qwen4ThinkingLevel = .off
@@ -4525,7 +4548,7 @@ private struct RamBudgetSheet: View {
         (abs(draftTotalGB - vm.targetTotalRamGB) > 0.01) || (draftMaxCtx != vm.maxContextTokens)
             || (draftMaxCtx > 16384 && draftLongPrefill != vm.longPrefill)
             || draftKvFormat != vm.kvCacheFormat
-            || draftGpuDecodeShared != vm.gpuDecodeShared
+            || draftDecodeSharedMode != vm.decodeSharedMode
     }
 
     // Stage the two measured chat configurations. Apply owns persistence
@@ -4534,7 +4557,7 @@ private struct RamBudgetSheet: View {
         draftMaxCtx = 32768
         draftTotalGB = 5.50
         draftLongPrefill = profile
-        draftGpuDecodeShared = profile == .duoRetrieval
+        draftDecodeSharedMode = (profile == .duoRetrieval) ? .gpu : .adaptive
         draftPinExpertCache = true
     }
 
@@ -4546,7 +4569,7 @@ private struct RamBudgetSheet: View {
             thinking: draftThinking,
             longPrefill: draftLongPrefill,
             kvCacheFormat: draftKvFormat,
-            gpuDecodeShared: draftGpuDecodeShared,
+            decodeSharedMode: draftDecodeSharedMode,
             pinExpertCache: draftPinExpertCache,
             preemptPrefetchMode: draftPreemptPrefetchMode,
             reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
@@ -4573,7 +4596,7 @@ private struct RamBudgetSheet: View {
 
                     if ModelWeightsManager.isSupportedIphoneA20 && vm.maxSelectableTotalRamGB >= 5.50 {
                         Menu("32K presets · 5.50 GB") {
-                            Button("Compact drafts · ANE shared experts") {
+                            Button("Compact drafts · Adaptive shared experts") {
                                 select32KPreset(.duoCompact)
                             }
                             Button("Document retrieval · GPU shared experts") {
@@ -4745,15 +4768,16 @@ private struct RamBudgetSheet: View {
 
                 if ModelWeightsManager.isSupportedIphoneA20 {
                     Section {
-                        Picker("Decode shared experts", selection: $draftGpuDecodeShared) {
-                            Text("GPU (Recommended)").tag(true)
-                            Text("ANE 40L").tag(false)
+                        Picker("Decode shared experts", selection: $draftDecodeSharedMode) {
+                            Text("Adaptive GPU→ANE 40L (Recommended)").tag(HybridDecodeSharedMode.adaptive)
+                            Text("ANE 40L (Sustained)").tag(HybridDecodeSharedMode.ane)
+                            Text("GPU (Short Burst Only)").tag(HybridDecodeSharedMode.gpu)
                         }
                         .pickerStyle(.menu)
                         Toggle("Pin hot experts in RAM", isOn: $draftPinExpertCache)
                             .tint(.cyan)
                     } footer: {
-                        Text("GPU shared experts are recommended on A19 Pro and A20 Pro (+36% to 2.2× faster with chained GPU trunks, -135 MB RAM, 2–5× lower CPU, and faster under serious thermal load). Pinning hot experts is off by default on 12 GB iPhones.")
+                        Text("Adaptive (Recommended on A20 Pro) runs short 0–15s bursts on GPU (33–39 t/s) using a leaky-bucket thermal budget, then switches in <1 µs to 40L ANE before the ~30s 3.1× GPU thermal cliff (+54% more tokens over 3 min; 16–26 t/s at 28K context). ANE 40L stays on ANE continuously for coolest sustained throughput. GPU stays on Metal GPU only (fastest for brief replies, throttles after ~30s). Pinning hot experts is off by default on 12 GB iPhones.")
                     }
                 }
 
@@ -5098,7 +5122,7 @@ private struct RamBudgetSheet: View {
                 draftThinking = vm.thinkingLevel
                 draftLongPrefill = vm.longPrefill
                 draftKvFormat = vm.kvCacheFormat
-                draftGpuDecodeShared = vm.gpuDecodeShared
+                draftDecodeSharedMode = vm.decodeSharedMode
                 draftPinExpertCache = vm.pinExpertCache
                 draftPreemptPrefetchMode = vm.preemptPrefetchMode
             }

@@ -91,7 +91,7 @@ struct HardwareProfile: Sendable {
     }
 
     var shortProfileSummary: String {
-        let shStr = defaultGpuDecodeShared ? "GPU ShExp" : "40L ANE ShExp"
+        let shStr = defaultGpuDecodeShared ? "GPU ShExp" : (family == .a20 ? "Adaptive GPU→ANE 40L ShExp" : "40L ANE ShExp")
         let lpmTag = isLowPowerMode ? " · LPM" : ""
         if usesZeroAne {
             return "\(displayName) (\(archRaw)) · Pure \(gpuEngineLabel) · \(shStr)\(lpmTag)"

@@ -1879,11 +1879,16 @@ final class AnemllServerController: ObservableObject {
             let liveBackendSummary: String = {
                 let base = hw.shortProfileSummary
                 if snapshot.session == nil { return base }
-                if aneShExpActive {
-                    return base.replacingOccurrences(of: "GPU ShExp", with: "40L ANE ShExp")
+                let targetSh: String
+                if shState.mode != "off" {
+                    targetSh = aneShExpActive ? "Adaptive ShExp (ANE 40L)" : "Adaptive ShExp (GPU)"
                 } else {
-                    return base.replacingOccurrences(of: "40L ANE ShExp", with: "GPU ShExp")
+                    targetSh = aneShExpActive ? "40L ANE ShExp" : "GPU ShExp"
                 }
+                return base
+                    .replacingOccurrences(of: "Adaptive GPU→ANE 40L ShExp", with: targetSh)
+                    .replacingOccurrences(of: "40L ANE ShExp", with: targetSh)
+                    .replacingOccurrences(of: "GPU ShExp", with: targetSh)
             }()
             sendJSON(conn: conn, status: 200, statusText: "OK", obj: [
                 "status": statusStr,

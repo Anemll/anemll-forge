@@ -809,6 +809,30 @@ enum HybridKVCacheFormat: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum HybridDecodeSharedMode: String, CaseIterable, Identifiable, Sendable {
+    case adaptive = "adaptive"
+    case ane      = "ane"
+    case gpu      = "gpu"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .adaptive: return "Adaptive GPU→ANE 40L"
+        case .ane:      return "ANE 40L (Sustained)"
+        case .gpu:      return "GPU"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .adaptive: return "Adaptive (GPU→ANE 40L)"
+        case .ane:      return "ANE 40L"
+        case .gpu:      return "GPU"
+        }
+    }
+}
+
 // Session-scoped choices for the settings sheet and device benchmark.
 enum HybridLongPrefill: String, Sendable {
     case automatic
@@ -999,11 +1023,11 @@ actor Qwen4HybridSession {
         aneActiveMsTotal += dtMs
     }
 
-    func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int, gdnLayers: Int, shExpActive: Bool) {
+    func getAneTelemetry() -> (calls: UInt64, sessionCalls: UInt64, ms: Double, bundles: Int, arch: String, ctxLimit: Int, gdnLayers: Int, shExpActive: Bool, shExpAdaptive: Bool) {
         let shC = (aneShExpRunner?.calls ?? 0) + (prefillShRunner?.calls ?? 0)
         let shS = (aneShExpRunner?.sessionCalls ?? 0) + (prefillShRunner?.sessionCalls ?? 0)
         let shW = (aneShExpRunner?.waitMs ?? 0) + (prefillShRunner?.waitMs ?? 0)
-        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled)
+        return (aneCallsTotal + shC, aneCallsSession + shS, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled, adaptiveShExpMode != "off")
     }
 
     private struct AdaptiveShExpTurnTracker {
@@ -1296,7 +1320,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = true, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = true, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
         let hwProfile = HardwareProfile.current()
         // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
         // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs;
@@ -1521,21 +1545,22 @@ actor Qwen4HybridSession {
             throw CancellationError()
         }
         let shArgs = ProcessInfo.processInfo.arguments
+        let resolvedSharedMode: HybridDecodeSharedMode = decodeSharedMode
+            ?? (gpuDecodeShared ? .gpu : (hwProfile.family == .a20 ? .adaptive : .ane))
         let adaptiveModeRaw: String = {
             if let e = getenv("Q4H_ADAPTIVE_SHEXP") {
                 let s = String(cString: e).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if ["reactive", "proactive", "duty", "off"].contains(s) { return s }
             }
-            // Default on Apple A20 (h19p) when 40L ANE ShExp is available: proactive adaptive
-            // (GPU ShExp burst 0-15s for short replies -> 40L ANE ShExp for sustained/long-ctx runs).
-            if hwProfile.family == .a20 && !gpuDecodeShared { return "proactive" }
+            // Proactive adaptive (GPU ShExp burst 0-15s for short replies -> 40L ANE ShExp for sustained/long-ctx runs).
+            if resolvedSharedMode == .adaptive { return "proactive" }
             return "off"
         }()
         let wantAneShExp: Bool = {
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
             if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
             if adaptiveModeRaw != "off" { return true }
-            return !gpuDecodeShared
+            return resolvedSharedMode != .gpu
         }()
         let shDir = ModelWeightsManager.activeShExp40Dir()
         let shURL = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_t6")
