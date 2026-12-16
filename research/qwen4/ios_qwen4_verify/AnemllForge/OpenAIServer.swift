@@ -410,9 +410,11 @@ enum OpenAIServerHelpers {
     /// Computes reasoning token budget from `reasoning_effort` / `thinking_budget` (matches main branch policy).
     static func thinkingBudget(enabled: Bool, effort: String?, explicitBudget: Int?, maxTokens: Int) -> Int {
         guard enabled else { return 0 }
-        let cap = max(maxTokens - 4096, maxTokens / 2)
+        // Cap thinking at <= 50% of maxTokens (and always reserve >= 4096 tokens when maxTokens > 4096)
+        // so high-reasoning coding turns never starve the final HTML/code response.
+        let cap = max(256, min(maxTokens / 2, maxTokens - 4096))
         if let explicitBudget {
-            return explicitBudget <= 0 ? 0 : min(explicitBudget, max(256, cap))
+            return explicitBudget <= 0 ? 0 : min(explicitBudget, cap)
         }
         let raw: Int
         switch (effort ?? "medium").lowercased() {
@@ -420,7 +422,7 @@ enum OpenAIServerHelpers {
         case "medium":         raw = 6144
         default:               raw = 12288
         }
-        return min(raw, max(256, cap))
+        return min(raw, cap)
     }
 
     /// Extracts `<tool_call>...</tool_call>` (or `<tool_call>...` terminated at EOG) blocks into OpenAI `tool_calls`.
@@ -656,7 +658,7 @@ enum OpenAIServerHelpers {
                     "reasoning": true,
                     "input": ["text"],
                     "contextWindow": maxCtx,
-                    "maxTokens": max(4096, maxOut),
+                    "maxTokens": max(maxCtx >= 49152 ? 16384 : (maxCtx >= 32768 ? 12288 : 8192), maxOut),
                     "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0],
                     "compat": [
                         "thinkingFormat": "chat-template",
@@ -681,7 +683,7 @@ enum OpenAIServerHelpers {
     /// (plus a safe compaction `modelOverrides` entry in `~/.pi/agent/settings.json`) and launches `pi`.
     /// Uses `chr(36)+'var'` (never raw `$var` inside double quotes) so zsh/bash/fish never expand `$var` to `""`.
     static func piQuickConnectCommand(baseURL: String, maxCtx: Int, maxOut: Int) -> String {
-        let effMaxOut = max(4096, maxOut)
+        let effMaxOut = max(maxCtx >= 49152 ? 16384 : (maxCtx >= 32768 ? 12288 : 8192), maxOut)
         let label = deviceLabel.replacingOccurrences(of: "'", with: "")
         let resTok = maxCtx >= 65536 ? 16384 : (maxCtx >= 32768 ? 8192 : 4096)
         let keepTok = maxCtx >= 65536 ? 8192 : (maxCtx >= 32768 ? 4096 : 2048)
