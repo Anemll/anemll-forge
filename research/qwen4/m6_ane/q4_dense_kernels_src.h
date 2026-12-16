@@ -7733,20 +7733,23 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int NR0 = 64, NR1 = 32, NK = 32, STR = 36;
-    threadgroup half *sa = (threadgroup half *)(shmem);                   // 64 * 36 * 2 = 4608 B
-    threadgroup half *sb = (threadgroup half *)(shmem + NR0 * STR * 2);   // 32 * 36 * 2 = 2304 B
+    constexpr int NR0 = 64, NR1 = 32, NK = 32, NL0 = 2, NL1 = 4;
+    threadgroup half *sa = (threadgroup half *)(shmem);
+    threadgroup half *sb = (threadgroup half *)(shmem + NR0 * NK * sizeof(half));
 
     const int r0 = (int)tgpig.y * NR0;
     const int r1 = (int)tgpig.x * NR1;
     const short nr1 = ((int)T - r1 < NR1) ? (short)((int)T - r1) : (short)NR1;
-    const short lr0 = (short)(tiitg >> 1);
-    const short il0 = (short)(tiitg & 1);
-    const short r1_row = (short)(tiitg >> 2);
-    const short lr1 = (r1_row < nr1) ? r1_row : (short)(nr1 - 1);
-    const short iy  = 8 * (short)(tiitg & 3);
-    const short sg_col = (short)(sgitg & 1);
-    const short sg_row = (short)(sgitg >> 1);
+    const short lr0 = (short)(tiitg / NL0);
+    const short lr1 = ((short)(tiitg / NL1) < nr1) ? (short)(tiitg / NL1) : (short)(nr1 - 1);
+    const short il0 = (short)(tiitg % NL0);
+
+    const short sx_a_base = 2 * il0;
+    const short sy_a      = lr0 / 8;
+    const short lx_a      = lr0 % 8;
+    const short ib_b      = 4 * (short)(tiitg % NL1) + (short)(tiitg / NL1) / 8;
+    const short ly_b      = (short)(tiitg / NL1) % 8;
+    const short iy        = 8 * (short)(tiitg % NL1);
 
     float4 mix_reg[4];
     #pragma unroll
@@ -7765,41 +7768,46 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
 
         for (int loop_k = 0; loop_k < 256; loop_k += NK) {
             device const char4 *q4 = (device const char4 *)x;
-            half4 a0 = half4(q4[0]), a1 = half4(q4[1]), a2 = half4(q4[2]), a3 = half4(q4[3]);
+            half4x4 temp_a = half4x4(half4(q4[0]), half4(q4[1]), half4(q4[2]), half4(q4[3]));
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (short i = 0; i < 16; i++) {
+                const short sx = sx_a_base + (i >> 3);
+                const short ly = i & 7;
+                const short ib = 8 * sx + sy_a;
+                *(sa + 64 * ib + 8 * ly + lx_a) = temp_a[i >> 2][i & 3];
+            }
             device const half4 *y4 = (device const half4 *)y;
-            half4 b0 = y4[0], b1 = y4[1];
+            *(threadgroup half4 *)(sb + 64 * ib_b + 8 * ly_b + 0) = y4[0];
+            *(threadgroup half4 *)(sb + 64 * ib_b + 8 * ly_b + 4) = y4[1];
+
             x += NK;
             y += NK;
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            threadgroup half *sa_row = sa + lr0 * STR + 16 * il0;
-            *(threadgroup half4 *)(sa_row +  0) = a0;
-            *(threadgroup half4 *)(sa_row +  4) = a1;
-            *(threadgroup half4 *)(sa_row +  8) = a2;
-            *(threadgroup half4 *)(sa_row + 12) = a3;
-            threadgroup half *sb_row = sb + r1_row * STR + iy;
-            *(threadgroup half4 *)(sb_row + 0) = b0;
-            *(threadgroup half4 *)(sb_row + 4) = b1;
-
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
+            threadgroup const half *lsma = sa + 4 * 64 * (sgitg & 1);
+            threadgroup const half *lsmb = sb + 2 * 64 * (sgitg >> 1);
             #pragma unroll
             for (short ik = 0; ik < NK / 8; ik++) {
+                simdgroup_barrier(mem_flags::mem_none);
                 #pragma unroll
-                for (short i = 0; i < 4; i++)
-                    simdgroup_load(ma[i], sa + (sg_col * 32 + i * 8) * STR + ik * 8, STR, 0, true);
+                for (short i = 0; i < 4; i++) simdgroup_load(ma[i], lsma + 64 * i, 8, 0, false);
+                simdgroup_barrier(mem_flags::mem_none);
                 #pragma unroll
-                for (short i = 0; i < 2; i++)
-                    simdgroup_load(mb[i], sb + (sg_row * 16 + i * 8) * STR + ik * 8, STR, 0, false);
+                for (short i = 0; i < 2; i++) simdgroup_load(mb[i], lsmb + 64 * i, 8, 0, false);
+                simdgroup_barrier(mem_flags::mem_none);
                 #pragma unroll
-                for (short i = 0; i < 8; i++)
-                    simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3], mc[i]);
+                for (short i = 0; i < 8; i++) simdgroup_multiply_accumulate(mc[i], mb[i >> 2], ma[i & 3], mc[i]);
+                lsma += 8 * 64;
+                lsmb += 4 * 64;
             }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup float *temp_str = ((threadgroup float *)shmem) + 32 * sg_col + 16 * sg_row * NR0;
+        threadgroup float *temp_str = ((threadgroup float *)shmem) + 32 * (sgitg & 1) + 16 * (sgitg >> 1) * NR0;
         #pragma unroll
         for (short i = 0; i < 8; i++) {
             simdgroup_store(mc[i], temp_str + 8 * (i & 3) + 8 * NR0 * (i >> 2), NR0, 0, false);
