@@ -1779,7 +1779,7 @@ final class AnemllServerController: ObservableObject {
             case .invalid(let msg):
                 self.sendJSON(conn: conn, status: 400, statusText: "Bad Request", obj: ["error": ["message": msg, "type": "invalid_request_error"]])
             case .complete(let req):
-                Task(priority: .userInitiated) {
+                Task(priority: .high) {
                     await self.dispatchHTTPRequest(req, conn: conn, cancelToken: cancelToken)
                 }
             }

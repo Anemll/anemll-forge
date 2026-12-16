@@ -490,7 +490,7 @@ private final class AneShExpRunner: @unchecked Sendable {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let env = ProcessInfo.processInfo.environment
         let worker = env["Q4H_ANE_SH_WORKER"] == "1"
-        let queueDecode = prefillRows == nil && !worker && env["Q4H_ANE_SH_QUEUE"] == "1"
+        let queueDecode = prefillRows == nil && !worker && env["Q4H_ANE_SH_QUEUE"] != "0"
         shQueue = queueDecode ? DispatchQueue(label: "com.anemll.qwen4.ane_shexp", qos: .userInteractive) : nil
         profileSubmission = prefillRows == nil && env["Q4H_PROFILE_SH"] == "1"
         let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
@@ -536,7 +536,7 @@ private final class AneShExpRunner: @unchecked Sendable {
             // suffices even when the consumer hasn't yet reached its next await.
             let (stream, sender) = AsyncStream<Submission>.makeStream(bufferingPolicy: .bufferingOldest(1))
             requests = sender
-            Task.detached(priority: .userInitiated) { [weak self] in
+            Task.detached(priority: .high) { [weak self] in
                 for await job in stream {
                     guard let runner = self else { return }
                     await runner.execute(job)
@@ -565,10 +565,10 @@ private final class AneShExpRunner: @unchecked Sendable {
             // async completion needs a Swift task, as in the 0.1.2 runner.
             shQueue.async { [self] in
                 let submitted = encode(job)
-                Task.detached(priority: .userInitiated) { [self] in await complete(submitted) }
+                Task.detached(priority: .high) { [self] in await complete(submitted) }
             }
         } else {
-            Task.detached(priority: .userInitiated) { [self] in await execute(job) }
+            Task.detached(priority: .high) { [self] in await execute(job) }
         }
     }
 

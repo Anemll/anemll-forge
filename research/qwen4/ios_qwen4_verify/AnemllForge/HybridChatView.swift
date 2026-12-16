@@ -1223,7 +1223,7 @@ final class HybridChatViewModel: ObservableObject {
         trickleTask?.cancel()
 
         let box = WeakVMBox(self)
-        genTask = Task.detached(priority: .userInitiated) {
+        genTask = Task.detached(priority: .high) {
             var summary = ""
             var prefixNote = ""
             var caughtCoreAiErr: String? = nil
