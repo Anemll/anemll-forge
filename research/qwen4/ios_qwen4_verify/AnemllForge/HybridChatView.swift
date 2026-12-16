@@ -2978,14 +2978,16 @@ struct HybridChatView: View {
                     labelSize: lblSz,
                     scrollable: isCompactPortrait
                 )
+                let aneShColor: Color = vm.aneShExpActive ? .red : .green
                 let aneTile = metricPill(
                     "ANE",
                     vm.aneCalls >= 1000
                         ? String(format: "%.1fk", Double(vm.aneCalls) / 1000.0)
                         : "\(vm.aneCalls)",
-                    vm.aneCalls > 0 ? .green : (vm.isGenerating ? .red : .gray),
+                    vm.aneCalls > 0 ? aneShColor : (vm.isGenerating ? .red : .gray),
                     valSize: valSzSm,
                     labelSize: lblSz,
+                    labelColor: vm.isLoaded ? aneShColor : .gray,
                     scrollable: isCompactPortrait
                 )
 
@@ -3656,11 +3658,11 @@ struct HybridChatView: View {
         }
     }
 
-    private func metricPill(_ label: String, _ val: String, _ color: Color, valSize: CGFloat = 20, labelSize: CGFloat = 11, scrollable: Bool = false) -> some View {
+    private func metricPill(_ label: String, _ val: String, _ color: Color, valSize: CGFloat = 20, labelSize: CGFloat = 11, labelColor: Color = .gray, scrollable: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: (isLandscape || scrollable) ? 1 : 2) {
             Text(label)
                 .font(.system(size: labelSize, weight: .semibold))
-                .foregroundColor(.gray)
+                .foregroundColor(labelColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(val)
