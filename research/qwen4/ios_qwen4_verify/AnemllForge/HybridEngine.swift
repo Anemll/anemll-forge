@@ -2031,15 +2031,15 @@ actor Qwen4HybridSession {
         let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel(warnCooldownSec: 15.0, critCooldownSec: 2.5)
         if pLvl >= 3 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 2000.0, minKeepFrac: 0.45, pressureLevel: 3)
+            let rec = trimColdSlru(targetAvailMB: 1850.0, minKeepFrac: 0.55, pressureLevel: 3)
             return (pLvl, rec)
         } else if pLvl == 2 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 1750.0, minKeepFrac: 0.65, pressureLevel: 2)
+            let rec = trimColdSlru(targetAvailMB: 1600.0, minKeepFrac: 0.75, pressureLevel: 2)
             return (pLvl, rec)
         } else if pLvl == 1 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.75, pressureLevel: 1)
+            let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.80, pressureLevel: 1)
             return (pLvl, rec)
         } else if allowAutoPoll {
             if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 10.0) {

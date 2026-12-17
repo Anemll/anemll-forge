@@ -9524,7 +9524,7 @@ static double m4_slru_trim_cold_core(
     // (handles system-wide vm-pageshortage caused by high kernel compressor or sibling apps/daemons).
     // Now that IOGPU actually unwires trimmed pages, 18-28% (~1.0 GB) drops wired ~79% -> ~68% without killing SLRU hit rate!
     if (is_critical) {
-        const double min_release_frac = is_emergency ? 0.28 : 0.18;
+        const double min_release_frac = is_emergency ? 0.22 : 0.15;
         const size_t min_step = (size_t)((double)filled_bytes * min_release_frac);
         if (deficit < min_step) deficit = min_step;
     }
