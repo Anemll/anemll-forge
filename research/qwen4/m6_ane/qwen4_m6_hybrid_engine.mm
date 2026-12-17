@@ -88,7 +88,9 @@ static void q4h_force_ane_bonded_mode2(void) {
         size_t sz = sizeof(brand) - 1;
         if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
             if ((strstr(brand, "Apple M3") != nullptr && strstr(brand, "Ultra") == nullptr) ||
-                strstr(brand, "Apple M4") != nullptr || strstr(brand, "Apple M5") != nullptr) {
+                strstr(brand, "Apple M4") != nullptr || strstr(brand, "Apple M5") != nullptr ||
+                strstr(brand, "Apple A17") != nullptr || strstr(brand, "Apple A18") != nullptr ||
+                strstr(brand, "Apple A19") != nullptr) {
                 mode = "1";
             }
         }
@@ -3286,7 +3288,16 @@ q4h_engine_t *q4h_init(
 #endif
 
     const char *mtp_direct = getenv("Q4H_MTP_DIRECT");
-    int mtp_slots = (slots_per_layer == Q4_N_EXP || (mtp_direct && atoi(mtp_direct) == 2)) ? Q4_N_EXP : MTP_SLRU_SLOTS;
+    int default_mtp_slots = MTP_SLRU_SLOTS;
+#if !TARGET_OS_IPHONE
+    {
+        uint64_t memsize = 0; size_t msz = sizeof(memsize);
+        if (sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 && memsize > 0 && memsize < (12ULL << 30)) {
+            default_mtp_slots = 96; // 8 GB macOS (e.g., MacBook Neo A18 Pro): 162 MiB vs 453 MiB avoids XNU swap cliff
+        }
+    }
+#endif
+    int mtp_slots = (slots_per_layer == Q4_N_EXP || (mtp_direct && atoi(mtp_direct) == 2)) ? Q4_N_EXP : default_mtp_slots;
     if (const char *ms = getenv("Q4H_MTP_SLOTS")) {
         int v = atoi(ms);
         if (v >= 32 && v <= Q4_N_EXP) mtp_slots = v;

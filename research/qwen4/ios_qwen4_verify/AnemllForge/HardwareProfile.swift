@@ -140,7 +140,7 @@ struct HardwareProfile: Sendable {
             family = .m6
             isSupported = true
         } else if arch.hasPrefix("h17") {
-            family = .m5
+            family = (arch == "h17p" || !hasNax) ? .a18 : .m5
             isSupported = true
         } else if arch.hasPrefix("h16") {
             family = arch == "h16p" ? .a17Pro : .m4
@@ -218,9 +218,9 @@ struct HardwareProfile: Sendable {
         let defaultGpuDecodeShared: Bool
         #if os(macOS)
         switch family {
-        case .m4:
+        case .m4, .a18:
             defaultGpuDecodeShared = lpm
-        case .m6, .m5, .m3, .a20, .a19Pro, .a18, .a17Pro, .unsupported:
+        case .m6, .m5, .m3, .a20, .a19Pro, .a17Pro, .unsupported:
             defaultGpuDecodeShared = true
         }
         #else
@@ -238,18 +238,22 @@ struct HardwareProfile: Sendable {
         let hasExpandedIpadMem = !isMac && (processMemoryCeilingGB >= 10.0 || isHighRamIpad)
         let ramBudget: HardwareRamBudget
         #if os(macOS)
-        let minGB = 4.25
+        let minGB: Double = physGB < 10.0 ? 2.50 : 4.25
         let supportsResident = physGB >= 30.0
         let maxGB: Double
         if physGB >= 24.0 {
             maxGB = min(18.0, (physGB * 0.58 * 4.0).rounded(.down) / 4.0)
+        } else if physGB < 10.0 {
+            // 8 GB MacBook Neo (Apple A18 Pro): 3.25 GB (~1792 MiB SLRU + 96 MTP slots + KV8) stays swap-free;
+            // >= 4.25 GB (3072+ MiB SLRU) triggers severe XNU swap thrashing alongside macOS WindowServer.
+            maxGB = 3.75
         } else {
             maxGB = max(5.25, min(12.50, (physGB * 0.55 * 4.0).rounded(.down) / 4.0))
         }
-        let recGB = supportsResident ? maxGB : min(maxGB, physGB >= 24.0 ? 12.0 : 8.0)
+        let recGB = supportsResident ? maxGB : (physGB < 10.0 ? 3.25 : min(maxGB, physGB >= 24.0 ? 12.0 : 8.0))
         let presets: [Double] = supportsResident
             ? [6.0, 8.0, 10.0, 12.0, maxGB]
-            : (maxGB >= 12.0 ? [6.0, 8.0, 10.0, 12.0] : [5.0, 6.0, 8.0, 10.0])
+            : (physGB < 10.0 ? [2.5, 3.0, 3.25, 3.75] : (maxGB >= 12.0 ? [6.0, 8.0, 10.0, 12.0] : [5.0, 6.0, 8.0, 10.0]))
         ramBudget = HardwareRamBudget(
             minGB: minGB,
             recommendedGB: recGB,
@@ -352,7 +356,7 @@ struct HardwareProfile: Sendable {
             defaultGpuDecodeShared: defaultGpuDecodeShared,
             autoStreamZeroLayerP128Prefill: autoStreamZeroLayerP128Prefill,
             defaultPreemptPrefetchMode: defaultPrefetch,
-            defaultSpinUs: lpm ? 0 : 1500,
+            defaultSpinUs: (lpm || (isMac && family == .a18)) ? 0 : 1500,
             defaultMtpDrafts: defaultMtp,
             ramBudget: ramBudget,
             selectableContextOptions: contexts

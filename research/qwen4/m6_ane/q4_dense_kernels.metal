@@ -7245,6 +7245,175 @@ template [[host_name("qsa_attend_prefill_kv8")]] kernel void qsa_attend_prefill_
     device const half *, device const void *, device const void *, device const float *,
     device float *, constant QsaFullArgs &, device const float *, device const float *,
     threadgroup char *, uint3, ushort, ushort);
+#ifndef Q4_HAS_TENSOR
+
+// Apple9 (M3U / A18 Pro) 4-token/TG, Q-from-device QSA prefill for K8 (KFmt=2,VFmt=0) & KV8 (KFmt=2,VFmt=2).
+// Exact same 22.5 KiB threadgroup footprint as qsa_attend_prefill_m3u_t<4, true, false>, dequanting INT8 K/V on load.
+template <int KFmt, int VFmt>
+kernel void qsa_attend_prefill_m3u_fmt(
+        device const half  *q_in     [[buffer(0)]], // [T, 16, 256]
+        device const void  *k_cache  [[buffer(1)]], // [max_ctx, 2, 256]
+        device const void  *v_cache  [[buffer(2)]], // [max_ctx, 2, 256]
+        device const float *g_in     [[buffer(3)]], // [T, 16, 256]
+        device       float *o_out    [[buffer(4)]], // [T, 16, 256]
+        constant     QsaFullArgs &a  [[buffer(5)]],
+        device const float *k_scales [[buffer(6)]],
+        device const float *v_scales [[buffer(7)]],
+        threadgroup  char  *shmem    [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpg   [[threadgroups_per_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int TOK = 4;
+    constexpr int NT  = 64 * TOK; // 256 threads
+    constexpr int KW  = 256;
+    constexpr int KW4 = 64;
+    const float scale_log2e = (1.0f / 16.0f) * 1.4426950408889634f;
+    const int kvh = (int)tgpig.x;
+    const int yb  = (int)(tpg.y - 1u - tgpig.y);
+    const int t0  = yb * TOK;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+
+    const int  t_local     = (int)(sgitg >> 1);
+    const int  half_id     = (int)(sgitg & 1);
+    const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
+    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
+    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
+    const int  max_seq_len = (int)a.pos_start + min(t0 + TOK - 1, (int)a.T - 1) + 1;
+    const int  d_off       = half_id * 128;
+
+    constexpr int KV_BYTES = 32 * KW * 2;
+    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem);
+    threadgroup float *sh_s   = (threadgroup float *)(shmem + KV_BYTES);
+    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + KV_BYTES + TOK * 256 * 4);
+    threadgroup float *sh_s_t = sh_s + t_local * 256;
+    threadgroup half  *sh_p_t = sh_p + t_local * 256;
+    device const half *q_dev_t = q_in + ((size_t)my_t * 16 + (size_t)kvh * 8) * 256;
+
+    float m_row[8], l_row[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
+    simdgroup_float8x8 mo[16];
+    #pragma unroll
+    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const short fm = mma_lane_fm(tiisg);
+    const short fn = mma_lane_fn(tiisg);
+
+    for (int j0 = 0; j0 < max_seq_len; j0 += 32) {
+        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+            int kr  = idx4 >> 6;
+            int kc4 = idx4 & 63;
+            int j   = j0 + kr;
+            if (j < max_seq_len) {
+                size_t off4 = ((size_t)j * 2 + (size_t)kvh) * 64 + (size_t)kc4;
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(qsa_load_kv4_f32<KFmt>(k_cache, off4));
+            } else {
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 ms[2];
+        ms[0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        ms[1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        #pragma unroll
+        for (int d = 0; d < 32; d++) {
+            simdgroup_half8x8 mq, mk0, mk1;
+            simdgroup_load(mq, q_dev_t + d * 8, 256, 0, false);
+            simdgroup_load(mk0, sh_kv + (half_id * 16 + 0) * KW + d * 8, KW, 0, true);
+            simdgroup_load(mk1, sh_kv + (half_id * 16 + 8) * KW + d * 8, KW, 0, true);
+            simdgroup_multiply_accumulate(ms[0], mq, mk0, ms[0]);
+            simdgroup_multiply_accumulate(ms[1], mq, mk1, ms[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int bk = 0; bk < 2; bk++) simdgroup_store(ms[bk], sh_s_t + half_id * 16 + bk * 8, 32, 0, false);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int j_key = j0 + (int)tiisg;
+        const bool key_valid = (j_key < my_seq_len);
+        const float k_sc = (KFmt == 2 && key_valid) ? k_scales[(size_t)j_key * 2 + (size_t)kvh] : 1.0f;
+        const float sc_mul = scale_log2e * k_sc;
+        float exp_row[8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            float sc = key_valid ? (sh_s_t[r * 32 + tiisg] * sc_mul) : -1e30f;
+            float rmax = simd_max(sc);
+            float m_new = max(m_row[r], rmax);
+            float eo = (m_new > -1e29f) ? fast::exp2(m_row[r] - m_new) : 0.0f;
+            float w  = key_valid ? fast::exp2(sc - m_new) : 0.0f;
+            l_row[r] = l_row[r] * eo + simd_sum(w);
+            m_row[r] = m_new;
+            exp_row[r] = eo;
+            if (half_id == 0) sh_p_t[r * 32 + tiisg] = half(w);
+        }
+        const float eo_my = exp_row[fm];
+        if (eo_my != 1.0f) {
+            #pragma unroll
+            for (int d = 0; d < 16; d++) {
+                mo[d].thread_elements()[0] *= eo_my;
+                mo[d].thread_elements()[1] *= eo_my;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
+            int vr  = idx4 >> 6;
+            int vc4 = idx4 & 63;
+            int j   = j0 + vr;
+            if (j < max_seq_len) {
+                size_t row  = (size_t)j * 2 + (size_t)kvh;
+                size_t off4 = row * 64 + (size_t)vc4;
+                float4 vf = qsa_load_kv4_f32<VFmt>(v_cache, off4);
+                if constexpr (VFmt == 2) vf *= v_scales[row];
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(vf);
+            } else {
+                ((threadgroup half4 *)sh_kv)[idx4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_half8x8 mp[4];
+        #pragma unroll
+        for (int bk = 0; bk < 4; bk++) simdgroup_load(mp[bk], sh_p_t + bk * 8, 32, 0, false);
+        #pragma unroll
+        for (int d = 0; d < 16; d++) {
+            #pragma unroll
+            for (int bk = 0; bk < 4; bk++) {
+                simdgroup_half8x8 mv;
+                simdgroup_load(mv, sh_kv + (bk * 8) * KW + d_off + d * 8, KW, 0, false);
+                simdgroup_multiply_accumulate(mo[d], mp[bk], mv, mo[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (t0 + t_local < (int)a.T) {
+        const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
+        const int qh = kvh * 8 + (int)fm;
+        device const float *g_row = g_in  + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        device       float *o_row = o_out + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
+        #pragma unroll
+        for (int d = 0; d < 16; d++) {
+            int c0 = d * 8 + (int)fn;
+            float2 g2 = *(device const float2 *)(g_row + c0);
+            float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
+            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+        }
+    }
+}
+
+template [[host_name("qsa_attend_prefill_m3u_k8")]]
+kernel void qsa_attend_prefill_m3u_fmt<2, 0>(
+    device const half *, device const void *, device const void *, device const float *, device float *,
+    constant QsaFullArgs &, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
+template [[host_name("qsa_attend_prefill_m3u_kv8")]]
+kernel void qsa_attend_prefill_m3u_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device const float *, device float *,
+    constant QsaFullArgs &, device const float *, device const float *, threadgroup char *, uint3, uint3, ushort, ushort);
+
+#endif
+
 
 // ============================================================================
 // 5. Parallel 2-Stage GPU Argmax (248K or 98K in ~0.05 ms!)

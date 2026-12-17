@@ -55,6 +55,10 @@ let hybridTetrisShortcut = "Make a game of tetris in HTML"
 // Mapped dense weights and the vocabulary head share the app memory limit
 // with the expert cache. Leave extra headroom on the ~6.44 GB iOS budget.
 let hybridDefaultExpertCapMiB: Int = {
+    let hw = HardwareProfile.current()
+    if hw.isMac && hw.physicalRamGB < 10.0 {
+        return 1792
+    }
     let limitMB = hybridPhysFootprintMBPublic() + hybridAvailMemMBPublic()
     return limitMB > 0 && limitMB < 6700 ? 4544 : 4800
 }()
@@ -1327,7 +1331,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = true, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = HardwareProfile.current().defaultGpuDecodeShared, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
         let hwProfile = HardwareProfile.current()
         // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
         // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs;
@@ -2771,7 +2775,7 @@ actor Qwen4HybridSession {
         let allowResidentStream = !useSeqPf && (aneLayerCount > 0 || allowZeroLayerStream)
         let useStreamGdn30 = (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
             hasAll10AneChunks && (aneLayerCount > 0 || allowZeroLayerStream) && (aneLayerCount < 30 || hasT6OnlyResident) && pfStreamOn &&
-            (availMemMB >= 1550.0)
+            (availMemMB >= (hwPfProfile.physicalRamGB < 10.0 ? 600.0 : 1550.0))
         let streamPreloadAhead = (availMemMB >= 2200.0)
         // Interleaved ANE+GPU split for streamed GDN layers (L04..L38):
         //   pfGpuTailArg <= 0: 100% ANE (p64 + t6 tail)
@@ -4454,7 +4458,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let nRuns       = argInt("-runs", 2)
     let mtpMode     = argInt("-mtp", HardwareProfile.current().defaultMtpDrafts)
     let promptKind  = argStr("-prompt", "c11")
-    let spinUs      = argInt("-spin_us", 1500)
+    let spinUs      = argInt("-spin_us", HardwareProfile.current().defaultSpinUs)
     let pollNs      = argInt("-poll_ns", 6000)
     let headMvTn    = argInt("-head_mvtn", 0)
     let hasHeadNsg  = args.contains("-head_nsg")
@@ -4465,7 +4469,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let q8Nt        = argInt("-q8_nt", 4)
     let mtpSlots    = argInt("-mtp_slots", 0)
     let thinkEffort = argStr("-think", "off")
-    let kvFmtArg    = HybridKVCacheFormat(rawValue: argStr("-kv_fmt", "fp16").lowercased()) ?? .fp16
+    let defaultKv   = (HardwareProfile.current().isMac && HardwareProfile.current().physicalRamGB < 10.0) ? "kv8" : "fp16"
+    let kvFmtArg    = HybridKVCacheFormat(rawValue: argStr("-kv_fmt", defaultKv).lowercased()) ?? .fp16
     setenv("Q4H_SPIN_US", "\(spinUs)", 1)
     setenv("Q4H_POLL_NS", "\(pollNs)", 1)
     setenv("Q4H_HEAD_MVTN", "\(headMvTn)", 1)
@@ -4499,7 +4504,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             longPrefill: HybridLongPrefill(rawValue: argStr("-long_prefill", "automatic")) ?? .automatic,
             kvCacheFormat: kvFmtArg,
             pinExpertCache: args.contains("-pin_slab"),
-            preemptPrefetchMode: argInt("-preempt_prefetch", 0)) { msg in
+            preemptPrefetchMode: argInt("-preempt_prefetch", HardwareProfile.current().defaultPreemptPrefetchMode)) { msg in
             emit("  \(msg)")
         }
 
