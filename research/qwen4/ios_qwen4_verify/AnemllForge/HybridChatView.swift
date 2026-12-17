@@ -260,8 +260,8 @@ final class HybridChatViewModel: ObservableObject {
             Task { @MainActor in
                 guard let vm = box.vm, let sess = vm.session else { return }
                 let isGen = vm.isGenerating
-                let targetMB = level >= 3 ? 2200.0 : (level >= 2 ? 1850.0 : 1400.0)
-                let minKeep = level >= 3 ? 0.25 : (level >= 2 ? 0.45 : 0.75)
+                let targetMB = level >= 3 ? 2000.0 : (level >= 2 ? 1750.0 : 1400.0)
+                let minKeep = level >= 3 ? 0.45 : (level >= 2 ? 0.65 : 0.75)
                 Task.detached(priority: .userInitiated) {
                     await sess.unlockSlab()
                     guard !isGen else { return }

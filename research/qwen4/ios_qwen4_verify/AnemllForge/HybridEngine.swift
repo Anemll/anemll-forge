@@ -730,12 +730,19 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
         let (effLevel, cb): (Int, (@Sendable (Int) -> Void)?) = state.withLock { s in
             var eff = level
             if level >= 2 {
-                if s.lastCritTime > 0 && (now - s.lastCritTime) <= 30.0 {
-                    s.critStreak += 1
-                } else {
-                    s.critStreak = 1
+                // iOS fires DispatchSourceMemoryPressure(.critical) AND didReceiveMemoryWarningNotification
+                // within milliseconds for the SAME single pressure event — deduplicate within 2.0s so a
+                // single event does NOT immediately escalate to level 3! Only escalate to level 3 if a new
+                // CRITICAL arrives *after* a prior level-2 trim already ran.
+                let isDuplicateBurst = (s.lastCritTime > 0 && (now - s.lastCritTime) < 2.0)
+                if !isDuplicateBurst {
+                    if s.lastCritTime > 0 && (now - s.lastCritTime) <= 30.0 && s.lastTrimTime >= s.lastCritTime {
+                        s.critStreak += 1
+                    } else {
+                        s.critStreak = 1
+                    }
+                    s.lastCritTime = now
                 }
-                s.lastCritTime = now
                 s.totalCritSignals += 1
                 if s.critStreak >= 2 { eff = 3 }
             } else if level == 1 {
@@ -2021,18 +2028,18 @@ actor Qwen4HybridSession {
 
     @discardableResult
     func handlePendingMemoryPressure(allowAutoPoll: Bool = false) -> (level: Int, trimmedMB: Double) {
-        let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
+        let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel(warnCooldownSec: 15.0, critCooldownSec: 2.5)
         if pLvl >= 3 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 2200.0, minKeepFrac: 0.25, pressureLevel: 3)
+            let rec = trimColdSlru(targetAvailMB: 2000.0, minKeepFrac: 0.45, pressureLevel: 3)
             return (pLvl, rec)
         } else if pLvl == 2 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 1850.0, minKeepFrac: 0.45, pressureLevel: 2)
+            let rec = trimColdSlru(targetAvailMB: 1750.0, minKeepFrac: 0.65, pressureLevel: 2)
             return (pLvl, rec)
         } else if pLvl == 1 {
             unlockSlab()
-            let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72, pressureLevel: 1)
+            let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.75, pressureLevel: 1)
             return (pLvl, rec)
         } else if allowAutoPoll {
             if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 10.0) {

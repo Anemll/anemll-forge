@@ -9480,9 +9480,12 @@ static double m4_slru_trim_cold_core(
     size_t sys_wired = 0, sys_total = 0;
     const bool sys_wired_high = (sys_wired_thresh > 0.0) &&
         q4_m4_state::system_wired_exceeds(sys_wired_thresh, &sys_wired, &sys_total);
+    const double wired_pre_frac = q4h_m4_system_wired_frac();
+    // If both kernel wired RAM (< 66%) and per-process headroom (>= 1800 MiB) are already healthy,
+    // stop trimming — avoids chopping SLRU down to 50% hit rate on delayed/duplicate OS signals.
+    if (wired_pre_frac < 0.66 && avail_now >= (1800ULL << 20)) return 0.0;
     // On OS CRITICAL (level >= 2), iOS may be hitting system-wide vm-pageshortage (e.g. high compressor + wired)
-    // even while per-process os_proc_available_memory() still reports >= 1500 MiB and wired alone < 76%.
-    // Never ignore an explicit OS CRITICAL signal!
+    // even while per-process os_proc_available_memory() still reports >= 1500 MiB and wired alone < 74%.
     if (!is_critical && avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
 
     size_t filled_bytes = 0;
@@ -9519,13 +9522,17 @@ static double m4_slru_trim_cold_core(
     }
     // On explicit OS CRITICAL (>= 2), guarantee a meaningful release step even if per-process avail looked healthy
     // (handles system-wide vm-pageshortage caused by high kernel compressor or sibling apps/daemons).
+    // Now that IOGPU actually unwires trimmed pages, 18-28% (~1.0 GB) drops wired ~79% -> ~68% without killing SLRU hit rate!
     if (is_critical) {
-        const double min_release_frac = is_emergency ? 0.35 : 0.22;
+        const double min_release_frac = is_emergency ? 0.28 : 0.18;
         const size_t min_step = (size_t)((double)filled_bytes * min_release_frac);
         if (deficit < min_step) deficit = min_step;
     }
     double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
-    const double eff_min_keep = gentle_wired_only ? std::max(min_keep_frac, 0.88) : min_keep_frac;
+    // Only allow dropping below min_keep_frac on imminent per-process Jetsam (< 700 MiB avail).
+    const double eff_min_keep = (avail_now < (700ULL << 20))
+        ? std::min(min_keep_frac, 0.30)
+        : (gentle_wired_only ? std::max(min_keep_frac, 0.88) : min_keep_frac);
     if (keep_frac < eff_min_keep) keep_frac = eff_min_keep;
     const double noop_thresh = is_critical ? 0.96 : (gentle_wired_only ? 0.96 : 0.92);
     if (keep_frac > noop_thresh) return 0.0;
@@ -9664,7 +9671,8 @@ static double m4_slru_trim_cold_core(
     const double wired_post = q4h_m4_system_wired_frac();
     double rec_mb = reclaimed_bytes.load() / 1048576.0;
     if (apply_soft_cap && rec_mb > 0.0 && eng->m4_state) {
-        ((q4_m4_state *)eng->m4_state)->slru_soft_cap_until = CFAbsoluteTimeGetCurrent() + 90.0;
+        const double hold_sec = (wired_post < 0.66 && avail_post >= (2000ULL << 20)) ? 45.0 : 90.0;
+        ((q4_m4_state *)eng->m4_state)->slru_soft_cap_until = CFAbsoluteTimeGetCurrent() + hold_sec;
     }
     printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB | wired: %.0f%% -> %.0f%%%s\n",
            tag, kept_slots_total.load(), evicted_slots_total.load(),
@@ -9955,10 +9963,10 @@ void q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng) {
     const double now = CFAbsoluteTimeGetCurrent();
     if (now < s->slru_soft_cap_until) return;
     const size_t avail = m4_avail_memory_bytes();
-    // Step active_slots back up gradually (+8% every 90s) when per-process headroom is healthy
-    // (>= 2200 MiB) and the caller verified no recent pressure signals. Never exceed the active
-    // KV-sharing cap (slru_kv_cap_slots[il]) when context is above 16K.
-    if (avail >= (2200ULL << 20)) {
+    const double wired = q4h_m4_system_wired_frac();
+    // Step active_slots back up gradually (+12% every 45s) when both headroom (>= 2000 MiB)
+    // and kernel wired (< 68%) are healthy. Never exceed the active KV-sharing cap above 16K.
+    if (avail >= (2000ULL << 20) && wired < 0.68) {
         bool all_full = true;
         int new_active_total = 0, cap_total = 0;
         for (int il = 0; il < 40; il++) {
@@ -9967,7 +9975,7 @@ void q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng) {
                              ? s->slru_kv_cap_slots[il] : lru.n_slots;
             int cur = (lru.active_slots > 0 && lru.active_slots <= lru.n_slots) ? lru.active_slots : lru.n_slots;
             if (cur < kv_lim) {
-                int step = std::max(1, (int)ceil((double)lru.n_slots * 0.08));
+                int step = std::max(1, (int)ceil((double)lru.n_slots * 0.12));
                 cur = std::min(kv_lim, cur + step);
                 lru.active_slots = cur;
             }
@@ -9975,7 +9983,7 @@ void q4h_m4_maybe_relax_slru_cap(q4h_engine_t *eng) {
             new_active_total += cur;
             cap_total += kv_lim;
         }
-        s->slru_soft_cap_until = all_full ? 0.0 : (now + 90.0);
+        s->slru_soft_cap_until = all_full ? 0.0 : (now + 45.0);
         printf("[q4h_slru_cap] stepped soft cap -> %d/%d slots (avail=%.0f MiB)\n",
                new_active_total, cap_total, avail / 1048576.0);
         fflush(stdout);
