@@ -2132,6 +2132,7 @@ struct q4_m4_state {
     id<MTLBuffer>                buf_m3u_idx_blocks     = nil;
     id<MTLBuffer>                buf_m3u_dec_scores     = nil;
     id<MTLBuffer>                buf_m3u_dec_blocks     = nil;
+    id<MTLResidencySet>          m3u_residency_set      = nil;
     id<MTLComputePipelineState>  pso_m3u_qsa_pre     = nil;   // FP16 KV prefill attention, 4 tokens/TG
     id<MTLComputePipelineState>  pso_m3u_gdn_prep    = nil;   // M3U in-place GDN Q/K L2-norm + beta/log_g
     id<MTLComputePipelineState>  pso_m3u_gdn_c8      = nil;   // M3U register-resident C=8 GDN recurrence
@@ -5933,13 +5934,14 @@ static inline void m4_encode_qsa_decode(
                 m4_conc_barrier(enc);
 
                 const uint32_t n_kblk = (qa.pos_start + qa.T) / 4u;
-                QsaIdxBatchArgsHost ia = { qa.pos_start, qa.T, qa.T, n_kblk };
+                const uint32_t n_kblk_al = (n_kblk + 3u) & ~3u;
+                QsaIdxBatchArgsHost ia = { qa.pos_start, qa.T, qa.T, n_kblk_al };
                 [enc setComputePipelineState:s->pso_m3u_idx_scores_dec];
                 [enc setBuffer:s->buf_m3u_iq_f16     offset:0 atIndex:0];
                 [enc setBuffer:idx.pooled            offset:0 atIndex:1];
                 [enc setBuffer:s->buf_m3u_dec_scores offset:0 atIndex:2];
                 [enc setBytes:&ia length:sizeof(ia) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(n_kblk, qa.T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((n_kblk + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 m4_conc_barrier(enc);
 
                 [enc setComputePipelineState:s->pso_m3u_idx_sel_dec];
@@ -6144,11 +6146,12 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
         const bool ok_idx = m4_m3u_append_qsa_index_cb(eng, s, cb, enc, q, qa, /*reuse_x_f16=*/true);
         const uint32_t n_qblk = (uT + 3u) / 4u;
         const uint32_t n_kblk = (qa.pos_start + uT) / 4u;
+        const uint32_t n_kblk_al = (n_kblk + 3u) & ~3u;
         if (ok_idx && n_kblk > 512u && s->pso_m3u_qsa_sparse_pf) {
             const auto &idx = s->m3u_qsa_idx[q];
             const size_t iq_f32_b = (size_t)uT * 512u * sizeof(float);
             const size_t iq_f16_b = (size_t)uT * 512u * sizeof(uint16_t);
-            const size_t sc_b     = (size_t)n_qblk * (size_t)n_kblk * sizeof(uint32_t);
+            const size_t sc_b     = (size_t)n_qblk * (size_t)n_kblk_al * sizeof(uint32_t);
             const size_t bl_b     = (size_t)n_qblk * 512u * sizeof(uint32_t);
             if (!s->buf_m3u_iq_f32 || s->buf_m3u_iq_f32.length < iq_f32_b)
                 s->buf_m3u_iq_f32 = [eng->dev newBufferWithLength:iq_f32_b options:MTLResourceStorageModePrivate];
@@ -6172,7 +6175,7 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
                 [enc setBytes:&qa length:sizeof(qa) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(4, uT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                QsaIdxBatchArgsHost ia = { qa.pos_start, uT, n_qblk, n_kblk };
+                QsaIdxBatchArgsHost ia = { qa.pos_start, uT, n_qblk, n_kblk_al };
                 [enc setComputePipelineState:s->pso_m3u_idx_scores_pf];
                 [enc setBuffer:s->buf_m3u_iq_f16     offset:0 atIndex:0];
                 [enc setBuffer:idx.pooled            offset:0 atIndex:1];
@@ -6508,6 +6511,7 @@ static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLCompu
         [enc setBuffer:idx.pooled offset:0 atIndex:2];
         [enc setBytes:&qa length:sizeof(qa) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (s->m3u_opt) m4_conc_barrier(enc);
     }
     return true;
 }
@@ -6520,23 +6524,43 @@ static void m4_draft_attention(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeC
     }
     auto &idx = s->draft_index;
     m4_encode_dense_mm(enc, s, eng->dev, idx.query, eng->buf_cur_f32, 0, idx.query_f32, 0, 1);
+    if (s->m3u_opt) m4_conc_barrier(enc);
     [enc setComputePipelineState:idx.normalize];
     [enc setBuffer:idx.query_f32 offset:0 atIndex:0];
     [enc setBuffer:s->dense_bufs[idx.qn.buf_idx] offset:idx.qn.off atIndex:1];
     [enc setBuffer:idx.query_f16 offset:0 atIndex:2];
     [enc setBytes:&qa length:sizeof(qa) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (s->m3u_opt) m4_conc_barrier(enc);
     const uint32_t n = idx.filled / 4;
-    [enc setComputePipelineState:idx.score];
-    [enc setBuffer:idx.query_f16 offset:0 atIndex:0];
-    [enc setBuffer:idx.pooled offset:0 atIndex:1];
-    [enc setBuffer:idx.scores offset:0 atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    [enc setComputePipelineState:idx.select];
-    [enc setBuffer:idx.scores offset:0 atIndex:0];
-    [enc setBuffer:idx.blocks offset:0 atIndex:1];
-    [enc setBytes:&n length:sizeof(n) atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (s->m3u_opt && s->pso_m3u_idx_scores_dec && s->pso_m3u_idx_sel_dec) {
+        const uint32_t n_al = (n + 3u) & ~3u;
+        QsaIdxBatchArgsHost ia = { idx.filled, 1u, 1u, n_al };
+        [enc setComputePipelineState:s->pso_m3u_idx_scores_dec];
+        [enc setBuffer:idx.query_f16 offset:0 atIndex:0];
+        [enc setBuffer:idx.pooled    offset:0 atIndex:1];
+        [enc setBuffer:idx.scores    offset:0 atIndex:2];
+        [enc setBytes:&ia length:sizeof(ia) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((n + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        m4_conc_barrier(enc);
+        [enc setComputePipelineState:s->pso_m3u_idx_sel_dec];
+        [enc setBuffer:idx.scores offset:0 atIndex:0];
+        [enc setBuffer:idx.blocks offset:0 atIndex:1];
+        [enc setBytes:&ia length:sizeof(ia) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m4_conc_barrier(enc);
+    } else {
+        [enc setComputePipelineState:idx.score];
+        [enc setBuffer:idx.query_f16 offset:0 atIndex:0];
+        [enc setBuffer:idx.pooled offset:0 atIndex:1];
+        [enc setBuffer:idx.scores offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc setComputePipelineState:idx.select];
+        [enc setBuffer:idx.scores offset:0 atIndex:0];
+        [enc setBuffer:idx.blocks offset:0 atIndex:1];
+        [enc setBytes:&n length:sizeof(n) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
     QsaFullArgsHost reduced = qa;
     reduced.pos_start = 2048 + idx.filled % 4 - 1;
     m4_encode_qsa_decode(eng, s, enc, q, reduced, &idx);
@@ -7897,7 +7921,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 auto alloc = [&](size_t len) { return m4_alloc_reclaimable_buf(eng->dev, len); };
                 idx.raw = alloc(size_t(s->max_ctx) * 128 * sizeof(float));
                 idx.pooled = alloc((s->max_ctx / 4) * 128 * sizeof(uint16_t));
-                idx.scores = alloc((s->max_ctx / 4) * sizeof(uint32_t));
+                idx.scores = alloc((((s->max_ctx / 4) + 3u) & ~3u) * sizeof(uint32_t));
                 idx.query_f32 = alloc(512 * sizeof(float));
                 idx.query_f16 = alloc(512 * sizeof(uint16_t));
                 idx.blocks = alloc(513 * sizeof(uint32_t));
@@ -7932,7 +7956,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 ix.pooled = m4_alloc_reclaimable_buf(eng->dev, (size_t)(s->max_ctx / 4) * 128u * sizeof(uint16_t));
                 if (!ix.raw || !ix.pooled) { all_ok = false; break; }
             }
-            s->buf_m3u_dec_scores = [eng->dev newBufferWithLength:(size_t)8 * (size_t)(s->max_ctx / 4) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+            s->buf_m3u_dec_scores = [eng->dev newBufferWithLength:(size_t)8 * (size_t)(((s->max_ctx / 4) + 3u) & ~3u) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
             s->buf_m3u_dec_blocks = [eng->dev newBufferWithLength:(size_t)8 * 513u * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
             if (all_ok && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
                 s->m3u_qsa_sparse = true;
@@ -8277,6 +8301,76 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         return false;
     }
 #endif
+    // M3 Ultra persistent MTLResidencySet attached to eng->queue: keeps all resident weights/KV/experts
+    // permanently wired in the GPU MMU so Cycle 1 after prefill has ZERO 27-42 ms IOGPU wiring stall!
+#if !TARGET_OS_IPHONE
+    if (s->m3u_opt && eng->all_experts_resident) {
+        const char *res_env = getenv("Q4H_M3U_RESIDENCY");
+        if (!res_env || atoi(res_env) != 0) {
+            if (@available(macOS 15.0, *)) {
+                if ([eng->dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
+                    double tr0 = CFAbsoluteTimeGetCurrent();
+                    MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+                    desc.label = @"Q4 M3U persistent model";
+                    desc.initialCapacity = s->dense_bufs.size() + 160;
+                    NSError *err = nil;
+                    id<MTLResidencySet> set = [eng->dev newResidencySetWithDescriptor:desc error:&err];
+                    if (set) {
+                        auto add_b = [&](id<MTLBuffer> b) {
+                            if (b && b.length > 0 && ![set containsAllocation:b]) [set addAllocation:b];
+                        };
+                        for (id<MTLBuffer> db : s->dense_bufs) add_b(db);
+                        for (int il = 0; il < Q4_N_LAYER; ++il) add_b(s->mmap_experts[il].buf);
+                        add_b(eng->buf_slru);
+                        add_b(s->mtp_experts);
+                        add_b(eng->buf_mtp_slru);
+                        add_b(s->buf_draft_q40);
+                        add_b(eng->buf_small);
+                        add_b(s->buf_tok_embd_bf16);
+                        for (int q = 0; q < M4_N_QSA; ++q) {
+                            add_b(s->qsa_k[q]); add_b(s->qsa_v[q]);
+                            add_b(s->qsa_ks[q]); add_b(s->qsa_vs[q]);
+                        }
+                        for (int g = 0; g < M4_N_GDN; ++g) {
+                            add_b(s->gdn_rec_state[0][g]); add_b(s->gdn_rec_state[1][g]);
+                            add_b(s->gdn_conv_state[g]);   add_b(s->gdn_conv_bak[g]);
+                            add_b(s->gdn_step_kvbg[g]);    add_b(s->gdn_qkv_saved[g]);
+                        }
+                        for (int qi = 0; qi < 10; ++qi) {
+                            add_b(s->m3u_qsa_idx[qi].pooled);
+                            add_b(s->m3u_qsa_idx[qi].raw);
+                        }
+                        add_b(s->draft_index.pooled);
+                        add_b(s->draft_index.raw);
+                        add_b(s->draft_index.scores);
+                        add_b(s->draft_index.blocks);
+                        add_b(s->buf_m3u_dec_scores);
+                        add_b(s->buf_m3u_dec_blocks);
+                        add_b(eng->qsa_buf_splitk_o);
+                        add_b(eng->qsa_buf_splitk_ml);
+                        add_b(eng->buf_cur_f16);
+                        add_b(eng->buf_moe_act);
+                        add_b(eng->buf_moe_out);
+                        add_b(eng->buf_moe_down_tmp);
+                        add_b(s->buf_logits);
+                        add_b(s->buf_am_idx);
+                        add_b(s->buf_am_val);
+                        add_b(s->buf_mtp_batch_toks);
+                        add_b(s->buf_mtp_batch_margins);
+                        [set commit];
+                        [set requestResidency];
+                        [eng->queue addResidencySet:set];
+                        s->m3u_residency_set = set;
+                        printf("[q4h_m4] M3U persistent residency set: %lu bufs, %.1f GiB wired in %.1f ms\n",
+                               (unsigned long)set.allocationCount,
+                               (double)set.allocatedSize / (1024.0 * 1024.0 * 1024.0),
+                               (CFAbsoluteTimeGetCurrent() - tr0) * 1000.0);
+                    }
+                }
+            }
+        }
+    }
+#endif
     // 1-CB GPU IOMMU page-table pre-wire for persistent buffers so first prompt has ZERO cold L00 stall!
     @autoreleasepool {
         id<MTLCommandBuffer> wcb = q4h_new_cb(eng->queue);
@@ -8323,6 +8417,15 @@ void q4h_m4_free(q4h_engine_t *eng) {
     eng->tok_embd_mmap = nullptr;
     auto *s = (q4_m4_state *)eng->m4_state;
     m4_end_decode_residency(s);
+#if !TARGET_OS_IPHONE
+    if (s->m3u_residency_set) {
+        if (@available(macOS 15.0, *)) {
+            if (eng->queue) [eng->queue removeResidencySet:s->m3u_residency_set];
+            [s->m3u_residency_set endResidency];
+        }
+        s->m3u_residency_set = nil;
+    }
+#endif
     m4_join_ple(s);
     if (auto naps = eng->delayed_polls.load(std::memory_order_relaxed))
         printf("[q4h_m4] poll lead_us=%d waits=%llu\n", q4h_poll_lead_us(), naps);
@@ -8428,11 +8531,13 @@ void q4h_m4_reset(q4h_engine_t *eng) {
         memset(s->gdn_rec_state[0][g].contents, 0, s->gdn_rec_state[0][g].length);
         memset(s->gdn_rec_state[1][g].contents, 0, s->gdn_rec_state[1][g].length);
     }
-    for (int q = 0; q < M4_N_QSA; q++) {
-        if (s->qsa_k[q])  ::madvise(s->qsa_k[q].contents,  s->qsa_k[q].length,  MADV_FREE);
-        if (s->qsa_v[q])  ::madvise(s->qsa_v[q].contents,  s->qsa_v[q].length,  MADV_FREE);
-        if (s->qsa_ks[q]) ::madvise(s->qsa_ks[q].contents, s->qsa_ks[q].length, MADV_FREE);
-        if (s->qsa_vs[q]) ::madvise(s->qsa_vs[q].contents, s->qsa_vs[q].length, MADV_FREE);
+    if (!s->m3u_residency_set) {
+        for (int q = 0; q < M4_N_QSA; q++) {
+            if (s->qsa_k[q])  ::madvise(s->qsa_k[q].contents,  s->qsa_k[q].length,  MADV_FREE);
+            if (s->qsa_v[q])  ::madvise(s->qsa_v[q].contents,  s->qsa_v[q].length,  MADV_FREE);
+            if (s->qsa_ks[q]) ::madvise(s->qsa_ks[q].contents, s->qsa_ks[q].length, MADV_FREE);
+            if (s->qsa_vs[q]) ::madvise(s->qsa_vs[q].contents, s->qsa_vs[q].length, MADV_FREE);
+        }
     }
     // Restore full SLRU active_slots once lazy QSA KV tail is MADV_FREE'd (unless under active pressure cap).
     s->slru_kv_share_bucket = 0;
