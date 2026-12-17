@@ -2993,6 +2993,132 @@ kernel void moe_down_f16_str40_m3u_t(
         *(device half4 *)(down_tmp + (size_t)sh_tk[j] * 2048 + (r0 + col4 * 4)) = half4(base_str4[idx4] * sh_wt[j]);
     }
 }
+
+static inline short moe_mma_lane_fm_m3u(ushort l) { return ((l / 4) & 4) + ((l / 2) % 4); }
+static inline short moe_mma_lane_fn_m3u(ushort l) { return ((l / 4) & 2) * 2 + (l % 2) * 2; }
+
+// M3 Ultra Fused Gate+Up+SwiGLU STR=40 (NR0=32, NR1=32, 7.68 KB shmem, 8 accumulators, direct reg epilogue!)
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+kernel void moe_gu_fused_f16_str40_m3u_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const half     *Xh          [[buffer(1)]],
+        device const int32_t  *act_slots   [[buffer(2)]],
+        device const uint32_t *pair_offs   [[buffer(3)]],
+        device const uint32_t *pair_tk     [[buffer(4)]],
+        device       half     *moe_act     [[buffer(5)]],
+        constant     MoeMmArgs &a          [[buffer(6)]],
+        threadgroup  char     *shmem       [[threadgroup(0)]], // 8192 B (2560 sa_g + 2560 sa_u + 2560 sb)
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 32, NK = 32, STR = 40;
+    const uint ai = tgpig.x;
+    const int  r0 = (int)tgpig.y * NR0;
+    if ((a.n_active != 0u && ai >= a.n_active) || r0 >= 512) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0) return;
+
+    threadgroup uint sh_tk[32];
+    if (tiitg < cnt) sh_tk[tiitg] = pair_tk[p0 + tiitg];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup half *sa_g = (threadgroup half *)(shmem);
+    threadgroup half *sa_u = (threadgroup half *)(shmem + NR0 * STR * sizeof(half));
+    threadgroup half *sb   = (threadgroup half *)(shmem + 2 * NR0 * STR * sizeof(half));
+
+    const bool  is_up = (tiitg >= 64);
+    const short t64   = (short)(tiitg & 63);
+    const short lr0   = t64 >> 1;
+    const short il0   = t64 & 1;
+    const short r1_b  = (short)(tiitg >> 2);
+    const short lr1   = (r1_b < (short)cnt) ? r1_b : (short)(cnt - 1);
+    const short iy    = 8 * (short)(tiitg & 3);
+
+    const int32_t  slot   = act_slots[ai];
+    const uint64_t off    = is_up ? a.off_up    : a.off_gate;
+    const uint64_t stride = is_up ? a.stride_up : a.stride_gate;
+    device const block_t *xw = (device const block_t *)(slab + off + (size_t)slot * stride) + (size_t)(r0 + lr0) * 8;
+    device const half    *y  = Xh + (size_t)(sh_tk[lr1] >> 3) * 2048 + iy;
+
+    const bool sg_active = (cnt > 16) || (sgitg < 2);
+    threadgroup half4 *sa4 = (threadgroup half4 *)((is_up ? sa_u : sa_g) + lr0 * STR + il0 * 16);
+    threadgroup half4 *sb4 = (threadgroup half4 *)(sb + r1_b * STR + iy);
+
+    simdgroup_half8x8  mb[2], mg[2], mu[2];
+    simdgroup_float8x8 mcg[4], mcu[4];
+    #pragma unroll
+    for (short i = 0; i < 4; i++) {
+        mcg[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        mcu[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    short il = il0;
+    for (int loop_k = 0; loop_k < 2048; loop_k += NK) {
+        half4x4 tw;
+        float dl = deq_fn(xw, il, tw);
+        if (dl != 1.0f) {
+            const half hdl = half(dl);
+            tw[0] *= hdl; tw[1] *= hdl; tw[2] *= hdl; tw[3] *= hdl;
+        }
+        device const half4 *y4 = (device const half4 *)y;
+        const half4 yv0 = y4[0], yv1 = y4[1];
+        y += NK;
+
+        il = (il + 2 < 16) ? (il + 2) : (il & 1);
+        if (il < 2) xw += 1;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        sa4[0] = tw[0]; sa4[1] = tw[1]; sa4[2] = tw[2]; sa4[3] = tw[3];
+        sb4[0] = yv0;   sb4[1] = yv1;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_active) {
+            threadgroup const half *lsmg = sa_g + (sgitg & 1) * 16 * STR;
+            threadgroup const half *lsmu = sa_u + (sgitg & 1) * 16 * STR;
+            threadgroup const half *lsmb = sb   + (sgitg >> 1) * 16 * STR;
+            #pragma unroll
+            for (short ik = 0; ik < NK / 8; ik++) {
+                simdgroup_barrier(mem_flags::mem_none);
+                simdgroup_load(mb[0], lsmb + 0 * STR + ik * 8, STR, 0, false);
+                simdgroup_load(mb[1], lsmb + 8 * STR + ik * 8, STR, 0, false);
+                simdgroup_load(mg[0], lsmg + 0 * STR + ik * 8, STR, 0, true);
+                simdgroup_load(mg[1], lsmg + 8 * STR + ik * 8, STR, 0, true);
+                simdgroup_load(mu[0], lsmu + 0 * STR + ik * 8, STR, 0, true);
+                simdgroup_load(mu[1], lsmu + 8 * STR + ik * 8, STR, 0, true);
+                simdgroup_barrier(mem_flags::mem_none);
+                simdgroup_multiply_accumulate(mcg[0], mb[0], mg[0], mcg[0]);
+                simdgroup_multiply_accumulate(mcg[1], mb[0], mg[1], mcg[1]);
+                simdgroup_multiply_accumulate(mcg[2], mb[1], mg[0], mcg[2]);
+                simdgroup_multiply_accumulate(mcg[3], mb[1], mg[1], mcg[3]);
+                simdgroup_multiply_accumulate(mcu[0], mb[0], mu[0], mcu[0]);
+                simdgroup_multiply_accumulate(mcu[1], mb[0], mu[1], mcu[1]);
+                simdgroup_multiply_accumulate(mcu[2], mb[1], mu[0], mcu[2]);
+                simdgroup_multiply_accumulate(mcu[3], mb[1], mu[1], mcu[3]);
+            }
+        }
+    }
+
+    if (sg_active) {
+        const ushort tiisg = tiitg & 31u;
+        const int row_base = (int)(sgitg >> 1) * 16 + (int)moe_mma_lane_fm_m3u(tiisg);
+        const int col_base = (int)(sgitg & 1)  * 16 + (int)moe_mma_lane_fn_m3u(tiisg);
+        #pragma unroll
+        for (short i = 0; i < 4; i++) {
+            const int j = row_base + (int)(i >> 1) * 8;
+            const int c = col_base + (int)(i & 1)  * 8;
+            if (j < (int)cnt) {
+                const float2 g2 = float2(mcg[i].thread_elements()[0], mcg[i].thread_elements()[1]);
+                const float2 u2 = float2(mcu[i].thread_elements()[0], mcu[i].thread_elements()[1]);
+                *(device half2 *)(moe_act + (size_t)sh_tk[j] * 512 + r0 + c) = half2((g2 / (1.0f + fast::exp(-g2))) * u2);
+            }
+        }
+    }
+}
 #endif // !Q4_HAS_TENSOR
 
 #ifdef Q4_HAS_TENSOR
@@ -3491,7 +3617,10 @@ kernel void moe_gu_split_f16_str40_m3u_t<BLOCK_T, DEQ_FN>( \
     device const uint8_t *, device const half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
 template [[host_name("moe_down_f16_str40_m3u_" #TAG)]] \
 kernel void moe_down_f16_str40_m3u_t<BLOCK_T, DEQ_FN>( \
-    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort);
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort); \
+template [[host_name("moe_gu_fused_f16_str40_m3u_" #TAG)]] \
+kernel void moe_gu_fused_f16_str40_m3u_t<BLOCK_T, DEQ_FN>( \
+    device const uint8_t *, device const half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort);
 INSTANTIATE_MOE_M3U(q4_K,    block_q4_K,    dequantize_q4_K)
 INSTANTIATE_MOE_M3U(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs_fp)
 INSTANTIATE_MOE_M3U(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs_fp)

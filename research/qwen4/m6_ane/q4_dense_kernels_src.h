@@ -8805,8 +8805,11 @@ kernel void qsa_index_scores_dec_m3u(
     }
 }
 
-// Sparse+Dense Zero-Spill M3U Prefill QSA Attention (TOK=4, QDEV=1, mo[16], 22.5 KiB shmem):
-// Dense for n_vis_blk <= 512 (<= 2K); top-512 block-4 sparse (64 tiles + 1 local tile) past 2K!
+// Sparse+Dense Zero-Spill M3U Prefill QSA Attention v6 (TOK=2, 8 SGs, mo[2][4]=8, 2x4 QK + 2x4 PV):
+//   - mo[2][4] = 8 FP32 matrices (half the reg pressure of mo[16] -> high occupancy, zero spill!)
+//   - 2x4 MMA tiling in Q@K^T (8 D-eighths x 32 keys, 1.33 MMA/load) & 2x4 in P@V (2x less V loads)
+//   - KW=264 bank-conflict-free tiles, uint4 16B K/V loads, 8-SG parallel softmax (2 rows/SG), 4 barriers/tile
+//   - Dense for n_vis_blk <= 512 (<= 2K); top-512 block-4 sparse (64 tiles + 1 local tile) past 2K!
 kernel void qsa_attend_sparse_prefill_m3u(
         device       half  *q_in    [[buffer(0)]], // [T, 16, 256]
         device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
@@ -8815,44 +8818,50 @@ kernel void qsa_attend_sparse_prefill_m3u(
         device       float *o_out   [[buffer(4)]], // [T, 16, 256]
         constant     QsaFullArgs &a [[buffer(5)]],
         device const uint  *blocks  [[buffer(6)]], // [n_qblk, 512]
-        threadgroup  char  *shmem   [[threadgroup(0)]], // 22528 B
+        threadgroup  char  *shmem   [[threadgroup(0)]], // 26368 B
         uint3  tgpig [[threadgroup_position_in_grid]],
         uint3  tpg   [[threadgroups_per_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr int TOK = 4, NT = 256, KW = 256, KW4 = 64;
+    constexpr int KW = 264;
     const float scale_log2e = (1.0f / 16.0f) * 1.4426950408889634f;
     const int kvh = (int)tgpig.x;
-    const int yb  = (int)(tpg.y - 1u - tgpig.y);
-    const int t0  = yb * TOK;
+    const int y2  = (int)(tpg.y - 1u - tgpig.y);
+    const int yb  = y2 >> 1;
+    const int t0  = y2 * 2;
     if (kvh >= 2 || t0 >= (int)a.T) return;
 
-    const int  t_local     = (int)(sgitg >> 1);
-    const int  half_id     = (int)(sgitg & 1);
+    const int  d_off2      = (int)sgitg * 32;
+    const int  sm_t        = (int)(sgitg >> 2);
+    const int  sm_r0       = (int)(sgitg & 3) * 2;
     const uint tid         = (uint)sgitg * 32u + (uint)tiisg;
-    const int  my_t        = min(t0 + t_local, (int)a.T - 1);
-    const int  my_seq_len  = (int)a.pos_start + my_t + 1;
-    const int  max_seq_len = (int)a.pos_start + min(t0 + TOK - 1, (int)a.T - 1) + 1;
-    const int  d_off       = half_id * 128;
+    const int  kr_base     = (int)(tid >> 5);
+    const int  kc8         = (int)(tid & 31u);
+    const int  tA          = min(t0 + 0, (int)a.T - 1);
+    const int  tB          = min(t0 + 1, (int)a.T - 1);
+    const int  max_seq_len = (int)a.pos_start + tB + 1;
+    const int  sm_seq_len  = (int)a.pos_start + ((sm_t == 0) ? tA : tB) + 1;
 
-    const int  n_vis_blk = ((int)a.pos_start + t0) / 4;
+    const int  n_vis_blk = ((int)a.pos_start + yb * 4) / 4;
     const bool is_sparse = (n_vis_blk > 512);
     const int  n_tiles   = is_sparse ? 65 : ((max_seq_len + 31) / 32);
 
-    threadgroup half  *sh_kv  = (threadgroup half  *)(shmem);
-    threadgroup float *sh_s   = (threadgroup float *)(shmem + 16384);
-    threadgroup half  *sh_p   = (threadgroup half  *)(shmem + 16384 + TOK * 256 * 4);
-    threadgroup float *sh_s_t = sh_s + t_local * 256;
-    threadgroup half  *sh_p_t = sh_p + t_local * 256;
-    device const half *q_dev_t = q_in + ((size_t)my_t * 16 + (size_t)kvh * 8) * 256;
+    threadgroup half  *sh_kv = (threadgroup half  *)(shmem);           // 32 * 264 * 2 = 16896 B
+    threadgroup half  *sh_s  = (threadgroup half  *)(shmem + 16896);   // 8 * 2 * 256 * 2 = 8192 B
+    threadgroup half  *sh_p  = (threadgroup half  *)(shmem + 25088);   // 2 * 256 * 2  =  1024 B
+    threadgroup float *sh_eo = (threadgroup float *)(shmem + 26112);   // 2 * 8 * 4    =    64 B
+    device const half *q_dev_A = q_in + ((size_t)tA * 16 + (size_t)kvh * 8) * 256 + d_off2;
+    device const half *q_dev_B = q_in + ((size_t)tB * 16 + (size_t)kvh * 8) * 256 + d_off2;
     device const uint *blk_row = blocks + (size_t)yb * 512u;
 
-    float m_row[8], l_row[8];
+    float m_row0 = -1e30f, m_row1 = -1e30f;
+    float l_row0 = 0.0f,   l_row1 = 0.0f;
+    simdgroup_float8x8 mo[2][4];
     #pragma unroll
-    for (int r = 0; r < 8; r++) { m_row[r] = -1e30f; l_row[r] = 0.0f; }
-    simdgroup_float8x8 mo[16];
-    #pragma unroll
-    for (int d = 0; d < 16; d++) mo[d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (int t = 0; t < 2; t++) {
+        #pragma unroll
+        for (int d = 0; d < 4; d++) mo[t][d] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
     const short fm = mma_lane_fm(tiisg);
     const short fn = mma_lane_fn(tiisg);
 
@@ -8861,93 +8870,148 @@ kernel void qsa_attend_sparse_prefill_m3u(
         const bool sparse_local = is_sparse && (tile == 64);
         const int  j_base       = sparse_local ? (n_vis_blk * 4) : (tile * 32);
 
-        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
-            int kr  = idx4 >> 6;
-            int kc4 = idx4 & 63;
-            int j   = sparse_main ? (int)(blk_row[tile * 8 + (kr >> 2)] * 4u + (uint)(kr & 3)) : (j_base + kr);
-            ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
-                ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc4]
-                : half4(0.0h);
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int kr = kr_base + r * 8;
+            const int j  = sparse_main ? (int)(blk_row[tile * 8 + (kr >> 2)] * 4u + (uint)(kr & 3)) : (j_base + kr);
+            *(threadgroup uint4 *)(sh_kv + kr * KW + kc8 * 8) = (sparse_main || j < max_seq_len)
+                ? ((device const uint4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc8]
+                : uint4(0u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_float8x8 ms[2];
-        ms[0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-        ms[1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        simdgroup_float8x8 ms[2][4];
         #pragma unroll
-        for (int dd = 0; dd < 32; dd++) {
-            simdgroup_half8x8 mq, mk0, mk1;
-            simdgroup_load(mq,  q_dev_t + dd * 8, 256, 0, false);
-            simdgroup_load(mk0, sh_kv + (half_id * 16 + 0) * KW + dd * 8, KW, 0, true);
-            simdgroup_load(mk1, sh_kv + (half_id * 16 + 8) * KW + dd * 8, KW, 0, true);
-            simdgroup_multiply_accumulate(ms[0], mq, mk0, ms[0]);
-            simdgroup_multiply_accumulate(ms[1], mq, mk1, ms[1]);
-        }
-
-        #pragma unroll
-        for (int bk = 0; bk < 2; bk++) simdgroup_store(ms[bk], sh_s_t + half_id * 16 + bk * 8, 32, 0, false);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const bool key_valid = sparse_main || (j_base + (int)tiisg < my_seq_len);
-        float exp_row[8];
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            float sc = key_valid ? (sh_s_t[r * 32 + tiisg] * scale_log2e) : -1e30f;
-            float rmax = simd_max(sc);
-            float m_new = max(m_row[r], rmax);
-            float eo = (m_new > -1e29f) ? fast::exp2(m_row[r] - m_new) : 0.0f;
-            float w  = key_valid ? fast::exp2(sc - m_new) : 0.0f;
-            l_row[r] = l_row[r] * eo + simd_sum(w);
-            m_row[r] = m_new;
-            exp_row[r] = eo;
-            if (half_id == 0) sh_p_t[r * 32 + tiisg] = half(w);
-        }
-        const float eo_my = exp_row[fm];
-        if (eo_my != 1.0f) {
+        for (int t = 0; t < 2; t++) {
             #pragma unroll
-            for (int d = 0; d < 16; d++) {
-                mo[d].thread_elements()[0] *= eo_my;
-                mo[d].thread_elements()[1] *= eo_my;
+            for (int b = 0; b < 4; b++) ms[t][b] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+        #pragma unroll
+        for (int dd = 0; dd < 4; dd++) {
+            const int dc = d_off2 + dd * 8;
+            simdgroup_half8x8 mq0, mq1, mk0, mk1, mk2, mk3;
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_load(mq0, q_dev_A + dd * 8, 256, 0, false);
+            simdgroup_load(mq1, q_dev_B + dd * 8, 256, 0, false);
+            simdgroup_load(mk0, sh_kv + 0  * KW + dc, KW, 0, true);
+            simdgroup_load(mk1, sh_kv + 8  * KW + dc, KW, 0, true);
+            simdgroup_load(mk2, sh_kv + 16 * KW + dc, KW, 0, true);
+            simdgroup_load(mk3, sh_kv + 24 * KW + dc, KW, 0, true);
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(ms[0][0], mq0, mk0, ms[0][0]);
+            simdgroup_multiply_accumulate(ms[0][1], mq0, mk1, ms[0][1]);
+            simdgroup_multiply_accumulate(ms[0][2], mq0, mk2, ms[0][2]);
+            simdgroup_multiply_accumulate(ms[0][3], mq0, mk3, ms[0][3]);
+            simdgroup_multiply_accumulate(ms[1][0], mq1, mk0, ms[1][0]);
+            simdgroup_multiply_accumulate(ms[1][1], mq1, mk1, ms[1][1]);
+            simdgroup_multiply_accumulate(ms[1][2], mq1, mk2, ms[1][2]);
+            simdgroup_multiply_accumulate(ms[1][3], mq1, mk3, ms[1][3]);
+        }
+        #pragma unroll
+        for (int t = 0; t < 2; t++) {
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                simdgroup_half8x8 hs;
+                hs.thread_elements()[0] = half(ms[t][b].thread_elements()[0]);
+                hs.thread_elements()[1] = half(ms[t][b].thread_elements()[1]);
+                simdgroup_store(hs, sh_s + ((int)sgitg * 2 + t) * 256 + b * 8, 32, 0, false);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
-            int vr  = idx4 >> 6;
-            int vc4 = idx4 & 63;
-            int j   = sparse_main ? (int)(blk_row[tile * 8 + (vr >> 2)] * 4u + (uint)(vr & 3)) : (j_base + vr);
-            ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
-                ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[vc4]
-                : half4(0.0h);
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int vr = kr_base + r * 8;
+            const int j  = sparse_main ? (int)(blk_row[tile * 8 + (vr >> 2)] * 4u + (uint)(vr & 3)) : (j_base + vr);
+            *(threadgroup uint4 *)(sh_kv + vr * KW + kc8 * 8) = (sparse_main || j < max_seq_len)
+                ? ((device const uint4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc8]
+                : uint4(0u);
+        }
+        {
+            const bool key_valid = sparse_main || (j_base + (int)tiisg < sm_seq_len);
+            threadgroup half *sh_p_t = sh_p + sm_t * 256;
+            const int o0 = (sm_r0 + 0) * 32 + (int)tiisg;
+            float raw0 = 0.0f;
+            #pragma unroll
+            for (int d8 = 0; d8 < 8; d8++) raw0 += float(sh_s[(d8 * 2 + sm_t) * 256 + o0]);
+            float sc0    = key_valid ? (raw0 * scale_log2e) : -1e30f;
+            float m_new0 = max(m_row0, simd_max(sc0));
+            float eo0    = (m_new0 > -1e29f) ? fast::exp2(m_row0 - m_new0) : 0.0f;
+            float w0     = key_valid ? fast::exp2(sc0 - m_new0) : 0.0f;
+            l_row0 = l_row0 * eo0 + simd_sum(w0);
+            m_row0 = m_new0;
+            sh_p_t[o0] = half(w0);
+            if (tiisg == 0) sh_eo[sm_t * 8 + sm_r0 + 0] = eo0;
+
+            const int o1 = (sm_r0 + 1) * 32 + (int)tiisg;
+            float raw1 = 0.0f;
+            #pragma unroll
+            for (int d8 = 0; d8 < 8; d8++) raw1 += float(sh_s[(d8 * 2 + sm_t) * 256 + o1]);
+            float sc1    = key_valid ? (raw1 * scale_log2e) : -1e30f;
+            float m_new1 = max(m_row1, simd_max(sc1));
+            float eo1    = (m_new1 > -1e29f) ? fast::exp2(m_row1 - m_new1) : 0.0f;
+            float w1     = key_valid ? fast::exp2(sc1 - m_new1) : 0.0f;
+            l_row1 = l_row1 * eo1 + simd_sum(w1);
+            m_row1 = m_new1;
+            sh_p_t[o1] = half(w1);
+            if (tiisg == 0) sh_eo[sm_t * 8 + sm_r0 + 1] = eo1;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_half8x8 mp[4];
         #pragma unroll
-        for (int bk = 0; bk < 4; bk++) simdgroup_load(mp[bk], sh_p_t + bk * 8, 32, 0, false);
-        #pragma unroll
-        for (int d = 0; d < 16; d++) {
-            #pragma unroll
-            for (int bk = 0; bk < 4; bk++) {
-                simdgroup_half8x8 mv;
-                simdgroup_load(mv, sh_kv + (bk * 8) * KW + d_off + d * 8, KW, 0, false);
-                simdgroup_multiply_accumulate(mo[d], mp[bk], mv, mo[d]);
+        for (int t = 0; t < 2; t++) {
+            const float eo = sh_eo[t * 8 + fm];
+            if (eo != 1.0f) {
+                #pragma unroll
+                for (int d = 0; d < 4; d++) {
+                    mo[t][d].thread_elements()[0] *= eo;
+                    mo[t][d].thread_elements()[1] *= eo;
+                }
             }
+        }
+        #pragma unroll
+        for (int bk = 0; bk < 4; bk++) {
+            simdgroup_half8x8 mp0, mp1, mv[4];
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_load(mp0, sh_p + 0 * 256 + bk * 8, 32, 0, false);
+            simdgroup_load(mp1, sh_p + 1 * 256 + bk * 8, 32, 0, false);
+            simdgroup_load(mv[0], sh_kv + (bk * 8) * KW + d_off2 + 0,  KW, 0, false);
+            simdgroup_load(mv[1], sh_kv + (bk * 8) * KW + d_off2 + 8,  KW, 0, false);
+            simdgroup_load(mv[2], sh_kv + (bk * 8) * KW + d_off2 + 16, KW, 0, false);
+            simdgroup_load(mv[3], sh_kv + (bk * 8) * KW + d_off2 + 24, KW, 0, false);
+            simdgroup_barrier(mem_flags::mem_none);
+            simdgroup_multiply_accumulate(mo[0][0], mp0, mv[0], mo[0][0]);
+            simdgroup_multiply_accumulate(mo[0][1], mp0, mv[1], mo[0][1]);
+            simdgroup_multiply_accumulate(mo[0][2], mp0, mv[2], mo[0][2]);
+            simdgroup_multiply_accumulate(mo[0][3], mp0, mv[3], mo[0][3]);
+            simdgroup_multiply_accumulate(mo[1][0], mp1, mv[0], mo[1][0]);
+            simdgroup_multiply_accumulate(mo[1][1], mp1, mv[1], mo[1][1]);
+            simdgroup_multiply_accumulate(mo[1][2], mp1, mv[2], mo[1][2]);
+            simdgroup_multiply_accumulate(mo[1][3], mp1, mv[3], mo[1][3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (t0 + t_local < (int)a.T) {
-        const float inv_l = (l_row[fm] > 0.0f) ? (1.0f / l_row[fm]) : 0.0f;
-        const int qh = kvh * 8 + (int)fm;
-        device const float *g_row = g_in  + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
-        device       float *o_row = o_out + ((size_t)my_t * 16 + (size_t)qh) * 256 + d_off;
-        #pragma unroll
-        for (int d = 0; d < 16; d++) {
-            int c0 = d * 8 + (int)fn;
-            float2 g2 = *(device const float2 *)(g_row + c0);
-            float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
-            *(device float2 *)(o_row + c0) = o2 / (1.0f + fast::exp(-g2));
+    if (tiisg == 0) {
+        sh_eo[sm_t * 8 + sm_r0 + 0] = (l_row0 > 0.0f) ? (1.0f / l_row0) : 0.0f;
+        sh_eo[sm_t * 8 + sm_r0 + 1] = (l_row1 > 0.0f) ? (1.0f / l_row1) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int qh = kvh * 8 + (int)fm;
+    #pragma unroll
+    for (int t = 0; t < 2; t++) {
+        if (t0 + t < (int)a.T) {
+            const float inv_l = sh_eo[t * 8 + fm];
+            device const float *g_row = g_in  + ((size_t)(t0 + t) * 16 + (size_t)qh) * 256 + d_off2;
+            device       float *o_row = o_out + ((size_t)(t0 + t) * 16 + (size_t)qh) * 256 + d_off2;
+            #pragma unroll
+            for (int d = 0; d < 4; d++) {
+                int c0 = d * 8 + (int)fn;
+                float2 g2 = *(device const float2 *)(g_row + c0);
+                float2 o2 = float2(mo[t][d].thread_elements()[0], mo[t][d].thread_elements()[1]) * inv_l;
+                *(device float2 *)(o_row + c0) = o2 / (1.0f + fast::exp(-g2));
+            }
         }
     }
 }

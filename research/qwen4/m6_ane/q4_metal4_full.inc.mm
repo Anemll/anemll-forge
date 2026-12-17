@@ -2164,6 +2164,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_m3u_grp4_f16    = nil;
     id<MTLComputePipelineState>  pso_m3u_gu_split[32]     = {};
     id<MTLComputePipelineState>  pso_m3u_gu_split_f16[32] = {};
+    id<MTLComputePipelineState>  pso_m3u_gu_fused_f16[32] = {};
     id<MTLComputePipelineState>  pso_m3u_down_f16[32]     = {};
     id<MTLComputePipelineState>  pso_m3u_dense_x2h   = nil;
     id<MTLComputePipelineState>  pso_m3u_deq_f16[32] = {};
@@ -6391,8 +6392,8 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
                 [enc setBuffer:s->buf_gdn_out        offset:0 atIndex:4];
                 [enc setBytes:&qa length:sizeof(qa) atIndex:5];
                 [enc setBuffer:s->buf_m3u_idx_blocks offset:0 atIndex:6];
-                [enc setThreadgroupMemoryLength:22528 atIndex:0];
-                [enc dispatchThreadgroups:MTLSizeMake(2, n_qblk, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                [enc setThreadgroupMemoryLength:26368 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1u) / 2u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 return;
             }
         }
@@ -7831,6 +7832,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         for (const auto &t : m3u_types) {
             s->pso_m3u_gu_split[t.tp]     = mk_moe([NSString stringWithFormat:@"moe_gu_split_mm_m3u_%s", t.tag]);
             s->pso_m3u_gu_split_f16[t.tp] = mk_moe([NSString stringWithFormat:(m3u_str40 ? @"moe_gu_split_f16_str40_m3u_%s" : @"moe_gu_split_f16_m3u_%s"), t.tag]);
+            s->pso_m3u_gu_fused_f16[t.tp] = mk_moe([NSString stringWithFormat:@"moe_gu_fused_f16_str40_m3u_%s", t.tag]);
             s->pso_m3u_down_f16[t.tp]     = mk_moe([NSString stringWithFormat:(m3u_str40 ? @"moe_down_f16_str40_m3u_%s" : @"moe_down_f16_m3u_%s"), t.tag]);
         }
         if (!s->pso_m3u_x_to_half || !s->pso_m3u_swiglu) {
@@ -11737,6 +11739,11 @@ static void m4_hybrid_run_gpu_layers_impl(
                             [enc dispatchThreads:MTLSizeMake(Q4_D / 4, (NSUInteger)T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                         } else {
                             const uint32_t n4      = (uint32_t)((size_t)T * Q4_D / 4);
+                            static int s_m3u_moe_mode = -1;
+                            if (s_m3u_moe_mode < 0) {
+                                const char *emm = getenv("Q4H_M3U_MOE_MODE");
+                                s_m3u_moe_mode = emm ? atoi(emm) : 1;
+                            }
                             [enc setComputePipelineState:s->pso_m3u_grp_pf];
                             [enc setBuffer:eng->buf_r_ids         offset:0 atIndex:0];
                             [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:1];
@@ -11767,38 +11774,67 @@ static void m4_hybrid_run_gpu_layers_impl(
                                        (uint64_t)EL.slot_bytes, (uint64_t)EL.slot_bytes, (uint64_t)EL.slot_bytes, uT, 0u };
                             }
 
-                            [enc setComputePipelineState:s->pso_m3u_gu_split_f16[EL.gate_type]];
-                            [enc setBuffer:slab_buf               offset:0 atIndex:0];
-                            [enc setBuffer:s->buf_m3u_xh          offset:0 atIndex:1];
-                            [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:2];
-                            [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:3];
-                            [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:4];
-                            [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:5];
-                            [enc setBytes:&ma length:sizeof(ma) atIndex:6];
-                            [enc setThreadgroupMemoryLength:8192 atIndex:0];
-                            [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_gu
-                                                   indirectBufferOffset:0
-                                                  threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            if (s_m3u_moe_mode >= 1 && s->pso_m3u_gu_fused_f16[EL.gate_type]) {
+                                [enc setComputePipelineState:s->pso_m3u_gu_fused_f16[EL.gate_type]];
+                                [enc setBuffer:slab_buf               offset:0 atIndex:0];
+                                [enc setBuffer:s->buf_m3u_xh          offset:0 atIndex:1];
+                                [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:2];
+                                [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:3];
+                                [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:4];
+                                [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:5];
+                                [enc setBytes:&ma length:sizeof(ma) atIndex:6];
+                                [enc setThreadgroupMemoryLength:8192 atIndex:0];
+                                [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_gu
+                                                       indirectBufferOffset:0
+                                                      threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
-                            [enc setComputePipelineState:s->pso_m3u_swiglu_f16];
-                            [enc setBuffer:eng->buf_moe_down_tmp offset:0 atIndex:0];
-                            [enc setBuffer:eng->buf_moe_act      offset:0 atIndex:1];
-                            [enc setBytes:&n_pairs length:4 atIndex:2];
-                            [enc dispatchThreads:MTLSizeMake(Q4_FF / 4, n_pairs, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                [enc setComputePipelineState:s->pso_m3u_down_f16[EL.down_type]];
+                                [enc setBuffer:slab_buf               offset:0 atIndex:0];
+                                [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:1];
+                                [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
+                                [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:3];
+                                [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:4];
+                                [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:5];
+                                [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:6];
+                                [enc setBytes:&ma length:sizeof(ma) atIndex:7];
+                                [enc setThreadgroupMemoryLength:8192 atIndex:0];
+                                [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_dn
+                                                       indirectBufferOffset:0
+                                                      threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            } else {
+                                [enc setComputePipelineState:s->pso_m3u_gu_split_f16[EL.gate_type]];
+                                [enc setBuffer:slab_buf               offset:0 atIndex:0];
+                                [enc setBuffer:s->buf_m3u_xh          offset:0 atIndex:1];
+                                [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:2];
+                                [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:3];
+                                [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:4];
+                                [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:5];
+                                [enc setBytes:&ma length:sizeof(ma) atIndex:6];
+                                [enc setThreadgroupMemoryLength:8192 atIndex:0];
+                                [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_gu
+                                                       indirectBufferOffset:0
+                                                      threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
 
-                            [enc setComputePipelineState:s->pso_m3u_down_f16[EL.down_type]];
-                            [enc setBuffer:slab_buf               offset:0 atIndex:0];
-                            [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:1];
-                            [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
-                            [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:3];
-                            [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:4];
-                            [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:5];
-                            [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:6];
-                            [enc setBytes:&ma length:sizeof(ma) atIndex:7];
-                            [enc setThreadgroupMemoryLength:8192 atIndex:0];
-                            [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_dn
-                                                   indirectBufferOffset:0
-                                                  threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                                [enc setComputePipelineState:s->pso_m3u_swiglu_f16];
+                                [enc setBuffer:eng->buf_moe_down_tmp offset:0 atIndex:0];
+                                [enc setBuffer:eng->buf_moe_act      offset:0 atIndex:1];
+                                [enc setBytes:&n_pairs length:4 atIndex:2];
+                                [enc dispatchThreads:MTLSizeMake(Q4_FF / 4, n_pairs, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                                [enc setComputePipelineState:s->pso_m3u_down_f16[EL.down_type]];
+                                [enc setBuffer:slab_buf               offset:0 atIndex:0];
+                                [enc setBuffer:eng->buf_moe_act       offset:0 atIndex:1];
+                                [enc setBuffer:eng->buf_r_wts         offset:0 atIndex:2];
+                                [enc setBuffer:eng->buf_moe_grp_slots offset:0 atIndex:3];
+                                [enc setBuffer:eng->buf_moe_grp_offs  offset:0 atIndex:4];
+                                [enc setBuffer:eng->buf_moe_grp_tk    offset:0 atIndex:5];
+                                [enc setBuffer:eng->buf_moe_down_tmp  offset:0 atIndex:6];
+                                [enc setBytes:&ma length:sizeof(ma) atIndex:7];
+                                [enc setThreadgroupMemoryLength:8192 atIndex:0];
+                                [enc dispatchThreadgroupsWithIndirectBuffer:s->buf_moe_ind_dn
+                                                       indirectBufferOffset:0
+                                                      threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                            }
 
                             [enc setComputePipelineState:eng->pso_moe_reduce8_f16];
                             [enc setBuffer:eng->buf_moe_down_tmp offset:0 atIndex:0];
