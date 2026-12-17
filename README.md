@@ -3,7 +3,7 @@
 ![Anemll Forge v0.2.1: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
 > **Status: `v0.2.1` (branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
 > **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on supported iPhones/iPads (**iOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
@@ -22,7 +22,10 @@
   - **1-Click `pi` Setup:** Auto-registers provider/model config with `thinking_budget`, `reasoning_effort`, `preserve_thinking` (~99.8% KV-cache reuse across thinking turns), and context-scaled `compaction.modelOverrides`.
   - **Agentic Reliability & Sustained Speed:** Cross-turn repeated tool-call loop breaker (zero KV invalidation), 4096-token compaction summary floor, cross-platform `ProcessInfo` `[.userInitiated, .latencyCritical]` activity assertion + explicit `.userInitiated` request dispatch, throttled 2 Hz Server Mode UI updates, and fast pure-Swift XML tool-call streaming.
 - **Native macOS (`AnemllForgeMac`), iPad Pro (M4), & Unified Multi-Chip `HardwareProfile`:**
-  - Added full support and chip-tuned profiles for **M5 Max (`h17c`)**, **M6 (`h18g`)**, **M5 (`h17g`)**, **M4 Pro / iPad Pro M4 (`h16g`)**, **M3 Ultra (`h15d`)**, and **iPhone 15 Pro Max (`A17 Pro`, `h16p`)** alongside **A20 Pro (`h19p`)** and **A19 Pro (`h18p`)**, with external SSD weight folder selection on macOS and automatic Low Power Mode tuning.
+  - Added full support and chip-tuned profiles for **MacBook Neo (`A18 Pro`, `h17p`, 8 GB)**, **M5 Max (`h17c`)**, **M6 (`h18g`)**, **M5 (`h17g`)**, **M4 Pro / iPad Pro M4 (`h16g`)**, **M3 Ultra (`h15d`)**, and **iPhone 15 Pro Max (`A17 Pro`, `h16p`)** alongside **A20 Pro (`h19p`)** and **A19 Pro (`h18p`)**, with external SSD weight folder selection on macOS and automatic Low Power Mode tuning.
+- **MacBook Neo (`Apple A18 Pro h17p`, 8 GB Fanless) 3-Way Heterogeneous Streaming (`ANE + Apple9 GPU + CPU AMX`):**
+  - Tuned 8 GB swap-free streaming defaults (**`2.75 GB` target / `1920 MiB` SLRU** in app, `1792 MiB` CLI, `96` MTP slots, **`KV8`** default, `spin_us=0`, `preempt_prefetch=2`, **Mode-1 single-ANE** `40L` decode ShExp) — eliminating ~70 GB XNU swap thrashing while keeping single-pass 4K prefill (`10.08 GB` SSD read).
+  - Added **CPU AMX (`Accelerate cblas_sgemm`)** heterogeneous prefill offload (`Q4H_A18_AMX=1`, `40L` `Q8_0` ShExp overlapped behind GPU MoE + `10L` `BF16` QSA `K/V` overlapped behind GPU `attn_q`), Apple9 4-tok/TG `K8`/`KV8` QSA prefill kernels (`qsa_attend_prefill_m3u_k8`/`kv8`), and dedicated `30L` H17 ANE `p128` GDN prefill → **`231.83 tok/s`** 4K prefill (`17.54 s`, `+118.7%` vs pure GPU), **`11.9–12.7 tok/s`** Tetris HTML5 decode, and **`9.5–10.8 tok/s`** C11 decode.
 - **Resident 8-Way MoE & Wide-GPU Metal 4 NAX Kernels (`32+ GB` Systems):**
   - Added **Resident** memory mode (hardwired MoE + `MTP7` speculative decoding, fused single-TG router+top-k, zero-TG-mem 2-row-pipelined `Q4_0` argmax, widened QSA split-K, software-pipelined `moe_gu`/`moe_down` & `hc_down`).
   - Verified peak macOS Resident speeds: **M5 Max (`h17c`, 40-core NAX)** `355–392 tok/s` decode (`15.3–15.9 ms/cyc`), `3,556 / 3,385 tok/s` 4K/8K prefill; **M3 Ultra (`h15d`)** `317 tok/s` decode, `1,043 tok/s` 4K prefill; **M5 (`h17g`)** `125.7 tok/s` decode.
@@ -304,6 +307,17 @@ Measured on physical **iPhone 17 Pro (`iPhone18,1`, A19 Pro `h18p`, iOS 27.2)** 
 | **4K Prefill (`4,067 tok`, `16K ctx`)** | **430.7–455.9 tok/s** | `8.92–9.44 s`, `2.4×` lower energy vs 30L single-ANE, `avail=3.65–4.47 GB`, exact `FORGE-NAX-4096` |
 | **8K Prefill (`8,034 tok`, `16K ctx`)** | **395.92 tok/s** | `20.29 s`, `-44%` energy vs 30L single-ANE, exact `FORGE-NAX-8192` (`0cc060cb111dddd5`) |
 
+### MacBook Neo (`Apple A18 Pro h17p`, 8 GB RAM, Mode-1 ANE + Apple9 GPU + CPU AMX, macOS 27.4)
+
+Measured on physical fanless **MacBook Neo (`Mac17,5`, Apple A18 Pro `h17p`, 8 GB unified RAM, 5-core Apple9 GPU, macOS 27.4)** out-of-the-box (`0L ANE GDN + 40L Mode-1 ANE ShExp` decode, `30L Mode-1 ANE p128 GDN + 40L CPU AMX ShExp + 10L CPU AMX QSA K/V + Apple9 GPU MoE` prefill, `KV8`, `96` MTP slots, `spin_us=0`, `preempt_prefetch=2`):
+
+| Workload (`MacBook Neo`, 8 GB Streaming) | Speed | Cycle / Telemetry Notes |
+| --- | ---: | --- |
+| **4K Prefill (`4,067 tok`, `16K ctx`)** | **231.83 tok/s** | `17.54 s` (`+118.7%` vs `105.98 t/s` pure GPU), `930` ANE calls (`4.4 ms` host), single-pass `10.08 GB` SSD, `PASSKEY PASS` |
+| **Tetris HTML5 (`n=128`, 3-run sustained)** | **12.70 / 12.35 / 11.87 tok/s** | `90.4%` MTP5 accept (`5.29 tok/cyc`), `HeadWall=25.2 ms`, `comp=205–444 MB`, zero swap cliff |
+| **C11 Code (`n=128`, Cold / Warm)** | **9.53 / 9.64 tok/s** | `320 ms` warm med cycle (`10.83 tok/s` when `nominal`), `17.13 tok/s` short prefill (`+37.5%`), `HeadWall=26.3 ms` |
+| **Technical Prose (`n=128`, Cold / Warm)** | **7.11 / 6.51 tok/s** | `350 ms` warm med cycle, `16.2–18.6 tok/s` short prefill, `<50 MB/run` swap across 8-run suite |
+
 ### Key Project & Research Files
 - **Xcode Project (iOS `AnemllForge` & macOS `AnemllForgeMac`):** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
 - **SwiftUI App, OpenAI Server, Hardware Profiles, Local Agent Kernel & CoreAI ANE Runner:** [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
@@ -315,7 +329,7 @@ Measured on physical **iPhone 17 Pro (`iPhone18,1`, A19 Pro `h18p`, iOS 27.2)** 
 
 ## Known Preview (`v0.2.x`) Limitations
 
-- **Supported Hardware & OS:** Supports **iPhone 15 Pro Max (`A17 Pro`)**, **iPhone 17 Pro / Pro Max (`A19 Pro`)**, **iPhone 18 Pro / Pro Max / Duo (`A20 Pro`)**, **iPad Pro (`M4`)** on **iOS/iPadOS 27.0+**, and **Apple Silicon Macs (`M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** on **macOS 27.0+** using universal `.aimodel` bundles compiled natively on-device (or pure Metal 4 NAX / GPU on M3 Ultra & M5 Max).
+- **Supported Hardware & OS:** Supports **iPhone 15 Pro Max (`A17 Pro`)**, **iPhone 17 Pro / Pro Max (`A19 Pro`)**, **iPhone 18 Pro / Pro Max / Duo (`A20 Pro`)**, **iPad Pro (`M4`)** on **iOS/iPadOS 27.0+**, and **Apple Silicon Macs (`MacBook Neo A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** on **macOS 27.0+** using universal `.aimodel` bundles compiled natively on-device (or pure Metal 4 NAX / GPU on M3 Ultra & M5 Max).
 - **Download Footprint (`~27.0–28.4 GB`):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, `0.51 GB` `small_weights.bin`, and `0.13 GB` (`h18p`) or `1.54 GB` (`h19p`) of universal CoreAI ANE `.aimodel` bundles.
 - **Thermal & Long-Session Variance:** Sustained cold decode after very long prompts and thermal throttling under back-to-back long mobile prefills remain active areas of optimization.
 
