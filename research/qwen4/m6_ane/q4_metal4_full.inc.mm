@@ -2123,6 +2123,9 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_m3u_idx_sel_dec    = nil;
     id<MTLComputePipelineState>  pso_m3u_qsa_sparse_pf  = nil;
     id<MTLComputePipelineState>  pso_m3u_qsa_sparse_dec = nil;
+    id<MTLComputePipelineState>  pso_m3u_mtp_eh_f16     = nil;
+    id<MTLBuffer>                buf_m3u_mtp_toks       = nil;
+    id<MTLBuffer>                buf_m3u_mtp_pend       = nil;
     id<MTLBuffer>                buf_m3u_iq_f32         = nil;
     id<MTLBuffer>                buf_m3u_iq_f16         = nil;
     id<MTLBuffer>                buf_m3u_idx_scores     = nil;
@@ -2139,6 +2142,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_m3u_mhc_deq         = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_act         = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_up          = nil;
+    id<MTLComputePipelineState>  pso_m3u_shexp_swiglu    = nil;
     id<MTLComputePipelineState>  pso_m3u_x_to_half   = nil;
     id<MTLComputePipelineState>  pso_m3u_swiglu      = nil;
     id<MTLComputePipelineState>  pso_m3u_swiglu_f16  = nil;
@@ -3013,6 +3017,98 @@ static inline void m4_encode_shexp_cb(
         int t_off = 0) {
     const auto &L = s->layers[il];
     size_t cur_off = (size_t)t_off * Q4_D * sizeof(float);
+#if !TARGET_OS_IPHONE
+    if (cb && s->m3u_mps_dense && T >= 64 && s->pso_m3u_shexp_swiglu && s->pso_m3u_dense_x2h &&
+        L.sh_gate.type == L.sh_up.type && (L.sh_gate.type == Q4_TYPE_F16 || s->pso_m3u_deq_f16[L.sh_gate.type])) {
+        const size_t x_bytes = (size_t)T * Q4_D * sizeof(uint16_t);
+        const size_t w_bytes = (size_t)(2 * Q4_FF) * Q4_D * sizeof(uint16_t);
+        if (!s->buf_m3u_x_f16 || s->buf_m3u_x_f16.length < x_bytes)
+            s->buf_m3u_x_f16 = [eng->dev newBufferWithLength:x_bytes options:MTLResourceStorageModePrivate];
+        if (!s->buf_m3u_w_f16 || s->buf_m3u_w_f16.length < w_bytes)
+            s->buf_m3u_w_f16 = [eng->dev newBufferWithLength:w_bytes options:MTLResourceStorageModePrivate];
+        if (s->buf_m3u_x_f16 && s->buf_m3u_w_f16) {
+            const uint32_t uT = (uint32_t)T;
+            const uint32_t n4 = (uint32_t)(((size_t)T * Q4_D) >> 2);
+            [enc setComputePipelineState:s->pso_m3u_dense_x2h];
+            [enc setBuffer:eng->buf_cur_f32 offset:cur_off atIndex:0];
+            [enc setBuffer:s->buf_m3u_x_f16 offset:0       atIndex:1];
+            [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            const int qt = L.sh_gate.type;
+            const uint32_t rbytes = (uint32_t)q4_row_size(qt, Q4_D);
+            const size_t half_w = (size_t)Q4_FF * Q4_D * sizeof(uint16_t);
+            if (qt != Q4_TYPE_F16) {
+                DenseMMArgsHost ag = { L.sh_gate.off, Q4_D, Q4_FF, uT, 1.0f, 0u, rbytes };
+                [enc setComputePipelineState:s->pso_m3u_deq_f16[qt]];
+                [enc setBuffer:s->dense_bufs[L.sh_gate.buf_idx] offset:0 atIndex:0];
+                [enc setBuffer:s->buf_m3u_w_f16                 offset:0 atIndex:1];
+                [enc setBytes:&ag length:sizeof(ag) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(Q4_D >> 4, Q4_FF, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+
+                DenseMMArgsHost au = { L.sh_up.off, Q4_D, Q4_FF, uT, 1.0f, 0u, rbytes };
+                [enc setBuffer:s->dense_bufs[L.sh_up.buf_idx] offset:0      atIndex:0];
+                [enc setBuffer:s->buf_m3u_w_f16               offset:half_w atIndex:1];
+                [enc setBytes:&au length:sizeof(au) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(Q4_D >> 4, Q4_FF, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+            } else {
+                const uint32_t nw4 = (uint32_t)(half_w / 8);
+                [enc setComputePipelineState:s->pso_m3u_dense_x2h];
+                (void)nw4; // sh_gate/sh_up are quantized in Qwen4-35B-A3B
+            }
+            if (qt != Q4_TYPE_F16) {
+                [enc endEncoding];
+                if (!s->m3u_mps_cache) s->m3u_mps_cache = [NSMutableDictionary new];
+                NSString *skey = [NSString stringWithFormat:@"sh_gu_f16:%d", T];
+                MPSMatrixMultiplication *smm = s->m3u_mps_cache[skey];
+                if (!smm) {
+                    smm = [[MPSMatrixMultiplication alloc] initWithDevice:eng->dev
+                                                            transposeLeft:NO
+                                                           transposeRight:YES
+                                                               resultRows:(NSUInteger)T
+                                                            resultColumns:(NSUInteger)(2 * Q4_FF)
+                                                          interiorColumns:(NSUInteger)Q4_D
+                                                                    alpha:1.0
+                                                                     beta:0.0];
+                    s->m3u_mps_cache[skey] = smm;
+                }
+                MPSMatrixDescriptor *dA = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)T
+                                                                                columns:Q4_D
+                                                                               rowBytes:Q4_D * 2
+                                                                               dataType:MPSDataTypeFloat16];
+                MPSMatrixDescriptor *dB = [MPSMatrixDescriptor matrixDescriptorWithRows:(2 * Q4_FF)
+                                                                                columns:Q4_D
+                                                                               rowBytes:Q4_D * 2
+                                                                               dataType:MPSDataTypeFloat16];
+                MPSMatrixDescriptor *dC = [MPSMatrixDescriptor matrixDescriptorWithRows:(NSUInteger)T
+                                                                                columns:(2 * Q4_FF)
+                                                                               rowBytes:(2 * Q4_FF) * 2
+                                                                               dataType:MPSDataTypeFloat16];
+                MPSMatrix *mA = [[MPSMatrix alloc] initWithBuffer:s->buf_m3u_x_f16 offset:0 descriptor:dA];
+                MPSMatrix *mB = [[MPSMatrix alloc] initWithBuffer:s->buf_m3u_w_f16 offset:0 descriptor:dB];
+                MPSMatrix *mC = [[MPSMatrix alloc] initWithBuffer:s->buf_sh_g      offset:0 descriptor:dC];
+                [smm encodeToCommandBuffer:cb leftMatrix:mA rightMatrix:mB resultMatrix:mC];
+
+                enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:s->pso_m3u_shexp_swiglu];
+                [enc setBuffer:s->buf_sh_g      offset:0 atIndex:0];
+                [enc setBuffer:s->buf_m3u_x_f16 offset:0 atIndex:1];
+                [enc setBytes:&uT length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(Q4_FF / 4, uT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.sh_down, s->buf_sh_act, 0, s->buf_sh_out, cur_off, T, 0, 1.0f, /*reuse_x_f16=*/true);
+
+                [enc setComputePipelineState:s->pso_shexp_gate];
+                [enc setBuffer:eng->buf_cur_f32                     offset:cur_off atIndex:0];
+                [enc setBuffer:s->dense_bufs[L.sh_gate_inp.buf_idx] offset:L.sh_gate_inp.off atIndex:1];
+                [enc setBuffer:s->buf_sh_out                        offset:cur_off atIndex:2];
+                [enc setBytes:&uT length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, uT, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                return;
+            }
+        }
+    }
+#endif
     m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.sh_gate, eng->buf_cur_f32, cur_off, s->buf_sh_g, 0, T, 0, 1.0f, false);
     m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.sh_up,   eng->buf_cur_f32, cur_off, s->buf_sh_u, 0, T, 0, 1.0f, true);
 
@@ -6390,13 +6486,19 @@ static void m4_mtp_fill_eh_in_cpu(q4h_engine_t *eng, const int32_t *toks, int T,
 
 // Append projections using the same input as the draft K/V path. Recompute
 // any newly complete four-token group, including a split across two calls.
-static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
-                                  const QsaFullArgsHost &qa) {
+static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeCommandEncoder> __strong &enc,
+                                  const QsaFullArgsHost &qa, id<MTLCommandBuffer> cb = nil, bool reuse_x_f16 = false) {
     auto &idx = s->draft_index;
     if (!idx.raw || !qa.T || qa.pos_start > idx.filled || qa.pos_start >= uint32_t(s->max_ctx) ||
         qa.T > uint32_t(s->max_ctx) - qa.pos_start) return false;
-    m4_encode_dense_mm(enc, s, eng->dev, idx.key, eng->buf_cur_f32, 0, idx.raw,
-                       size_t(qa.pos_start) * 128 * sizeof(float), qa.T);
+    if (cb) {
+        m4_encode_dense_mm_cb(cb, enc, s, eng->dev, idx.key, eng->buf_cur_f32, 0, idx.raw,
+                              size_t(qa.pos_start) * 128 * sizeof(float), (int)qa.T, 0, 1.0f, reuse_x_f16);
+    } else {
+        m4_encode_dense_mm(enc, s, eng->dev, idx.key, eng->buf_cur_f32, 0, idx.raw,
+                           size_t(qa.pos_start) * 128 * sizeof(float), qa.T);
+    }
+    m4_conc_barrier(enc);
     idx.filled = qa.pos_start + qa.T;
     const uint32_t n = idx.filled / 4 - qa.pos_start / 4;
     if (n) {
@@ -6449,6 +6551,71 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
     const auto &L = s->layers[40];
     const auto &s_eh = eng->small_map.at("blk.40.nextn.eh_proj.weight");
     int q = L.qsa_idx;
+
+#if !TARGET_OS_IPHONE
+    // M3 Ultra GPU-side MTP KV catchup: eliminates CPU m4_mtp_fill_eh_in_cpu + 16 sync bubbles!
+    if (s->m3u_opt && s->m3u_mps_dense && T > Q4_MAX_T && !s->wf_active &&
+        s->pso_m3u_mtp_eh_f16 && s->buf_tok_embd_bf16) {
+        id<MTLBuffer> saved_h_buf = s->pf_saved_h ?: eng->buf_ple_key;
+        const size_t toks_b = (size_t)T * sizeof(int32_t);
+        if (!s->buf_m3u_mtp_toks || s->buf_m3u_mtp_toks.length < toks_b)
+            s->buf_m3u_mtp_toks = [eng->dev newBufferWithLength:std::max(toks_b, (size_t)4096 * 4) options:MTLResourceStorageModeShared];
+        if (!s->buf_m3u_mtp_pend)
+            s->buf_m3u_mtp_pend = [eng->dev newBufferWithLength:Q4_HC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
+        if (saved_h_buf && s->buf_m3u_mtp_toks && s->buf_m3u_mtp_pend) {
+            memcpy(s->buf_m3u_mtp_toks.contents, toks, toks_b);
+            memcpy(s->buf_m3u_mtp_pend.contents, eng->pending_h.data(), Q4_HC_DIM * sizeof(float));
+            const auto &s_enorm = eng->small_map.at("blk.40.nextn.enorm.weight");
+            const auto &s_hnorm = eng->small_map.at("blk.40.nextn.hnorm.weight");
+            const int max_sub = std::min(T, std::min(eng->scratch_cap_T, 2048));
+            const size_t eh_f16_b = (size_t)max_sub * Q4_HC * (2 * Q4_D) * sizeof(uint16_t);
+            if (!s->buf_m3u_x_f16 || s->buf_m3u_x_f16.length < eh_f16_b)
+                s->buf_m3u_x_f16 = [eng->dev newBufferWithLength:eh_f16_b options:MTLResourceStorageModePrivate];
+            if (s->buf_m3u_x_f16) {
+                id<MTLCommandBuffer> last_cb = nil;
+                int off = 0;
+                while (off < T) {
+                    @autoreleasepool {
+                    int sub = std::min(max_sub, T - off);
+                    uint32_t uSub = (uint32_t)sub;
+                    QsaFullArgsHost qa = { (uint32_t)(pos0 + off), uSub, (uint32_t)s->max_ctx };
+                    struct { uint32_t T, saved_off, use_pending_t0, _pad; } ea = {
+                        uSub, (uint32_t)off, use_pending_t0 ? 1u : 0u, 0u
+                    };
+                    id<MTLCommandBuffer> cb = q4h_new_cb(eng->queue);
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:s->pso_m3u_mtp_eh_f16];
+                    [enc setBuffer:s->buf_m3u_mtp_toks  offset:(size_t)off * sizeof(int32_t) atIndex:0];
+                    [enc setBuffer:s->buf_tok_embd_bf16 offset:s->tok_embd_buf_off           atIndex:1];
+                    [enc setBuffer:saved_h_buf          offset:0                             atIndex:2];
+                    [enc setBuffer:s->buf_m3u_mtp_pend  offset:0                             atIndex:3];
+                    [enc setBuffer:eng->buf_small       offset:s_enorm.offset                atIndex:4];
+                    [enc setBuffer:eng->buf_small       offset:s_hnorm.offset                atIndex:5];
+                    [enc setBuffer:s->buf_m3u_x_f16     offset:0                             atIndex:6];
+                    [enc setBytes:&ea length:sizeof(ea) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(uSub, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    m4_encode_raw_mm_cb(cb, enc, s, eng->dev, Q4_TYPE_F16, eng->buf_small, s_eh.offset,
+                                        2 * Q4_D, Q4_D, eng->buf_mtp_eh_in, 0, eng->buf_res_hc, 0, sub * Q4_HC,
+                                        1.0f, /*reuse_x_f16=*/true);
+                    m4_encode_hc_mix_cb(eng, s, cb, enc, 40, false, sub);
+                    m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.attn_k, eng->buf_cur_f32, 0, s->buf_k_in, 0, sub, 0, 1.0f, false);
+                    m4_encode_dense_mm_cb(cb, enc, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in, 0, sub, 0, 1.0f, true);
+                    m4_encode_qsa_prep_kv(s, enc, L, q, qa);
+                    m4_append_draft_index(eng, s, enc, qa, cb, /*reuse_x_f16=*/true);
+                    [enc endEncoding];
+                    [cb commit];
+                    last_cb = cb;
+                    off += sub;
+                    }
+                }
+                [last_cb waitUntilCompleted];
+                s->stats.ms_mtp += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+                return;
+            }
+        }
+    }
+#endif
 
     const float *saved_h_src = (T > M4_MAX_T)
         ? (const float *)(s->pf_saved_h ?: eng->buf_ple_key).contents : eng->saved_trunk_h.data();
@@ -7417,10 +7584,12 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             {Q4_TYPE_Q4_K, "q4_K"}, {Q4_TYPE_IQ2_XXS, "iq2_xxs"}, {Q4_TYPE_IQ2_XS, "iq2_xs"},
             {Q4_TYPE_IQ2_S, "iq2_s"}, {Q4_TYPE_IQ3_XXS, "iq3_xxs"}, {Q4_TYPE_IQ3_S, "iq3_s"},
             {Q4_TYPE_IQ1_S, "iq1_s"}, {Q4_TYPE_IQ1_M, "iq1_m"}};
+        const char *m3u_s40_env = getenv("Q4H_M3U_MOE_STR40");
+        const bool m3u_str40 = (!m3u_s40_env || atoi(m3u_s40_env) != 0);
         for (const auto &t : m3u_types) {
             s->pso_m3u_gu_split[t.tp]     = mk_moe([NSString stringWithFormat:@"moe_gu_split_mm_m3u_%s", t.tag]);
-            s->pso_m3u_gu_split_f16[t.tp] = mk_moe([NSString stringWithFormat:@"moe_gu_split_f16_m3u_%s", t.tag]);
-            s->pso_m3u_down_f16[t.tp]     = mk_moe([NSString stringWithFormat:@"moe_down_f16_m3u_%s", t.tag]);
+            s->pso_m3u_gu_split_f16[t.tp] = mk_moe([NSString stringWithFormat:(m3u_str40 ? @"moe_gu_split_f16_str40_m3u_%s" : @"moe_gu_split_f16_m3u_%s"), t.tag]);
+            s->pso_m3u_down_f16[t.tp]     = mk_moe([NSString stringWithFormat:(m3u_str40 ? @"moe_down_f16_str40_m3u_%s" : @"moe_down_f16_m3u_%s"), t.tag]);
         }
         if (!s->pso_m3u_x_to_half || !s->pso_m3u_swiglu) {
             fprintf(stderr, "[q4h_m4] WARN: M3 Ultra MoE prefill kernels unavailable (%s), using shared kernels\n",
@@ -7558,6 +7727,10 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_m3u_mhc_deq         = mk("mhc_deq_q8_f16_m3u");
         s->pso_m3u_mhc_act         = mk("mhc_down_act_f16_m3u");
         s->pso_m3u_mhc_up          = mk("m4_hc_up_mix_q8_f16_m3u");
+        const char *m3u_shf_env    = getenv("Q4H_M3U_SHEXP_FUSE");
+        if (!m3u_shf_env || atoi(m3u_shf_env) != 0)
+            s->pso_m3u_shexp_swiglu = mk("shexp_swiglu_f16_m3u");
+        s->pso_m3u_mtp_eh_f16      = mk("mtp_fill_eh_in_f16_m3u");
         if (s->pso_m3u_gdn_prep && s->pso_m3u_gdn_pipe12)
             printf("[q4h_m4] M3 Ultra pipelined-12 FP32-state GDN recurrence on (Q4H_M3U_GDN_PIPE=1)\n");
         else if (s->pso_m3u_gdn_prep && s->pso_m3u_gdn_c8)
@@ -7692,9 +7865,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // Check all optional tensors before adding any views. Fall back to
     // dense proposals on unsupported devices, files and context sizes.
     const char *sparse = getenv("Q4H_MTP_SPARSE");
-    if (sparse && !strcmp(sparse, "1") && s->duo_long && s->has_nax &&
+    const bool m3u_mtp_sparse = s->m3u_opt && !s->has_nax && s->kv_fmt == Q4H_KV_FP16 &&
+                                (!sparse || atoi(sparse) != 0) &&
+                                s->pso_gate_split_part && s->pso_gate_split_reduce &&
+                                s->pso_mv_t1[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536;
+    if (m3u_mtp_sparse || (sparse && !strcmp(sparse, "1") && s->duo_long && s->has_nax &&
         s->pso_gate_split_part && s->pso_gate_split_reduce && s->pso_mv_t1[Q4_TYPE_BF16] &&
-        s->pso_mm_nax[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536) {
+        s->pso_mm_nax[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536)) {
         auto &idx = s->draft_index;
         const auto &weights = eng->mtp_tensors.empty() || !s->mtp_mmap_ptr ? eng->gguf_tensors : eng->mtp_tensors;
         const std::string p = "blk.40.indexer.";
@@ -8794,7 +8971,8 @@ int32_t q4h_m4_prefill(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, b
         }
         if (s->pf_n_bufs > 0) m4_pf_release(s);
         m4_miss_banks_release(s);
-        if (s->scratch_cap_T > M4_MAX_T) m4_set_scratch_cap(eng, s, M4_MAX_T);
+        if (s->scratch_cap_T > M4_MAX_T && !(s->m3u_opt && eng->all_experts_resident))
+            m4_set_scratch_cap(eng, s, M4_MAX_T);
         s->pf_borrowed_slru = false;
     }
     double free_ms = (CFAbsoluteTimeGetCurrent() - t_free0) * 1000.0;
@@ -9887,7 +10065,8 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
         }
         if (s->pf_n_bufs > 0) m4_pf_release(s);
         m4_miss_banks_release(s);
-        if (s->scratch_cap_T > M4_MAX_T) m4_set_scratch_cap(eng, s, M4_MAX_T);
+        if (s->scratch_cap_T > M4_MAX_T && !(s->m3u_opt && eng->all_experts_resident))
+            m4_set_scratch_cap(eng, s, M4_MAX_T);
         if (s->kv_tail) m4_size_kv_tail(eng->dev, s, 0);
         s->pf_borrowed_slru = false;
     }
@@ -13251,7 +13430,8 @@ void q4h_m4_wf_end(q4h_engine_t *eng, int n_tiles_processed) {
         s->gdn_ping = (s->gdn_ping + n_tiles_processed) & 1;
         s->wf_active = false;
         s->wf_tile_cap = 0;
-        if (s->scratch_cap_T > M4_MAX_T) m4_set_scratch_cap(eng, s, M4_MAX_T);
+        if (s->scratch_cap_T > M4_MAX_T && !(s->m3u_opt && eng->all_experts_resident))
+            m4_set_scratch_cap(eng, s, M4_MAX_T);
     }
 }
 

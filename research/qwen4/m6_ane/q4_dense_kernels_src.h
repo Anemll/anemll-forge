@@ -1,5 +1,4 @@
 #pragma once
-// Auto-generated embedded Metal 4 shader source from q4_dense_kernels.metal
 static const char kQ4DenseMetalSource[] = R"Q4DENSE(
 // Standalone Self-Contained Metal 4 Dense + Attention + GDN + ShExp + mHC + PLE + LM Head Kernels for Qwen4-35B-A3B
 // V6 Apple-GPU Hardware simdgroup MMA + Function-Constant Unroll + half8x8 IQ4_XS/F16 + GPU PLE Edition:
@@ -7998,8 +7997,112 @@ kernel void mhc_down_act_f16_m3u(
     const uint tok = gid.y; // 0..T-1
     if (col >= 260u || tok >= T) return;
     const float v = lo_raw[(size_t)tok * 260 + col] * (w_di_sc[col] * 0.25f);
-    if (col < 256u) lo_f16[(size_t)tok * 256 + col] = half(v / (1.0f + exp(-v)));
+    if (col < 256u) lo_f16[(size_t)tok * 256 + col] = half(v / (1.0f + fast::exp(-v)));
     else            inj_out[(size_t)tok * 4 + (col - 256u)] = v;
+}
+
+// Fused ShExp SwiGLU from MPS FP16 [T, 1024] -> FP16 [T, 512] (directly feeds sh_down reuse_x_f16=true!)
+kernel void shexp_swiglu_f16_m3u(
+        device const half4 *gu_f16  [[buffer(0)]], // [T, 256] half4 (0..127 gate, 128..255 up)
+        device       half4 *act_f16 [[buffer(1)]], // [T, 128] half4
+        constant     uint  &T       [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint d4  = gid.x; // 0..127
+    const uint tok = gid.y; // 0..T-1
+    if (d4 >= 128u || tok >= T) return;
+    const float4 g = float4(gu_f16[(size_t)tok * 256u + d4]);
+    const float4 u = float4(gu_f16[(size_t)tok * 256u + 128u + d4]);
+    act_f16[(size_t)tok * 128u + d4] = half4((g / (1.0f + fast::exp(-g))) * u);
+}
+
+// GPU-side MTP eh_in prep directly to FP16 [T, 4, 4096] (eliminates CPU loop + 16 sync bubbles in MtpCu!)
+struct MtpEhArgsM3u {
+    uint T;
+    uint saved_off;
+    uint use_pending_t0;
+    uint _pad;
+};
+
+kernel void mtp_fill_eh_in_f16_m3u(
+        device const int    *tok_ids   [[buffer(0)]], // [T]
+        device const ushort *tok_embd  [[buffer(1)]], // [vocab, 2048] bf16
+        device const float  *saved_h   [[buffer(2)]], // [N, 8192]
+        device const float  *pend_h    [[buffer(3)]], // [8192]
+        device const float  *w_enorm   [[buffer(4)]], // [2048]
+        device const float  *w_hnorm   [[buffer(5)]], // [8192]
+        device       half   *eh_in_f16 [[buffer(6)]], // [T, 4, 4096] half
+        constant MtpEhArgsM3u &a       [[buffer(7)]],
+        uint  t   [[threadgroup_position_in_grid]],
+        uint  tid [[thread_index_in_threadgroup]]) {
+    if (t >= a.T) return;
+    const uint tok = (uint)tok_ids[t];
+    device const ushort *bf16 = tok_embd + (size_t)tok * 2048u;
+
+    // 1. Load & RMSNorm token embedding -> sh_e[2048] half (8 elems/thread)
+    float ev[8];
+    float sse = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint d = tid + k * 256u;
+        float v = as_type<float>(uint(bf16[d]) << 16);
+        ev[k] = v;
+        sse += v * v;
+    }
+    threadgroup float red[8];
+    const uint sg = tid >> 5, lane = tid & 31u;
+    float s_sg = simd_sum(sse);
+    if (lane == 0u) red[sg] = s_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_e = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) tot_e += red[i];
+    const float ie = rsqrt(tot_e / 2048.0f + 1e-6f);
+
+    threadgroup half sh_e[2048];
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint d = tid + k * 256u;
+        sh_e[d] = half(ev[k] * ie * w_enorm[d]);
+    }
+
+    // 2. Load & RMSNorm hidden state h[8192] (32 elems/thread = 8 float4s)
+    const uint g_t = a.saved_off + t;
+    device const float *h_ptr = (a.use_pending_t0 != 0u && g_t == 0u)
+        ? pend_h
+        : (saved_h + (size_t)(a.use_pending_t0 != 0u ? (g_t - 1u) : g_t) * 8192u);
+
+    float4 hv[8];
+    float ssh = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint idx4 = tid + k * 256u; // 0..2047 float4s
+        float4 v = ((device const float4 *)h_ptr)[idx4];
+        hv[k] = v;
+        ssh += dot(v, v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float h_sg = simd_sum(ssh);
+    if (lane == 0u) red[sg] = h_sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_h = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) tot_h += red[i];
+    const float ih = rsqrt(tot_h / 8192.0f + 1e-6f);
+
+    // 3. Write eh_in_f16[t, c=0..3, 0..4095] (first 2048 = sh_e, second 2048 = h_norm)
+    device half4 *dst4 = (device half4 *)(eh_in_f16 + (size_t)t * 16384u);
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        // 512 half4s of e + 512 half4s of h per stream c
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint d4 = tid + p * 256u; // 0..511
+            dst4[c * 1024u + d4] = ((threadgroup half4 *)sh_e)[d4];
+            const uint h_idx4 = c * 512u + d4;
+            const float4 wn = ((device const float4 *)w_hnorm)[h_idx4];
+            dst4[c * 1024u + 512u + d4] = half4(hv[c * 2u + p] * ih * wn);
+        }
+    }
 }
 
 kernel void m4_hc_up_mix_q8_f16_m3u(
@@ -8365,7 +8468,6 @@ kernel void qsa_attend_sparse_prefill_m3u(
     threadgroup half  *sh_p   = (threadgroup half  *)(shmem + 16384 + TOK * 256 * 4);
     threadgroup float *sh_s_t = sh_s + t_local * 256;
     threadgroup half  *sh_p_t = sh_p + t_local * 256;
-    threadgroup uint  sh_blk[8];
     device const half *q_dev_t = q_in + ((size_t)my_t * 16 + (size_t)kvh * 8) * 256;
     device const uint *blk_row = blocks + (size_t)yb * 512u;
 
@@ -8382,15 +8484,11 @@ kernel void qsa_attend_sparse_prefill_m3u(
         const bool sparse_main  = is_sparse && (tile < 64);
         const bool sparse_local = is_sparse && (tile == 64);
         const int  j_base       = sparse_local ? (n_vis_blk * 4) : (tile * 32);
-        if (sparse_main) {
-            if (tid < 8u) sh_blk[tid] = blk_row[tile * 8 + (int)tid];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
 
         for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
             int kr  = idx4 >> 6;
             int kc4 = idx4 & 63;
-            int j   = sparse_main ? (int)(sh_blk[kr >> 2] * 4u + (uint)(kr & 3)) : (j_base + kr);
+            int j   = sparse_main ? (int)(blk_row[tile * 8 + (kr >> 2)] * 4u + (uint)(kr & 3)) : (j_base + kr);
             ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
                 ? ((device const half4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[kc4]
                 : half4(0.0h);
@@ -8409,7 +8507,6 @@ kernel void qsa_attend_sparse_prefill_m3u(
             simdgroup_multiply_accumulate(ms[0], mq, mk0, ms[0]);
             simdgroup_multiply_accumulate(ms[1], mq, mk1, ms[1]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma unroll
         for (int bk = 0; bk < 2; bk++) simdgroup_store(ms[bk], sh_s_t + half_id * 16 + bk * 8, 32, 0, false);
@@ -8442,7 +8539,7 @@ kernel void qsa_attend_sparse_prefill_m3u(
         for (int idx4 = (int)tid; idx4 < 32 * KW4; idx4 += NT) {
             int vr  = idx4 >> 6;
             int vc4 = idx4 & 63;
-            int j   = sparse_main ? (int)(sh_blk[vr >> 2] * 4u + (uint)(vr & 3)) : (j_base + vr);
+            int j   = sparse_main ? (int)(blk_row[tile * 8 + (vr >> 2)] * 4u + (uint)(vr & 3)) : (j_base + vr);
             ((threadgroup half4 *)sh_kv)[idx4] = (sparse_main || j < max_seq_len)
                 ? ((device const half4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[vc4]
                 : half4(0.0h);
@@ -8474,7 +8571,7 @@ kernel void qsa_attend_sparse_prefill_m3u(
             int c0 = d * 8 + (int)fn;
             float2 g2 = *(device const float2 *)(g_row + c0);
             float2 o2 = float2(mo[d].thread_elements()[0], mo[d].thread_elements()[1]) * inv_l;
-            *(device float2 *)(o_row + c0) = o2 / (1.0f + exp(-g2));
+            *(device float2 *)(o_row + c0) = o2 / (1.0f + fast::exp(-g2));
         }
     }
 }
@@ -8541,5 +8638,4 @@ kernel void qsa_gate_split_indexed_batch_m3u(
     if (lane == 0) ml[idx] = float2(part.m, part.l);
 }
 #endif // !Q4_HAS_TENSOR
-
 )Q4DENSE";
