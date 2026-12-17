@@ -969,13 +969,19 @@ actor Qwen4HybridSession {
     nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int, budgetSec: Double, allowedBurstSec: Double, zone: String)>(initialState: (false, "off", 0, 60.0, 0.0, "static"))
     nonisolated let liveShExpReasonLock = OSAllocatedUnfairLock<String>(initialState: "init")
     nonisolated let liveAneCallsLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    nonisolated let liveCtxPosLock = OSAllocatedUnfairLock<Int>(initialState: 0)
     private var aneShExpEnabled: Bool = false
     private let adaptiveShExpMode: String
     private var gpuBurstBudgetSec: Double = 60.0
     private var adaptiveShExpZone: String = "static"
     private var lastDecodeEndedAt: CFAbsoluteTime = 0
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
-    private var pos: Int = 0
+    private var pos: Int = 0 {
+        didSet {
+            let curPos = pos
+            liveCtxPosLock.withLock { $0 = curPos }
+        }
+    }
     private var cachedServerTokens: [Int32] = []
     private var cachedServerPromptTokens: [Int32] = []
     private var cachedServerPromptAneBlob: Data = Data()

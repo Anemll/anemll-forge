@@ -3368,7 +3368,7 @@ static bool m4_bind_active_slots(q4h_engine_t *eng, id<MTLComputeCommandEncoder>
     constexpr int limit = M4_MAX_VERIFY_T * Q4_TOP_K;
     if (!s || s->decode_window_slots <= 0 || !args.T || args.T > M4_MAX_VERIFY_T ||
         il < 0 || il >= 40 || eng->all_experts_resident || !slab) return false;
-    if (slab != eng->buf_slru) {
+    if (slab != eng->buf_slru && !(slab == nil && s->decode_layer_views)) {
         if (!s->has_tail(il) || slab != s->tail_planes[il - 38].buf) return false;
         return s->tail_planes[il - 38].bind(eng->dev, enc, eng->layers[il], slots, count, args);
     }
@@ -4792,9 +4792,20 @@ static size_t m4_warm_attention_pages(const q4_m4_state *s, int pos0, int T, siz
     return size * n;
 }
 
+static id<MTLBuffer> m4_ensure_buf_slru(q4h_engine_t *eng) {
+    if (!eng || !eng->slru_mem || !eng->slru_bytes) return nil;
+    if (!eng->buf_slru) {
+        eng->buf_slru = [eng->dev newBufferWithBytesNoCopy:eng->slru_mem
+                                                   length:eng->slru_bytes
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:nil];
+    }
+    return eng->buf_slru;
+}
+
 // Only slots below n_filled can be referenced by the decode route plan.
 // Round the mapping outwards to pages and retain a small number of spare
-// slots to amortize growth. A failed view leaves the full arena usable.
+// slots (capped at active_slots so trimmed cold tails stay unmapped from IOGPU).
 static id<MTLBuffer> m4_decode_layer_view(q4h_engine_t *eng, q4_m4_state *s, int il,
                                           size_t &slab_off) {
     const auto &lru = eng->layer_lru[il];
@@ -4804,11 +4815,14 @@ static id<MTLBuffer> m4_decode_layer_view(q4h_engine_t *eng, q4_m4_state *s, int
     const size_t start = L.slab_byte_off & ~pageMask;
     const size_t lead = L.slab_byte_off - start;
     const size_t need = lead + size_t(lru.n_filled) * L.slot_bytes;
+    const int cap_slots = std::max(lru.n_filled, std::min(lru.n_slots, lru.active_slots > 0 ? lru.active_slots : lru.n_slots));
+    const size_t cap_bytes = (lead + size_t(cap_slots) * L.slot_bytes + pageMask) & ~pageMask;
     id<MTLBuffer> view = s->decode_slabs[il];
-    if (!view || view.length < need) {
-        int slots = std::min(lru.n_slots, (lru.n_filled + 15) & ~15);
+    if (!view || view.length < need || view.length > cap_bytes) {
+        int slots = std::min(cap_slots, (lru.n_filled + 15) & ~15);
         size_t bytes = (lead + size_t(slots) * L.slot_bytes + pageMask) & ~pageMask;
         if (start >= eng->slru_bytes || bytes > eng->slru_bytes - start) return nil;
+        s->decode_slabs[il] = nil;
         view = [eng->dev newBufferWithBytesNoCopy:(uint8_t *)eng->slru_mem + start
                                           length:bytes options:MTLResourceStorageModeShared deallocator:nil];
         if (!view) return nil;
@@ -5102,11 +5116,21 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
 
             // Pass 0: ShExp + ALL SLRU-HIT experts (runs asynchronously on GPU concurrently with Bank 0 SSD read!)
             bool hit_is_last = (n_fill_e == 0 && n_batches == 0);
-            MoeArgsHost a_slru = { (uint64_t)L.slab_byte_off, (uint64_t)slot_bytes, (uint64_t)slot_off_gate, (uint64_t)slot_off_up, (uint64_t)slot_off_down, (uint32_t)T, g_hit_n };
+            id<MTLBuffer> v14_slab_buf = slab_buf;
+            size_t v14_slab_off = L.slab_byte_off;
+            if (s->decode_layer_views && !is_mtp && !eng->all_experts_resident && (g_hit_n > 0 || n_fill_e > 0)) {
+                id<MTLBuffer> view = m4_decode_layer_view(eng, s, il, v14_slab_off);
+                if (view) v14_slab_buf = view;
+            }
+            if (!v14_slab_buf && !is_mtp && (g_hit_n > 0 || n_fill_e > 0)) {
+                v14_slab_buf = m4_ensure_buf_slru(eng);
+                v14_slab_off = L.slab_byte_off;
+            }
+            MoeArgsHost a_slru = { (uint64_t)v14_slab_off, (uint64_t)slot_bytes, (uint64_t)slot_off_gate, (uint64_t)slot_off_up, (uint64_t)slot_off_down, (uint32_t)T, g_hit_n };
             MoeMmArgsHost mm_slru = {
-                (uint64_t)L.slab_byte_off + slot_off_gate,
-                (uint64_t)L.slab_byte_off + slot_off_up,
-                (uint64_t)L.slab_byte_off + slot_off_down,
+                (uint64_t)v14_slab_off + slot_off_gate,
+                (uint64_t)v14_slab_off + slot_off_up,
+                (uint64_t)v14_slab_off + slot_off_down,
                 (uint64_t)slot_bytes, (uint64_t)slot_bytes, (uint64_t)slot_bytes,
                 (uint32_t)T, g_hit_n
             };
@@ -5118,8 +5142,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
                 id<MTLComputeCommandEncoder> enc0 = [cb0 computeCommandEncoder];
                 if (!use_amx_sh) m4_encode_shexp(eng, s, enc0, il, T);
                 if (g_hit_n > 0 || hit_is_last) {
-                    if (use_mm) m4_encode_moe_mm_slice(eng, s, enc0, il, T, slab_buf, mm_slru, g_hit_s, g_hit_n, hit_is_last);
-                    else        m4_encode_moe_grouped_slice(eng, enc0, il, T, slab_buf, a_slru, g_hit_s, g_hit_n, true, hit_is_last);
+                    if (use_mm) m4_encode_moe_mm_slice(eng, s, enc0, il, T, v14_slab_buf, mm_slru, g_hit_s, g_hit_n, hit_is_last);
+                    else        m4_encode_moe_grouped_slice(eng, enc0, il, T, v14_slab_buf, a_slru, g_hit_s, g_hit_n, true, hit_is_last);
                 }
                 [enc0 endEncoding];
                 [cb0 commit];
@@ -5160,8 +5184,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
                 mm_slru.n_active = g_fill_n;
                 id<MTLCommandBuffer> cb1 = q4h_new_cb(eng->queue);
                 id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
-                if (use_mm) m4_encode_moe_mm_slice(eng, s, enc1, il, T, slab_buf, mm_slru, g_fill_s, g_fill_n, fill_is_last);
-                else        m4_encode_moe_grouped_slice(eng, enc1, il, T, slab_buf, a_slru, g_fill_s, g_fill_n, true, fill_is_last);
+                if (use_mm) m4_encode_moe_mm_slice(eng, s, enc1, il, T, v14_slab_buf, mm_slru, g_fill_s, g_fill_n, fill_is_last);
+                else        m4_encode_moe_grouped_slice(eng, enc1, il, T, v14_slab_buf, a_slru, g_fill_s, g_fill_n, true, fill_is_last);
                 [enc1 endEncoding];
                 [cb1 commit];
                 last_cb = cb1;
@@ -5514,6 +5538,10 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
     if (s->decode_layer_views && !s->decode_window_slots && T <= 8 && !is_mtp && !eng->all_experts_resident) {
         id<MTLBuffer> view = m4_decode_layer_view(eng, s, il, slab_off);
         if (view) slab_buf = view;
+    }
+    if (!slab_buf && !planes && !use_direct_mmap && !is_mtp && !s->decode_window_slots) {
+        slab_buf = m4_ensure_buf_slru(eng);
+        slab_off = L.slab_byte_off;
     }
     MoeArgsHost args = {
         (uint64_t)slab_off,
@@ -7613,7 +7641,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *value = getenv(name);
         return value ? atoi(value) : (s->duo_long ? long_default : 0);
     };
-    s->decode_layer_views = s->duo_defaults;
+    s->decode_layer_views = s->duo_defaults || !eng->all_experts_resident;
     if (const char *views = getenv("Q4H_DECODE_LAYER_VIEWS")) s->decode_layer_views = atoi(views) > 0;
     if (s->decode_layer_views && eng->has_nax && eng->dev.argumentBuffersSupport == MTLArgumentBuffersTier2) {
         const int slots = option("Q4H_DECODE_WINDOW_SLOTS", 1);
@@ -9503,6 +9531,23 @@ static double m4_slru_trim_cold_core(
     if (keep_frac > noop_thresh) return 0.0;
 
     double t0 = CFAbsoluteTimeGetCurrent();
+    const double wired_pre = q4h_m4_system_wired_frac();
+    // Unmap Metal/IOGPU MTLBuffer views referencing the SLRU slab BEFORE MADV_FREE_REUSABLE so
+    // the kernel actually unwires evicted cold-tail pages from vm_page_wire_count (preventing fc-thrashing)!
+    // Subsequent decode cycles lazily rebuild per-layer s->decode_slabs[il] covering ONLY [0..keep_n).
+    @autoreleasepool {
+        auto *ms = (q4_m4_state *)eng->m4_state;
+        if (ms) {
+            m4_end_decode_residency(ms);
+            for (int il = 0; il < 40; il++) {
+                ms->decode_slabs[il] = nil;
+                ms->decode_windows[il].clear();
+            }
+            if (ms->decode_layer_views && !eng->all_experts_resident && eng->buf_slru) {
+                eng->buf_slru = nil;
+            }
+        }
+    }
     std::atomic<size_t> reclaimed_bytes{0};
     std::atomic<size_t> copied_bytes{0};
     std::atomic<int>    kept_slots_total{0};
@@ -9616,14 +9661,16 @@ static double m4_slru_trim_cold_core(
 
     double dt_ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     size_t avail_post = m4_avail_memory_bytes();
+    const double wired_post = q4h_m4_system_wired_frac();
     double rec_mb = reclaimed_bytes.load() / 1048576.0;
     if (apply_soft_cap && rec_mb > 0.0 && eng->m4_state) {
         ((q4_m4_state *)eng->m4_state)->slru_soft_cap_until = CFAbsoluteTimeGetCurrent() + 90.0;
     }
-    printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB%s\n",
+    printf("[%s] kept=%d hot / evicted=%d cold slots | copied=%.0f MiB reclaimed=%.0f MiB in %.1f ms | avail: %.0f -> %.0f MiB | wired: %.0f%% -> %.0f%%%s\n",
            tag, kept_slots_total.load(), evicted_slots_total.load(),
            copied_bytes.load() / 1048576.0, rec_mb,
            dt_ms, avail_now / 1048576.0, avail_post / 1048576.0,
+           wired_pre * 100.0, wired_post * 100.0,
            apply_soft_cap ? " (soft-capped 90s)" : "");
     fflush(stdout);
     return rec_mb;
@@ -9719,6 +9766,23 @@ double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {
     }
 
     double t0 = CFAbsoluteTimeGetCurrent();
+    const double wired_pre = q4h_m4_system_wired_frac();
+    // Unmap Metal/IOGPU MTLBuffer views referencing the SLRU slab BEFORE MADV_FREE_REUSABLE so
+    // the kernel actually unwires evicted cold-tail pages from vm_page_wire_count (preventing fc-thrashing)!
+    // Subsequent decode cycles lazily rebuild per-layer s->decode_slabs[il] covering ONLY [0..keep_n).
+    @autoreleasepool {
+        auto *ms = (q4_m4_state *)eng->m4_state;
+        if (ms) {
+            m4_end_decode_residency(ms);
+            for (int il = 0; il < 40; il++) {
+                ms->decode_slabs[il] = nil;
+                ms->decode_windows[il].clear();
+            }
+            if (ms->decode_layer_views && !eng->all_experts_resident && eng->buf_slru) {
+                eng->buf_slru = nil;
+            }
+        }
+    }
     std::atomic<size_t> reclaimed_bytes{0};
     std::atomic<size_t> unlocked_bytes{0};
     std::atomic<int>    evicted_slots_total{0};

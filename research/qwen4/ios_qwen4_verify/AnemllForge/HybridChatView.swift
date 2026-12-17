@@ -1075,6 +1075,8 @@ final class HybridChatViewModel: ObservableObject {
         aneCalls = sample.calls
         if let sess = session {
             aneShExpActive = sess.liveShExpStateLock.withLock { $0.active }
+            let livePos = sess.liveCtxPosLock.withLock { $0 }
+            if livePos > 0 { currentCtxPos = livePos }
         }
         if sample.aneMs > 0 { aneMsPerCyc = sample.aneMs }
     }
