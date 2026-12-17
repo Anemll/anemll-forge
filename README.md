@@ -26,9 +26,10 @@
 - **MacBook Neo (`Apple A18 Pro h17p`, 8 GB Fanless) 3-Way Heterogeneous Streaming (`ANE + Apple9 GPU + CPU AMX`):**
   - Tuned 8 GB swap-free streaming defaults (**`2.75 GB` target / `1920 MiB` SLRU** in app, `1792 MiB` CLI, `96` MTP slots, **`KV8`** default, `spin_us=0`, `preempt_prefetch=2`, **Mode-1 single-ANE** `40L` decode ShExp) — eliminating ~70 GB XNU swap thrashing while keeping single-pass 4K prefill (`10.08 GB` SSD read).
   - Added **CPU AMX (`Accelerate cblas_sgemm`)** heterogeneous prefill offload (`Q4H_A18_AMX=1`, `40L` `Q8_0` ShExp overlapped behind GPU MoE + `10L` `BF16` QSA `K/V` overlapped behind GPU `attn_q`), Apple9 4-tok/TG `K8`/`KV8` QSA prefill kernels (`qsa_attend_prefill_m3u_k8`/`kv8`), and dedicated `30L` H17 ANE `p128` GDN prefill → **`231.83 tok/s`** 4K prefill (`17.54 s`, `+118.7%` vs pure GPU), **`11.9–12.7 tok/s`** Tetris HTML5 decode, and **`9.5–10.8 tok/s`** C11 decode.
-- **Resident 8-Way MoE & Wide-GPU Metal 4 NAX Kernels (`32+ GB` Systems):**
+- **Resident 8-Way MoE & Wide-GPU Metal 4 NAX / Apple9 Kernels (`32+ GB` Systems):**
   - Added **Resident** memory mode (hardwired MoE + `MTP7` speculative decoding, fused single-TG router+top-k, zero-TG-mem 2-row-pipelined `Q4_0` argmax, widened QSA split-K, software-pipelined `moe_gu`/`moe_down` & `hc_down`).
-  - Verified peak macOS Resident speeds: **M5 Max (`h17c`, 40-core NAX)** `355–392 tok/s` decode (`15.3–15.9 ms/cyc`), `3,556 / 3,385 tok/s` 4K/8K prefill; **M3 Ultra (`h15d`)** `317 tok/s` decode, `1,043 tok/s` 4K prefill; **M5 (`h17g`)** `125.7 tok/s` decode.
+  - **M3 Ultra (`h15d`, 60-core Apple9 non-NAX, `Q4H_M3U_OPT=1`):** Dedicated dequant-once + MPS FP16 dense prefill, pipelined-12 FP32-state GDN recurrence, native Qwen4 top-512 block-4 sparse QSA (`TOK=2` zero-spill `2×4` MMA prefill + block-batched decode scorer + 11-bit 2-read top-512 select), zero-sync GPU route grouping + fused `STR=40` `Gate+Up+SwiGLU` MoE, single-CB concurrent short prefill, and persistent `MTLResidencySet` — boosting 4K prefill **`2.38×`** (`1,043 → 2,475 tok/s`) with flat `O(N)` scaling to **`2,373 tok/s` at 64K** (`PASSKEY PASS`), and **`334 tok/s`** peak decode (`med_cyc = 22.6–24.0 ms` across `2K–64K`).
+  - Verified peak macOS Resident speeds: **M5 Max (`h17c`, 40-core NAX)** `355–392 tok/s` decode (`15.3–15.9 ms/cyc`), `3,556 / 3,385 tok/s` 4K/8K prefill; **M3 Ultra (`h15d`, 60-core Apple9)** `334 tok/s` peak decode (`242–285 tok/s` at `2K–8K`), **`2,475 / 2,443 / 2,373 tok/s`** `4K / 8K / 64K` prefill; **M5 (`h17g`)** `125.7 tok/s` decode.
 - **KV-Cache Compression (`FP16`, `K8`, `KV8`) & Targeted-Tail >16K KV↔SLRU Sharing:**
   - Added `K8` (`16.59 KiB/tok`) and `KV8` (`11.17 KiB/tok`, ~50% KV savings vs `FP16`) selectable in Engine Settings, enabling `64K–128K` context windows.
   - Upgraded >16K KV↔SLRU dynamic sharing to `munlock` only the page-aligned evicted tail before `MADV_FREE_REUSABLE`, keeping hot SLRU expert slots pinned without XNU compression stalls.
@@ -281,7 +282,7 @@ First introduced and documented in our Flash-MoE fork **[`Anemll/anemll-flash-ll
 
 ---
 
-## Verified Performance (Apple A20 Pro `h19p` & Apple A19 Pro `h18p`, Universal `.aimodel`)
+## Verified Performance (iPhone A20/A19 Pro & Apple Silicon Mac)
 
 ### Apple A20 Pro (`h19p`, iPhone 18 Pro / 18 Pro Max / Duo, Mode-2 Bonded ANE, iOS 27.3)
 
@@ -317,6 +318,24 @@ Measured on physical fanless **MacBook Neo (`Mac17,5`, Apple A18 Pro `h17p`, 8 G
 | **Tetris HTML5 (`n=128`, 3-run sustained)** | **12.70 / 12.35 / 11.87 tok/s** | `90.4%` MTP5 accept (`5.29 tok/cyc`), `HeadWall=25.2 ms`, `comp=205–444 MB`, zero swap cliff |
 | **C11 Code (`n=128`, Cold / Warm)** | **9.53 / 9.64 tok/s** | `320 ms` warm med cycle (`10.83 tok/s` when `nominal`), `17.13 tok/s` short prefill (`+37.5%`), `HeadWall=26.3 ms` |
 | **Technical Prose (`n=128`, Cold / Warm)** | **7.11 / 6.51 tok/s** | `350 ms` warm med cycle, `16.2–18.6 tok/s` short prefill, `<50 MB/run` swap across 8-run suite |
+
+### Apple M3 Ultra (`h15d`, 60-core Apple9 GPU, Resident MoE + MTP7)
+
+Measured on physical **Mac Studio M3 Ultra (`h15d`, 60-core Apple9 GPU, `Q4H_M3U_OPT=1`)** in Resident mode (`-ane_layers 0 -mtp 7 -moe_cache_mib 24000 -max_ctx 65536`, `FP16` KV, `RUN2_WARM`, `thermal=nominal`, `0.00–0.07 GB` SSD read):
+
+| Prompt | Context | Prefill Speed | Prefill Time | Decode Speed (`med_cyc`) | Passkey |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **`tetris_ui`** | 31 | **730.2 tok/s** | `42.5 ms` | **334.1 tok/s** (`20.5 ms`) | — |
+| **`tetris`** | 59 | **847.9 tok/s** | `69.6 ms` | **307.7 tok/s** (`20.9 ms`) | — |
+| **`c11`** | 62 | **874.7 tok/s** | `70.9 ms` | **160.3 tok/s** (`19.0 ms`) | — |
+| **`prefill2k`** | 3,236 | **2,442.7 tok/s** | `1.32 s` | **241.8 tok/s** (`22.6 ms`) | **PASS** |
+| **`prefill4k`** | 4,067 | **2,475.5 tok/s** | `1.64 s` | **245.1 tok/s** (`22.7 ms`) | **PASS** |
+| **`prefill8k`** | 8,034 | **2,443.0 tok/s** | `3.29 s` | **284.7 tok/s** (`23.0 ms`) | **PASS** |
+| **`prefill16k`** | 15,134 | **2,416.3 tok/s** | `6.26 s` | **231.9 tok/s** (`23.4 ms`) | **PASS** |
+| **`prefill32k`** | 31,146 | **2,400.5 tok/s** | `12.98 s` | **203.7 tok/s** (`24.0 ms`) | **PASS** |
+| **`prefill64k`** | 63,332 | **2,373.2 tok/s** | `26.69 s` | **200.8 tok/s** (`24.0 ms`) | **PASS** |
+
+*(KV8 4K verified with exact `token_hash=19d0bf9efcf28e9c` and `PASSKEY PASS`: `2,383 t/s` cold prefill, `235.0 t/s` decode; `Q4H_M3U_OPT=0` parity verified with identical `token_hash`.)*
 
 ### Key Project & Research Files
 - **Xcode Project (iOS `AnemllForge` & macOS `AnemllForgeMac`):** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
