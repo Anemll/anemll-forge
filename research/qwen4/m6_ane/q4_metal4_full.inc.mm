@@ -9438,18 +9438,24 @@ static void m4_unlock_slab_now(q4h_engine_t *eng, q4_m4_state *s, bool pause_unt
 // Returns reclaimed MiB.
 static double m4_slru_trim_cold_core(
     q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes,
-    double min_keep_frac, double sys_wired_thresh, bool apply_soft_cap, const char *tag)
+    double min_keep_frac, double sys_wired_thresh, bool apply_soft_cap, int pressure_level, const char *tag)
 {
     if (!eng || eng->all_experts_resident || !eng->slru_mem) return 0.0;
     // Always unpin before any early-return check so backgrounding / memory pressure
     // never leaves gigabytes of wired RAM locked when avail >= target_avail_bytes.
     m4_unlock_slab_now(eng, (q4_m4_state *)eng->m4_state, /*pause_until_prefill=*/true);
 
+    const bool is_critical  = (pressure_level >= 2);
+    const bool is_emergency = (pressure_level >= 3);
+
     size_t avail_now = m4_avail_memory_bytes();
     size_t sys_wired = 0, sys_total = 0;
     const bool sys_wired_high = (sys_wired_thresh > 0.0) &&
         q4_m4_state::system_wired_exceeds(sys_wired_thresh, &sys_wired, &sys_total);
-    if (avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
+    // On OS CRITICAL (level >= 2), iOS may be hitting system-wide vm-pageshortage (e.g. high compressor + wired)
+    // even while per-process os_proc_available_memory() still reports >= 1500 MiB and wired alone < 76%.
+    // Never ignore an explicit OS CRITICAL signal!
+    if (!is_critical && avail_now >= target_avail_bytes && !sys_wired_high) return 0.0;
 
     size_t filled_bytes = 0;
     size_t cap_bytes = 0;
@@ -9460,13 +9466,11 @@ static double m4_slru_trim_cold_core(
         cap_bytes += layer_cap;
         filled_bytes += (size_t)eng->layer_lru[il].n_filled * eng->layers[il].slot_bytes;
     }
-    if (filled_bytes < 512ULL * 1024ULL * 1024ULL) return 0.0;
-    // Prevent compounding trim loops when MADV_FREE_REUSABLE hasn't yet reduced kernel wire_count:
-    // - If per-process avail is healthy (>= 1500 MiB, system-wired pressure only), never chop SLRU
-    //   below 78% of capacity (which destroys SLRU hit rate from 92% -> 84%).
-    // - If avail is moderate (700..1500 MiB), never trim below 58%.
-    // - Below 700 MiB (imminent Jetsam), allow full emergency reclaim.
-    if (cap_bytes > 0) {
+    const size_t min_filled_floor = is_critical ? (256ULL * 1024ULL * 1024ULL) : (512ULL * 1024ULL * 1024ULL);
+    if (filled_bytes < min_filled_floor) return 0.0;
+    // Prevent compounding trim loops on gentle WARNING/proactive trims when MADV_FREE_REUSABLE hasn't yet
+    // reduced kernel wire_count. Bypass these floors on OS CRITICAL (>= 2) so we actually obey iOS before Jetsam!
+    if (cap_bytes > 0 && !is_critical) {
         if (apply_soft_cap && avail_now >= (1500ULL << 20) && filled_bytes <= (size_t)(cap_bytes * 0.78)) {
             return 0.0;
         }
@@ -9476,18 +9480,26 @@ static double m4_slru_trim_cold_core(
     }
 
     size_t deficit = (avail_now < target_avail_bytes) ? (target_avail_bytes - avail_now) : 0;
-    const bool gentle_wired_only = apply_soft_cap && (avail_now >= (1500ULL << 20));
+    const bool gentle_wired_only = !is_critical && apply_soft_cap && (avail_now >= (1500ULL << 20));
     if (sys_wired_high && sys_total > 0) {
-        const double wired_drop = gentle_wired_only ? 0.035 : 0.08;
-        const size_t target_wired = (size_t)((double)sys_total * std::max(0.66, sys_wired_thresh - wired_drop));
+        const double wired_drop = gentle_wired_only ? 0.035 : (is_emergency ? 0.14 : (is_critical ? 0.10 : 0.08));
+        const double wired_floor = is_emergency ? 0.60 : (is_critical ? 0.64 : 0.66);
+        const size_t target_wired = (size_t)((double)sys_total * std::max(wired_floor, sys_wired_thresh - wired_drop));
         if (sys_wired > target_wired) {
             deficit = std::max(deficit, sys_wired - target_wired);
         }
     }
+    // On explicit OS CRITICAL (>= 2), guarantee a meaningful release step even if per-process avail looked healthy
+    // (handles system-wide vm-pageshortage caused by high kernel compressor or sibling apps/daemons).
+    if (is_critical) {
+        const double min_release_frac = is_emergency ? 0.35 : 0.22;
+        const size_t min_step = (size_t)((double)filled_bytes * min_release_frac);
+        if (deficit < min_step) deficit = min_step;
+    }
     double keep_frac = 1.0 - (double)deficit / (double)filled_bytes;
     const double eff_min_keep = gentle_wired_only ? std::max(min_keep_frac, 0.88) : min_keep_frac;
     if (keep_frac < eff_min_keep) keep_frac = eff_min_keep;
-    const double noop_thresh = gentle_wired_only ? 0.96 : 0.92;
+    const double noop_thresh = is_critical ? 0.96 : (gentle_wired_only ? 0.96 : 0.92);
     if (keep_frac > noop_thresh) return 0.0;
 
     double t0 = CFAbsoluteTimeGetCurrent();
@@ -9618,12 +9630,13 @@ static double m4_slru_trim_cold_core(
 }
 
 static void m4_slru_trim_cold_for_prefill(q4h_engine_t *eng, size_t borrow_start, size_t target_avail_bytes) {
-    (void)m4_slru_trim_cold_core(eng, borrow_start, target_avail_bytes, 0.35, 0.74, /*apply_soft_cap=*/false, "q4h_slru_trim");
+    (void)m4_slru_trim_cold_core(eng, borrow_start, target_avail_bytes, 0.35, 0.74, /*apply_soft_cap=*/false, /*pressure_level=*/0, "q4h_slru_trim");
 }
 
-double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac) {
+double q4h_m4_trim_cold_slru_ex(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac, int pressure_level) {
     if (!eng || !eng->m4_state || eng->all_experts_resident || !eng->slru_mem) return 0.0;
     auto *s = (q4_m4_state *)eng->m4_state;
+    if (s->pf_borrowed_slru) return 0.0; // Never trim SLRU tail while prefill owns it
     m4_join_ple(s);
     if (s->decode_reads) dispatch_group_wait(s->decode_reads, DISPATCH_TIME_FOREVER);
     if (s->mtp_load)     dispatch_group_wait(s->mtp_load, DISPATCH_TIME_FOREVER);
@@ -9633,16 +9646,24 @@ double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double m
     }
     if (s->pending_shexp_cb) { [s->pending_shexp_cb waitUntilCompleted]; s->pending_shexp_cb = nil; }
     m4_amx_shexp_wait(s); if (s->pending_moe_cb)   { [s->pending_moe_cb waitUntilCompleted];   s->pending_moe_cb = nil; }
-    double clamped_keep = std::max(0.35, std::min(0.90, min_keep_frac));
+    const bool is_bg_trim   = (pressure_level == 0 && min_keep_frac < 0.50);
+    const bool is_critical  = (pressure_level >= 2);
+    const bool is_emergency = (pressure_level >= 3);
+    const double floor_keep = is_emergency ? 0.20 : (is_critical ? 0.30 : 0.35);
+    double clamped_keep = std::max(floor_keep, std::min(0.90, min_keep_frac));
     size_t target_bytes = (size_t)(std::max(512.0, target_avail_mb) * 1048576.0);
-    // Background trims pass min_keep_frac < 0.50 (0.45): release pages without locking active_slots
-    // so returning to foreground can warm back up. Foreground pressure trims (>= 0.50) soft-cap
-    // active_slots = keep_n for 90s to stop trim->refill sawtooth loops, and only use a high
-    // sys_wired threshold (80% warning / 76% critical) so healthy 12 GB Duo sessions aren't over-trimmed.
-    const bool is_bg_trim = (min_keep_frac < 0.50);
-    const double wired_thresh = is_bg_trim ? 0.74 : (min_keep_frac <= 0.58 ? 0.76 : 0.80);
+    // Background trims (level 0, min_keep < 0.50) release pages without locking active_slots.
+    // Foreground trims soft-cap active_slots = keep_n for 90s to prevent trim->refill sawtooth loops.
+    // Warning (level 1) stays gentle (80% wired); Critical (level 2/3) obeys iOS vm-pageshortage directly!
+    const double wired_thresh = is_bg_trim ? 0.74 : (is_critical ? 0.74 : 0.80);
     return m4_slru_trim_cold_core(eng, eng->slru_bytes, target_bytes, clamped_keep,
-                                  wired_thresh, /*apply_soft_cap=*/!is_bg_trim, "q4h_slru_trim_pressure");
+                                  wired_thresh, /*apply_soft_cap=*/!is_bg_trim, pressure_level,
+                                  is_emergency ? "q4h_slru_trim_crit2" : (is_critical ? "q4h_slru_trim_crit" : "q4h_slru_trim_pressure"));
+}
+
+double q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac) {
+    const int inferred_level = (min_keep_frac < 0.50) ? 0 : (min_keep_frac <= 0.58 ? 2 : 1);
+    return q4h_m4_trim_cold_slru_ex(eng, target_avail_mb, min_keep_frac, inferred_level);
 }
 
 double q4h_m4_sync_kv_slru_budget(q4h_engine_t *eng, int current_pos) {

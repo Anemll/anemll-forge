@@ -462,8 +462,11 @@ bool    q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos);
 void    q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng);
 
 // Reactive emergency cold-tail SLRU trim (keeps full SLRU capacity untouched; MADV_FREE_REUSABLE only on coldest CRF tail).
-// Returns reclaimed MiB (0.0 if available memory already >= target_avail_mb or nothing to trim).
+// pressure_level: 0 = background/proactive, 1 = OS warning (gentle), 2 = OS critical (obeys vm-pageshortage even when avail >= 1500 MiB),
+//                 3 = repeated/escalated OS critical (steps down further to prevent Jetsam).
+// Returns reclaimed MiB (0.0 if nothing to trim).
 double  q4h_m4_trim_cold_slru(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac);
+double  q4h_m4_trim_cold_slru_ex(q4h_engine_t *eng, double target_avail_mb, double min_keep_frac, int pressure_level);
 
 // Dynamic KV-cache <-> Streaming SLRU cache sharing:
 // Keeps 100% SLRU capacity while context pos <= 16384; as pos grows past 16K in 4K steps,

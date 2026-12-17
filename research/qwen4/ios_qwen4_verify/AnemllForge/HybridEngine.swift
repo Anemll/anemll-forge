@@ -686,9 +686,11 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
     static let shared = HybridMemoryPressureMonitor()
 
     private struct State {
-        var pendingLevel: Int = 0 // 0 = none, 1 = warning, 2 = critical
+        var pendingLevel: Int = 0 // 0 = none, 1 = warning, 2 = critical, 3 = repeated/escalated critical
         var lastTrimTime: CFAbsoluteTime = 0
         var lastSignalTime: CFAbsoluteTime = 0
+        var lastCritTime: CFAbsoluteTime = 0
+        var critStreak: Int = 0
         var totalWarnSignals: Int = 0
         var totalCritSignals: Int = 0
         var onPressure: (@Sendable (Int) -> Void)? = nil
@@ -725,14 +727,25 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
 
     func signal(level: Int) {
         let now = CFAbsoluteTimeGetCurrent()
-        let cb: (@Sendable (Int) -> Void)? = state.withLock { s in
-            if level > s.pendingLevel { s.pendingLevel = level }
+        let (effLevel, cb): (Int, (@Sendable (Int) -> Void)?) = state.withLock { s in
+            var eff = level
+            if level >= 2 {
+                if s.lastCritTime > 0 && (now - s.lastCritTime) <= 30.0 {
+                    s.critStreak += 1
+                } else {
+                    s.critStreak = 1
+                }
+                s.lastCritTime = now
+                s.totalCritSignals += 1
+                if s.critStreak >= 2 { eff = 3 }
+            } else if level == 1 {
+                s.totalWarnSignals += 1
+            }
+            if eff > s.pendingLevel { s.pendingLevel = eff }
             s.lastSignalTime = now
-            if level >= 2 { s.totalCritSignals += 1 }
-            else if level == 1 { s.totalWarnSignals += 1 }
-            return s.onPressure
+            return (eff, s.onPressure)
         }
-        cb?(level)
+        cb?(effLevel)
     }
 
     func hasBeenCalm(forSec: Double) -> Bool {
@@ -745,14 +758,17 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
     }
 
     /// Consumes pending pressure level if cooldown has elapsed (0.00001 ms when idle/healthy).
-    /// Warning (level 1) uses a longer 15s cooldown to prevent sawtooth trim loops; critical (level 2) uses 3s.
-    func consumePendingLevel(warnCooldownSec: Double = 15.0, critCooldownSec: Double = 3.0) -> Int {
+    /// Warning (level 1) uses a 15s cooldown to prevent sawtooth trim loops.
+    /// Critical (level 2/3) uses a 1s cooldown and stays LATCHED (never discarded!) if called during cooldown.
+    func consumePendingLevel(warnCooldownSec: Double = 15.0, critCooldownSec: Double = 1.0) -> Int {
         let now = CFAbsoluteTimeGetCurrent()
         return state.withLock { s in
             guard s.pendingLevel > 0 else { return 0 }
             let cd = s.pendingLevel >= 2 ? critCooldownSec : warnCooldownSec
             if now - s.lastTrimTime < cd {
-                s.pendingLevel = 0
+                if s.pendingLevel < 2 {
+                    s.pendingLevel = 0
+                }
                 return 0
             }
             let lvl = s.pendingLevel
@@ -772,6 +788,13 @@ final class HybridMemoryPressureMonitor: @unchecked Sendable {
 
     func clearPending() {
         state.withLock { $0.pendingLevel = 0 }
+    }
+
+    /// Clears transient WARNING (level 1) only; never discards an active OS CRITICAL (>= 2) signal.
+    func clearWarningOnly() {
+        state.withLock { s in
+            if s.pendingLevel == 1 { s.pendingLevel = 0 }
+        }
     }
 
     func canAutoTrim(minCooldownSec: Double = 3.0) -> Bool {
@@ -1943,9 +1966,8 @@ actor Qwen4HybridSession {
                                   self.aneLayerCount, modeStr, t6Tag, self.anePfStep, 40 - self.aneLayerCount, gpuLabel,
                                   CFAbsoluteTimeGetCurrent() - t0, hybridPhysFootprintMBPublic(), hybridAvailMemMBPublic())
         }
-        // Discard any transient memory-pressure warning fired during first-time CoreAI compilation or download
-        // so Cycle 0 of the user's first prompt never prematurely trims/caps the expert cache.
-        HybridMemoryPressureMonitor.shared.clearPending()
+        // Discard only transient WARNING fired during CoreAI compilation; never drop an active OS CRITICAL signal!
+        HybridMemoryPressureMonitor.shared.clearWarningOnly()
         onProgress(readySummary)
     }
 
@@ -1985,10 +2007,34 @@ actor Qwen4HybridSession {
     }
 
     /// Trims only the coldest CRF SLRU tail via `MADV_FREE_REUSABLE` while keeping full SLRU capacity untouched.
-    func trimColdSlru(targetAvailMB: Double, minKeepFrac: Double) -> Double {
-        let rec = q4h_m4_trim_cold_slru(eng, targetAvailMB, minKeepFrac)
+    func trimColdSlru(targetAvailMB: Double, minKeepFrac: Double, pressureLevel: Int = 1) -> Double {
+        let rec = q4h_m4_trim_cold_slru_ex(eng, targetAvailMB, minKeepFrac, Int32(pressureLevel))
         if rec > 0 { HybridMemoryPressureMonitor.shared.markTrimmed() }
         return rec
+    }
+
+    @discardableResult
+    func handlePendingMemoryPressure(allowAutoPoll: Bool = false) -> (level: Int, trimmedMB: Double) {
+        let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
+        if pLvl >= 3 {
+            unlockSlab()
+            let rec = trimColdSlru(targetAvailMB: 2200.0, minKeepFrac: 0.25, pressureLevel: 3)
+            return (pLvl, rec)
+        } else if pLvl == 2 {
+            unlockSlab()
+            let rec = trimColdSlru(targetAvailMB: 1850.0, minKeepFrac: 0.45, pressureLevel: 2)
+            return (pLvl, rec)
+        } else if pLvl == 1 {
+            unlockSlab()
+            let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72, pressureLevel: 1)
+            return (pLvl, rec)
+        } else if allowAutoPoll {
+            if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 10.0) {
+                let rec = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.65, pressureLevel: 1)
+                return (0, rec)
+            }
+        }
+        return (0, 0.0)
     }
 
     var currentPos: Int { pos }
@@ -3523,6 +3569,8 @@ actor Qwen4HybridSession {
         }
 
         let tStart = CFAbsoluteTimeGetCurrent()
+        // Honor any pending OS memory-pressure CRITICAL/WARNING signal BEFORE borrowing SLRU or faulting KV pages!
+        _ = handlePendingMemoryPressure()
         // Dynamic KV <-> SLRU sharing: trim cold SLRU tail slots BEFORE faulting in KV pages past 16K.
         _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos + N))
         var useSeqPf = false
@@ -3938,33 +3986,30 @@ actor Qwen4HybridSession {
         var turnTrimMB = 0.0
         var turnMaxPLvl = 0
         var minAvailMB = hybridAvailMemMBPublic()
+        // Honor any OS CRITICAL/WARNING signal that arrived during prefill right away before decode starts.
+        let postPfPress = handlePendingMemoryPressure()
+        if postPfPress.level > turnMaxPLvl { turnMaxPLvl = postPfPress.level }
+        if postPfPress.trimmedMB > 0 { turnTrimCount += 1; turnTrimMB += postPfPress.trimmedMB }
         if HybridMemoryPressureMonitor.shared.hasBeenCalm(forSec: 60.0) {
             q4h_m4_maybe_relax_slru_cap(eng)
         }
         while genCount < maxNewTokens && !hitEog && !stoppedByTag && pos < ctxLimit {
             if await shouldStop() { break }
             // Zero-overhead reactive memory-pressure defense: soft-caps active_slots after a
-            // pressure trim to prevent trim->refill sawtooth loops, and only trims on pLvl=1
-            // when avail < 1200 MB or system wired > 80%.
-            let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
-            if pLvl > turnMaxPLvl { turnMaxPLvl = pLvl }
-            if pLvl >= 2 {
-                unlockSlab()
-                let rec = trimColdSlru(targetAvailMB: 1650.0, minKeepFrac: 0.55)
-                if rec > 0 { turnTrimCount += 1; turnTrimMB += rec }
-            } else if pLvl == 1 {
-                unlockSlab()
-                let rec = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72)
-                if rec > 0 { turnTrimCount += 1; turnTrimMB += rec }
-            } else if (decodeLoopIdx & 7) == 7 {
+            // pressure trim to prevent trim->refill sawtooth loops. WARNING stays gentle;
+            // CRITICAL (2) and escalated CRITICAL (3) obey iOS vm-pageshortage directly!
+            let press = handlePendingMemoryPressure(allowAutoPoll: false)
+            if press.level > turnMaxPLvl { turnMaxPLvl = press.level }
+            if press.trimmedMB > 0 { turnTrimCount += 1; turnTrimMB += press.trimmedMB }
+            if press.level == 0 && (decodeLoopIdx & 7) == 7 {
                 _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos))
                 let avNow = hybridAvailMemMBPublic()
                 if avNow < minAvailMB { minAvailMB = avNow }
                 if (decodeLoopIdx & 63) == 63 && HybridMemoryPressureMonitor.shared.hasBeenCalm(forSec: 60.0) {
                     q4h_m4_maybe_relax_slru_cap(eng)
                 }
-                if avNow < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 15.0) {
-                    let rec = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.68)
+                if avNow < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 10.0) {
+                    let rec = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.65, pressureLevel: 1)
                     if rec > 0 { turnTrimCount += 1; turnTrimMB += rec }
                 }
             }
@@ -4407,17 +4452,11 @@ actor Qwen4HybridSession {
                 }
             }
 
-            let pLvl = HybridMemoryPressureMonitor.shared.consumePendingLevel()
-            if pLvl >= 2 {
-                unlockSlab()
-                _ = trimColdSlru(targetAvailMB: 1650.0, minKeepFrac: 0.55)
-            } else if pLvl == 1 {
-                unlockSlab()
-                _ = trimColdSlru(targetAvailMB: 1200.0, minKeepFrac: 0.72)
-            } else if (decodeLoopIdx & 7) == 7 {
+            let press = handlePendingMemoryPressure(allowAutoPoll: false)
+            if press.level == 0 && (decodeLoopIdx & 7) == 7 {
                 _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos))
-                if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 15.0) {
-                    _ = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.68)
+                if hybridAvailMemMBPublic() < 700.0 && HybridMemoryPressureMonitor.shared.canAutoTrim(minCooldownSec: 10.0) {
+                    _ = trimColdSlru(targetAvailMB: 1400.0, minKeepFrac: 0.65, pressureLevel: 1)
                 }
             }
             decodeLoopIdx += 1
@@ -5153,7 +5192,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             if args.contains("-test_unlock_trim") && runIdx == 1 {
                 let availBefore = hybridAvailMemMBPublic()
                 await sess.unlockSlab()
-                let recMB = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45)
+                let recMB = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45, pressureLevel: 0)
                 emit(String(format: "[UNLOCK_TRIM_TEST] reclaimed=%.1f MiB | avail: %.0f -> %.0f MiB",
                             recMB, availBefore, hybridAvailMemMBPublic()))
             }

@@ -260,12 +260,12 @@ final class HybridChatViewModel: ObservableObject {
             Task { @MainActor in
                 guard let vm = box.vm, let sess = vm.session else { return }
                 let isGen = vm.isGenerating
-                let targetMB = level >= 2 ? 1800.0 : 1400.0
-                let minKeep = level >= 2 ? 0.55 : 0.75
+                let targetMB = level >= 3 ? 2200.0 : (level >= 2 ? 1850.0 : 1400.0)
+                let minKeep = level >= 3 ? 0.25 : (level >= 2 ? 0.45 : 0.75)
                 Task.detached(priority: .userInitiated) {
                     await sess.unlockSlab()
                     guard !isGen else { return }
-                    let rec = await sess.trimColdSlru(targetAvailMB: targetMB, minKeepFrac: minKeep)
+                    let rec = await sess.trimColdSlru(targetAvailMB: targetMB, minKeepFrac: minKeep, pressureLevel: level)
                     if rec > 0 {
                         await MainActor.run {
                             box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
@@ -460,7 +460,7 @@ final class HybridChatViewModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             await sess.unlockSlab()
             guard !isGen else { return }
-            let rec = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45)
+            let rec = await sess.trimColdSlru(targetAvailMB: 2600.0, minKeepFrac: 0.45, pressureLevel: 0)
             if rec > 0 {
                 await MainActor.run {
                     box.vm?.ramGB = hybridPhysFootprintMBPublic() / 1000.0
