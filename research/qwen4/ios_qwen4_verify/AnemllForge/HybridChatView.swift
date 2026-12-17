@@ -123,7 +123,8 @@ final class HybridChatViewModel: ObservableObject {
            let fmt = HybridKVCacheFormat(rawValue: raw) {
             return fmt
         }
-        return .fp16
+        let hw = HardwareProfile.current()
+        return (hw.isMac && hw.physicalRamGB < 10.0) ? .kv8 : .fp16
     }()
     /// `0` = Auto (scales dynamically with Context Window and Thinking Level); otherwise explicit token cap (128...16384).
     @Published var maxOutputTokens: Int = {

@@ -238,22 +238,23 @@ struct HardwareProfile: Sendable {
         let hasExpandedIpadMem = !isMac && (processMemoryCeilingGB >= 10.0 || isHighRamIpad)
         let ramBudget: HardwareRamBudget
         #if os(macOS)
-        let minGB: Double = physGB < 10.0 ? 2.50 : 4.25
+        let minGB: Double = physGB < 10.0 ? 2.00 : 4.25
         let supportsResident = physGB >= 30.0
         let maxGB: Double
         if physGB >= 24.0 {
             maxGB = min(18.0, (physGB * 0.58 * 4.0).rounded(.down) / 4.0)
         } else if physGB < 10.0 {
-            // 8 GB MacBook Neo (Apple A18 Pro): 3.25 GB (~1792 MiB SLRU + 96 MTP slots + KV8) stays swap-free;
-            // >= 4.25 GB (3072+ MiB SLRU) triggers severe XNU swap thrashing alongside macOS WindowServer.
-            maxGB = 3.75
+            // 8 GB MacBook Neo (Apple A18 Pro): moeCacheMiB = (totalGB - 0.74) * 953.67 MiB.
+            // 2.75 GB -> 1920 MiB SLRU (zero-swap sweet spot w/ 96 MTP slots + KV8); 3.00 GB -> 2176 MiB max.
+            // >= 3.50 GB (2624+ MiB SLRU) triggers XNU swap thrashing alongside macOS WindowServer.
+            maxGB = 3.00
         } else {
             maxGB = max(5.25, min(12.50, (physGB * 0.55 * 4.0).rounded(.down) / 4.0))
         }
-        let recGB = supportsResident ? maxGB : (physGB < 10.0 ? 3.25 : min(maxGB, physGB >= 24.0 ? 12.0 : 8.0))
+        let recGB = supportsResident ? maxGB : (physGB < 10.0 ? 2.75 : min(maxGB, physGB >= 24.0 ? 12.0 : 8.0))
         let presets: [Double] = supportsResident
             ? [6.0, 8.0, 10.0, 12.0, maxGB]
-            : (physGB < 10.0 ? [2.5, 3.0, 3.25, 3.75] : (maxGB >= 12.0 ? [6.0, 8.0, 10.0, 12.0] : [5.0, 6.0, 8.0, 10.0]))
+            : (physGB < 10.0 ? [2.0, 2.25, 2.5, 2.75, 3.0] : (maxGB >= 12.0 ? [6.0, 8.0, 10.0, 12.0] : [5.0, 6.0, 8.0, 10.0]))
         ramBudget = HardwareRamBudget(
             minGB: minGB,
             recommendedGB: recGB,
