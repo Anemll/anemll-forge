@@ -3793,3 +3793,69 @@ kernel void moe_router_topk_group_gpu4_f16(
         ind_dn[0] = 64u; ind_dn[1] = n_chunks; ind_dn[2] = 1u;
     }
 }
+
+#ifndef Q4_HAS_TENSOR
+// M3 Ultra short-prefill (T <= 64, n_pairs <= 512) chunk-4 GPU router deduplicator + cur_f32->cur_f16!
+// Enables single-CB concurrent 40L + chunk-4 register-resident MoE for short prompts (tetris_ui/tetris/c11).
+kernel void moe_group_chunk4_f16_m3u(
+        device const int32_t  *r_ids     [[buffer(0)]], // [T * 8]
+        device       int32_t  *grp_slots [[buffer(1)]], // [>= 512]
+        device       uint32_t *grp_offs  [[buffer(2)]], // [>= 513]
+        device       uint32_t *grp_tk    [[buffer(3)]], // [T * 8]
+        device       uint32_t *ind_gu    [[buffer(4)]], // [3] {64, n_chunks, 1}
+        device       uint32_t *ind_dn    [[buffer(5)]], // [3] {64, n_chunks, 1}
+        device const float4   *cur_f32   [[buffer(6)]], // [T * 512] float4
+        device       half4    *cur_f16   [[buffer(7)]], // [T * 512] half4
+        constant     uint32_t &n_pairs   [[buffer(8)]], // T * 8 (<= 512)
+        uint tid                         [[thread_index_in_threadgroup]]) {
+    threadgroup int32_t  sh_ids[512];
+    threadgroup uint32_t sh_g_sg[8];
+    threadgroup uint32_t sh_t_sg[8];
+    for (uint32_t i = tid; i < n_pairs; i += 256u) {
+        sh_ids[i] = r_ids[i];
+    }
+    const uint32_t n4 = (n_pairs >> 3) * (2048u / 4u);
+    for (uint32_t i = tid; i < n4; i += 256u) {
+        cur_f16[i] = half4(cur_f32[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < n_pairs; ++i) {
+        if (sh_ids[i] == (int32_t)tid) ++cnt;
+    }
+    const uint32_t chunks = (cnt + 3u) >> 2;
+    const uint32_t sg = tid >> 5;
+    const uint32_t ln = tid & 31u;
+
+    uint32_t g_in = simd_prefix_exclusive_sum(chunks);
+    uint32_t t_in = simd_prefix_exclusive_sum(cnt);
+    if (ln == 31u) {
+        sh_g_sg[sg] = g_in + chunks;
+        sh_t_sg[sg] = t_in + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t g_base = 0u, t_base = 0u;
+    for (uint32_t s = 0u; s < sg; ++s) { g_base += sh_g_sg[s]; t_base += sh_t_sg[s]; }
+    const uint32_t g_idx = g_base + g_in;
+    const uint32_t t_off = t_base + t_in;
+
+    if (chunks > 0u) {
+        for (uint32_t c = 0u; c < chunks; ++c) {
+            grp_slots[g_idx + c] = (int32_t)tid;
+            grp_offs[g_idx + c]  = t_off + c * 4u;
+        }
+        uint32_t cur = t_off;
+        for (uint32_t i = 0u; i < n_pairs; ++i) {
+            if (sh_ids[i] == (int32_t)tid) grp_tk[cur++] = i;
+        }
+    }
+    if (tid == 255u) {
+        const uint32_t n_chunks = g_idx + chunks;
+        grp_offs[n_chunks] = n_pairs;
+        ind_gu[0] = 64u; ind_gu[1] = n_chunks; ind_gu[2] = 1u;
+        ind_dn[0] = 64u; ind_dn[1] = n_chunks; ind_dn[2] = 1u;
+    }
+}
+#endif // !Q4_HAS_TENSOR
