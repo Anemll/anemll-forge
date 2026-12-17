@@ -1894,6 +1894,7 @@ final class AnemllServerController: ObservableObject {
             let spinUsEnv = getenv("Q4H_SPIN_US").flatMap { Int(String(cString: $0)) } ?? -1
             let paceMsEnv = getenv("Q4H_DECODE_PACE_MS").flatMap { Int(String(cString: $0)) } ?? 0
             let shState = snapshot.session?.liveShExpStateLock.withLock { $0 } ?? (active: false, mode: "off", switches: 0, budgetSec: 0.0, allowedBurstSec: 0.0, zone: "static")
+            let shReason = snapshot.session?.liveShExpReasonLock.withLock { $0 } ?? "init"
             let aneShExpActive = shState.active
             let liveBackendSummary: String = {
                 let base = hw.shortProfileSummary
@@ -1919,6 +1920,7 @@ final class AnemllServerController: ObservableObject {
                 "ane_shexp": aneShExpActive,
                 "adaptive_shexp": shState.mode,
                 "shexp_zone": shState.zone,
+                "shexp_reason": shReason,
                 "shexp_switches": shState.switches,
                 "gpu_budget_sec": (shState.budgetSec * 10.0).rounded() / 10.0,
                 "allowed_burst_sec": (shState.allowedBurstSec * 10.0).rounded() / 10.0,

@@ -76,10 +76,58 @@ actor CoreAICacheLedger {
 
     private var entries: [CoreAICacheEntryRecord] = []
     private var stamp: CoreAICacheStamp?
+    private var verifiedInCurrentProcess: Bool = false
 
     init() {
-        self.entries = Self.loadFromDisk()
+        let loaded = Self.loadFromDisk()
+        let deduped = Self.deduplicateEntries(loaded)
+        self.entries = deduped
         self.stamp = Self.loadStampFromDisk()
+        if deduped.count != loaded.count {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? enc.encode(deduped) {
+                try? data.write(to: Self.ledgerURL, options: .atomic)
+            }
+        }
+    }
+
+    /// Stable logical bundle key independent of iOS's ephemeral app-container UUID
+    /// (`/var/mobile/Containers/Data/Application/<UUID>/Documents/...`), so app updates
+    /// never accumulate duplicate ledger rows for the same ANE bundle.
+    private static func logicalBundleKey(for modelPath: String) -> String {
+        if let range = modelPath.range(of: "/Documents/", options: .backwards) {
+            return String(modelPath[range.upperBound...])
+        }
+        let u = URL(fileURLWithPath: modelPath)
+        let parent = u.deletingLastPathComponent().lastPathComponent
+        let name = u.lastPathComponent
+        return parent.isEmpty ? name : "\(parent)/\(name)"
+    }
+
+    private static func deduplicateEntries(_ raw: [CoreAICacheEntryRecord]) -> [CoreAICacheEntryRecord] {
+        var latestByKey: [String: CoreAICacheEntryRecord] = [:]
+        for rec in raw {
+            let key = logicalBundleKey(for: rec.modelPath)
+            if let prev = latestByKey[key] {
+                if rec.cachedAtISO >= prev.cachedAtISO {
+                    latestByKey[key] = rec
+                }
+            } else {
+                latestByKey[key] = rec
+            }
+        }
+        return latestByKey.values.sorted {
+            logicalBundleKey(for: $0.modelPath) < logicalBundleKey(for: $1.modelPath)
+        }
+    }
+
+    func isVerifiedInCurrentProcess() -> Bool {
+        verifiedInCurrentProcess
+    }
+
+    func markVerifiedInCurrentProcess(_ verified: Bool) {
+        verifiedInCurrentProcess = verified
     }
 
     /// Canonicalizes a CoreAI JSON bookmark so random dictionary key order never looks like a change.
@@ -260,6 +308,7 @@ actor CoreAICacheLedger {
             let reason = diffs.isEmpty ? "CoreAI cache version mismatch" : diffs.joined(separator: "; ")
             let summary = purgeAllLoggedAndDefault()
             self.stamp = current
+            self.verifiedInCurrentProcess = false
             saveStampToDisk()
             print("[CoreAICache] Version mismatch detected (\(reason)) — purged old cache & stamped \(current.schemaVersion)")
             return CoreAICacheAuditResult(
@@ -304,7 +353,9 @@ actor CoreAICacheLedger {
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let modeStr = Self.currentBondedModeString()
         let schemaVer = Self.currentSchemaVersion
-        if let existing = entries.first(where: { $0.modelPath == modelURL.path }),
+        let logicalKey = Self.logicalBundleKey(for: modelURL.path)
+        if let existing = entries.first(where: { Self.logicalBundleKey(for: $0.modelPath) == logicalKey }),
+           existing.modelPath == modelURL.path,
            let existingData = Data(base64Encoded: existing.bookmarkBase64),
            Self.canonicalBookmarkKey(existingData) == bmCanon,
            existing.deviceArch == deviceArch,
@@ -326,9 +377,9 @@ actor CoreAICacheLedger {
             osVersion: osVer,
             bondedCompileMode: modeStr
         )
-        entries.removeAll { $0.modelPath == rec.modelPath }
+        entries.removeAll { Self.logicalBundleKey(for: $0.modelPath) == logicalKey }
         entries.append(rec)
-        entries.sort { $0.bundleName < $1.bundleName }
+        entries.sort { Self.logicalBundleKey(for: $0.modelPath) < Self.logicalBundleKey(for: $1.modelPath) }
         saveToDisk()
         print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), schema=\(schemaVer), mode=\(modeStr))")
     }
@@ -411,6 +462,7 @@ actor CoreAICacheLedger {
         let prevCount = entries.count
         entries.removeAll()
         stamp = nil
+        verifiedInCurrentProcess = false
         try? FileManager.default.removeItem(at: Self.ledgerURL)
         try? FileManager.default.removeItem(at: Self.stampURL)
 
@@ -1605,6 +1657,7 @@ final class ModelWeightsManager: ObservableObject {
             customWeightsDirPath = newPath
         }
         refreshLocalStatus()
+        Task { await CoreAICacheLedger.shared.markVerifiedInCurrentProcess(false) }
         onChanged?()
         #else
         _ = url

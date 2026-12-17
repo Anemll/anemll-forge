@@ -195,6 +195,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var rebuildCacheStep: Int = 0
     @Published var rebuildCacheTotal: Int = 0
     @Published var rebuildCacheDetail: String = ""
+    @Published var isPreparingAneCache: Bool = false
     @Published var loadProgress: Double? = nil
     @Published var loadStageDetail: String = ""
     @Published var loadElapsedSec: Int = 0
@@ -730,6 +731,7 @@ final class HybridChatViewModel: ObservableObject {
             return
         }
         isLoading = true
+        isPreparingAneCache = false
         loadProgress = nil
         loadStageDetail = ""
         loadElapsedSec = 0
@@ -766,7 +768,7 @@ final class HybridChatViewModel: ObservableObject {
                 var bytesLoaded: Double = 0
                 var bytesTotal: Double = 0
                 q4h_get_preload_progress(&doneL, &totalL, &bytesLoaded, &bytesTotal)
-                if totalL > 0 && bytesTotal > 0 {
+                if !self.isPreparingAneCache && totalL > 0 && bytesTotal > 0 {
                     if preloadStart == nil { preloadStart = CFAbsoluteTimeGetCurrent() }
                     let pElapsed = max(0.1, CFAbsoluteTimeGetCurrent() - (preloadStart ?? loadStart))
                     if doneL < totalL {
@@ -828,6 +830,23 @@ final class HybridChatViewModel: ObservableObject {
                             guard let vm = box.vm, vm.bootGeneration == myGen else { return }
                             vm.coreAiRecompileNotice = notice
                         }
+                    },
+                    onCacheStageProgress: { done, total, detail in
+                        Task { @MainActor in
+                            guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
+                            if total > 0 {
+                                vm.isPreparingAneCache = true
+                                vm.loadProgress = Double(done) / Double(total)
+                                vm.loadStageDetail = detail
+                                vm.cacheEntryCount = max(vm.cacheEntryCount, done)
+                            } else {
+                                vm.isPreparingAneCache = false
+                                vm.loadProgress = nil
+                                vm.loadStageDetail = ""
+                            }
+                            vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
+                            vm.thermal = hybridThermalStrPublic()
+                        }
                     }
                 )
                 if Task.isCancelled { return }
@@ -842,6 +861,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.loadPollTask?.cancel()
                     vm.loadPollTask = nil
                     vm.bootTask = nil
+                    vm.isPreparingAneCache = false
                     vm.loadProgress = nil
                     vm.loadStageDetail = ""
                     vm.aneBundlesLoaded = tel.bundles
@@ -881,6 +901,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.loadPollTask?.cancel()
                     vm.loadPollTask = nil
                     vm.bootTask = nil
+                    vm.isPreparingAneCache = false
                     vm.loadProgress = nil
                     vm.loadStageDetail = ""
                     vm.statusText = "Loading cancelled — tap Load Engine to start."
@@ -893,6 +914,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.loadPollTask?.cancel()
                     vm.loadPollTask = nil
                     vm.bootTask = nil
+                    vm.isPreparingAneCache = false
                     vm.loadProgress = nil
                     vm.loadStageDetail = ""
                     vm.aneBundlesLoaded = 0
@@ -922,7 +944,9 @@ final class HybridChatViewModel: ObservableObject {
         loadPollTask?.cancel()
         loadPollTask = nil
         isLoading = false
+        isPreparingAneCache = false
         coreAiRecompileNotice = nil
+        isPreparingAneCache = false
         loadProgress = nil
         loadStageDetail = ""
         statusText = "Loading cancelled — tap Load Engine to start."
@@ -951,7 +975,7 @@ final class HybridChatViewModel: ObservableObject {
             let msg = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
             print("[UI_CACHE_REBUILD] \(msg)")
             do {
-                let count = try await Qwen4HybridSession.precompileAllCoreAIBundles { done, total, detail in
+                let count = try await Qwen4HybridSession.precompileAllCoreAIBundles(onProgress: { done, total, detail in
                     Task { @MainActor in
                         guard let vm = box.vm else { return }
                         vm.rebuildCacheStep = done
@@ -960,7 +984,7 @@ final class HybridChatViewModel: ObservableObject {
                         vm.cacheEntryCount = done
                         vm.statusText = detail
                     }
-                }
+                })
                 let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
                 await MainActor.run {
                     guard let vm = box.vm else { return }
@@ -1466,7 +1490,9 @@ final class HybridChatViewModel: ObservableObject {
                     let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
                     let calls = (isAgent && !abortedRunawayTool && !cappedThinkBudget) ? Qwen4ToolCallParser.parse(res.text) : []
                     let hitMaxTokens = !res.hitEog && !res.stoppedByTag && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | \(turnDiag)")
+                    let shStateEnd = sess.liveShExpStateLock.withLock { $0 }
+                    let shReasonEnd = sess.liveShExpReasonLock.withLock { $0 }
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | shExp=\(shStateEnd.mode):\(shStateEnd.zone)[\(shReasonEnd)] | \(turnDiag)")
 
                     // Harness-level max_tokens / thinking-budget recovery (zero system-prompt overhead):
                     // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
@@ -3345,7 +3371,7 @@ struct HybridChatView: View {
                                 HStack(spacing: 10) {
                                     ProgressView()
                                         .tint(.yellow)
-                                    Text(vm.loadProgress != nil ? "Loading Model Weights into RAM" : "Loading Qwen4-35B-A3B Engine")
+                                    Text(vm.isPreparingAneCache ? "Preparing CoreAI ANE Cache" : (vm.loadProgress != nil ? "Loading Model Weights into RAM" : "Loading Qwen4-35B-A3B Engine"))
                                         .font(.system(size: 15, weight: .bold, design: .rounded))
                                         .foregroundColor(.yellow)
                                 }

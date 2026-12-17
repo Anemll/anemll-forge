@@ -943,11 +943,12 @@ actor Qwen4HybridSession {
     private let ctxLimit: Int
     let kvCacheFormat: HybridKVCacheFormat
     nonisolated let liveDecodeProfileLock = OSAllocatedUnfairLock<DecodeCycleProfile?>(initialState: nil)
-    nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int, budgetSec: Double, allowedBurstSec: Double, zone: String)>(initialState: (false, "off", 0, 15.0, 0.0, "static"))
+    nonisolated let liveShExpStateLock = OSAllocatedUnfairLock<(active: Bool, mode: String, switches: Int, budgetSec: Double, allowedBurstSec: Double, zone: String)>(initialState: (false, "off", 0, 60.0, 0.0, "static"))
+    nonisolated let liveShExpReasonLock = OSAllocatedUnfairLock<String>(initialState: "init")
     nonisolated let liveAneCallsLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var aneShExpEnabled: Bool = false
     private let adaptiveShExpMode: String
-    private var gpuBurstBudgetSec: Double = 15.0
+    private var gpuBurstBudgetSec: Double = 60.0
     private var adaptiveShExpZone: String = "static"
     private var lastDecodeEndedAt: CFAbsoluteTime = 0
     private let onCacheRecompileNotice: (@Sendable (String) -> Void)?
@@ -1041,12 +1042,13 @@ actor Qwen4HybridSession {
         return (aneCallsTotal + shC, sessionTot, aneActiveMsTotal + shW, aneBundleCount + (aneShExpRunner != nil ? 1 : 0) + (prefillShRunner != nil ? 1 : 0), aneDeviceArch, ctxLimit, aneLayerCount, aneShExpEnabled, adaptiveShExpMode != "off")
     }
 
-    private struct AdaptiveShExpTurnTracker {
+    struct AdaptiveShExpTurnTracker: Sendable {
         var switchedAt: CFAbsoluteTime
         var prevSampleAt: CFAbsoluteTime
         var prevCyc: Int = 0
         var prevHeadMs: Double = 0.0
         var allowedBurstSec: Double = 0.0
+        var highHeadStreak: Int = 0
     }
 
     private func setAneShExpEnabled(_ enable: Bool, zone: String, reason: String) {
@@ -1074,65 +1076,78 @@ actor Qwen4HybridSession {
             st.budgetSec = curBudget
             if changed { st.switches += 1 }
         }
+        liveShExpReasonLock.withLock { $0 = reason }
         if changed {
             print("[AdaptiveShExp] switched -> \(enable ? "40L_ANE" : "GPU") [\(zone)] (\(reason))")
             fflush(stdout)
         }
     }
 
-    /// Computes dynamic GPU ShExp burst budget for a new turn using a leaky-bucket PL2 model:
-    /// - Idle refill: +0.5s budget per 1.0s idle (max 15s)
-    /// - Prefill drain: -0.6s budget per 1.0s prefill
-    /// - Context taper: linearly scales max burst 15s @ 0K -> 0s @ 16K
-    /// - Hysteresis: enters GPU burst only when allowedBurst >= 3.0s and thermal == nominal
-    private func beginAdaptiveShExpTurn(prefillSec: Double, now: CFAbsoluteTime) -> AdaptiveShExpTurnTracker {
+    /// Computes initial GPU vs 40L ANE ShExp state for a new turn:
+    /// - `"clpc"` (default): starts on GPU when nominal, pos < 16K, and cooled/idle (>=6s or budget>=6s),
+    ///   then lets the live 2-window LM-head CLPC detector switch to 40L ANE at the true P-state cliff
+    ///   (~25s passive, ~40s active cooling) instead of cutting off early at a fixed 15s timer.
+    /// - `"proactive"` / `"duty"`: legacy 15s leaky-bucket timer + headMs check.
+    func beginAdaptiveShExpTurn(prefillSec: Double, now: CFAbsoluteTime) -> AdaptiveShExpTurnTracker {
         var tr = AdaptiveShExpTurnTracker(switchedAt: now, prevSampleAt: now)
         guard adaptiveShExpMode != "off", aneShExpRunner != nil else { return tr }
+        let maxBudget = (adaptiveShExpMode == "clpc") ? 60.0 : 15.0
         let idleSec = lastDecodeEndedAt > 0 ? max(0.0, now - lastDecodeEndedAt - prefillSec) : 60.0
-        gpuBurstBudgetSec = min(15.0, gpuBurstBudgetSec + idleSec * 0.5)
+        gpuBurstBudgetSec = min(maxBudget, gpuBurstBudgetSec + idleSec * 0.5)
         gpuBurstBudgetSec = max(0.0, gpuBurstBudgetSec - prefillSec * 0.6)
         let isNominal = (ProcessInfo.processInfo.thermalState == .nominal)
         if !isNominal {
             gpuBurstBudgetSec = 0.0
         }
         let maxBurstForPos = 15.0 * max(0.0, 1.0 - Double(pos) / 16384.0)
-        let rawAllowed: Double = {
-            switch adaptiveShExpMode {
-            case "reactive":
-                return (isNominal && idleSec >= 10.0) ? 15.0 : 0.0
-            case "proactive", "duty":
-                return min(gpuBurstBudgetSec, maxBurstForPos)
-            default:
-                return 0.0
-            }
-        }()
-        let allowed = (rawAllowed >= 3.0) ? rawAllowed : 0.0
+        let startOnGpu: Bool
+        let allowed: Double
+        switch adaptiveShExpMode {
+        case "clpc":
+            startOnGpu = isNominal && (pos < 16384) && (idleSec >= 6.0 || gpuBurstBudgetSec >= 6.0)
+            allowed = 0.0 // Driven by live 2-window CLPC headMs detector, no hardcoded 15s cutoff
+        case "reactive":
+            let raw = (isNominal && idleSec >= 10.0) ? 15.0 : 0.0
+            allowed = (raw >= 3.0) ? raw : 0.0
+            startOnGpu = (allowed >= 3.0)
+        case "proactive", "duty":
+            let raw = min(gpuBurstBudgetSec, maxBurstForPos)
+            allowed = (raw >= 3.0) ? raw : 0.0
+            startOnGpu = (allowed >= 3.0)
+        default:
+            allowed = 0.0
+            startOnGpu = false
+        }
         tr.allowedBurstSec = allowed
         let curBudget = gpuBurstBudgetSec
         liveShExpStateLock.withLock { st in
             st.budgetSec = curBudget
             st.allowedBurstSec = allowed
         }
-        if allowed >= 3.0 {
+        if startOnGpu {
             setAneShExpEnabled(
                 false,
                 zone: "gpu_burst",
-                reason: String(format: "turn_start(%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs,allow=%.1fs)",
-                               adaptiveShExpMode, idleSec, prefillSec, pos, gpuBurstBudgetSec, allowed)
+                reason: String(format: "turn_start(%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs)",
+                               adaptiveShExpMode, idleSec, prefillSec, pos, gpuBurstBudgetSec)
             )
         } else {
             setAneShExpEnabled(
                 true,
                 zone: "ane_sustained",
-                reason: String(format: "turn_start_ane(%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs)",
-                               adaptiveShExpMode, idleSec, prefillSec, pos, gpuBurstBudgetSec)
+                reason: String(format: "turn_start_ane(%@,th=%@,idle=%.0fs,pf=%.1fs,pos=%d,bud=%.1fs)",
+                               adaptiveShExpMode, hybridThermalStrPublic(), idleSec, prefillSec, pos, gpuBurstBudgetSec)
             )
         }
         return tr
     }
 
-    /// Updates leaky-bucket budget & 3-zone adaptive ShExp state every 4 MTP cycles.
-    private func stepAdaptiveShExpTurn(_ tr: inout AdaptiveShExpTurnTracker, now: CFAbsoluteTime) {
+    /// Updates adaptive ShExp state every 4 MTP cycles.
+    /// In `"clpc"` mode, switches GPU -> 40L ANE on:
+    ///   1. 2 consecutive 4-cycle windows with LM-head GPU time `headMs4 >= 7.5 ms` (after 16-cycle warmup)
+    ///      — ignores single-cycle OS preemption spikes while catching the true CLPC GPU P-state drop in ~1s.
+    ///   2. `thermalState != .nominal`.
+    func stepAdaptiveShExpTurn(_ tr: inout AdaptiveShExpTurnTracker, now: CFAbsoluteTime) {
         guard adaptiveShExpMode != "off", aneShExpRunner != nil, (mtpCycles - tr.prevCyc) >= 4 else { return }
         let dc = max(1, mtpCycles - tr.prevCyc)
         let dt = max(0.0, now - tr.prevSampleAt)
@@ -1148,19 +1163,39 @@ actor Qwen4HybridSession {
         if !aneShExpEnabled {
             if adaptiveShExpZone == "gpu_burst" {
                 gpuBurstBudgetSec = max(0.0, gpuBurstBudgetSec - dt)
-                // Skip first 16 cycles (~1.5s) for headMs check so cold mmap LM-head page faults
-                // don't prematurely trip GPU -> ANE on short bursts.
-                let hitHead = (mtpCycles >= 16) && (headMs4 >= 7.8)
-                let hitTime = (adaptiveShExpMode == "proactive" || adaptiveShExpMode == "duty") && (inModeSec >= tr.allowedBurstSec)
+                let hitHead: Bool
+                let hitTime: Bool
+                if adaptiveShExpMode == "clpc" {
+                    // Skip first 16 cycles (~1.5s) for cold mmap LM-head page faults; require 2 consecutive
+                    // 4-cycle windows >= 7.5ms so single-cycle OS hiccups never false-trip GPU -> ANE.
+                    if mtpCycles >= 16 && headMs4 >= 7.5 {
+                        tr.highHeadStreak += 1
+                    } else {
+                        tr.highHeadStreak = 0
+                    }
+                    hitHead = (tr.highHeadStreak >= 2)
+                    hitTime = false
+                } else {
+                    hitHead = (mtpCycles >= 16) && (headMs4 >= 7.8)
+                    hitTime = (adaptiveShExpMode == "proactive" || adaptiveShExpMode == "duty") && (inModeSec >= tr.allowedBurstSec)
+                }
                 if hitHead || hitTime || thermalNotNominal {
                     if hitHead || thermalNotNominal {
                         gpuBurstBudgetSec = 0.0
                     }
+                    let triggerTag: String
+                    if thermalNotNominal {
+                        triggerTag = "thermal(\(hybridThermalStrPublic()))"
+                    } else if hitHead {
+                        triggerTag = (adaptiveShExpMode == "clpc") ? "clpc_head2" : "head"
+                    } else {
+                        triggerTag = "timer"
+                    }
                     setAneShExpEnabled(
                         true,
                         zone: "ane_sustained",
-                        reason: String(format: "%@ t=%.1f/%.1fs head=%.1fms bud=%.1fs",
-                                       adaptiveShExpMode, inModeSec, tr.allowedBurstSec, headMs4, gpuBurstBudgetSec)
+                        reason: String(format: "%@:%@ t=%.1fs cyc=%d head=%.2fms",
+                                       adaptiveShExpMode, triggerTag, inModeSec, mtpCycles, headMs4)
                     )
                     tr.switchedAt = now
                 } else {
@@ -1192,70 +1227,235 @@ actor Qwen4HybridSession {
                 Double(runner.coreAI.wallNs) / 1e6, Double(runner.coreAI.threadNs) / 1e6)
     }
 
-    /// Sequentially compiles and validates every installed CoreAI ANE bundle on disk
-    /// (decode chunks + shared expert + all 10 long-context prefill chunks on A20 Pro;
-    /// 40L shared expert on single-ANE A19 Pro) so "Clear & Rebuild" truly finishes the
-    /// entire cache rebuild before returning and future 2K/8K prefills never recompile.
-    static func precompileAllCoreAIBundles(
-        onProgress: @escaping @Sendable (Int, Int, String) -> Void
-    ) async throws -> Int {
-        await streamCompileGate.acquire()
-        defer { Task { await streamCompileGate.release() } }
-        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
-        let fm = FileManager.default
-        let docs = ModelWeightsManager.documentsDir
-        let arch = AIModel.deviceArchitectureName
-        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+    private struct CoreAIBundleTarget: Sendable {
+        let label: String
+        let url: URL
+        let requiredFns: [String]
+        let fallbackFns: [String]?
+    }
 
-        var targets: [(label: String, url: URL, probeFn: String)] = []
+    private static func installedCoreAIBundleTargets() -> [CoreAIBundleTarget] {
+        let fm = FileManager.default
+        var targets: [CoreAIBundleTarget] = []
         let shDir = ModelWeightsManager.activeShExp40Dir()
         let shURL = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_t6")
         if ModelWeightsManager.usesZeroAne {
-            // Pure Metal 4 GPU (M3 Macs): zero CoreAI ANE bundles to compile.
+            // Pure Metal 4 GPU (M3 Macs, M5 Max/Ultra): zero CoreAI ANE bundles to compile.
+            return targets
         } else if ModelWeightsManager.usesShExpOnlyAne {
             if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
-                targets.append(("ShExp 40L (decode)", shURL, "L00_sh_t6"))
+                targets.append(CoreAIBundleTarget(
+                    label: "ShExp 40L (decode)",
+                    url: shURL,
+                    requiredFns: ["L00_sh_t6", "L39_sh_t6"],
+                    fallbackFns: nil
+                ))
             }
-        } else {
-            let t6Dir = ModelWeightsManager.activeT6Dir()
-            for (stem, fn) in [("chunk_00_03", "L00_t6"), ("chunk_16_19", "L16_t6")] {
-                let u = ModelWeightsManager.resolveBundleURL(in: t6Dir, stem: stem)
-                if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
-                    targets.append(("Decode \(stem)", u, fn))
-                }
-            }
-            if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
-                targets.append(("ShExp 40L", shURL, "L00_sh_t6"))
-            }
-            let p128Dir = ModelWeightsManager.activeP128Dir()
-            for c in 0..<10 {
-                let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
-                let u = ModelWeightsManager.resolveBundleURL(in: p128Dir, stem: stem)
-                if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
-                    let probe = String(format: "L%02d_p128", c * 4)
-                    targets.append(("Prefill \(c + 1)/10 (\(stem))", u, probe))
-                }
-            }
+            return targets
         }
 
-        let total = targets.count
-        var compiled = 0
-        for (idx, item) in targets.enumerated() {
-            onProgress(idx, total, "Compiling \(idx + 1)/\(total): \(item.label)...")
-            // Release each AIModel immediately after verifying and recording so peak RAM stays minimal.
-            let m = try await AIModel(contentsOf: item.url, options: opts)
-            _ = try? m.loadFunction(named: item.probeFn)
+        let t6Dir = ModelWeightsManager.activeT6Dir()
+        for c in 0..<10 {
+            let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
+            let u = ModelWeightsManager.resolveBundleURL(in: t6Dir, stem: stem)
+            if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
+                let fns = (0..<3).map { String(format: "L%02d_t6", c * 4 + $0) }
+                targets.append(CoreAIBundleTarget(
+                    label: "Decode \(stem)",
+                    url: u,
+                    requiredFns: fns,
+                    fallbackFns: nil
+                ))
+            }
+        }
+        if fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
+            targets.append(CoreAIBundleTarget(
+                label: "ShExp 40L",
+                url: shURL,
+                requiredFns: ["L00_sh_t6", "L39_sh_t6"],
+                fallbackFns: nil
+            ))
+        }
+        let p128Dir = ModelWeightsManager.activeP128Dir()
+        for c in 0..<10 {
+            let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
+            let u = ModelWeightsManager.resolveBundleURL(in: p128Dir, stem: stem)
+            if fm.fileExists(atPath: u.appendingPathComponent("metadata.json").path) {
+                let fns128 = (0..<3).map { String(format: "L%02d_p128", c * 4 + $0) }
+                let fns64  = (0..<3).map { String(format: "L%02d_p64", c * 4 + $0) }
+                targets.append(CoreAIBundleTarget(
+                    label: "Prefill \(c + 1)/10 (\(stem))",
+                    url: u,
+                    requiredFns: fns128,
+                    fallbackFns: fns64
+                ))
+            }
+        }
+        return targets
+    }
+
+    private static func verifyFunctions(in model: AIModel, target: CoreAIBundleTarget) throws {
+        var firstErr: Error?
+        var allPrimaryOk = true
+        for fn in target.requiredFns {
+            do {
+                guard try model.loadFunction(named: fn) != nil else {
+                    throw NSError(domain: "Qwen4Hybrid", code: 311, userInfo: [
+                        NSLocalizedDescriptionKey: "CoreAI loadFunction(\(fn)) returned nil"
+                    ])
+                }
+            } catch {
+                firstErr = error
+                allPrimaryOk = false
+                break
+            }
+        }
+        if allPrimaryOk { return }
+        if let fallbacks = target.fallbackFns {
+            var allFallbackOk = true
+            for fn in fallbacks {
+                if (try? model.loadFunction(named: fn)) == nil {
+                    allFallbackOk = false
+                    break
+                }
+            }
+            if allFallbackOk { return }
+        }
+        throw firstErr ?? NSError(domain: "Qwen4Hybrid", code: 312, userInfo: [
+            NSLocalizedDescriptionKey: "CoreAI function verification failed for \(target.label)"
+        ])
+    }
+
+    /// Loads, verifies all required `InferenceFunction`s, and immediately releases a single `AIModel`
+    /// so peak RAM stays minimal. Automatically purges & recompiles a stale/corrupt cache entry on the spot.
+    private static func verifyOrRecompileSingleBundle(
+        target: CoreAIBundleTarget,
+        opts: SpecializationOptions,
+        arch: String,
+        onStaleRecompile: @escaping @Sendable () -> Void
+    ) async throws -> (recompiled: Bool, elapsedSec: Double) {
+        try Task.checkCancellation()
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var bm1: Data? = nil
+        do {
+            var m1: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
+            bm1 = m1?.bookmarkData
+            try verifyFunctions(in: m1!, target: target)
+            let bm = m1!.bookmarkData
+            m1 = nil
             await CoreAICacheLedger.shared.record(
-                bundleName: item.url.lastPathComponent,
-                modelURL: item.url,
-                bookmarkData: m.bookmarkData,
+                bundleName: target.url.lastPathComponent,
+                modelURL: target.url,
+                bookmarkData: bm,
                 deviceArch: arch
             )
-            compiled += 1
-            onProgress(compiled, total, "Cached \(compiled)/\(total): \(item.label)")
+            let dt = CFAbsoluteTimeGetCurrent() - t0
+            return (recompiled: dt > 2.5, elapsedSec: dt)
+        } catch let firstErr {
+            try Task.checkCancellation()
+            print("[CoreAICache] Boot verify \(target.label) failed (\(firstErr)); retrying once without purging...")
+            fflush(stdout)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            try Task.checkCancellation()
+            do {
+                var mRetry: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
+                if bm1 == nil { bm1 = mRetry?.bookmarkData }
+                try verifyFunctions(in: mRetry!, target: target)
+                let bm = mRetry!.bookmarkData
+                mRetry = nil
+                await CoreAICacheLedger.shared.record(
+                    bundleName: target.url.lastPathComponent,
+                    modelURL: target.url,
+                    bookmarkData: bm,
+                    deviceArch: arch
+                )
+                let dt = CFAbsoluteTimeGetCurrent() - t0
+                return (recompiled: dt > 2.5, elapsedSec: dt)
+            } catch let retryErr {
+                try Task.checkCancellation()
+                print("[CoreAICache] Stale cache entry for \(target.label) (\(retryErr)); purging single entry & recompiling at startup...")
+                fflush(stdout)
+                onStaleRecompile()
+                if let bm1 {
+                    try? AIModelCache.deleteEntry(referencedBy: bm1)
+                }
+                try? AIModelCache.default.deleteEntries(for: target.url)
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                try Task.checkCancellation()
+                var m2: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
+                try verifyFunctions(in: m2!, target: target)
+                let bm2 = m2!.bookmarkData
+                m2 = nil
+                await CoreAICacheLedger.shared.record(
+                    bundleName: target.url.lastPathComponent,
+                    modelURL: target.url,
+                    bookmarkData: bm2,
+                    deviceArch: arch
+                )
+                let dt = CFAbsoluteTimeGetCurrent() - t0
+                return (recompiled: true, elapsedSec: dt)
+            }
         }
+    }
+
+    /// Sequentially verifies, repairs stale entries, and compiles every installed CoreAI ANE bundle on disk
+    /// (decode chunks + shared expert + all 10 long-context prefill chunks on A20 Pro;
+    /// 40L shared expert on single-ANE A19 Pro / Mac) so both startup ("on login") and
+    /// "Clear & Rebuild" guarantee every bundle is hot in `AIModelCache` before the engine becomes Ready.
+    static func precompileAllCoreAIBundles(
+        isStartupCheck: Bool = false,
+        onProgress: @escaping @Sendable (Int, Int, String) -> Void,
+        onRecompileNotice: (@Sendable (String) -> Void)? = nil
+    ) async throws -> Int {
+        await streamCompileGate.acquire()
+        defer { Task { await streamCompileGate.release() } }
+        try Task.checkCancellation()
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
+        let docs = ModelWeightsManager.documentsDir
+        let arch = AIModel.deviceArchitectureName
+        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let targets = installedCoreAIBundleTargets()
+        let total = targets.count
+        guard total > 0 else {
+            await CoreAICacheLedger.shared.markVerifiedInCurrentProcess(true)
+            return 0
+        }
+
+        let tAll = CFAbsoluteTimeGetCurrent()
+        var doneCount = 0
+        var recompiledCount = 0
+        for (idx, item) in targets.enumerated() {
+            try Task.checkCancellation()
+            let actionVerb = isStartupCheck ? "Checking" : "Compiling"
+            onProgress(idx, total, "\(actionVerb) CoreAI ANE \(idx + 1)/\(total): \(item.label)...")
+            let res = try await verifyOrRecompileSingleBundle(
+                target: item,
+                opts: opts,
+                arch: arch,
+                onStaleRecompile: {
+                    let msg = "Stale CoreAI ANE cache detected at startup (\(idx + 1)/\(total): \(item.label)) — purging & recompiling now so prefill runs at full speed..."
+                    onRecompileNotice?(msg)
+                    onProgress(idx, total, "Recompiling stale ANE \(idx + 1)/\(total): \(item.label)...")
+                }
+            )
+            if res.recompiled {
+                recompiledCount += 1
+                HybridMemoryPressureMonitor.shared.clearPending()
+                if isStartupCheck {
+                    onRecompileNotice?(String(format: "Compiled CoreAI ANE cache at startup (%d/%d: %@ in %.1fs) — finishing remaining bundles before Ready...", idx + 1, total, item.label, res.elapsedSec))
+                }
+            }
+            doneCount += 1
+            let doneVerb = res.recompiled ? "Compiled" : (isStartupCheck ? "Verified" : "Cached")
+            onProgress(doneCount, total, String(format: "%@ CoreAI ANE %d/%d: %@ (%.1fs)", doneVerb, doneCount, total, item.label, res.elapsedSec))
+        }
+        let totalSec = CFAbsoluteTimeGetCurrent() - tAll
+        print(String(format: "[CoreAICache] %@ complete: %d/%d bundles ready (%d compiled, %.1fs total)",
+                     isStartupCheck ? "Startup verify" : "Full rebuild", doneCount, total, recompiledCount, totalSec))
+        fflush(stdout)
         _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: arch)
-        return compiled
+        await CoreAICacheLedger.shared.markVerifiedInCurrentProcess(true)
+        return doneCount
     }
 
     private static func loadBundlesAndVerify(
@@ -1331,7 +1531,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = HardwareProfile.current().defaultGpuDecodeShared, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws {
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = HardwareProfile.current().defaultGpuDecodeShared, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil, onCacheStageProgress: (@Sendable (Int, Int, String) -> Void)? = nil) async throws {
         let hwProfile = HardwareProfile.current()
         // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
         // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs;
@@ -1428,6 +1628,58 @@ actor Qwen4HybridSession {
         let maskLayerCnt = mask.nonzeroBitCount
 
         try Task.checkCancellation()
+        let settings = ProcessInfo.processInfo.environment
+
+        // Hard pre-CoreAI safety guard (runs BEFORE q4h_init so incompatible bundles fail fast with ~0 RAM allocated):
+        // never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+) bundles into CoreAI on iOS 27.0 / 27.1.
+        if !ModelWeightsManager.isIOS27_2OrLater {
+            let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
+            if !incompatible.isEmpty {
+                let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
+                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 27,
+                    userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                )
+            }
+        }
+
+        // Proactive versioned CoreAI cache audit + startup pre-verification/pre-compilation of ALL installed ANE
+        // bundles (decode + shared expert + all 10 long-context prefill chunks) BEFORE q4h_init allocates Metal/SLRU RAM.
+        // This guarantees any OS/app update or iOS cache eviction is detected and recompiled at launch ("on login"),
+        // never mid-inference on the first 2K/4K prefill!
+        let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
+            docs: docs,
+            deviceArch: AIModel.deviceArchitectureName
+        )
+        if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
+            let compileHint = ModelWeightsManager.usesShExpOnlyAne
+                ? "Compiling CoreAI ANE cache now (~10–25s). Future launches load from cache in <1s."
+                : "Compiling all decode, shared-expert, and prefill CoreAI ANE bundles now at startup so first prefill runs at full speed."
+            let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
+            print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
+            fflush(stdout)
+            onCacheRecompileNotice?(notice)
+            onProgress("CoreAI recompile required: \(reason)...")
+        }
+
+        if !ModelWeightsManager.usesZeroAne && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
+            let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
+            if cacheAudit.requiresRecompile || !alreadyVerified {
+                _ = try await Self.precompileAllCoreAIBundles(
+                    isStartupCheck: !cacheAudit.requiresRecompile,
+                    onProgress: { done, total, detail in
+                        onCacheStageProgress?(done, total, detail)
+                        onProgress(detail)
+                    },
+                    onRecompileNotice: onCacheRecompileNotice
+                )
+                onCacheStageProgress?(0, 0, "")
+                try Task.checkCancellation()
+            }
+        }
+
         let t0 = CFAbsoluteTimeGetCurrent()
         onProgress("Initializing Hybrid Engine (\(maskLayerCnt)L ANE INT8 + \(40 - maskLayerCnt)L Metal 4 NAX, SLRU \(moeCacheMiB) MiB)...")
         guard let e = q4h_init(ggufPath, plePath, smallBin, smallMan, Int32(moeCacheMiB)) else {
@@ -1442,7 +1694,6 @@ actor Qwen4HybridSession {
         // Preserve the full 30-layer streamed prefill when benchmarking
         // lighter T6 residency. Layer zero owns the Accelerate PLE handoff.
         // Keep other masks and short-context sessions on their usual path.
-        let settings = ProcessInfo.processInfo.environment
         let wantsLong = settings["Q4H_DUO_LONG"].map { $0 == "1" } ?? (longPrefill != .automatic)
         let reducedT6 = wantsLong && maxCtx > 16384 && (mask == 0x7 || mask == 0x1)
         let archLower = AIModel.deviceArchitectureName.lowercased()
@@ -1476,38 +1727,6 @@ actor Qwen4HybridSession {
         // Dedicated independent MTLCommandQueue for CoreAI ComputeStream so ANE executes 100% concurrently with Metal GPU MoE!
         let aneQueue = dev.makeCommandQueue() ?? queue
         let cs = ComputeStream(commandQueue: aneQueue)
-
-        // Hard pre-CoreAI safety guard: never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+)
-        // bundles into CoreAI on iOS 27.0 / 27.1 (prevents CoreAICompiler SIGSEGV).
-        if !ModelWeightsManager.isIOS27_2OrLater {
-            let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
-            if !incompatible.isEmpty {
-                let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
-                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
-                q4h_free(e)
-                throw NSError(
-                    domain: "Qwen4Hybrid",
-                    code: 27,
-                    userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
-                )
-            }
-        }
-
-        // Proactive versioned CoreAI cache audit: automatically purges older cache and alerts user whenever recompile is needed.
-        let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
-            docs: docs,
-            deviceArch: AIModel.deviceArchitectureName
-        )
-        if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
-            let compileHint = ModelWeightsManager.usesShExpOnlyAne
-                ? "One-time CoreAI compilation (~10–25s). Future launches load from cache in <1s."
-                : "One-time CoreAI compilation (~20s decode; ~90s on first long prefill). Context size changes do not recompile."
-            let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
-            print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
-            fflush(stdout)
-            onCacheRecompileNotice?(notice)
-            onProgress("CoreAI recompile required: \(reason)...")
-        }
 
         let chunks: [AIModel]
         let ls: [LayerSlot?]
@@ -1561,10 +1780,11 @@ actor Qwen4HybridSession {
         let adaptiveModeRaw: String = {
             if let e = getenv("Q4H_ADAPTIVE_SHEXP") {
                 let s = String(cString: e).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if ["reactive", "proactive", "duty", "off"].contains(s) { return s }
+                if ["clpc", "reactive", "proactive", "duty", "off"].contains(s) { return s }
             }
-            // Proactive adaptive (GPU ShExp burst 0-15s for short replies -> 40L ANE ShExp for sustained/long-ctx runs).
-            if resolvedSharedMode == .adaptive { return "proactive" }
+            // Live CLPC-reactive adaptive (GPU ShExp burst until 2 consecutive 4-cycle windows hit headMs >= 7.5ms
+            // or thermal != nominal -> 40L ANE ShExp; rides full peak GPU window on both passive and active cooling).
+            if resolvedSharedMode == .adaptive { return "clpc" }
             return "off"
         }()
         let wantAneShExp: Bool = {
@@ -4769,6 +4989,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             let decStart = HybridTaskCounters()
             let cpuDecStart = cpuMs()
             let tDec0 = CFAbsoluteTimeGetCurrent()
+            var cliAdaptive = await sess.beginAdaptiveShExpTurn(prefillSec: preMs / 1000.0, now: tDec0)
             var curTok = firstTok
             var genToks: [Int32] = [firstTok]
             var genText = await sess.detokenize(firstTok)
@@ -4785,7 +5006,9 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                 } else {
                     emitted = [try await sess.forwardBatch(tokens: [curTok], computeLogits: true)]
                 }
-                cycTimes.append((CFAbsoluteTimeGetCurrent() - tc0) * 1e3)
+                let cycNow = CFAbsoluteTimeGetCurrent()
+                await sess.stepAdaptiveShExpTurn(&cliAdaptive, now: cycNow)
+                cycTimes.append((cycNow - tc0) * 1e3)
                 if profileCycles {
                     let stats = await sess.getStats()
                     let mtp = await sess.msMtpTotal
