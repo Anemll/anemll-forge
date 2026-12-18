@@ -8185,6 +8185,33 @@ kernel void mhc_mix_f16_nax(
     cur[(size_t)tok * 512u + d4] = acc * 0.25f;
 }
 
+// Up weights with their row scale folded in, so the MPS up projection can return FP16 gate logits directly.
+kernel void mhc_deq_up_q8_sc_f16_nax(
+        device const char4 *w_q8  [[buffer(0)]], // [8192, 256]
+        device const float *w_sc  [[buffer(1)]], // [8192]
+        device       half4 *w_f16 [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]) { // (k4 0..63, row 0..8191)
+    if (gid.x >= 64u || gid.y >= 8192u) return;
+    const uint i = gid.y * 64u + gid.x;
+    w_f16[i] = half4(float4(w_q8[i]) * w_sc[gid.y]);
+}
+
+kernel void mhc_mix_f16g_nax(
+        device const half4  *xn   [[buffer(0)]], // [T, 4, 2048] fp16
+        device const half4  *gate [[buffer(1)]], // [T, 4 * 2048] fp16 gate logits (scale applied)
+        device       float4 *cur  [[buffer(2)]], // [T, 2048]
+        constant     uint   &T    [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint d4 = gid.x, tok = gid.y;
+    if (d4 >= 512u || tok >= T) return;
+    const size_t base = (size_t)tok * 2048u + d4;
+    float4 acc = 0.0f;
+    #pragma unroll
+    for (uint h = 0; h < 4u; ++h)
+        acc += float4(xn[base + h * 512u]) / (1.0f + exp(-float4(gate[base + h * 512u])));
+    cur[(size_t)tok * 512u + d4] = acc * 0.25f;
+}
+
 kernel void mhc_deq_q8_f16_m3u(
         device const char4 *w_q8  [[buffer(0)]],
         device       half4 *w_f16 [[buffer(1)]],

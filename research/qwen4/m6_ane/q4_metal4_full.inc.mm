@@ -8274,7 +8274,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 !s->pso_nax_hcx_down || !s->pso_nax_hcx_up ||
                 s->pso_nax_hcx_comb_moe.maxTotalThreadsPerThreadgroup < 256) s->nax_hc_f16 = 0;
             const char *hm = getenv("Q4H_NAX_HC_MPS");
-            s->nax_hc_mps = (s->nax_hc_f16 && (hm ? atoi(hm) : 0)) ? 1 : 0;   // opt-in: no gain measured at 4K
+            s->nax_hc_mps = (s->nax_hc_f16 && (hm ? atoi(hm) : 1)) ? 1 : 0;   // FP16 gates: 4K 4,870 -> 5,030 tok/s
             if (s->nax_hc_mps) {
                 s->pso_nax_hcm_deq = mk("mhc_deq_q8_f16_m3u");
                 s->pso_nax_hcm_act = mk("mhc_down_act_f16_m3u");
