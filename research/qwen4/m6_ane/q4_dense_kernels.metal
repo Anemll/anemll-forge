@@ -8384,6 +8384,8 @@ kernel void m4_hc_up_mix_q8_f16_m3u(
     }
 }
 
+#endif // !Q4_HAS_TENSOR (M3U-only dense kernels end here)
+
 // ============================================================================
 // M3 Ultra Native Qwen4 QSA Top-512 Block-4 Sparse Attention (Prefill + Decode)
 //   Keeps QSA O(N) past 2K context (top-512 blocks of 4 = 2048 keys + local causal block).
@@ -8847,8 +8849,15 @@ kernel void qsa_attend_sparse_prefill_m3u(
     threadgroup half  *sh_s  = (threadgroup half  *)(shmem + 16896);   // 8 * 2 * 256 * 2 = 8192 B
     threadgroup half  *sh_p  = (threadgroup half  *)(shmem + 25088);   // 2 * 256 * 2  =  1024 B
     threadgroup float *sh_eo = (threadgroup float *)(shmem + 26112);   // 2 * 8 * 4    =    64 B
+#ifdef Q4_HAS_TENSOR
+    // NAX builds: qsa_prep_q_kernel packs prefill queries (T >= 16) as [kvh, T_pad8, 8, 256].
+    const size_t q_tpad8 = ((size_t)a.T + 7u) & ~(size_t)7u;
+    device const half *q_dev_A = q_in + (((size_t)kvh * q_tpad8 + (size_t)tA) * 8) * 256 + d_off2;
+    device const half *q_dev_B = q_in + (((size_t)kvh * q_tpad8 + (size_t)tB) * 8) * 256 + d_off2;
+#else
     device const half *q_dev_A = q_in + ((size_t)tA * 16 + (size_t)kvh * 8) * 256 + d_off2;
     device const half *q_dev_B = q_in + ((size_t)tB * 16 + (size_t)kvh * 8) * 256 + d_off2;
+#endif
     device const uint *blk_row = blocks + (size_t)yb * 512u;
 
     float m_row0 = -1e30f, m_row1 = -1e30f;
@@ -9074,4 +9083,4 @@ kernel void qsa_gate_split_indexed_batch_m3u(
     partial[(size_t)idx * 64u + lane * 2u + 1u] = part.acc1;
     if (lane == 0) ml[idx] = float2(part.m, part.l);
 }
-#endif // !Q4_HAS_TENSOR
+// (sparse QSA kernels above compile for both Apple9 and NAX: M5 Max port, Dec 2026)

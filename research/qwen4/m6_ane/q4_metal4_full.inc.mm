@@ -2121,6 +2121,8 @@ struct q4_m4_state {
     bool                         m3u_moe_prefill     = false;
     bool                         m3u_mps_dense       = false;
     bool                         m3u_qsa_sparse      = false;
+    int                          nax_qsa_sparse_mode = 3; // bit0 prefill sparse attend, bit1 decode sparse attend
+    bool                         nax_qsa_sparse      = false; // M5 Max port: sparse QSA on NAX (Q4H_NAX_QSA_SPARSE=1)
     struct M4M3uQsaIdx {
         M4TensorRef   q_proj, k_proj, q_norm, k_norm;
         id<MTLBuffer> raw    = nil; // [max_ctx, 128] float
@@ -6131,7 +6133,7 @@ static inline void m4_encode_qsa_decode(
     if (s->m3u_qsa_sparse && !index && q >= 0 && q < 10 && s->kv_fmt == Q4H_KV_FP16 && qa.T >= 1u && qa.T <= 8u) {
         id<MTLComputeCommandEncoder> enc_ref = enc;
         const bool ok_idx = m4_m3u_append_qsa_index_cb(eng, s, nil, enc_ref, q, qa, false);
-        if (ok_idx && (qa.pos_start / 4u) > 512u && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
+        if (ok_idx && (s->nax_qsa_sparse_mode & 2) && (qa.pos_start / 4u) > 512u && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
             const auto &idx = s->m3u_qsa_idx[q];
             const size_t iq_f32_bytes = (size_t)qa.T * 512u * sizeof(float);
             const size_t iq_f16_bytes = (size_t)qa.T * 512u * sizeof(uint16_t);
@@ -6364,7 +6366,7 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
         const uint32_t n_qblk = (uT + 3u) / 4u;
         const uint32_t n_kblk = (qa.pos_start + uT) / 4u;
         const uint32_t n_kblk_al = (n_kblk + 3u) & ~3u;
-        if (ok_idx && n_kblk > 512u && s->pso_m3u_qsa_sparse_pf) {
+        if (ok_idx && (s->nax_qsa_sparse_mode & 1) && n_kblk > 512u && s->pso_m3u_qsa_sparse_pf) {
             const auto &idx = s->m3u_qsa_idx[q];
             const size_t iq_f32_b = (size_t)uT * 512u * sizeof(float);
             const size_t iq_f16_b = (size_t)uT * 512u * sizeof(uint16_t);
@@ -8038,9 +8040,16 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         }
         s->pso_gate_split_reduce = mk("qsa_gate_split_reduce");
     }
-    if (s->m3u_opt && !s->has_nax && s->kv_fmt == Q4H_KV_FP16) {
+    // M5 Max port (Dec 2026): the same top-512 block-4 sparse QSA on NAX GPUs, Q4H_NAX_QSA_SPARSE=1.
+    {
+        const char *nax_sp_env = getenv("Q4H_NAX_QSA_SPARSE");
+        s->nax_qsa_sparse = s->has_nax && nax_sp_env && atoi(nax_sp_env) != 0;
+        s->nax_qsa_sparse_mode = s->nax_qsa_sparse ? atoi(nax_sp_env) : 3; // debug: 1 = both, 2 = prefill only, 3 = both, 4 = decode only, 8 = index only
+        if (s->nax_qsa_sparse_mode == 1) s->nax_qsa_sparse_mode = 3; else if (s->nax_qsa_sparse_mode == 2) s->nax_qsa_sparse_mode = 1; else if (s->nax_qsa_sparse_mode == 4) s->nax_qsa_sparse_mode = 2; else if (s->nax_qsa_sparse_mode == 8) s->nax_qsa_sparse_mode = 0;
+    }
+    if (((s->m3u_opt && !s->has_nax) || s->nax_qsa_sparse) && s->kv_fmt == Q4H_KV_FP16) {
         const char *m3u_sp_env = getenv("Q4H_M3U_QSA_SPARSE");
-        if ((!m3u_sp_env || atoi(m3u_sp_env) != 0) && s->pso_gate_split_reduce) {
+        if ((s->nax_qsa_sparse || !m3u_sp_env || atoi(m3u_sp_env) != 0) && s->pso_gate_split_reduce) {
             s->pso_m3u_idx_pool       = mk("qsa_index_pool");
             s->pso_m3u_idx_qbatch     = mk("qsa_index_query_batch_m3u");
             s->pso_m3u_idx_scores_pf  = mk("qsa_index_scores_blk4_m3u");
@@ -8186,7 +8195,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         }
     }
     // M3 Ultra Native Qwen4 QSA Top-512 Block-4 Sparse Attention across all 10 trunk QSA layers!
-    if (s->m3u_opt && !s->has_nax && s->kv_fmt == Q4H_KV_FP16 &&
+    if (((s->m3u_opt && !s->has_nax) || s->nax_qsa_sparse) && s->kv_fmt == Q4H_KV_FP16 &&
         s->pso_m3u_idx_pool && s->pso_m3u_idx_qbatch && s->pso_m3u_idx_scores_pf &&
         s->pso_m3u_idx_sel_pf && s->pso_m3u_idx_scores_dec && s->pso_m3u_idx_sel_dec &&
         s->pso_m3u_qsa_sparse_pf && s->pso_m3u_qsa_sparse_dec) {
@@ -8211,7 +8220,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->buf_m3u_dec_blocks = [eng->dev newBufferWithLength:(size_t)8 * 513u * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
             if (all_ok && s->buf_m3u_dec_scores && s->buf_m3u_dec_blocks) {
                 s->m3u_qsa_sparse = true;
-                printf("[q4h_m4] M3 Ultra QSA top-512 block-4 sparse attention on (10L, max_ctx=%d, Q4H_M3U_QSA_SPARSE=1)\n", s->max_ctx);
+                printf("[q4h_m4] %s QSA top-512 block-4 sparse attention on (10L, max_ctx=%d)\n", s->nax_qsa_sparse ? "NAX" : "M3 Ultra", s->max_ctx);
             }
         }
     }
