@@ -37,7 +37,7 @@ clang++ -std=c++17 -O3 -ObjC++ -fobjc-arc -shared \
   -I"$SCRIPT_DIR" \
   -install_name "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib" \
   "$SCRIPT_DIR/qwen4_m6_hybrid_engine.mm" \
-  -framework Foundation -framework Metal -framework Accelerate \
+  -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework Accelerate \
   -o "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib.tmp"
 mv -f "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib.tmp" "$SCRIPT_DIR/libqwen4_m6_hybrid.dylib"
 

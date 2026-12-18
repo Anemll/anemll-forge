@@ -63,6 +63,7 @@ final class ChatMessage: Identifiable {
     var statsLine: String
     var expectsThinking: Bool
     var toolEvents: [AgentToolEvent]
+    var attachedImages: [Data]
 
     init(
         id: UUID = UUID(),
@@ -70,7 +71,8 @@ final class ChatMessage: Identifiable {
         text: String,
         statsLine: String = "",
         expectsThinking: Bool = false,
-        toolEvents: [AgentToolEvent] = []
+        toolEvents: [AgentToolEvent] = [],
+        attachedImages: [Data] = []
     ) {
         self.id = id
         self.isUser = isUser
@@ -78,6 +80,7 @@ final class ChatMessage: Identifiable {
         self.statsLine = statsLine
         self.expectsThinking = expectsThinking
         self.toolEvents = toolEvents
+        self.attachedImages = attachedImages
     }
 }
 

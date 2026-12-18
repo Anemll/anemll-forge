@@ -21,3 +21,4 @@ coreai-cache/
 AGENTS.md
 **/xcshareddata/xcodecloud/
 LocalSigning.xcconfig
+LocalSecrets.xcconfig

@@ -504,6 +504,17 @@ void    q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, do
 // Requests cooperative cancellation of an in-progress q4h_init / q4h_m4_init_hybrid_configured call.
 void    q4h_set_init_cancel(bool cancel);
 
+// Native Multimodal Vision Adapter support (Qwen4-35B-A3B ViT-27L + interleaved MRoPE [11, 11, 10]):
+// Register encoded visual token spans [token_start, token_start + token_count) before prefill so
+// embedding gather injects the CoreAI Vision embeddings directly into res_hc + MTP40 tok_emb_bf16
+// and computes exact 3D MRoPE positions (t, h, w) + mrope_delta for all subsequent text/decode tokens.
+void    q4h_m4_clear_vision_spans(q4h_engine_t *eng);
+void    q4h_m4_add_vision_span(q4h_engine_t *eng, int token_start, int token_count,
+                               int grid_h, int grid_w, const float *emb_f32);
+int32_t q4h_m4_get_mrope_delta(q4h_engine_t *eng);
+void    q4h_m4_set_mrope_delta(q4h_engine_t *eng, int32_t delta);
+void    q4h_fill_mrope_fp16(q4h_engine_t *eng, int pos_start, int T, void *cos_fp16, void *sin_fp16);
+
 #ifdef __cplusplus
 }
 #endif

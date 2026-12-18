@@ -1,4 +1,5 @@
 #pragma once
+// Auto-generated embedded Metal 4 shader source from q4_moe_kernels.metal
 static const char kQ4MoeMetalSource[] = R"Q4MOE(
 // Standalone Self-Contained Metal 4 MoE Kernels for Qwen4-35B-A3B
 // Quantization block formats, codebooks, and dequantizers adapted from ggml (MIT License, Georgi Gerganov / ggml-org).
@@ -3990,4 +3991,5 @@ kernel void moe_group_chunk4_f16_m3u(
     }
 }
 #endif // !Q4_HAS_TENSOR
+
 )Q4MOE";

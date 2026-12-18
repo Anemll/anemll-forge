@@ -446,6 +446,12 @@ actor CoreAICacheLedger {
                 try? AIModelCache.default.deleteEntries(for: docs.appendingPathComponent("\(shDirName)/\(shStem).aimodelc"))
             }
         }
+        let visDir = ModelWeightsManager.activeVisionDir()
+        for visName in Qwen4VisionEncoder.chunkFileNames {
+            let base = visName.replacingOccurrences(of: ".aimodel", with: "")
+            try? AIModelCache.default.deleteEntries(for: visDir.appendingPathComponent("\(base).aimodel"))
+            try? AIModelCache.default.deleteEntries(for: visDir.appendingPathComponent("\(base).aimodelc"))
+        }
         let legacyDir = docs.appendingPathComponent("ane_h19p_chunks4")
         for name in ["chunk_00_09.aimodelc", "chunk_10_19.aimodelc", "chunk_20_29.aimodelc", "chunk_30_39.aimodelc", "lm_head_int8.aimodelc"] {
             try? AIModelCache.default.deleteEntries(for: legacyDir.appendingPathComponent(name))
@@ -1220,6 +1226,7 @@ final class ModelWeightsManager: ObservableObject {
     nonisolated static let universalAneSubdirP128 = "ane_universal_p128_int8"
     nonisolated static let universalAneSubdirT6 = "ane_universal_t6_int8"
     nonisolated static let universalAneSubdirShExp40 = "ane_universal_shexp40_int8"
+    nonisolated static let universalAneSubdirVision = "ane_universal_vision_int8"
 
     /// Legacy precompiled per-chip `.aimodelc` directories (kept as seamless fallback for existing installs).
     nonisolated static var aneSubdir: String { "ane_\(aneArchTag)_m\(aneBondedMode)_p64_int8" }
@@ -1297,6 +1304,24 @@ final class ModelWeightsManager: ObservableObject {
         let p64 = docs.appendingPathComponent(aneSubdir)
         if hasBundle(in: p64, stem: "chunk_00_03") { return p64 }
         return uni
+    }
+
+    nonisolated static func activeVisionDir() -> URL {
+        let docs = documentsDir
+        let uni = docs.appendingPathComponent(universalAneSubdirVision)
+        if Qwen4VisionEncoder.isInstalled(at: uni) { return uni }
+        #if os(macOS)
+        let ssd = URL(fileURLWithPath: "/Volumes/SSD4TB/Qwen4-35B-A3B/\(universalAneSubdirVision)")
+        if FileManager.default.isReadableFile(atPath: ssd.appendingPathComponent(Qwen4VisionEncoder.posEmbedFileName).path),
+           Qwen4VisionEncoder.isInstalled(at: ssd) {
+            return ssd
+        }
+        #endif
+        return uni
+    }
+
+    nonisolated static func hasVisionAdapter() -> Bool {
+        Qwen4VisionEncoder.isInstalled(at: activeVisionDir())
     }
 
     nonisolated static func activeT6Dir() -> URL {
@@ -1492,6 +1517,7 @@ final class ModelWeightsManager: ObservableObject {
     @Published var errorMessage: String? = nil
     @Published var incompatibleBundleNotice: String? = nil
     @Published var hasUniversalAneInstalled: Bool = false
+    @Published var isVisionInstalled: Bool = false
     @Published var freeDiskGB: Double = 0
     @Published var customWeightsDirPath: String = ""
 
@@ -1849,6 +1875,12 @@ final class ModelWeightsManager: ObservableObject {
         let mtpBytes = Self.fileSize(docs.appendingPathComponent(Self.mtpFileName))
         let mtpOK = mtpBytes > 1_000_000_000
 
+        // 6. CoreAI ANE Vision Adapter (optional, ~450 MB universal .aimodel, 0 MB idle RAM)
+        let visDir = Self.activeVisionDir()
+        let visOK = Qwen4VisionEncoder.isInstalled(at: visDir)
+        let visBytes = visOK ? Self.directorySize(visDir) : 0
+        isVisionInstalled = visOK
+
         var list: [WeightComponentStatus] = []
         if Self.usesZeroAne {
             // Pure Metal 4 GPU (M3 Macs): zero CoreAI ANE bundles needed.
@@ -1924,6 +1956,15 @@ final class ModelWeightsManager: ObservableObject {
                 isInstalled: mtpOK,
                 localBytes: mtpBytes
             ),
+            WeightComponentStatus(
+                id: "vision",
+                title: "CoreAI ANE Vision Adapter (INT8)",
+                subtitle: "27L ViT + 2×2 Merger (universal .aimodel · 0 MB idle RAM)",
+                approxGB: 0.45,
+                isOptional: true,
+                isInstalled: visOK,
+                localBytes: visBytes
+            ),
         ])
         components = list
 
@@ -1990,6 +2031,124 @@ final class ModelWeightsManager: ObservableObject {
                 }
             }
         }
+    }
+
+    func downloadVisionAdapter(onComplete: (() -> Void)? = nil) {
+        guard !isDownloading else { return }
+        errorMessage = nil
+        isDownloading = true
+        PlatformApp.setIdleTimerDisabled(true)
+
+        let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        downloadTask = Task {
+            let downloader = ResumableFileDownloader()
+            self.activeDownloader = downloader
+            defer {
+                downloader.invalidate()
+                self.activeDownloader = nil
+                self.isDownloading = false
+                self.speedMBps = 0
+                self.refreshLocalStatus()
+            }
+
+            do {
+                self.statusLine = "Querying Hugging Face for Vision Adapter (\(Self.universalAneSubdirVision))..."
+                let entries = try await self.fetchHFTree(
+                    repo: repo,
+                    branch: "main",
+                    subpath: Self.universalAneSubdirVision,
+                    token: token
+                )
+                let docsDir = Self.documentsDir
+                var plan: [PlannedDownload] = []
+                for entry in entries where entry.type == "file" {
+                    let encodedPath = entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path
+                    guard let url = URL(string: "https://huggingface.co/\(repo)/resolve/main/\(encodedPath)") else { continue }
+                    plan.append(PlannedDownload(
+                        url: url,
+                        destination: docsDir.appendingPathComponent(entry.path),
+                        displayName: entry.path,
+                        expectedBytes: entry.size ?? 0
+                    ))
+                }
+                guard !plan.isEmpty else {
+                    throw NSError(domain: "AnemllDownloader", code: 404, userInfo: [
+                        NSLocalizedDescriptionKey: "Vision Adapter folder '\(Self.universalAneSubdirVision)' not found on Hugging Face (\(repo))."
+                    ])
+                }
+
+                let isDone: (PlannedDownload) -> Bool = { item in
+                    let sz = Self.fileSize(item.destination)
+                    return sz > 0 && (item.expectedBytes <= 0 || sz == item.expectedBytes)
+                }
+                let totalExp = plan.reduce(Int64(0)) { $0 + $1.expectedBytes }
+                self.totalExpectedBytes = totalExp
+                var doneBytes: Int64 = 0
+                for item in plan where isDone(item) {
+                    doneBytes += max(item.expectedBytes, Self.fileSize(item.destination))
+                }
+                self.totalCompletedBytes = doneBytes
+                let pending = plan.filter { !isDone($0) }
+
+                let tStart = CFAbsoluteTimeGetCurrent()
+                var sessionDownloaded: Int64 = 0
+                for (idx, item) in pending.enumerated() {
+                    try Task.checkCancellation()
+                    let fname = item.destination.lastPathComponent
+                    self.currentFileName = "Vision [\(idx + 1)/\(pending.count)] \(fname)"
+                    self.statusLine = "Downloading Vision Adapter (\(idx + 1)/\(pending.count))..."
+                    var prevW: Int64 = 0
+                    try await downloader.download(
+                        from: item.url,
+                        to: item.destination,
+                        expectedBytes: item.expectedBytes,
+                        hfToken: token
+                    ) { written, _ in
+                        let delta = written - prevW
+                        if delta > 0 {
+                            prevW = written
+                            sessionDownloaded += delta
+                            doneBytes += delta
+                            let dt = max(0.05, CFAbsoluteTimeGetCurrent() - tStart)
+                            let mbps = (Double(sessionDownloaded) / (1024.0 * 1024.0)) / dt
+                            let snapDone = doneBytes
+                            Task { @MainActor in
+                                self.totalCompletedBytes = snapDone
+                                self.speedMBps = mbps
+                            }
+                        }
+                    }
+                    self.refreshLocalStatus()
+                }
+
+                self.currentFileName = ""
+                self.refreshLocalStatus()
+                if Self.hasVisionAdapter() {
+                    self.statusLine = "CoreAI ANE Vision Adapter installed! Attach images via the paperclip button."
+                    onComplete?()
+                }
+            } catch is CancellationError {
+                self.statusLine = "Vision download paused."
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.statusLine = "Vision download failed."
+            }
+        }
+    }
+
+    func removeVisionAdapter() {
+        guard !isDownloading else { return }
+        let dir = Self.documentsDir.appendingPathComponent(Self.universalAneSubdirVision)
+        for visName in Qwen4VisionEncoder.chunkFileNames {
+            let base = visName.replacingOccurrences(of: ".aimodel", with: "")
+            try? AIModelCache.default.deleteEntries(for: dir.appendingPathComponent("\(base).aimodel"))
+            try? AIModelCache.default.deleteEntries(for: dir.appendingPathComponent("\(base).aimodelc"))
+        }
+        try? FileManager.default.removeItem(at: dir)
+        refreshLocalStatus()
+        statusLine = "Removed optional Vision Adapter (~450 MB freed)."
     }
 
     func startDownload(onComplete: @escaping () -> Void) {
@@ -2675,6 +2834,38 @@ struct ModelDownloaderSheet: View {
                                 .foregroundColor(item.isInstalled ? .green : .secondary)
                         }
                     }
+
+                    // Optional Vision Adapter quick install / remove action
+                    HStack(spacing: 10) {
+                        if !mgr.isVisionInstalled {
+                            Button(action: { mgr.downloadVisionAdapter() }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "eye.circle.fill")
+                                    Text("Download Vision Adapter (~450 MB)")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.roundedRectangle(radius: 9))
+                            .tint(.cyan)
+                            .foregroundColor(.black)
+                            .disabled(mgr.isDownloading)
+                        } else {
+                            Button(role: .destructive, action: { mgr.removeVisionAdapter() }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "trash")
+                                    Text("Remove Optional Vision Adapter")
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.roundedRectangle(radius: 9))
+                            .disabled(mgr.isDownloading)
+                        }
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 Section("Hugging Face Source") {

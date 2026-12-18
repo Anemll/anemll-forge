@@ -5576,12 +5576,22 @@ struct QsaFullArgs {
     uint32_t max_ctx;
 };
 
+// Interleaved Qwen4 MRoPE ([11, 11, 10] across 32 rotary pairs):
+// pair % 3 == 0 -> t (p3.x), 1 -> h (p3.y), 2 -> w (p3.z).
+// For text-only tokens p3.x == p3.y == p3.z == pos + mrope_delta (bit-identical to 1D RoPE when delta == 0).
+inline float qsa_mrope_pos(uint pos, uint pair, device const uint4 *pos3) {
+    uint4 p3 = pos3[pos];
+    uint m = pair % 3u;
+    return float(m == 0u ? p3.x : (m == 1u ? p3.y : p3.z));
+}
+
 kernel void qsa_prep_q_kernel(
         device const float *q_full [[buffer(0)]],
         device const float *qn_w   [[buffer(1)]],
         device       half  *q_out  [[buffer(2)]],
         device       float *g_out  [[buffer(3)]],
         constant     QsaFullArgs &a [[buffer(4)]],
+        device const uint4 *pos3   [[buffer(5)]],
         uint2 tgid                 [[threadgroup_position_in_grid]],
         uint2 lid2                 [[thread_position_in_threadgroup]]) {
     const uint lid = lid2.x;
@@ -5621,7 +5631,7 @@ kernel void qsa_prep_q_kernel(
     if (lid < 64) {
         uint pair = lid & 31u;
         float inv_f = pow(10000000.0f, -float(2 * pair) / 64.0f);
-        float ang   = float(a.pos_start + t) * inv_f;
+        float ang   = qsa_mrope_pos(a.pos_start + t, pair, pos3) * inv_f;
         float c = cos(ang), s = sin(ang);
         float a0 = sh_rot[pair], a1 = sh_rot[pair + 32];
         out_v = (lid < 32) ? (a0 * c - a1 * s) : (a1 * c + a0 * s);
@@ -5646,6 +5656,7 @@ kernel void qsa_prep_kv_kernel(
         device       half  *k_cache[[buffer(3)]],
         device       half  *v_cache[[buffer(4)]],
         constant     QsaFullArgs &a [[buffer(5)]],
+        device const uint4 *pos3   [[buffer(8)]],
         uint2 tgid                 [[threadgroup_position_in_grid]],
         uint2 lid2                 [[thread_position_in_threadgroup]]) {
     const uint lid = lid2.x;
@@ -5672,7 +5683,7 @@ kernel void qsa_prep_kv_kernel(
     if (lid < 64) {
         uint pair = lid & 31u;
         float inv_f = pow(10000000.0f, -float(2 * pair) / 64.0f);
-        float ang   = float(pos) * inv_f;
+        float ang   = qsa_mrope_pos(pos, pair, pos3) * inv_f;
         float c = cos(ang), s = sin(ang);
         float a0 = sh_rot[pair], a1 = sh_rot[pair + 32];
         out_v = (lid < 32) ? (a0 * c - a1 * s) : (a1 * c + a0 * s);
@@ -5754,7 +5765,7 @@ struct QsaPartial {
 // speculative suffix can be overwritten at any position, including in
 // the middle of a block. Only complete blocks participate in scoring.
 inline half qsa_index_norm(float x, device const float *w, uint pos, uint d,
-                           threadgroup float *scratch) {
+                           device const uint4 *pos3, threadgroup float *scratch) {
     float sum = simd_sum(x * x);
     if ((d & 31) == 0) scratch[d >> 5] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5763,7 +5774,7 @@ inline half qsa_index_norm(float x, device const float *w, uint pos, uint d,
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (d < 64) {
         uint pair = d & 31;
-        float angle = float(pos) * pow(10000000.0f, -float(pair) / 32.0f);
+        float angle = qsa_mrope_pos(pos, pair, pos3) * pow(10000000.0f, -float(pair) / 32.0f);
         float lo = scratch[4 + pair], hi = scratch[36 + pair];
         z = d < 32 ? lo * cos(angle) - hi * sin(angle) : hi * cos(angle) + lo * sin(angle);
     }
@@ -5773,21 +5784,23 @@ inline half qsa_index_norm(float x, device const float *w, uint pos, uint d,
 kernel void qsa_index_pool(
         device const float *raw [[buffer(0)]], device const float *norm [[buffer(1)]],
         device half *pool [[buffer(2)]], constant QsaFullArgs &a [[buffer(3)]],
+        device const uint4 *pos3 [[buffer(4)]],
         uint group [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
     uint block = a.pos_start / 4 + group;
     threadgroup float scratch[68];
     float x = 0;
     for (uint t = 0; t < 4; ++t) x += float(half(raw[(block * 4 + t) * 128 + d]));
-    pool[block * 128 + d] = qsa_index_norm(x * 0.25f, norm, block * 4, d, scratch);
+    pool[block * 128 + d] = qsa_index_norm(x * 0.25f, norm, block * 4, d, pos3, scratch);
 }
 
 kernel void qsa_index_query(
         device const float *raw [[buffer(0)]], device const float *norm [[buffer(1)]],
         device half *query [[buffer(2)]], constant QsaFullArgs &a [[buffer(3)]],
+        device const uint4 *pos3 [[buffer(4)]],
         uint h [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
     threadgroup float scratch[68];
     uint i = h * 128 + d;
-    query[i] = qsa_index_norm(raw[i], norm, a.pos_start, d, scratch);
+    query[i] = qsa_index_norm(raw[i], norm, a.pos_start, d, pos3, scratch);
 }
 
 // One SIMD group scores a block across all four index heads.
@@ -6611,6 +6624,7 @@ inline float qsa_tg_maxabs_256(float v, uint lid, threadgroup float *sh_sg) {
 // Shared K RMSNorm + RoPE helper for compressed KV prep kernels.
 inline float qsa_norm_rope_k(
         float kv, device const float *kn_w, uint pos, uint lid,
+        device const uint4 *pos3,
         threadgroup float *sh_sg, threadgroup float *sh_rot) {
     float s2 = simd_sum(kv * kv);
     if ((lid & 31u) == 0) sh_sg[lid >> 5] = s2;
@@ -6623,7 +6637,7 @@ inline float qsa_norm_rope_k(
     if (lid < 64) {
         uint pair = lid & 31u;
         float inv_f = pow(10000000.0f, -float(2 * pair) / 64.0f);
-        float ang   = float(pos) * inv_f;
+        float ang   = qsa_mrope_pos(pos, pair, pos3) * inv_f;
         float c = cos(ang), s = sin(ang);
         float a0 = sh_rot[pair], a1 = sh_rot[pair + 32];
         out_v = (lid < 32) ? (a0 * c - a1 * s) : (a1 * c + a0 * s);
@@ -6638,6 +6652,7 @@ kernel void qsa_prep_kv_bf16_kernel(
         device       ushort *k_cache [[buffer(3)]],
         device       ushort *v_cache [[buffer(4)]],
         constant     QsaFullArgs &a [[buffer(5)]],
+        device const uint4 *pos3   [[buffer(8)]],
         uint2 tgid                 [[threadgroup_position_in_grid]],
         uint2 lid2                 [[thread_position_in_threadgroup]]) {
     const uint lid = lid2.x, h = tgid.x, t = tgid.y, pos = a.pos_start + t;
@@ -6647,7 +6662,7 @@ kernel void qsa_prep_kv_bf16_kernel(
     threadgroup float sh_sg[8];
     threadgroup float sh_rot[64];
     v_cache[dst_off] = qsa_f32_to_bf16(v_in[in_off]);
-    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, sh_sg, sh_rot);
+    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, pos3, sh_sg, sh_rot);
     k_cache[dst_off] = qsa_f32_to_bf16(out_k);
 }
 
@@ -6659,6 +6674,7 @@ kernel void qsa_prep_kv_k8_kernel(
         device       half  *v_cache  [[buffer(4)]],
         constant     QsaFullArgs &a  [[buffer(5)]],
         device       float *k_scales [[buffer(6)]],
+        device const uint4 *pos3     [[buffer(8)]],
         uint2 tgid                   [[threadgroup_position_in_grid]],
         uint2 lid2                   [[thread_position_in_threadgroup]]) {
     const uint lid = lid2.x, h = tgid.x, t = tgid.y, pos = a.pos_start + t;
@@ -6668,7 +6684,7 @@ kernel void qsa_prep_kv_k8_kernel(
     threadgroup float sh_sg[8];
     threadgroup float sh_rot[64];
     v_cache[dst_off] = half(v_in[in_off]);
-    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, sh_sg, sh_rot);
+    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, pos3, sh_sg, sh_rot);
     float max_k = qsa_tg_maxabs_256(out_k, lid, sh_sg);
     float sc_k  = (max_k > 0.0f) ? (max_k * (1.0f / 127.0f)) : 1.0f;
     float inv_k = (max_k > 0.0f) ? (127.0f / max_k) : 0.0f;
@@ -6685,6 +6701,7 @@ kernel void qsa_prep_kv_kv8_kernel(
         constant     QsaFullArgs &a  [[buffer(5)]],
         device       float *k_scales [[buffer(6)]],
         device       float *v_scales [[buffer(7)]],
+        device const uint4 *pos3     [[buffer(8)]],
         uint2 tgid                   [[threadgroup_position_in_grid]],
         uint2 lid2                   [[thread_position_in_threadgroup]]) {
     const uint lid = lid2.x, h = tgid.x, t = tgid.y, pos = a.pos_start + t;
@@ -6700,7 +6717,7 @@ kernel void qsa_prep_kv_kv8_kernel(
     if (lid == 0) v_scales[(size_t)pos * 2 + h] = sc_v;
     v_cache[dst_off] = char(clamp(rint(vv * inv_v), -127.0f, 127.0f));
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, sh_sg, sh_rot);
+    float out_k = qsa_norm_rope_k(k_in[in_off], kn_w, pos, lid, pos3, sh_sg, sh_rot);
     float max_k = qsa_tg_maxabs_256(out_k, lid, sh_sg);
     float sc_k  = (max_k > 0.0f) ? (max_k * (1.0f / 127.0f)) : 1.0f;
     float inv_k = (max_k > 0.0f) ? (127.0f / max_k) : 0.0f;
@@ -8400,6 +8417,7 @@ kernel void qsa_index_query_batch_m3u(
         device const float *norm  [[buffer(1)]], // [128]
         device       half  *query [[buffer(2)]], // [T, 4, 128]
         constant     QsaFullArgs &a [[buffer(3)]],
+        device const uint4 *pos3  [[buffer(4)]],
         uint2 group [[threadgroup_position_in_grid]], // (h=0..3, t=0..T-1)
         uint  d     [[thread_index_in_threadgroup]]) {
     const uint h = group.x;
@@ -8407,7 +8425,7 @@ kernel void qsa_index_query_batch_m3u(
     if (h >= 4u || t >= a.T) return;
     threadgroup float scratch[68];
     const size_t i = ((size_t)t * 4u + h) * 128u + d;
-    query[i] = qsa_index_norm(raw[i], norm, a.pos_start + t, d, scratch);
+    query[i] = qsa_index_norm(raw[i], norm, a.pos_start + t, d, pos3, scratch);
 }
 
 // 4-SG simdgroup_half8x8 block-4 query x block-4 key indexer scoring:

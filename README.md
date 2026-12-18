@@ -2,10 +2,10 @@
 
 ![Anemll Forge v0.2.1: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.1` (branch `qwen4-35B`).**
+> **Status: `v0.2.2` (branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
-> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on supported iPhones/iPads (**iOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+> **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev — install directly on supported iPhones/iPads (**iOS 27.0+**) or Apple Silicon Macs (**macOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`791 tok/s` A20 / `456 tok/s` A19) |
 | :---: | :---: |
@@ -108,7 +108,7 @@ For warm interactive chat on **iPhone 18 Pro Max**, try **Engine Settings → De
 ## Quick Start: Install via Public TestFlight (or Build in Xcode)
 
 ### Option 1 — Install via Public TestFlight (Recommended, No Mac Needed)
-1. On your **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo** running **iOS 27.0+** (with at least **~32 GB free**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/Z9vasyqk**.
+1. On your **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo** running **iOS 27.0+** (with at least **~32 GB free**), or Apple Silicon Mac (**macOS 27.0+**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/ThyEupev**.
 2. Tap **Accept → Install**, open **Anemll Forge**, and follow **Step 5** below to download the open-source model weights directly on device (`~27.0 GB` on iPhone 17 Pro A19 Pro; `~28.4 GB` on iPhone 18 Pro / Duo A20 Pro).
 
 ### Option 2 — Build & Run from Source in Xcode

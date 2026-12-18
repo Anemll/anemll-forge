@@ -1,0 +1,5 @@
+// Open-source default build settings (zero private credentials in git).
+// For personal / TestFlight builds with 1-tap Google Sign-In, copy
+// LocalSecrets.xcconfig.example -> LocalSecrets.xcconfig (gitignored).
+GMAIL_OAUTH_CLIENT_ID =
+#include? "LocalSecrets.xcconfig"
