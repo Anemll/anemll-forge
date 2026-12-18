@@ -2123,6 +2123,7 @@ struct q4_m4_state {
     bool                         m3u_qsa_sparse      = false;
     int                          nax_qsa_idx_min_prompt = 16384; // NAX: build the block index only for prompts this long (index costs ~3 % at 4K)
     bool                         nax_qsa_idx_skip    = false;
+    int                          nax_gdn             = 0;     // M5 Max port: M3U GDN recurrence kernel on NAX (0 = chunk16)
     uint32_t                     nax_qsa_sparse_min_blk = 0; // NAX: dense tensor attention below this many key blocks (Q4H_NAX_QSA_SPARSE_MIN, tokens)
     int                          nax_qsa_sparse_mode = 3; // bit0 prefill sparse attend, bit1 decode sparse attend
     bool                         nax_qsa_sparse      = false; // M5 Max port: sparse QSA on NAX (Q4H_NAX_QSA_SPARSE=1)
@@ -6272,7 +6273,7 @@ static void m4_save_prefill_h(q4h_engine_t *eng, q4_m4_state *s, int T) {
 static inline void m4_encode_gdn_recur_chunk(
         q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
         const M4LayerWeights &L, int g, int rd_ping, int wr_ping, const GdnArgsHost &ga) {
-    if (s->m3u_opt && s->pso_m3u_gdn_prep && (s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) {
+    if ((s->m3u_opt || (s->nax_gdn && ga.T >= 256u)) && s->pso_m3u_gdn_prep && (s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) {   // NAX: long prefill chunks only
         const uint32_t uT = ga.T;
         [enc setComputePipelineState:s->pso_m3u_gdn_prep];
         [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
@@ -7993,6 +7994,17 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         : mk((std::string("qsa_prep_kv") + kv_sfx + "_kernel").c_str());
     s->pso_qsa_attend         = mk_kv("qsa_attend_gate_kernel", "qsa_attend_gate");
     s->pso_qsa_attend_pre     = mk_kv("qsa_attend_prefill_kernel", "qsa_attend_prefill");
+    if (s->has_nax) {   // M5 Max port: try the M3U GDN recurrence kernels on NAX (Q4H_NAX_GDN=1 C=8, 2 pipelined-12)
+        const char *ng = getenv("Q4H_NAX_GDN");
+        s->nax_gdn = ng ? atoi(ng) : ((s->is_wide_gpu && eng->all_experts_resident) ? 2 : 0);   // M5 Max resident: pipelined-12 by default
+        if (s->nax_gdn) {
+            s->pso_m3u_gdn_prep = mk("gdn_prep_qk_m3u");
+            if (s->nax_gdn == 2) s->pso_m3u_gdn_pipe12 = mk("gdn_recur_pipe12_m3u");
+            else                 s->pso_m3u_gdn_c8     = mk("gdn_recur_c8_m3u");
+            if (!s->pso_m3u_gdn_prep || !(s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) s->nax_gdn = 0;
+            printf("[q4h_m4] NAX GDN recurrence variant %d\n", s->nax_gdn);
+        }
+    }
     if (s->m3u_opt && !s->has_nax) {
         s->pso_m3u_gdn_prep        = mk("gdn_prep_qk_m3u");
         s->pso_m3u_gdn_c8          = mk("gdn_recur_c8_m3u");

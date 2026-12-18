@@ -7481,7 +7481,7 @@ kernel void argmax_f32_s2(
     if (lid == 0) out_idx[t] = sh_i[0];
 }
 
-#ifndef Q4_HAS_TENSOR
+// (GDN recurrence kernels below compile for NAX builds too: M5 Max port, Q4H_NAX_GDN)
 // ============================================================================
 // M3 Ultra (Apple9, no NAX) Register-Resident C=8 GDN Recurrence (zero shmem, zero TG barriers)
 //   Stage 1 (gdn_prep_qk_m3u): in-place L2-norm Q (with 1/sqrt(128)) & K in conv_out,
@@ -8012,6 +8012,7 @@ kernel void gdn_recur_pipe12_m3u(
     }
 }
 
+#ifndef Q4_HAS_TENSOR
 // ============================================================================
 // M3 Ultra Fast mHC Mix (FP16 xn_h + MPS mhc_down + vectorized row-major mhc_up_f16)
 //   Halves xn DRAM traffic (66 MB vs 133 MB @ 4K), runs mhc_down on MPS FP16,
