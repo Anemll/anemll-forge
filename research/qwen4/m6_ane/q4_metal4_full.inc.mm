@@ -2121,6 +2121,9 @@ struct q4_m4_state {
     bool                         m3u_moe_prefill     = false;
     bool                         m3u_mps_dense       = false;
     bool                         m3u_qsa_sparse      = false;
+    int                          nax_qsa_idx_min_prompt = 16384; // NAX: build the block index only for prompts this long (index costs ~3 % at 4K)
+    bool                         nax_qsa_idx_skip    = false;
+    uint32_t                     nax_qsa_sparse_min_blk = 0; // NAX: dense tensor attention below this many key blocks (Q4H_NAX_QSA_SPARSE_MIN, tokens)
     int                          nax_qsa_sparse_mode = 3; // bit0 prefill sparse attend, bit1 decode sparse attend
     bool                         nax_qsa_sparse      = false; // M5 Max port: sparse QSA on NAX (Q4H_NAX_QSA_SPARSE=1)
     struct M4M3uQsaIdx {
@@ -6101,6 +6104,7 @@ static inline bool m4_m3u_append_qsa_index_cb(
         id<MTLComputeCommandEncoder> __strong &enc,
         int q, const QsaFullArgsHost &qa, bool reuse_x_f16) {
     if (!s->m3u_qsa_sparse || q < 0 || q >= 10 || !qa.T) return false;
+    if (s->nax_qsa_idx_skip && s->m3u_qsa_idx[q].filled == 0) return false;   // short prompt on NAX: stay dense
     auto &idx = s->m3u_qsa_idx[q];
     if (!idx.raw || !idx.pooled || qa.pos_start > idx.filled ||
         qa.pos_start >= (uint32_t)s->max_ctx || qa.T > (uint32_t)s->max_ctx - qa.pos_start) return false;
@@ -6366,7 +6370,7 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
         const uint32_t n_qblk = (uT + 3u) / 4u;
         const uint32_t n_kblk = (qa.pos_start + uT) / 4u;
         const uint32_t n_kblk_al = (n_kblk + 3u) & ~3u;
-        if (ok_idx && (s->nax_qsa_sparse_mode & 1) && n_kblk > 512u && s->pso_m3u_qsa_sparse_pf) {
+        if (ok_idx && (s->nax_qsa_sparse_mode & 1) && n_kblk > 512u && n_kblk > s->nax_qsa_sparse_min_blk && s->pso_m3u_qsa_sparse_pf) {
             const auto &idx = s->m3u_qsa_idx[q];
             const size_t iq_f32_b = (size_t)uT * 512u * sizeof(float);
             const size_t iq_f16_b = (size_t)uT * 512u * sizeof(uint16_t);
@@ -8043,7 +8047,11 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // M5 Max port (Dec 2026): the same top-512 block-4 sparse QSA on NAX GPUs, Q4H_NAX_QSA_SPARSE=1.
     {
         const char *nax_sp_env = getenv("Q4H_NAX_QSA_SPARSE");
-        s->nax_qsa_sparse = s->has_nax && nax_sp_env && atoi(nax_sp_env) != 0;
+        const bool nax_sp_default = s->is_wide_gpu && eng->all_experts_resident;   // M5 Max class, resident
+        s->nax_qsa_sparse = s->has_nax && (nax_sp_env ? atoi(nax_sp_env) != 0 : nax_sp_default);
+        if (!nax_sp_env) nax_sp_env = "1";
+        if (const char *ip = getenv("Q4H_NAX_QSA_SPARSE_PROMPT")) s->nax_qsa_idx_min_prompt = atoi(ip);
+        if (const char *mn = getenv("Q4H_NAX_QSA_SPARSE_MIN")) s->nax_qsa_sparse_min_blk = (uint32_t)atoi(mn) / 4u;
         s->nax_qsa_sparse_mode = s->nax_qsa_sparse ? atoi(nax_sp_env) : 3; // debug: 1 = both, 2 = prefill only, 3 = both, 4 = decode only, 8 = index only
         if (s->nax_qsa_sparse_mode == 1) s->nax_qsa_sparse_mode = 3; else if (s->nax_qsa_sparse_mode == 2) s->nax_qsa_sparse_mode = 1; else if (s->nax_qsa_sparse_mode == 4) s->nax_qsa_sparse_mode = 2; else if (s->nax_qsa_sparse_mode == 8) s->nax_qsa_sparse_mode = 0;
     }
@@ -10193,6 +10201,11 @@ void q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int n)
 int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || n_tokens <= 0) { if (out_use_seq_pf) *out_use_seq_pf = false; return M4_MAX_T; }
+    if (s->nax_qsa_sparse) {   // decide once per fresh context: index (and sparse QSA) only for long prompts
+        bool fresh = true;
+        for (int qi = 0; qi < 10; ++qi) fresh = fresh && s->m3u_qsa_idx[qi].filled == 0;
+        if (fresh) s->nax_qsa_idx_skip = n_tokens < s->nax_qsa_idx_min_prompt;
+    }
     m4_end_decode_residency(s);
     for (auto &p : s->tail_planes) p = {};
     // The mask changes during streamed prefill. Check the decode configuration
