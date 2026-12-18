@@ -9063,6 +9063,159 @@ kernel void qsa_attend_sparse_prefill_m3u(
     }
 }
 
+#ifdef Q4_HAS_TENSOR
+// M5 Max (NAX) sparse prefill attention: one threadgroup per query block (4 tokens x 8 query heads = 32 fused
+// rows) and KV head. Each step stages 32 keys (8 selected blocks), runs QK on the tensor matmul straight from the
+// packed queries, does a streaming softmax, stages the same tokens' values and accumulates PV in a cooperative
+// tensor. Same block list and tile order as qsa_attend_sparse_prefill_m3u (64 selected-block tiles + the local
+// block), which staged keys and values once per 2 tokens with 8x8 simdgroup matrices.
+kernel void qsa_attend_sparse_prefill_nax(
+        device       half  *q_in    [[buffer(0)]], // [kvh, T_pad8, 8, 256]
+        device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
+        device       half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
+        device const float *g_in    [[buffer(3)]], // [T, 16, 256]
+        device       float *o_out   [[buffer(4)]], // [T, 16, 256]
+        constant     QsaFullArgs &a [[buffer(5)]],
+        device const uint  *blocks  [[buffer(6)]], // [n_qblk, 512]
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  tpg   [[threadgroups_per_grid]],
+        uint   tid   [[thread_index_in_threadgroup]]) {
+    constexpr ushort M = 32, N = 32, D = 256;
+    threadgroup half  stage[N * D];        // keys, then values, [token][dim]
+    threadgroup float scores[M * N];
+    threadgroup half  probs[M * N];
+    threadgroup float row_max[M];
+    threadgroup float row_sum[M];
+    threadgroup float prev_scale[M];
+    threadgroup atomic_uint rescale;
+
+    const int kvh = (int)tgpig.x;
+    const int yb  = (int)(tpg.y - 1u - tgpig.y);      // longest histories first
+    const int t0  = yb * 4;
+    if (kvh >= 2 || t0 >= (int)a.T) return;
+    const int active      = min(4, (int)a.T - t0);
+    const int max_seq_len = (int)a.pos_start + t0 + active;
+    const int n_vis_blk   = ((int)a.pos_start + t0) / 4;
+    const bool is_sparse  = n_vis_blk > 512;
+    const int n_tiles     = is_sparse ? 65 : ((max_seq_len + 31) / 32);
+    const float scale     = 1.0f / 16.0f;
+
+    const size_t q_tpad8 = ((size_t)a.T + 7u) & ~(size_t)7u;
+    device half *q_ptr = q_in + (((size_t)kvh * q_tpad8 + (size_t)t0) * 8) * 256;
+    device const uint *blk_row = blocks + (size_t)yb * 512u;
+
+    if (tid < M) { row_max[tid] = -INFINITY; row_sum[tid] = 0.0f; }
+
+    auto qt = tensor(q_ptr, dextents<int32_t, 2>(D, M), array<int, 2>({1, D}));
+    auto st = tensor(scores, dextents<int32_t, 2>(N, M), array<int, 2>({1, N}));
+    auto pt = tensor(probs, dextents<int32_t, 2>(N, M), array<int, 2>({1, N}));
+    auto kt = tensor(stage, dextents<int32_t, 2>(D, N), array<int, 2>({1, D}));
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(M, N, D, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+        execution_simdgroups<8>> qk;
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(M, D, N, false, false, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<8>> pv;
+    auto running = pv.get_destination_cooperative_tensor<decltype(pt), decltype(kt), float>();
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i)
+        if (running.is_valid_element(i)) running[i] = 0.0f;
+
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const bool sparse_main = is_sparse && tile < 64;
+        const int  j_base      = (is_sparse && tile == 64) ? (n_vis_blk * 4) : (tile * 32);
+        if (tid == 0) atomic_store_explicit(&rescale, 0u, memory_order_relaxed);
+
+        // Stage the step's keys: 1024 chunks of 8 halfs, 4 per thread.
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint chunk = tid + r * 256u, token = chunk >> 5, part = chunk & 31u;
+            const int j = sparse_main ? (int)(blk_row[tile * 8 + (int)(token >> 2)] * 4u + (token & 3u)) : (j_base + (int)token);
+            ((threadgroup uint4 *)(stage + token * D))[part] = (sparse_main || j < max_seq_len)
+                ? ((device const uint4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[part] : uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto step_scores = qk.get_destination_cooperative_tensor<decltype(qt), decltype(kt), float>();
+        qk.run(qt, kt, step_scores);
+        step_scores.store(st);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Values replace the keys while the softmax reads only the scores.
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            const uint chunk = tid + r * 256u, token = chunk >> 5, part = chunk & 31u;
+            const int j = sparse_main ? (int)(blk_row[tile * 8 + (int)(token >> 2)] * 4u + (token & 3u)) : (j_base + (int)token);
+            ((threadgroup uint4 *)(stage + token * D))[part] = (sparse_main || j < max_seq_len)
+                ? ((device const uint4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[part] : uint4(0u);
+        }
+        {   // Streaming softmax: thread -> fused row tid / 8, columns (tid % 8) * 4 .. + 3; a row is 8 adjacent lanes.
+            const uint row = tid >> 3, col0 = (tid & 7u) * 4u;
+            const int  tok = min((int)(row >> 3), active - 1);
+            const int  seq_len = (int)a.pos_start + t0 + tok + 1;
+            float sc[4];
+            bool  ok[4];
+            float lmax = -INFINITY;
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) {
+                ok[c] = sparse_main || (j_base + (int)(col0 + c) < seq_len);
+                sc[c] = ok[c] ? scores[row * N + col0 + c] * scale : -INFINITY;
+                lmax = max(lmax, sc[c]);
+            }
+            lmax = max(lmax, simd_shuffle_xor(lmax, 1));
+            lmax = max(lmax, simd_shuffle_xor(lmax, 2));
+            lmax = max(lmax, simd_shuffle_xor(lmax, 4));
+            const float prev = row_max[row];
+            const float next = max(prev, lmax);
+            float pr[4];
+            float lsum = 0.0f;
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) {
+                pr[c] = ok[c] ? fast::exp(sc[c] - next) : 0.0f;
+                lsum += pr[c];
+            }
+            lsum += simd_shuffle_xor(lsum, 1);
+            lsum += simd_shuffle_xor(lsum, 2);
+            lsum += simd_shuffle_xor(lsum, 4);
+            if ((tid & 7u) == 0u) {
+                const float sc_prev = (next == -INFINITY || next == prev) ? 1.0f : fast::exp(prev - next);
+                prev_scale[row] = sc_prev;
+                row_sum[row] = row_sum[row] * sc_prev + lsum;
+                row_max[row] = next;
+                if (sc_prev != 1.0f) atomic_store_explicit(&rescale, 1u, memory_order_relaxed);
+            }
+            #pragma unroll
+            for (uint c = 0; c < 4; ++c) probs[row * N + col0 + c] = half(pr[c]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(&rescale, memory_order_relaxed)) {
+            #pragma unroll
+            for (ushort i = 0; i < running.get_capacity(); ++i) {
+                if (!running.is_valid_element(i)) continue;
+                auto c = running.get_multidimensional_index(i);
+                running[i] *= prev_scale[c[1]];
+            }
+        }
+        pv.run(pt, kt, running);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Normalize, gate and write: o = (PV / sum) * sigmoid(gate).
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (!running.is_valid_element(i)) continue;
+        auto c = running.get_multidimensional_index(i);
+        const int d = c[0], m = c[1], tok = m >> 3;
+        if (tok >= active) continue;
+        const float l = row_sum[m];
+        const size_t at = ((size_t)(t0 + tok) * 16 + (size_t)(kvh * 8 + (m & 7))) * 256 + (size_t)d;
+        o_out[at] = (l > 0.0f ? running[i] / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
+    }
+}
+#endif // Q4_HAS_TENSOR
+
 // Batched Sparse Decode QSA Split-K (T = 1..8, Grid (2, T, splits), TG (256, 1, 1)):
 // Each token t uses its own top-512 block list blocks[t * 513 + 0..512]!
 kernel void qsa_gate_split_indexed_batch_m3u(

@@ -2077,6 +2077,7 @@ struct q4_m4_state {
     std::vector<id<MTLBuffer>> decode_windows[40];
     uint64_t window_attempts = 0, window_slices = 0, window_buffers = 0, window_bytes = 0;
     int            pf_packed_tiles  = 0;
+    double         pf_trunk_type_ms[2] = {0, 0};   // prefill trunk GPU time: [0] GDN layers, [1] QSA layers
     size_t         pf_handoff_bytes = 0;
     // Optional Accelerate projection overlaps the first GPU key projection
     // and ANE GDN. The input aliases the later MoE output.
@@ -2120,12 +2121,16 @@ struct q4_m4_state {
     bool                         m3u_opt             = false; // is_m3_ultra && Q4H_M3U_OPT != 0
     bool                         m3u_moe_prefill     = false;
     bool                         m3u_mps_dense       = false;
+    // M5 Max port: dequantized FP16 copies of the dense weights the MPS prefill path uses, built on first use.
+    std::unordered_map<uint64_t, id<MTLBuffer>> nax_w_f16_cache;
+    size_t                       nax_w_f16_bytes     = 0, nax_w_f16_cap = 0;
     bool                         nax_keep_scratch    = false; // M5 Max port: keep the prefill scratch arena between prompts
     int                          nax_mps_min_T       = 0;     // M5 Max port: dense projections of T >= this through MPS FP16 GEMM (0 = off)
     bool                         m3u_qsa_sparse      = false;
     int                          nax_qsa_idx_min_prompt = 16384; // NAX: build the block index only for prompts this long (index costs ~3 % at 4K)
     bool                         nax_qsa_idx_skip    = false;
     int                          nax_hc_f16          = 0;     // M5 Max port: FP16 normalized streams in the prefill mHC mix (T >= 256)
+    id<MTLComputePipelineState>  pso_nax_qsa_sparse_pf = nil;  // tensor sparse prefill attend (Q4H_NAX_QSA_TENSOR=0: M3U kernel)
     int                          nax_hc_mps          = 0;     // mix down / up projections through MPS FP16 GEMM (needs nax_hc_f16)
     id<MTLBuffer>                buf_nax_hc_xn       = nil;   // [T, 8192] fp16 normalized streams for the MPS mix
     id<MTLComputePipelineState>  pso_nax_hcm_deq = nil, pso_nax_hcm_act = nil, pso_nax_hcm_mix = nil;
@@ -2455,7 +2460,23 @@ static inline void m4_encode_raw_mm_cb(
             s->buf_m3u_x_f16 = [dev newBufferWithLength:x_bytes options:MTLResourceStorageModePrivate];
         id<MTLBuffer> w_f16_buf = w_buf;
         size_t w_f16_off = w_off;
-        if (qt != Q4_TYPE_F16) {
+        bool w_cached = false, w_fill = false;
+        if (qt != Q4_TYPE_F16 && nax_mps && s->nax_w_f16_cap) {
+            const size_t w_bytes = (size_t)N_use * (size_t)K * sizeof(uint16_t);
+            const uint64_t key = (uint64_t)(uintptr_t)(__bridge void *)w_buf * 1000003ull ^ ((uint64_t)w_off << 8) ^
+                                 ((uint64_t)N_use << 44) ^ (uint64_t)qt;
+            auto it = s->nax_w_f16_cache.find(key);
+            if (it != s->nax_w_f16_cache.end() && it->second.length >= w_bytes) {
+                w_f16_buf = it->second; w_f16_off = 0; w_cached = true;
+            } else if (it == s->nax_w_f16_cache.end() && s->nax_w_f16_bytes + w_bytes <= s->nax_w_f16_cap) {
+                id<MTLBuffer> nb = [dev newBufferWithLength:w_bytes options:MTLResourceStorageModePrivate];
+                if (nb) {
+                    s->nax_w_f16_cache[key] = nb; s->nax_w_f16_bytes += w_bytes;
+                    w_f16_buf = nb; w_f16_off = 0; w_cached = true; w_fill = true;
+                }
+            }
+        }
+        if (qt != Q4_TYPE_F16 && !w_cached) {
             const size_t w_bytes = (size_t)N_use * (size_t)K * sizeof(uint16_t);
             if (!s->buf_m3u_w_f16 || s->buf_m3u_w_f16.length < w_bytes)
                 s->buf_m3u_w_f16 = [dev newBufferWithLength:w_bytes options:MTLResourceStorageModePrivate];
@@ -2471,12 +2492,12 @@ static inline void m4_encode_raw_mm_cb(
                 [enc setBytes:&n4 length:sizeof(n4) atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            if (qt != Q4_TYPE_F16) {
+            if (qt != Q4_TYPE_F16 && (!w_cached || w_fill)) {
                 uint32_t rbytes = (uint32_t)q4_row_size(qt, K);
                 DenseMMArgsHost a = { w_off, K, N_use, (uint32_t)T, alpha, 0u, rbytes };
                 [enc setComputePipelineState:s->pso_m3u_deq_f16[qt]];
                 [enc setBuffer:w_buf            offset:0 atIndex:0];
-                [enc setBuffer:s->buf_m3u_w_f16 offset:0 atIndex:1];
+                [enc setBuffer:w_f16_buf        offset:0 atIndex:1];
                 [enc setBytes:&a length:sizeof(a) atIndex:2];
                 [enc dispatchThreads:MTLSizeMake(K >> 4, N_use, 1) threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
             }
@@ -5706,6 +5727,18 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
             }
         };
         emit_pass(false);
+        if (use_packed && getenv("Q4H_MOE_FILL")) {   // tile fill of the packed prefill groups
+            uint32_t slots32 = 0, slots64 = 0, g16 = 0, g8 = 0, routes = 0, used = 0;
+            for (int sl = 0; sl < n_pool_slots; sl++) {
+                for (uint32_t c = cnt[sl]; c > 0; c -= std::min(c, 64u)) {
+                    const uint32_t take = std::min(c, 64u);
+                    routes += take; used += take <= 32 ? 32 : 64;
+                    (take <= 32 ? slots32 : slots64)++; g16 += take <= 16; g8 += take <= 8;
+                }
+            }
+            printf("[MOE_FILL L%d] routes=%u groups64=%u groups32=%u (<=16: %u, <=8: %u) fill=%.1f%%\n",
+                   il, routes, slots64, slots32, g16, g8, 100.0 * routes / used);
+        }
         n_act_hit = n_active;
         emit_pass(true);
         n_act_miss = n_active - n_act_hit;
@@ -6592,6 +6625,8 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
                 [enc setBuffer:s->buf_m3u_idx_scores offset:0 atIndex:2];
                 [enc setBytes:&ia length:sizeof(ia) atIndex:3];
                 [enc setThreadgroupMemoryLength:8192 atIndex:0];
+                static const int qrep = [] { const char *e = getenv("Q4H_QSA_REP"); return e ? atoi(e) : 0; }();   // profiling: 1 scores, 2 select, 4 attend, x5
+                for (int r = 0; r < ((qrep & 1) ? 5 : 1); ++r)
                 [enc dispatchThreadgroups:MTLSizeMake((n_kblk + 63u) / 64u, n_qblk, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
                 m4_conc_barrier(enc);
@@ -6600,10 +6635,11 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
                 [enc setBuffer:s->buf_m3u_idx_scores offset:0 atIndex:0];
                 [enc setBuffer:s->buf_m3u_idx_blocks offset:0 atIndex:1];
                 [enc setBytes:&ia length:sizeof(ia) atIndex:2];
+                for (int r = 0; r < ((qrep & 2) ? 5 : 1); ++r)
                 [enc dispatchThreadgroups:MTLSizeMake(n_qblk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 m4_conc_barrier(enc);
 
-                [enc setComputePipelineState:s->pso_m3u_qsa_sparse_pf];
+                [enc setComputePipelineState:(s->pso_nax_qsa_sparse_pf ? s->pso_nax_qsa_sparse_pf : s->pso_m3u_qsa_sparse_pf)];
                 [enc setBuffer:s->buf_q_fp16         offset:0 atIndex:0];
                 [enc setBuffer:s->qsa_k[q]           offset:0 atIndex:1];
                 [enc setBuffer:s->qsa_v[q]           offset:0 atIndex:2];
@@ -6611,7 +6647,13 @@ static inline void m4_attend_qsa_cb(q4h_engine_t *eng, q4_m4_state *s,
                 [enc setBuffer:s->buf_gdn_out        offset:0 atIndex:4];
                 [enc setBytes:&qa length:sizeof(qa) atIndex:5];
                 [enc setBuffer:s->buf_m3u_idx_blocks offset:0 atIndex:6];
+                if (s->pso_nax_qsa_sparse_pf) {
+                    for (int r = 0; r < ((qrep & 4) ? 5 : 1); ++r)
+                    [enc dispatchThreadgroups:MTLSizeMake(2, n_qblk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    return;
+                }
                 [enc setThreadgroupMemoryLength:26368 atIndex:0];
+                for (int r = 0; r < ((qrep & 4) ? 5 : 1); ++r)
                 [enc dispatchThreadgroups:MTLSizeMake(2, (uT + 1u) / 2u, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 return;
             }
@@ -8014,6 +8056,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *nm = getenv("Q4H_NAX_MPS");
         s->nax_mps_min_T = nm ? atoi(nm) : ((s->is_wide_gpu && eng->all_experts_resident) ? 256 : 0);
         if (s->nax_mps_min_T == 1) s->nax_mps_min_T = 256;
+        const char *wc = getenv("Q4H_NAX_MPS_WCACHE_MB");   // FP16 weight cache for the MPS path, MiB (0 = dequantize per call)
+        s->nax_w_f16_cap = (size_t)(wc ? std::max(0, atoi(wc)) : ((s->is_wide_gpu && eng->all_experts_resident) ? 4096 : 0)) << 20;
         const char *ks = getenv("Q4H_NAX_KEEP_SCRATCH");
         s->nax_keep_scratch = ks ? atoi(ks) != 0 : (s->is_wide_gpu && eng->all_experts_resident);
     }
@@ -8294,6 +8338,15 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->pso_m3u_idx_scores_dec = mk("qsa_index_scores_dec_m3u");
             s->pso_m3u_idx_sel_dec    = mk("qsa_index_select_dec_m3u");
             s->pso_m3u_qsa_sparse_pf  = mk("qsa_attend_sparse_prefill_m3u");
+            if (s->has_nax && s->nax_qsa_sparse) {
+                const char *qt = getenv("Q4H_NAX_QSA_TENSOR");
+                if (!qt || atoi(qt) != 0) {
+                    s->pso_nax_qsa_sparse_pf = mk("qsa_attend_sparse_prefill_nax");
+                    if (s->pso_nax_qsa_sparse_pf && s->pso_nax_qsa_sparse_pf.maxTotalThreadsPerThreadgroup < 256)
+                        s->pso_nax_qsa_sparse_pf = nil;
+                    printf("[q4h_m4] NAX tensor sparse prefill attend %s\n", s->pso_nax_qsa_sparse_pf ? "on" : "unavailable");
+                }
+            }
             s->pso_m3u_qsa_sparse_dec = mk("qsa_gate_split_indexed_batch_m3u");
         }
     }
@@ -10476,6 +10529,7 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
     s->pf_seeded_bytes = 0;
     memset(s->pf_seeded_slots, 0, sizeof(s->pf_seeded_slots));
     s->pf_packed_tiles = 0;
+    s->pf_trunk_type_ms[0] = s->pf_trunk_type_ms[1] = 0;
     s->pf_handoff_bytes = 0;
     const char *seed_limit = getenv("Q4H_PREFILL_SEED");
     // Short prompts are more sensitive to the cost of touching cold cache
@@ -10795,6 +10849,19 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
                 }
                 printf("[q4h_m4] gpu busy buffers=%zu union_s=%.3f sum_s=%.3f span_s=%.3f\n",
                        iv.size(), busy, sum, last - first);
+                // Idle gaps between consecutive command buffers, by size.
+                double e2 = 0, g_small = 0, g_mid = 0, g_big = 0, g_max = 0; int n_small = 0, n_mid = 0, n_big = 0;
+                for (auto [a2, b2] : iv) {
+                    if (e2 > 0 && a2 > e2) {
+                        const double g = (a2 - e2) * 1e3;
+                        if (g < 0.5) { g_small += g; ++n_small; } else if (g < 5) { g_mid += g; ++n_mid; } else { g_big += g; ++n_big; }
+                        g_max = std::max(g_max, g);
+                    }
+                    e2 = std::max(e2, b2);
+                }
+                printf("[q4h_m4] trunk by layer type: GDN x30 = %.0f ms, QSA x10 = %.0f ms\n", s->pf_trunk_type_ms[0], s->pf_trunk_type_ms[1]);
+                printf("[q4h_m4] gpu idle gaps: <0.5ms n=%d %.0f ms | 0.5-5ms n=%d %.0f ms | >5ms n=%d %.0f ms | max %.1f ms\n",
+                       n_small, g_small, n_mid, g_mid, n_big, g_big, g_max);
             }
             static const char *site_names[] = {"M:m4_collect_pending_gpu_times", "M:m4_collect_pending_gpu_times", "M:m4_run_ffn_shexp_and_moe_async", "T:m4_forward_trunk", "T:m4_hybrid_run_gpu_layers_impl", "T:m4_hybrid_run_gpu_layers_impl", "T:q4h_m4_hybrid_ane_pre", "T:q4h_m4_hybrid_ane_post", "T:q4h_m4_hybrid_ane_post_tile", "T:q4h_m4_hybrid_ane_pre_zc", "T:q4h_m4_hybrid_ane_pre_zc", "T:q4h_m4_hybrid_gpu_moe_tile_zc", "T:q4h_m4_hybrid_ane_post_tile_zc", "M:m4_wf_run_moe_and_comb", "T:m4_wf_run_moe_and_comb", "T:m4_wf_run_gpu_layers_range", "T:q4h_m4_wf_gpu_ane_pre_blocks", "T:q4h_m4_wf_gpu_ane_post_blocks"};
             printf("[q4h_m4] gpu sites");
@@ -12233,6 +12300,7 @@ static void m4_hybrid_run_gpu_layers_impl(
         }
         if (cb.GPUEndTime > cb.GPUStartTime) {
             s->stats.ms_trunk_gpu += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0; s->site_ms[4] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            s->pf_trunk_type_ms[s->layers[il].is_qsa ? 1 : 0] += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         // QSA routes the entire pass once, even when the experts run in tiles.
         if (s->pf_router_seed.extra_limit && use_seq_pf && s->layers[il].is_qsa)
