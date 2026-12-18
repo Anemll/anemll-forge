@@ -3106,7 +3106,7 @@ q4h_engine_t *q4h_init(
             eng->pso_moe_router_topk_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtg4f error:nil];
         }
         const char *pack = getenv("Q4H_MOE_PACKED");
-        if (eng->has_nax && (pack ? atoi(pack) != 0 : TARGET_OS_IOS)) {
+        if (eng->has_nax && (pack ? atoi(pack) != 0 : true)) {   // macOS NAX too: 4K resident prefill MoE 360 -> 264 ms on the M5 Max
             auto build = [&](NSString *name) -> id<MTLComputePipelineState> {
                 auto fn = [moe_lib newFunctionWithName:name];
                 return fn ? [eng->dev newComputePipelineStateWithFunction:fn error:nullptr] : nil;

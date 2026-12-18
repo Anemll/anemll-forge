@@ -3058,9 +3058,9 @@ kernel void m4_hc_up_mix_q8_mm64x32(
 
 #ifdef Q4_HAS_TENSOR
 // Metal 4 NAX mHC Down (260x8192) & Up+Mix (4x2048x256)
-template<int NRA>
+template<int NRA, typename XT>
 kernel void m4_hc_down_q8_tile(
-        device const float *xn      [[buffer(0)]],
+        device const XT    *xn      [[buffer(0)]],
         device const char  *w_di_q8 [[buffer(1)]],
         device const float *w_di_sc [[buffer(2)]],
         device       float *lo_out  [[buffer(3)]],
@@ -3080,7 +3080,7 @@ kernel void m4_hc_down_q8_tile(
     threadgroup half *sa = (threadgroup half *)(shmem);
     const int row    = (int)(tiitg >> 1);
     const int k_base = (int)(tiitg & 1) * 16;
-    device float *ptrB = const_cast<device float *>(xn);
+    device XT *ptrB = const_cast<device XT *>(xn);
 
     auto tA = tensor(sa, dextents<int32_t, 2>(NK, NRA), array<int, 2>({1, NK}));
     auto tB = tensor(ptrB, dextents<int32_t, 2>(8192, (int)T), array<int, 2>({1, 8192}));
@@ -3126,15 +3126,19 @@ kernel void m4_hc_down_q8_tile(
 }
 
 template [[host_name("m4_hc_down_q8_nax")]]
-kernel void m4_hc_down_q8_tile<64>(device const float *, device const char *, device const float *,
+kernel void m4_hc_down_q8_tile<64, float>(device const float *, device const char *, device const float *,
                                 device float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
 template [[host_name("m4_hc_down_q8_wide")]]
-kernel void m4_hc_down_q8_tile<96>(device const float *, device const char *, device const float *,
+kernel void m4_hc_down_q8_tile<96, float>(device const float *, device const char *, device const float *,
+                                device float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
+// FP16 normalized streams (the M3U layout): half the xn traffic of the mix, read here and by the up + mix tile.
+template [[host_name("m4_hc_down_q8_nax_xh")]]
+kernel void m4_hc_down_q8_tile<64, half>(device const half *, device const char *, device const float *,
                                 device float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
 
-template<bool Direct>
+template<bool Direct, typename XT>
 kernel void m4_hc_up_mix_q8_tile(
-        device const float *xn      [[buffer(0)]],
+        device const XT    *xn      [[buffer(0)]],
         device const float *lo      [[buffer(1)]],
         device const char  *w_up_q8 [[buffer(2)]],
         device const float *w_up_sc [[buffer(3)]],
@@ -3194,7 +3198,7 @@ kernel void m4_hc_up_mix_q8_tile(
                 int j = idx[1], col = ra + idx[0];
                 if (j >= tileN) continue;
                 float g = cT[i] * w_up_sc[h * 2048 + col];
-                mix_tensor[i] += xn[((size_t)(rb + j) * 4 + h) * 2048 + col] / (1.0f + exp(-g));
+                mix_tensor[i] += float(xn[((size_t)(rb + j) * 4 + h) * 2048 + col]) / (1.0f + exp(-g));
                 if (h == 3) cur_f32[(size_t)(rb + j) * 2048 + col] = mix_tensor[i] * 0.25f;
             }
         } else {
@@ -3210,7 +3214,7 @@ kernel void m4_hc_up_mix_q8_tile(
                 int col = idx & 63;
                 if (j < tileN) {
                     float g = sc[idx] * w_up_sc[h * 2048 + ra + col];
-                    mix_reg[m] += xn[((size_t)(rb + j) * 4 + h) * 2048 + (ra + col)] / (1.0f + exp(-g));
+                    mix_reg[m] += float(xn[((size_t)(rb + j) * 4 + h) * 2048 + (ra + col)]) / (1.0f + exp(-g));
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3229,10 +3233,13 @@ kernel void m4_hc_up_mix_q8_tile(
     }
 }
 template [[host_name("m4_hc_up_mix_q8_nax")]]
-kernel void m4_hc_up_mix_q8_tile<false>(device const float *, device const float *, device const char *,
+kernel void m4_hc_up_mix_q8_tile<false, float>(device const float *, device const float *, device const char *,
                                       device const float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
 template [[host_name("m4_hc_up_mix_q8_wide")]]
-kernel void m4_hc_up_mix_q8_tile<true>(device const float *, device const float *, device const char *,
+kernel void m4_hc_up_mix_q8_tile<true, float>(device const float *, device const float *, device const char *,
+                                      device const float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
+template [[host_name("m4_hc_up_mix_q8_nax_xh")]]
+kernel void m4_hc_up_mix_q8_tile<false, half>(device const half *, device const float *, device const char *,
                                       device const float *, device float *, constant uint &, threadgroup char *, uint2, ushort);
 #endif // Q4_HAS_TENSOR
 
@@ -8015,7 +8022,6 @@ kernel void gdn_recur_pipe12_m3u(
     }
 }
 
-#ifndef Q4_HAS_TENSOR
 // ============================================================================
 // M3 Ultra Fast mHC Mix (FP16 xn_h + MPS mhc_down + vectorized row-major mhc_up_f16)
 //   Halves xn DRAM traffic (66 MB vs 133 MB @ 4K), runs mhc_down on MPS FP16,
@@ -8041,7 +8047,12 @@ kernel void mhc_combine_moe_sh_norm_f16_m3u(
         const size_t i = (size_t)t * 2048 + d;
         const float v = moe_out[i] + sh_out[i];
         float4 a = {res[d], res[d + 2048], res[d + 4096], res[d + 6144]};
+#ifdef Q4_HAS_TENSOR
+        volatile float4 delta = gate * v;   // NAX: round before the add, as the standalone combine kernel does
+        a += delta;
+#else
         a += gate * v;
+#endif
         res[d]        = a.x;
         res[d + 2048] = a.y;
         res[d + 4096] = a.z;
@@ -8086,7 +8097,12 @@ kernel void mhc_combine_single_norm_f16_m3u(
         const uint d = tid + k * 256;
         const float v = attn_out[(size_t)t * 2048 + d];
         float4 a = {res[d], res[d + 2048], res[d + 4096], res[d + 6144]};
+#ifdef Q4_HAS_TENSOR
+        volatile float4 delta = gate * v;   // NAX: round before the add, as the standalone combine kernel does
+        a += delta;
+#else
         a += gate * v;
+#endif
         res[d]        = a.x;
         res[d + 2048] = a.y;
         res[d + 4096] = a.z;
@@ -8149,6 +8165,7 @@ kernel void mhc_norm_f16_m3u(
     }
 }
 
+#ifndef Q4_HAS_TENSOR   // the MPS-GEMM half of the M3U mix; the three FP16 norm kernels above also serve NAX
 kernel void mhc_deq_q8_f16_m3u(
         device const char4 *w_q8  [[buffer(0)]],
         device       half4 *w_f16 [[buffer(1)]],

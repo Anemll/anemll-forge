@@ -2123,6 +2123,9 @@ struct q4_m4_state {
     bool                         m3u_qsa_sparse      = false;
     int                          nax_qsa_idx_min_prompt = 16384; // NAX: build the block index only for prompts this long (index costs ~3 % at 4K)
     bool                         nax_qsa_idx_skip    = false;
+    int                          nax_hc_f16          = 0;     // M5 Max port: FP16 normalized streams in the prefill mHC mix (T >= 256)
+    id<MTLComputePipelineState>  pso_nax_hcx_comb_moe = nil, pso_nax_hcx_comb_single = nil, pso_nax_hcx_norm = nil,
+                                 pso_nax_hcx_down = nil, pso_nax_hcx_up = nil;
     int                          nax_gdn             = 0;     // M5 Max port: M3U GDN recurrence kernel on NAX (0 = chunk16)
     uint32_t                     nax_qsa_sparse_min_blk = 0; // NAX: dense tensor attention below this many key blocks (Q4H_NAX_QSA_SPARSE_MIN, tokens)
     int                          nax_qsa_sparse_mode = 3; // bit0 prefill sparse attend, bit1 decode sparse attend
@@ -2671,6 +2674,13 @@ static inline void m4_encode_hc_mix_cb(
     m4_encode_hc_mix(eng, s, enc, il, is_ffn, T, t_off, combine_moe, combine_single, combine_moe8);
 }
 
+// Profiling only (Q4H_HC_REP bits: 2 down, 4 up + mix; FP16 prefill mix of T >= 2048): the stage is dispatched
+// 5 times, so (GPU time with the bit - without) / 4 is its cost. Results stay valid, the stages are idempotent.
+static inline int m4_hc_rep() {
+    static const int v = [] { const char *e = getenv("Q4H_HC_REP"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
 static inline void m4_encode_hc_mix(
         q4h_engine_t *eng,
         const q4_m4_state *s,
@@ -2688,6 +2698,57 @@ static inline void m4_encode_hc_mix(
     size_t res_off = (size_t)t_off * Q4_HC_DIM * sizeof(float);
     size_t inj_off = (size_t)t_off * Q4_HC     * sizeof(float);
     size_t cur_off = (size_t)t_off * Q4_D      * sizeof(float);
+
+    // M5 Max: FP16 normalized streams for long prefill tiles. The norm writes half xn into the front of
+    // buf_hc_scratch (half the bytes of the FP32 layout); the down and up + mix tiles read it as half.
+    if (s->nax_hc_f16 && T >= std::max(256, s->nax_hc_f16) && !combine_moe8 && sd.dtype != 3 && su.dtype != 3) {
+        const int hrep = T >= 2048 ? m4_hc_rep() : 0;
+        if (combine_moe) {
+            [enc setComputePipelineState:s->pso_nax_hcx_comb_moe];
+            [enc setBuffer:eng->buf_res_hc     offset:res_off   atIndex:0];
+            [enc setBuffer:eng->buf_moe_out    offset:cur_off   atIndex:1];
+            [enc setBuffer:s->buf_sh_out       offset:cur_off   atIndex:2];
+            [enc setBuffer:eng->buf_inject     offset:inj_off   atIndex:3];
+            [enc setBuffer:eng->buf_small      offset:sn.offset atIndex:4];
+            [enc setBuffer:eng->buf_hc_scratch offset:0         atIndex:5];
+        } else if (combine_single) {
+            [enc setComputePipelineState:s->pso_nax_hcx_comb_single];
+            [enc setBuffer:eng->buf_res_hc     offset:res_off   atIndex:0];
+            [enc setBuffer:s->buf_attn_out     offset:cur_off   atIndex:1];
+            [enc setBuffer:eng->buf_inject     offset:inj_off   atIndex:2];
+            [enc setBuffer:eng->buf_small      offset:sn.offset atIndex:3];
+            [enc setBuffer:eng->buf_hc_scratch offset:0         atIndex:4];
+        } else {
+            [enc setComputePipelineState:s->pso_nax_hcx_norm];
+            [enc setBuffer:eng->buf_res_hc     offset:res_off   atIndex:0];
+            [enc setBuffer:eng->buf_small      offset:sn.offset atIndex:1];
+            [enc setBuffer:eng->buf_hc_scratch offset:0         atIndex:2];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(uT, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m4_conc_barrier(enc);
+        [enc setComputePipelineState:s->pso_nax_hcx_down];
+        [enc setBuffer:eng->buf_hc_scratch offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_small      offset:sd.offset atIndex:1];
+        [enc setBuffer:eng->buf_small      offset:sd.scale_offset atIndex:2];
+        [enc setBuffer:eng->buf_hc_scratch offset:lo_off atIndex:3];
+        [enc setBuffer:eng->buf_inject     offset:inj_off atIndex:4];
+        [enc setBytes:&uT length:4 atIndex:5];
+        [enc setThreadgroupMemoryLength:64 * 64 * sizeof(float) atIndex:0];
+        for (int r = 0; r < ((hrep & 2) ? 5 : 1); ++r)
+        [enc dispatchThreadgroups:MTLSizeMake((uT + 63) / 64, (260 + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        m4_conc_barrier(enc);
+        [enc setComputePipelineState:s->pso_nax_hcx_up];
+        [enc setBuffer:eng->buf_hc_scratch offset:0 atIndex:0];
+        [enc setBuffer:eng->buf_hc_scratch offset:lo_off atIndex:1];
+        [enc setBuffer:eng->buf_small      offset:su.offset atIndex:2];
+        [enc setBuffer:eng->buf_small      offset:su.scale_offset atIndex:3];
+        [enc setBuffer:eng->buf_cur_f32    offset:cur_off atIndex:4];
+        [enc setBytes:&uT length:4 atIndex:5];
+        [enc setThreadgroupMemoryLength:16384 atIndex:0];
+        for (int r = 0; r < ((hrep & 4) ? 5 : 1); ++r)
+        [enc dispatchThreadgroups:MTLSizeMake((uT + 63) / 64, Q4_D / 64, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        return;
+    }
 
     // Fuse residual update + RMSNorm into 1 kernel (zero intermediate DRAM round-trip, 1 fewer barrier).
     const bool fused_moe8    = combine_moe8 && s->pso_comb_moe8_norm4;
@@ -3580,6 +3641,14 @@ static M4PrefillRoutes m4_group_prefill_routes(q4h_engine_t *eng, q4_m4_state *s
     const bool packed = T >= 2048 && !s->wf_active && eng->has_nax && eng->pso_moe_pack &&
         eng->pso_moe_gu_packed[L.gate_type] && eng->pso_moe_down_packed[L.down_type] &&
         s->buf_conv_out.length >= (size_t)T * Q4_TOP_K * Q4_D * sizeof(uint16_t);
+    static bool told = false;
+    if (!told && T >= 2048 && getenv("Q4H_MOE_PACKED")) {
+        told = true;
+        printf("[q4h_m4] packed MoE check: packed=%d wf=%d nax=%d pack=%d gu=%d down=%d conv_out=%zu need=%zu\n", packed,
+               s->wf_active, eng->has_nax, eng->pso_moe_pack != nil, eng->pso_moe_gu_packed[L.gate_type] != nil,
+               eng->pso_moe_down_packed[L.down_type] != nil, (size_t)s->buf_conv_out.length,
+               (size_t)T * Q4_TOP_K * Q4_D * sizeof(uint16_t));
+    }
     const uint32_t group_size = packed ? 64 : 32;
     auto slots = static_cast<int32_t *>(eng->buf_moe_grp_slots.contents);
     auto offsets = static_cast<uint32_t *>(eng->buf_moe_grp_offs.contents);
@@ -3599,6 +3668,13 @@ static M4PrefillRoutes m4_group_prefill_routes(q4h_engine_t *eng, q4_m4_state *s
     // Top-8 is stored token-major, so the flat index is (token << 3) | rank.
     for (int i = 0; i < T * Q4_TOP_K; ++i) pairs[cursor[routes[i]]++] = i;
     return { groups, packed };
+}
+
+// Profiling only (Q4H_MOE_REP bits: 1 pack, 2 gate/up, 4 down, 8 reduce; packed prefill tiles): the stage is
+// dispatched 5 times, so (MoE GPU time with the bit - without) / 4 is its cost. The stages are idempotent.
+static inline int m4_moe_rep() {
+    static const int v = [] { const char *e = getenv("Q4H_MOE_REP"); return e ? atoi(e) : 0; }();
+    return v;
 }
 
 static inline void m4_encode_moe_mm_slice(
@@ -3630,11 +3706,13 @@ static inline void m4_encode_moe_mm_slice(
         // In a complete prefill tile the down output is still dead. Use
         // its 8 x 2048 half elements per token for the sorted input until
         // gate/up finishes. Split hit/miss batches must keep previous outputs.
+        const int mrep = T >= 2048 ? m4_moe_rep() : 0;
         if (packed) {
             [enc setComputePipelineState:eng->pso_moe_pack];
             [enc setBuffer:eng->buf_cur_f32    offset:cur_off atIndex:0];
             [enc setBuffer:eng->buf_moe_grp_tk offset:0       atIndex:1];
             [enc setBuffer:down_buf            offset:0       atIndex:2];
+            for (int r = 0; r < ((mrep & 1) ? 5 : 1); ++r)
             [enc dispatchThreads:MTLSizeMake(Q4_D / 4, (NSUInteger)T * Q4_TOP_K, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             ++s->pf_packed_tiles;
@@ -3707,6 +3785,7 @@ static inline void m4_encode_moe_mm_slice(
         [enc setBuffer:eng->buf_moe_act       offset:0       atIndex:5];
         [enc setBytes:&a length:sizeof(a) atIndex:6];
         [enc setThreadgroupMemoryLength:(use_nax ? 16384 : 8192) atIndex:0];
+        for (int r = 0; r < ((mrep & 2) ? 5 : 1); ++r)
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_grp, Q4_FF / gu_rows, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
         }
@@ -3721,6 +3800,7 @@ static inline void m4_encode_moe_mm_slice(
         [enc setBuffer:down_buf               offset:0      atIndex:6];
         [enc setBytes:&a length:sizeof(a) atIndex:7];
         [enc setThreadgroupMemoryLength:(packed ? 16384 : 8192) atIndex:0];
+        for (int r = 0; r < ((mrep & 4) ? 5 : 1); ++r)
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_grp, Q4_D / 64, 1)
             threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     }
@@ -3733,6 +3813,7 @@ static inline void m4_encode_moe_mm_slice(
         [enc setBuffer:down_buf         offset:0       atIndex:0];
         [enc setBuffer:eng->buf_moe_out offset:out_off atIndex:1];
         [enc setBytes:&uT length:4 atIndex:2];
+        for (int r = 0; r < ((m4_moe_rep() & 8) ? 5 : 1); ++r)
         [enc dispatchThreads:MTLSizeMake(Q4_D / 4, (NSUInteger)T, 1)
        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
@@ -5486,7 +5567,13 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
                       ? reader->hit_pages.get() : nullptr;
     const bool use_mm64    = (T >= 32);
     const bool use_grp8    = (T >= s_grp8_t && !use_mm64);
-    const uint32_t max_chk = use_mm64 ? 32u : (use_grp8 ? 8u : 4u);
+    // M5 Max resident prefill: the packed tile (64 routes per group, inputs gathered in expert order as FP16).
+    // Complete all-hit layers only: a split hit/miss batch must keep the earlier down outputs.
+    const bool use_packed  = T >= 2048 && !is_mtp && !planes && n_misses == 0 && eng->all_experts_resident &&
+                             !s->wf_active && eng->has_nax && eng->pso_moe_pack &&
+                             eng->pso_moe_gu_packed[L.gate_type] && eng->pso_moe_down_packed[L.down_type] &&
+                             s->buf_conv_out.length >= (size_t)T * Q4_TOP_K * Q4_D * sizeof(uint16_t);
+    const uint32_t max_chk = use_packed ? 64u : (use_mm64 ? 32u : (use_grp8 ? 8u : 4u));
     uint32_t n_active = 0;
     uint32_t n_act_hit = 0;
     uint32_t n_act_miss = 0;
@@ -5798,7 +5885,8 @@ static void m4_run_ffn_shexp_and_moe_async(q4h_engine_t *eng, q4_m4_state *s, in
         id<MTLCommandBuffer> moe_cb = next_trunk ?: q4h_new_cb(eng->queue);
         id<MTLComputeCommandEncoder> enc = [moe_cb computeCommandEncoder];
         if (!use_ane_shexp) m4_encode_shexp_cb(eng, s, moe_cb, enc, il, T);
-        if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true);
+        if (use_mm64) m4_encode_moe_mm_slice(eng, s, enc, il, T, slab_buf, mm_args, 0, n_active, true, 0,
+                                             use_packed && n_act_miss == 0);
         else          m4_encode_moe(eng, enc, il, T, slab_buf, ids_buf, args, use_grouped, use_grp8,
                                     direct_down_stride);
         if (s->next_route.logits) m4_declare_next_hits(eng, s, enc, il, T);
@@ -8003,6 +8091,21 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             else                 s->pso_m3u_gdn_c8     = mk("gdn_recur_c8_m3u");
             if (!s->pso_m3u_gdn_prep || !(s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) s->nax_gdn = 0;
             printf("[q4h_m4] NAX GDN recurrence variant %d\n", s->nax_gdn);
+        }
+    }
+    if (s->has_nax) {
+        const char *hx = getenv("Q4H_NAX_HC_F16");
+        s->nax_hc_f16 = hx ? atoi(hx) : 0;   // opt-in: +2 % at 4K, but about 1 run in 15 gives a different token hash (open)
+        if (s->nax_hc_f16) {
+            s->pso_nax_hcx_comb_moe    = mk("mhc_combine_moe_sh_norm_f16_m3u");
+            s->pso_nax_hcx_comb_single = mk("mhc_combine_single_norm_f16_m3u");
+            s->pso_nax_hcx_norm        = mk("mhc_norm_f16_m3u");
+            s->pso_nax_hcx_down        = mk("m4_hc_down_q8_nax_xh");
+            s->pso_nax_hcx_up          = mk("m4_hc_up_mix_q8_nax_xh");
+            if (!s->pso_nax_hcx_comb_moe || !s->pso_nax_hcx_comb_single || !s->pso_nax_hcx_norm ||
+                !s->pso_nax_hcx_down || !s->pso_nax_hcx_up ||
+                s->pso_nax_hcx_comb_moe.maxTotalThreadsPerThreadgroup < 256) s->nax_hc_f16 = 0;
+            printf("[q4h_m4] NAX FP16 mHC mix %s\n", s->nax_hc_f16 ? "on" : "unavailable");
         }
     }
     if (s->m3u_opt && !s->has_nax) {
@@ -11496,18 +11599,22 @@ static void m4_hybrid_run_gpu_layers_impl(
         if (!pf_dumped) {
             pf_dumped = true;
             auto t_cb = [&](const char *name, auto &&fn) {
-                id<MTLCommandBuffer> pcb = q4h_new_cb(eng->queue);
-                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-                fn(pcb, penc);
-                [penc endEncoding];
-                [pcb commit];
-                [pcb waitUntilCompleted];
-                double ms = (pcb.GPUEndTime > pcb.GPUStartTime) ? (pcb.GPUEndTime - pcb.GPUStartTime) * 1000.0 : 0.0;
+                double ms = 1e9;                // best of 3: the first pass pays page faults and PSO warm-up
+                for (int rep = 0; rep < 3; ++rep) {
+                    id<MTLCommandBuffer> pcb = q4h_new_cb(eng->queue);
+                    id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+                    fn(pcb, penc);
+                    [penc endEncoding];
+                    [pcb commit];
+                    [pcb waitUntilCompleted];
+                    if (pcb.GPUEndTime > pcb.GPUStartTime) ms = std::min(ms, (pcb.GPUEndTime - pcb.GPUStartTime) * 1000.0);
+                }
                 printf("  [PF_STAGE T=%d] %-16s = %.2f ms\n", T, name, ms);
             };
             printf("[PROFILE_PF T=%d] Layer 0 (GDN) & Layer 2 (QSA) exact GPU stages:\n", T);
             const auto &L0 = s->layers[0];
             t_cb("L0_prefix", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_layer_prefix_cb(eng, s, pcb, pe, 0, T, false); });
+            t_cb("L5_prefix(mix)", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_layer_prefix_cb(eng, s, pcb, pe, 5, T, false); });
             t_cb("L0_qkv_gate", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L0.attn_qkv_gate, eng->buf_cur_f32, 0, s->buf_qkvz, 0, T, 0, 1.0f, false); });
             t_cb("L0_ba", [&](id<MTLCommandBuffer> pcb, id<MTLComputeCommandEncoder> __strong &pe) { m4_encode_dense_mm_cb(pcb, pe, s, eng->dev, L0.ssm_beta_alpha, eng->buf_cur_f32, 0, s->buf_ba, 0, T, 0, 1.0f, true); });
             GdnArgsHost ga0 = { uT, 0u, 0u, 0u };
