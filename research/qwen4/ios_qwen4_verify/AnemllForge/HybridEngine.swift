@@ -3588,6 +3588,9 @@ actor Qwen4HybridSession {
         _ = q4h_m4_sync_kv_slru_budget(eng, Int32(pos + N))
         var useSeqPf = false
         let rawStepCap = Int(q4h_m4_hybrid_prefill_begin(eng, Int32(N), &useSeqPf))
+        let pfSplit = ProcessInfo.processInfo.environment["Q4H_PF_SPLIT"] != nil   // wall split of the non-layer prefill work
+        let tBegun = CFAbsoluteTimeGetCurrent()
+        var msFwd = 0.0, msCommit = 0.0
         if useSeqPf {
             effToks.withUnsafeBufferPointer { q4h_m4_hybrid_plan_passage(eng, $0.baseAddress, Int32(N)) }
         }
@@ -3633,6 +3636,8 @@ actor Qwen4HybridSession {
                 ))
             }
 
+            let tFwd0 = CFAbsoluteTimeGetCurrent()
+            defer { if pfSplit && isLast { print(String(format: "[PF_SPLIT] begin=%.1f forward=%.1f commit=%.1f total=%.1f ms (forward includes the layers and the head)", (tBegun - tStart) * 1e3, msFwd, msCommit, (CFAbsoluteTimeGetCurrent() - tStart) * 1e3)) } }
             let preds = try await forwardTrunkHybrid(
                 tokens: chunk,
                 computeLogits: isLast,
@@ -3661,11 +3666,14 @@ actor Qwen4HybridSession {
                     }
                 }
             )
+            msFwd += (CFAbsoluteTimeGetCurrent() - tFwd0) * 1e3
             if isLast && preds.isEmpty { return -1 }
             if step <= 6 {
                 commitGdnT6(nAcc: step - 1)
             }
+            let tCm0 = CFAbsoluteTimeGetCurrent()
             q4h_m4_hybrid_commit_gpu_gdn(eng, Int32(step), true)
+            msCommit += (CFAbsoluteTimeGetCurrent() - tCm0) * 1e3
             if let p = preds.first { nextTok = p }
 
             if enableMtp {

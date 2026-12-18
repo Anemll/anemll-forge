@@ -1500,7 +1500,7 @@ INST_MM64X64_A9(q8_0,   DeqMmQ80)
 INST_MM64X64_A9(bf16,   DeqMmBf16)
 INST_MM64X64_A9(f16,    DeqMmF16)
 
-#ifndef Q4_HAS_TENSOR
+// (also built for NAX: the M5 Max runs long prefill projections through MPS FP16 GEMM, Q4H_NAX_MPS)
 // M3 Ultra (Apple9, no NAX): Dequantize-once dense weights to FP16 + convert activations to FP16
 // so large prefill GEMMs (T >= 64) run through Apple9 MPSMatrixMultiplication at ~18.8 TFLOPS
 // instead of re-dequantizing weights per 64-token tile (~10.5 TFLOPS).
@@ -1545,7 +1545,6 @@ INST_DEQ_W_F16_M3U(iq4_xs, DeqMmIq4Xs)
 INST_DEQ_W_F16_M3U(q6_K,   DeqMmQ6K)
 INST_DEQ_W_F16_M3U(q8_0,   DeqMmQ80)
 INST_DEQ_W_F16_M3U(bf16,   DeqMmBf16)
-#endif
 
 #ifdef Q4_HAS_TENSOR
 // ============================================================================
@@ -8162,7 +8161,27 @@ kernel void mhc_norm_f16_m3u(
     }
 }
 
-#ifndef Q4_HAS_TENSOR   // the MPS-GEMM half of the M3U mix; the three FP16 norm kernels above also serve NAX
+// The M5 Max (NAX) mix through MPS FP16 GEMM reuses the dequant and activation kernels below and adds the final
+// gate + mix: cur = 0.25 * sum_h xn[h] * sigmoid(gate[h] * scale[h]), gate = MPS(lo_f16, up weights) in FP32.
+kernel void mhc_mix_f16_nax(
+        device const half4  *xn      [[buffer(0)]], // [T, 4, 2048] fp16
+        device const float4 *gate    [[buffer(1)]], // [T, 4 * 2048] raw up projection
+        device const float4 *w_up_sc [[buffer(2)]], // [4 * 2048]
+        device       float4 *cur     [[buffer(3)]], // [T, 2048]
+        constant     uint   &T       [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint d4 = gid.x, tok = gid.y;
+    if (d4 >= 512u || tok >= T) return;
+    const size_t base = (size_t)tok * 2048u + d4;
+    float4 acc = 0.0f;
+    #pragma unroll
+    for (uint h = 0; h < 4u; ++h) {
+        const float4 g = gate[base + h * 512u] * w_up_sc[h * 512u + d4];
+        acc += float4(xn[base + h * 512u]) / (1.0f + exp(-g));
+    }
+    cur[(size_t)tok * 512u + d4] = acc * 0.25f;
+}
+
 kernel void mhc_deq_q8_f16_m3u(
         device const char4 *w_q8  [[buffer(0)]],
         device       half4 *w_f16 [[buffer(1)]],
@@ -8200,6 +8219,7 @@ kernel void shexp_swiglu_f16_m3u(
     act_f16[(size_t)tok * 128u + d4] = half4((g / (1.0f + fast::exp(-g))) * u);
 }
 
+#ifndef Q4_HAS_TENSOR   // M3U only from here
 // GPU-side MTP eh_in prep directly to FP16 [T, 4, 4096] (eliminates CPU loop + 16 sync bubbles in MtpCu!)
 struct MtpEhArgsM3u {
     uint T;
