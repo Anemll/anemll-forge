@@ -104,6 +104,36 @@ Wall time per 4K prefill is 808 ms for forge: layers 778, head 8, MTP catch-up 2
 - Sharing the attention gather across 8 tokens by merging two query blocks' lists: the lists differ per query
   block, so the QK / PV work per token grows by the non-overlap; not tried.
 
+## Decode (18 Dec)
+
+Cycle at short context (tetris, MTP7): 16.3-16.7 ms = verify 12.2-12.5 (8 rows through 40 layers and the head) +
+drafter 3.5 (7 steps of 483 us) + 0.6 other; 5.7-5.8 tokens committed per cycle, 77-78 % of drafts accepted.
+
+Verify by stage, forge `Q4H_PROFILE_40L=1` (T = 8) against Splash's `decode-profile` B1 cycle (ms per cycle):
+
+| stage | forge | Splash |
+|---|---|---|
+| routed MoE gate / up + down | 4.48 + 2.49 | 5.03 + 2.48 |
+| dense projections (GDN, QSA, shared expert) | 2.36 + 0.90 + 1.07 | 7.1 |
+| hyper-connection mix | 2.18 | ~1.5 |
+| GDN recurrence | 0.70 | 0.98 |
+| router | 0.56 | 0.54 |
+| drafter | 3.5 (7 sequential MTP steps) | ~0.5 (one DFlash2 pass) |
+| whole cycle | 16.3-16.7 | 19.3 |
+| tokens per cycle | 5.7-5.8 | 3.2 |
+
+- The prefill changes do not carry over to the verifier: they are throughput paths gated at T >= 256 / 2048, and
+  the 8-row verify is bound by weight dequant and dispatch latency (the cycle takes 10.5 ms with 4 rows, 12.7 with
+  8). `Q4H_NAX_MPS=6` (verify projections through MPS): cycle unchanged at 16.7 ms.
+- The long-context growth was the drafter, not the verifier: blk.40's attention was dense over the whole context
+  on the Max (12 us per draft step at short context, 95 at 16K, 388 at 64K). The indexed (top-512) drafter
+  attention already existed for the M3 Ultra and the iPhone duo preset; it is now on for the wide resident NAX
+  configuration (`Q4H_MTP_SPARSE=0` disables): after the 64K prompt draft_attn 359 -> 130 us, drafter 7.2 -> 5.5 ms
+  per cycle, cycle 22.0 -> 20.9 ms, answers correct. Verify attention was already sparse (1.13 ms per cycle, flat).
+- Largest remaining decode stages: MoE gate / up + down in the verify (7.0 ms, dequant-bound: 64 routes hit about
+  60 distinct experts, each weight is dequantized for one or two rows), the drafter head (`head+q40+am`, 200 us per
+  step = 1.4 ms per cycle, 42 % of the drafter), the mix (2.2 ms against Splash's 1.5).
+
 ## Next (each 1-4 %, the 10 % margin needs several)
 
 1. INT8 KV for the sparse attend (halves the gather traffic; changes KV numerics, needs a quality check).

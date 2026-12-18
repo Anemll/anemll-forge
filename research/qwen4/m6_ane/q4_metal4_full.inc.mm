@@ -8465,7 +8465,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                                 (!sparse || atoi(sparse) != 0) &&
                                 s->pso_gate_split_part && s->pso_gate_split_reduce &&
                                 s->pso_mv_t1[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536;
-    if (m3u_mtp_sparse || (sparse && !strcmp(sparse, "1") && s->duo_long && s->has_nax &&
+    // M5 Max (wide NAX, resident): the drafter's attention is otherwise dense over the whole context, 12 us per
+    // draft step at short context and 388 us after a 64K prompt (7 steps per cycle). Q4H_MTP_SPARSE=0 disables.
+    const bool nax_wide_mtp_sparse = s->has_nax && s->is_wide_gpu && eng->all_experts_resident &&
+                                     s->kv_fmt == Q4H_KV_FP16 && (!sparse || atoi(sparse) != 0) &&
+                                     s->pso_gate_split_part && s->pso_gate_split_reduce && s->pso_mv_t1[Q4_TYPE_BF16] &&
+                                     s->pso_mm_nax[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536;
+    if (m3u_mtp_sparse || nax_wide_mtp_sparse || (sparse && !strcmp(sparse, "1") && s->duo_long && s->has_nax &&
         s->pso_gate_split_part && s->pso_gate_split_reduce && s->pso_mv_t1[Q4_TYPE_BF16] &&
         s->pso_mm_nax[Q4_TYPE_BF16] && s->pso_mm64x32[Q4_TYPE_BF16] && s->max_ctx <= 65536)) {
         auto &idx = s->draft_index;
