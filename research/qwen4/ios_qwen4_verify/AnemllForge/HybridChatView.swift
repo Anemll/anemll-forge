@@ -566,12 +566,26 @@ final class HybridChatViewModel: ObservableObject {
         var fenceLang = ""
         var buf: [String] = []
         var latestHTML: String? = nil
+        // Markdown fence scan. A closing fence is bare; a fence with an info string always opens a block, so a
+        // scan that starts inside a block (e.g. text resumed after a capped <think>) re-syncs at the next tagged
+        // fence instead of reading every later block inverted. A single trailing marker after text on the same
+        // line ("...finalize.```html") also opens a block.
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            var fenceInfo: String? = nil
             if trimmed.hasPrefix("```") {
-                if !inFence {
+                fenceInfo = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+            } else if !inFence, let r = trimmed.range(of: "```", options: .backwards),
+                      trimmed.components(separatedBy: "```").count == 2 {
+                let info = String(trimmed[r.upperBound...])
+                if info.allSatisfy({ $0.isLetter || $0.isNumber || "+-#._".contains($0) }) {
+                    fenceInfo = info.lowercased()
+                }
+            }
+            if let info = fenceInfo {
+                if !inFence || !info.isEmpty {
                     inFence = true
-                    fenceLang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces).lowercased()
+                    fenceLang = info
                     buf = []
                 } else {
                     let code = buf.joined(separator: "\n")
@@ -1512,6 +1526,7 @@ final class HybridChatViewModel: ObservableObject {
                 var repeatPreambleHit = false
                 var htmlTestRuns = 0
                 var hadAnyToolCall = false
+                var runawayAbortPending = false
                 var forceFinalNextRound = false
                 var continueInPlaceNextRound = false
                 var autoContinueCount = 0
@@ -1661,9 +1676,8 @@ final class HybridChatViewModel: ObservableObject {
                                                 st.aborted = true
                                             } else if !isFileWrite && (lc.contains("<!doctype html") || lc.contains("<html")) {
                                                 st.aborted = true
-                                            } else if isFileEdit && st.toolChars > 6000 {
-                                                st.aborted = true
-                                            } else if isFileWrite && st.toolChars > 6000 {
+                                            } else if (isFileEdit || isFileWrite) && st.toolChars > max(6000, maxOut * 3) {
+                                                // A file write / edit is as long as its file: only the output budget bounds it.
                                                 st.aborted = true
                                             } else if !isFileWrite && !isFileEdit && st.toolChars > 1800 {
                                                 st.aborted = true
@@ -1711,6 +1725,8 @@ final class HybridChatViewModel: ObservableObject {
                         if cutInThink && autoContinueCount < 1 && remHeadroom >= 512 && (round + 1 < maxRounds) {
                             autoContinueCount += 1
                             continueInPlaceNextRound = true
+                            // Cut inside a code block: close the block too, or the model resumes mid-code in the answer.
+                            let thinkCloser = (fenceCount % 2 == 1) ? "\n```\n</think>\n" : "\n</think>\n"
                             turnLog.append("  [auto-continue] closed </think> after \(cappedThinkBudget ? "thinkCap=\(thinkCharLimit)ch" : "maxOut=\(maxOut)") (rem=\(remHeadroom))")
                             await MainActor.run {
                                 guard let vm = box.vm, vm.activeReply === reply, assistantIdx < vm.messages.count else { return }
@@ -1720,10 +1736,10 @@ final class HybridChatViewModel: ObservableObject {
                                     vm.messages[assistantIdx].text.append(vm.pendingStreamText)
                                     vm.pendingStreamText = ""
                                 }
-                                vm.messages[assistantIdx].text.append("\n</think>\n")
+                                vm.messages[assistantIdx].text.append(thinkCloser)
                                 vm.statusText = "Thinking cap reached — writing answer..."
                             }
-                            currentTurnPrompt = "\n</think>\n"
+                            currentTurnPrompt = thinkCloser
                             continue
                         } else if cutMidArtifact && autoContinueCount < 1 && remHeadroom >= 768 && (round + 1 < maxRounds) {
                             autoContinueCount += 1
@@ -1742,7 +1758,8 @@ final class HybridChatViewModel: ObservableObject {
 
                     guard isAgent else { break }
                     if abortedRunawayTool {
-                        // Model tried to stuff code/HTML inside a tool call; break straight to forced direct Markdown answer!
+                        // The tool call was cut and never ran: always recover below, even when some text preceded it.
+                        runawayAbortPending = true
                         break
                     }
                     guard !calls.isEmpty, !isFinalRound else { break }
@@ -1904,8 +1921,8 @@ final class HybridChatViewModel: ObservableObject {
                 // force one direct answer pass with <think></think> prefilled and NO tool-call stop tag.
                 let stoppedAfterLoop = reply.stopped || Task.isCancelled
                 let finalVisible = Qwen4ToolCallParser.extractVisibleAnswer(from: lastRawText, expectsThinking: lastExpectsThinking)
-                let stalledInToolCall = !hadAnyToolCall && lastRawText.contains("<tool_call>")
-                if isAgent && !stoppedAfterLoop && (hadAnyToolCall || stalledInToolCall) && finalVisible.isEmpty {
+                let stalledInToolCall = (!hadAnyToolCall && lastRawText.contains("<tool_call>")) || runawayAbortPending
+                if isAgent && !stoppedAfterLoop && (hadAnyToolCall || stalledInToolCall) && (finalVisible.isEmpty || runawayAbortPending) {
                     let curPosSynth = await sess.currentPos
                     turnLog.append("[forced-synthesis] triggered! pos=\(curPosSynth)/\(maxCtx) prevRaw=\(lastRawText.count)")
                     if curPosSynth + 256 < maxCtx {
@@ -1921,7 +1938,9 @@ final class HybridChatViewModel: ObservableObject {
                         }
                         let closePrev = lastHitEog ? "\n" : "<|im_end|>\n"
                         let synthHint = stalledInToolCall
-                            ? "[Do NOT emit <tool_call>. Answer the user directly in clean Markdown (use a fenced ```html code block for any HTML/CSS/JS).]"
+                            ? (runawayAbortPending
+                                ? "[Your last tool call was cut off before it ran: its argument was too long, so nothing was written or changed. Do NOT emit <tool_call>. Give the complete content directly in your answer, in one fenced code block.]"
+                                : "[Do NOT emit <tool_call>. Answer the user directly in clean Markdown (use a fenced ```html code block for any HTML/CSS/JS).]")
                             : "[Tool limit reached. Do NOT emit <tool_call>. Write the final Markdown answer directly for the user based on all tool results above, with clickable [title](url) links.]"
                         let synthPrompt = "\(closePrev)<|im_start|>tool\n\(synthHint)\n<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n"
                         let synthPosBefore = await sess.currentPos
