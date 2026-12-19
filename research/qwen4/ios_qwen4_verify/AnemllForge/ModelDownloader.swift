@@ -404,6 +404,22 @@ actor CoreAICacheLedger {
         return removed
     }
 
+    /// Removes logged CoreAI cache entries matching `subdir` (e.g., optional Vision adapter removal).
+    func removeEntries(inSubdir subdir: String) -> Int {
+        let marker = "/\(subdir)/"
+        let matching = entries.filter { $0.modelPath.contains(marker) }
+        guard !matching.isEmpty else { return 0 }
+        for rec in matching {
+            if let bm = Data(base64Encoded: rec.bookmarkBase64) {
+                try? AIModelCache.deleteEntry(referencedBy: bm)
+            }
+            try? AIModelCache.default.deleteEntries(for: URL(fileURLWithPath: rec.modelPath))
+        }
+        entries.removeAll { $0.modelPath.contains(marker) }
+        saveToDisk()
+        return matching.count
+    }
+
     func purgeAllLoggedAndDefault() -> String {
         var bookmarkDeleted = 0
         var urlDeleted = 0
@@ -1507,6 +1523,8 @@ final class ModelWeightsManager: ObservableObject {
     @Published var cachedCoreAIEntries: [CoreAICacheEntryRecord] = []
     @Published var cacheStatusNote: String = ""
     @Published var isDownloading: Bool = false
+    @Published var isCompilingVisionCache: Bool = false
+    @Published var visionCompileStep: Int = 0
     @Published var statusLine: String = "Checking local weights..."
     @Published var currentFileName: String = ""
     @Published var fileCompletedBytes: Int64 = 0
@@ -2037,6 +2055,8 @@ final class ModelWeightsManager: ObservableObject {
         guard !isDownloading else { return }
         errorMessage = nil
         isDownloading = true
+        isCompilingVisionCache = false
+        visionCompileStep = 0
         PlatformApp.setIdleTimerDisabled(true)
 
         let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2049,6 +2069,7 @@ final class ModelWeightsManager: ObservableObject {
                 downloader.invalidate()
                 self.activeDownloader = nil
                 self.isDownloading = false
+                self.isCompilingVisionCache = false
                 self.speedMBps = 0
                 self.refreshLocalStatus()
             }
@@ -2123,22 +2144,74 @@ final class ModelWeightsManager: ObservableObject {
                     self.refreshLocalStatus()
                 }
 
-                self.currentFileName = ""
                 self.refreshLocalStatus()
                 if Self.hasVisionAdapter() {
-                    self.statusLine = "CoreAI ANE Vision Adapter installed! Attach images via the paperclip button."
+                    // Immediately compile & verify all 3 Vision CoreAI ANE bundles so first image encode is instant
+                    // and CoreAICacheLedger tracks the compiled entries cleanly.
+                    self.isCompilingVisionCache = true
+                    self.speedMBps = 0
+                    let visDir = Self.activeVisionDir()
+                    let modeStr = Self.aneBondedMode
+                    let arch = AIModel.deviceArchitectureName
+                    let totalChunks = Qwen4VisionEncoder.chunkFileNames.count
+                    for i in 0..<totalChunks {
+                        try Task.checkCancellation()
+                        let url = Qwen4VisionEncoder.resolveChunkURL(in: visDir, index: i)
+                        self.visionCompileStep = i
+                        self.currentFileName = "ANE Cache [\(i + 1)/\(totalChunks)] \(url.lastPathComponent)"
+                        self.statusLine = "Compiling Vision CoreAI ANE cache (\(i + 1)/\(totalChunks))..."
+                        try await Task.detached(priority: .userInitiated) {
+                            setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", modeStr, 1)
+                            let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+                            let verifyAllBuckets: (AIModel) throws -> Void = { model in
+                                for fn in ["n256", "n576", "n1024"] {
+                                    guard (try model.loadFunction(named: fn)) != nil else {
+                                        throw Qwen4VisionError.missingFunction("\(url.lastPathComponent):\(fn)")
+                                    }
+                                }
+                            }
+                            do {
+                                var m: AIModel? = try await AIModel(contentsOf: url, options: opts)
+                                try verifyAllBuckets(m!)
+                                let bm = m!.bookmarkData
+                                m = nil
+                                await CoreAICacheLedger.shared.record(
+                                    bundleName: url.lastPathComponent,
+                                    modelURL: url,
+                                    bookmarkData: bm,
+                                    deviceArch: arch
+                                )
+                            } catch {
+                                try? AIModelCache.default.deleteEntries(for: url)
+                                var m2: AIModel? = try await AIModel(contentsOf: url, options: opts)
+                                try verifyAllBuckets(m2!)
+                                let bm2 = m2!.bookmarkData
+                                m2 = nil
+                                await CoreAICacheLedger.shared.record(
+                                    bundleName: url.lastPathComponent,
+                                    modelURL: url,
+                                    bookmarkData: bm2,
+                                    deviceArch: arch
+                                )
+                            }
+                        }.value
+                    }
+                    self.visionCompileStep = totalChunks
+                    self.currentFileName = ""
+                    self.refreshLocalStatus()
+                    self.statusLine = "CoreAI ANE Vision Adapter installed & compiled! Attach images via the paperclip button."
                     onComplete?()
                 }
             } catch is CancellationError {
                 self.statusLine = "Vision download paused."
             } catch {
                 self.errorMessage = error.localizedDescription
-                self.statusLine = "Vision download failed."
+                self.statusLine = "Vision setup failed."
             }
         }
     }
 
-    func removeVisionAdapter() {
+    func removeVisionAdapter(onComplete: (() -> Void)? = nil) {
         guard !isDownloading else { return }
         let dir = Self.documentsDir.appendingPathComponent(Self.universalAneSubdirVision)
         for visName in Qwen4VisionEncoder.chunkFileNames {
@@ -2149,6 +2222,13 @@ final class ModelWeightsManager: ObservableObject {
         try? FileManager.default.removeItem(at: dir)
         refreshLocalStatus()
         statusLine = "Removed optional Vision Adapter (~450 MB freed)."
+        Task {
+            _ = await CoreAICacheLedger.shared.removeEntries(inSubdir: Self.universalAneSubdirVision)
+            await MainActor.run {
+                self.refreshLocalStatus()
+                onComplete?()
+            }
+        }
     }
 
     func startDownload(onComplete: @escaping () -> Void) {
@@ -2544,6 +2624,7 @@ struct ModelDownloaderSheet: View {
     @ObservedObject var mgr: ModelWeightsManager
     var onReadyToBoot: () -> Void
     var onUnloadEngine: () -> Void
+    var onVisionUpdated: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
     @State private var confirmPurgeCache = false
@@ -2651,7 +2732,26 @@ struct ModelDownloaderSheet: View {
                                 .foregroundColor(mgr.freeDiskGB < 29.0 && !mgr.allRequiredReady ? .orange : .gray)
                         }
 
-                        if mgr.isDownloading || mgr.totalExpectedBytes > 0 {
+                        if mgr.isCompilingVisionCache {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Compiling Vision ANE cache (\(min(mgr.visionCompileStep + 1, 3))/3) — keep app open (~30–90s once)")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.cyan)
+                                }
+                                ProgressView(value: Double(mgr.visionCompileStep), total: 3.0)
+                                    .tint(.cyan)
+                                if !mgr.currentFileName.isEmpty {
+                                    Text(mgr.currentFileName)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundColor(.gray)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                        } else if mgr.isDownloading || mgr.totalExpectedBytes > 0 {
                             let frac = mgr.totalExpectedBytes > 0
                                 ? min(1.0, Double(mgr.totalCompletedBytes) / Double(mgr.totalExpectedBytes))
                                 : 0.0
@@ -2748,8 +2848,8 @@ struct ModelDownloaderSheet: View {
                         if mgr.isDownloading {
                             Button(action: { mgr.pauseDownload() }) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "pause.fill")
-                                    Text("Pause")
+                                    Image(systemName: mgr.isCompilingVisionCache ? "cpu" : "pause.fill")
+                                    Text(mgr.isCompilingVisionCache ? "Compiling ANE Cache..." : "Pause")
                                 }
                                 .font(.system(size: 14, weight: .semibold))
                                 .lineLimit(1)
@@ -2757,7 +2857,8 @@ struct ModelDownloaderSheet: View {
                             }
                             .buttonStyle(.borderedProminent)
                             .buttonBorderShape(.roundedRectangle(radius: 11))
-                            .tint(.orange)
+                            .tint(mgr.isCompilingVisionCache ? .cyan : .orange)
+                            .disabled(mgr.isCompilingVisionCache)
                         } else {
                             Button(action: {
                                 mgr.startDownload {
@@ -2838,7 +2939,7 @@ struct ModelDownloaderSheet: View {
                     // Optional Vision Adapter quick install / remove action
                     HStack(spacing: 10) {
                         if !mgr.isVisionInstalled {
-                            Button(action: { mgr.downloadVisionAdapter() }) {
+                            Button(action: { mgr.downloadVisionAdapter(onComplete: onVisionUpdated) }) {
                                 HStack(spacing: 6) {
                                     Image(systemName: "eye.circle.fill")
                                     Text("Download Vision Adapter (~450 MB)")
@@ -2852,7 +2953,7 @@ struct ModelDownloaderSheet: View {
                             .foregroundColor(.black)
                             .disabled(mgr.isDownloading)
                         } else {
-                            Button(role: .destructive, action: { mgr.removeVisionAdapter() }) {
+                            Button(role: .destructive, action: { mgr.removeVisionAdapter(onComplete: onVisionUpdated) }) {
                                 HStack(spacing: 6) {
                                     Image(systemName: "trash")
                                     Text("Remove Optional Vision Adapter")
