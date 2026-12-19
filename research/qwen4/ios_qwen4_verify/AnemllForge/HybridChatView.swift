@@ -78,6 +78,17 @@ final class HybridChatViewModel: ObservableObject {
 
     var isVisionInstalled: Bool { ModelWeightsManager.hasVisionAdapter() }
 
+    func refreshVisionState() {
+        objectWillChange.send()
+        Task {
+            let status = await CoreAICacheLedger.shared.currentStatus()
+            await MainActor.run {
+                self.cacheEntryCount = status.entryCount
+                self.objectWillChange.send()
+            }
+        }
+    }
+
     func attachImageData(_ data: Data) {
         guard !data.isEmpty, pendingImages.count < 4 else { return }
         pendingImages.append(data)
@@ -2859,6 +2870,21 @@ struct HybridChatView: View {
     @State private var showCameraCapture: Bool = false
     @State private var showCameraPermissionAlert: Bool = false
     @State private var cameraPermissionMessage: String = "Camera access is required to take a photo. Enable Camera for Anemll Forge in Settings."
+    @State private var showVisionAvailablePrompt: Bool = false
+    @State private var hasShownVisionPromptThisSession: Bool = false
+
+    private static let visionPromptDontShowAgainKey = "q4_vision_prompt_dont_show_again"
+
+    private func maybePromptVisionAdapter() {
+        guard !hasShownVisionPromptThisSession else { return }
+        guard !UserDefaults.standard.bool(forKey: Self.visionPromptDontShowAgainKey) else { return }
+        guard vm.isLoaded && !vm.isLoading else { return }
+        guard ModelWeightsManager.hasAllRequiredWeights() else { return }
+        guard !ModelWeightsManager.hasVisionAdapter() else { return }
+        guard !vm.showWeightsSheet && !weightsMgr.isDownloading && !server.isServerMode else { return }
+        hasShownVisionPromptThisSession = true
+        showVisionAvailablePrompt = true
+    }
 
     private func presentCameraIfAvailable() {
         #if os(iOS)
@@ -4357,7 +4383,7 @@ struct HybridChatView: View {
         }
         .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
             weightsMgr.refreshLocalStatus()
-            vm.objectWillChange.send()
+            vm.refreshVisionState()
             if !vm.isLoaded && !vm.isLoading && ModelWeightsManager.hasAllRequiredWeights() {
                 vm.boot()
             }
@@ -4365,8 +4391,32 @@ struct HybridChatView: View {
             ModelDownloaderSheet(
                 mgr: weightsMgr,
                 onReadyToBoot: { vm.boot() },
-                onUnloadEngine: { vm.unloadEngine() }
+                onUnloadEngine: { vm.unloadEngine() },
+                onVisionUpdated: { vm.refreshVisionState() }
             )
+        }
+        .onChange(of: vm.isLoaded) { _, loaded in
+            if loaded {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    maybePromptVisionAdapter()
+                }
+            }
+        }
+        .alert("Vision Adapter Available", isPresented: $showVisionAvailablePrompt) {
+            Button("Download (~450 MB)") {
+                vm.showWeightsSheet = true
+                weightsMgr.downloadVisionAdapter {
+                    vm.refreshVisionState()
+                    vm.showWeightsSheet = false
+                }
+            }
+            Button("Don't Show Again") {
+                UserDefaults.standard.set(true, forKey: Self.visionPromptDontShowAgainKey)
+            }
+            Button("Skip", role: .cancel) {}
+        } message: {
+            Text("Download the optional CoreAI ANE Vision Adapter (~450 MB) to analyze photos, camera shots, screenshots, and web pages 100% on-device. CoreAI will compile its Neural Engine cache right after download.")
         }
         .sheet(isPresented: $vm.showRamSheet) {
             RamBudgetSheet(vm: vm, weightsMgr: weightsMgr, server: server)

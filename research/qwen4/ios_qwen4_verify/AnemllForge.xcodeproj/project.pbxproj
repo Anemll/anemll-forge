@@ -61,8 +61,8 @@
 		B10001070000000000000001 /* OpenAIServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAIServer.swift; sourceTree = "<group>"; };
 		B10001080000000000000001 /* GmailConnector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GmailConnector.swift; sourceTree = "<group>"; };
 		B10001090000000000000001 /* AgentTaskScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTaskScheduler.swift; sourceTree = "<group>"; };
-		B100010B0000000000000001 /* Qwen4VisionEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4VisionEncoder.swift; sourceTree = "<group>"; };
 		B100010A0000000000000001 /* AnemllForge.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AnemllForge.xcconfig; sourceTree = "<group>"; };
+		B100010B0000000000000001 /* Qwen4VisionEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4VisionEncoder.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -276,7 +276,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = AnemllForge/AnemllForge.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../m6_ane";
 				INFOPLIST_FILE = AnemllForge/Info.plist;
@@ -313,7 +313,7 @@
 				CODE_SIGN_ENTITLEMENTS = AnemllForge/AnemllForgeMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = "";
 				HEADER_SEARCH_PATHS = "$(PROJECT_DIR)/../m6_ane";
 				INFOPLIST_FILE = "AnemllForge/Info-macOS.plist";
