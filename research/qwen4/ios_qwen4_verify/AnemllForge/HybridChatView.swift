@@ -6519,26 +6519,33 @@ private struct ServerModeDashboardView: View {
                     }
 
                     if server.activeRequests > 0 {
+                        let accent: Color = server.isPrefilling ? .yellow : .cyan
+                        let activityText: String = server.activeActivityLine.isEmpty ? "Processing request..." : server.activeActivityLine
+                        let tpsText: String? = {
+                            if server.isPrefilling && server.lastPrefillTps > 0 {
+                                return server.lastPrefillTps >= 100
+                                    ? String(format: "%.0f t/s", server.lastPrefillTps)
+                                    : String(format: "%.1f t/s", server.lastPrefillTps)
+                            }
+                            if !server.isPrefilling && server.lastDecodeTps > 0 {
+                                return String(format: "%.1f t/s", server.lastDecodeTps)
+                            }
+                            return nil
+                        }()
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 8) {
                                 ProgressView()
-                                    .tint(server.isPrefilling ? .yellow : .cyan)
+                                    .tint(accent)
                                     .scaleEffect(0.75)
-                                Text(server.activeActivityLine.isEmpty ? "Processing request..." : server.activeActivityLine)
+                                Text(activityText)
                                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(server.isPrefilling ? .yellow : .cyan)
+                                    .foregroundColor(accent)
                                     .lineLimit(2)
                                 Spacer(minLength: 4)
-                                if server.isPrefilling && server.lastPrefillTps > 0 {
-                                    Text(server.lastPrefillTps >= 100
-                                         ? String(format: "%.0f t/s", server.lastPrefillTps)
-                                         : String(format: "%.1f t/s", server.lastPrefillTps))
+                                if let tpsText {
+                                    Text(tpsText)
                                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(.yellow)
-                                } else if !server.isPrefilling && server.lastDecodeTps > 0 {
-                                    Text(String(format: "%.1f t/s", server.lastDecodeTps))
-                                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(.cyan)
+                                        .foregroundColor(accent)
                                 }
                             }
                             if server.isPrefilling && server.prefillTotalTokens > 0 {
@@ -6549,8 +6556,8 @@ private struct ServerModeDashboardView: View {
                             }
                         }
                         .padding(10)
-                        .background((server.isPrefilling ? Color.yellow : Color.cyan).opacity(0.12))
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke((server.isPrefilling ? Color.yellow : Color.cyan).opacity(0.35), lineWidth: 1))
+                        .background(accent.opacity(0.12))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(accent.opacity(0.35), lineWidth: 1))
                         .cornerRadius(8)
                     }
 
