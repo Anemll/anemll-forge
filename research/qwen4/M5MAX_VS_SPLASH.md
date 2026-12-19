@@ -134,9 +134,53 @@ Verify by stage, forge `Q4H_PROFILE_40L=1` (T = 8) against Splash's `decode-prof
   60 distinct experts, each weight is dequantized for one or two rows), the drafter head (`head+q40+am`, 200 us per
   step = 1.4 ms per cycle, 42 % of the drafter), the mix (2.2 ms against Splash's 1.5).
 
+## K8 / KV8 (18 Dec)
+
+The sparse paths (tensor prefill attend, verify-decode attend, drafter) take `-kv_fmt k8 | kv8`
+(`qsa_attend_sparse_prefill_nax_k8/_kv8`, `qsa_gate_split_indexed_batch_k8/_kv8`). INT8 keys are staged as INT8,
+64 per step in the 16 KiB an FP16 step needs for 32: half the QK and softmax steps per query block. KV8 stages its
+values the same way; K8 passes its FP16 values through the same 16 KiB in two halves (two PV per step). The byte
+count of the gather was not the bottleneck (K8 with FP16 staging ran at FP16 speed), the step count was.
+
+Prefill tok/s (FP16 and Splash from the earlier back-to-back run of the day, KV8 measured later; not re-measured
+alongside):
+
+| prefill | forge KV8 | forge FP16 | Splash (INT8 KV) | KV8 vs Splash |
+|---|---|---|---|---|
+| 4K | 5,127 - 5,151 | 4,786 - 4,847 | 4,849 - 4,942 | +4 % |
+| 8K | 4,877 - 5,074 | 4,827 - 4,849 | 4,793 - 4,811 | +4 % |
+| 16K | 4,993 - 5,062 | 4,783 - 4,903 | 4,634 - 4,718 | +7 % |
+| 32K | 4,657 - 4,780 | 4,522 - 4,666 | 4,390 - 4,507 | +6 % |
+| 64K | 4,519 - 4,566 | 4,377 - 4,423 | 4,253 - 4,433 | +5 % |
+
+32K in one session: KV8 4,657 - 4,782, K8 4,614 - 4,734, FP16 4,541 - 4,661. Decode cycle after the 64K prompt
+under KV8: 38 ms before sparse KV8, 20.0 - 20.2 ms now. A shader compile error in the tensor library is silent
+(one `Metal 4 NAX dense compile failed` WARN line, then about 960 tok/s at every size): grep the log for it.
+
+## Decode by content type (18 Dec, 511 tokens, tok/s)
+
+`-prompt math|travel|data|story|spanish|sql|python|json` (`hybridContentPrompts`), the same texts in
+`build_m5max/splash_bench.py`. Percentages use the midpoint of each range.
+
+| content | forge FP16 | forge KV8 | Splash | FP16 vs Splash | KV8 vs Splash |
+|---|---|---|---|---|---|
+| tetris | 354 | 336 | 291 - 299 | +20 % | +14 % |
+| JSON | 329 | 267 - 295 | 235 - 266 | +31 % | +12 % |
+| math | 267 | 225 - 288 | 233 - 252 | +10 % | +6 % |
+| SQL | 242 - 257 | 229 - 236 | 196 - 218 | +21 % | +12 % |
+| CSV data | 247 | 232 - 234 | 204 - 211 | +19 % | +12 % |
+| C11 | 226 | 228 - 229 | 176 - 191 | +23 % | +25 % |
+| prose | 204 | 183 - 193 | 173 - 181 | +15 % | +6 % |
+| Spanish | 162 | 155 | 149 - 156 | +6 % | +2 % |
+| travel | 142 - 146 | 128 - 144 | 113 - 117 | +25 % | +18 % |
+| story | 123 - 130 | 127 - 130 | 122 - 132 | 0 % | +1 % |
+
+KV8 decode is slower than FP16 on most content at short context (fewer drafts accepted on the KV8 token stream;
+the JSON cycle also rose to 18.9 - 19.5 ms, not investigated).
+
 ## Next (each 1-4 %, the 10 % margin needs several)
 
-1. INT8 KV for the sparse attend (halves the gather traffic; changes KV numerics, needs a quality check).
+1. Done: INT8 KV for the sparse attend (section K8 / KV8).
 2. FP16 projection outputs into the GDN / QSA kernels (halves the 200 MB qkv write and its reads per layer).
 3. Fuse the MoE reduce into the next layer's combine; write MoE down outputs straight from the cooperative tensor.
 4. Router logits + top-k (0.55 ms per layer, Splash 0.13).

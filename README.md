@@ -20,6 +20,10 @@
   - **Optional 1-Tap Install/Remove in Weights:** Small-footprint devices stay at `0 MB` extra disk/RAM unless opted in; when installed, steady-state RAM is **`0 MB` idle** (`~7 MB` post-encode on iOS, `~24–54 MB` resident on macOS).
   - **Optimized Host & Pipeline Runtime (`Qwen4VisionEncoder.swift`):** Cached `InferenceFunction`s + reusable `MTLBuffer`s + single-`ComputeStream` 3-chunk chaining on macOS (`1.42–1.48×` faster, within `2–3 ms` of bare ANE hardware floor), pipelined async chunk preloading on iOS (`1.90×` faster low-RAM streaming), and `6.7×` faster CPU preprocessing (EXIF smart-sized decode, FP16 pixel LUT, parallel contiguous `pos_embed` + geometry cache).
   - **Cross-Device Vision Speeds (`n1024` / 252–256 vis tok):** **M6 (`h18g` Mode-2)** `111.7 ms` bare ANE / **`124.5 ms`** full encode (`14.1 ms` `n256`, `43.6 ms` `n576`; **`1.85–3.84×` faster than MPS FP16**); **M4 Pro (`h16s` Mode-1)** `197.2 ms` bare ANE / **`209.1 ms`** full encode (`24.3 ms` `n256`, `84.2 ms` `n576`; **`1.42–3.00×` faster & `91–180×` less RAM than M4 Pro 20-core GPU**); **iPhone Duo (`h19p` Mode-2)** **`205.7 ms`**; **iPhone 17 Pro (`h18p` Mode-1)** live end-to-end OCR verified (`100%` exact).
+- **M5 Max (`h17c`, 40-core NAX) Resident Prefill `+41%` to `+110%`, Flat to 64K:**
+  - 4K prefill **`3,556 → 5,020–5,039 tok/s`**, 64K **`2,055 → 4,221–4,423 tok/s`** (`FP16` KV; **`4,519–4,566 tok/s`** with `-kv_fmt kv8`), all default on the wide resident NAX configuration: native top-512 sparse QSA from 2,048-token prompts with a Metal 4 tensor attend (`qsa_attend_sparse_prefill_nax`, one threadgroup per query block), pipelined-12 GDN recurrence, the packed 64-route MoE tile on the resident path, dense and mHC projections through MPS FP16 GEMM with an FP16 weight cache, and FP16 mix streams.
+  - **Sparse QSA for `K8` / `KV8` caches** (prefill attend, verify decode and the MTP drafter): INT8 keys are staged 64 per step, so `KV8` is the fastest prefill format (`+2–5%` over `FP16`) and decode after a 64K prompt no longer falls back to dense attention (`38 → 20 ms` cycle).
+  - **Indexed (top-512) MTP drafter attention** on the Max: decode after a 64K prompt **`132 → 236–279 tok/s`**. Measurements, per-stage kernel comparison and switches: [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md).
 - **Multimodal Paperclip Picker & Native Camera Capture (iOS & macOS):**
   - Tap the paperclip button in Chat or Agent mode to **Take Photo** (native camera capture with explicit `AVCaptureDevice` permission request & Open Settings alert on both iOS and macOS), **Choose Image File...**, **Photo Library** (iOS), or **Paste Image**, with inline thumbnail strip & message previews.
 - **Agent Mode Visual Browser & Built-In HTML Preview Vision:**
@@ -338,6 +342,33 @@ Measured on physical fanless **MacBook Neo (`Mac17,5`, Apple A18 Pro `h17p`, 8 G
 | **Tetris HTML5 (`n=128`, 3-run sustained)** | **12.70 / 12.35 / 11.87 tok/s** | `90.4%` MTP5 accept (`5.29 tok/cyc`), `HeadWall=25.2 ms`, `comp=205–444 MB`, zero swap cliff |
 | **C11 Code (`n=128`, Cold / Warm)** | **9.53 / 9.64 tok/s** | `320 ms` warm med cycle (`10.83 tok/s` when `nominal`), `17.13 tok/s` short prefill (`+37.5%`), `HeadWall=26.3 ms` |
 | **Technical Prose (`n=128`, Cold / Warm)** | **7.11 / 6.51 tok/s** | `350 ms` warm med cycle, `16.2–18.6 tok/s` short prefill, `<50 MB/run` swap across 8-run suite |
+
+### Apple M5 Max (`h17c`, 40-core NAX GPU, 128 GB, Resident MoE + MTP7)
+
+Measured on a physical **MacBook Pro M5 Max** in Resident mode (`-ane_layers 0 -mtp 7 -moe_cache_mib 24000 -max_ctx 65536`, warm runs, `thermal=nominal`, 60–75 s rests between runs, answers checked in every run):
+
+| Prompt | Context | Prefill `FP16` KV | Prefill `KV8` (`-kv_fmt kv8`) | Decode after the prompt |
+| --- | ---: | ---: | ---: | ---: |
+| **`prefill4k`** | 4,067 | **5,020–5,039 tok/s** | **5,127–5,151 tok/s** | 304–310 tok/s |
+| **`prefill8k`** | 8,034 | **4,827–4,973 tok/s** | **4,877–5,074 tok/s** | 214–334 tok/s |
+| **`prefill16k`** | 15,134 | **4,737–4,903 tok/s** | **4,993–5,062 tok/s** | 214–334 tok/s |
+| **`prefill32k`** | 31,146 | **4,522–4,666 tok/s** | **4,653–4,782 tok/s** | 185–283 tok/s |
+| **`prefill64k`** | 63,332 | **4,221–4,423 tok/s** | **4,519–4,566 tok/s** | 236–279 tok/s |
+
+| Decode (511 tokens, `tok/s`) | `FP16` KV | `KV8` |
+| --- | ---: | ---: |
+| Tetris HTML5 (`16.7 ms` cycle) | **350–354** | 334–336 |
+| JSON | **329** | 267–295 |
+| Math proof | **267** | 225–288 |
+| SQL | **242–257** | 229–236 |
+| CSV data | **247** | 232–234 |
+| C11 | **226** | 228–229 |
+| Technical prose | **204** | 183–193 |
+| Spanish | **162** | 155 |
+| Travel plan | **142–146** | 128–144 |
+| Story | **123–130** | 127–130 |
+
+*(`FP16` KV is the default and the faster decode format; `KV8` is the faster prefill format and halves KV memory; `K8` sits between them (32K prefill `4,614–4,734 tok/s`). Sustained back-to-back runs throttle the GPU by up to 35% while `thermal=nominal` is still reported; see [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md).)*
 
 ### Apple M3 Ultra (`h15d`, 60-core Apple9 GPU, Resident MoE + MTP7)
 
