@@ -347,13 +347,15 @@ Measured on physical fanless **MacBook Neo (`Mac17,5`, Apple A18 Pro `h17p`, 8 G
 
 Measured on a physical **MacBook Pro M5 Max** in Resident mode (`-ane_layers 0 -mtp 7 -moe_cache_mib 24000 -max_ctx 65536`, warm runs, `thermal=nominal`, 60–75 s rests between runs, answers checked in every run):
 
-| Prompt | Context | Prefill `FP16` KV | Prefill `KV8` (`-kv_fmt kv8`) | Decode after the prompt |
-| --- | ---: | ---: | ---: | ---: |
-| **`prefill4k`** | 4,067 | **5,020–5,039 tok/s** | **5,127–5,151 tok/s** | 304–310 tok/s |
-| **`prefill8k`** | 8,034 | **4,827–4,973 tok/s** | **4,877–5,074 tok/s** | 214–334 tok/s |
-| **`prefill16k`** | 15,134 | **4,737–4,903 tok/s** | **4,993–5,062 tok/s** | 214–334 tok/s |
-| **`prefill32k`** | 31,146 | **4,522–4,666 tok/s** | **4,653–4,782 tok/s** | 185–283 tok/s |
-| **`prefill64k`** | 63,332 | **4,221–4,423 tok/s** | **4,519–4,566 tok/s** | 236–279 tok/s |
+| Prompt | Context | Prefill `FP16` KV | Prefill `KV8` (`-kv_fmt kv8`) |
+| --- | ---: | ---: | ---: |
+| **`prefill4k`** | 4,067 | **5,020–5,039 tok/s** | **5,127–5,151 tok/s** |
+| **`prefill8k`** | 8,034 | **4,827–4,973 tok/s** | **4,877–5,074 tok/s** |
+| **`prefill16k`** | 15,134 | **4,737–4,903 tok/s** | **4,993–5,062 tok/s** |
+| **`prefill32k`** | 31,146 | **4,522–4,666 tok/s** | **4,653–4,782 tok/s** |
+| **`prefill64k`** | 63,332 | **4,221–4,423 tok/s** | **4,519–4,566 tok/s** |
+
+Decode right after these prompts runs at `185–334 tok/s` (`FP16` KV) and `236–290 tok/s` (`KV8`).
 
 | Decode (511 tokens, `tok/s`) | `FP16` KV | `KV8` |
 | --- | ---: | ---: |
