@@ -1744,7 +1744,9 @@ actor Qwen4HybridSession {
             onProgress("CoreAI recompile required: \(reason)...")
         }
 
-        if !ModelWeightsManager.usesZeroAne && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
+        // Zero-ANE machines (M3, M5 Max / Ultra) have no LLM bundles, but the optional Vision Adapter still runs on
+        // the ANE: verify / compile it at startup too, or its first image pays the compile.
+        if (!ModelWeightsManager.usesZeroAne || ModelWeightsManager.hasVisionAdapter()) && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
             let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
             if cacheAudit.requiresRecompile || !alreadyVerified {
                 _ = try await Self.precompileAllCoreAIBundles(

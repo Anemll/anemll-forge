@@ -2126,7 +2126,21 @@ final class ModelWeightsManager: ObservableObject {
                 self.currentFileName = ""
                 self.refreshLocalStatus()
                 if Self.hasVisionAdapter() {
-                    self.statusLine = "CoreAI ANE Vision Adapter installed! Attach images via the paperclip button."
+                    // Compile the 3 chunks for the ANE now (nothing else does on a zero-ANE Mac until the next
+                    // engine start), so the first image does not pay for it.
+                    self.statusLine = "Compiling Vision Adapter for the Neural Engine (one time)..."
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    do {
+                        try await Qwen4VisionEncoder.precompileBundles(at: Self.activeVisionDir())
+                        print(String(format: "[Vision] compiled 3 ANE chunks after download in %.1fs", CFAbsoluteTimeGetCurrent() - t0))
+                        self.statusLine = "CoreAI ANE Vision Adapter installed and compiled! Attach images via the paperclip button."
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        print("[Vision] compile after download failed: \(error.localizedDescription)")
+                        self.statusLine = "Vision Adapter installed; ANE compile failed (\(error.localizedDescription)). It will retry on the first image."
+                    }
+                    fflush(stdout)
                     onComplete?()
                 }
             } catch is CancellationError {
