@@ -1,5 +1,6 @@
 import AuthenticationServices
 import CryptoKit
+import Combine
 import Foundation
 import Network
 import Security
@@ -24,8 +25,7 @@ enum GmailOAuthHelper {
 
     /// Generates an RFC 7636 PKCE verifier (43–128 URL-safe chars) and its S256 challenge.
     static func generatePKCE() -> PKCEPair {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let bytes = (0..<32).map { _ in UInt8.random(in: .min ... .max) }
         let verifier = base64URLEncode(Data(bytes))
         return PKCEPair(codeVerifier: verifier, codeChallenge: s256Challenge(for: verifier))
     }
@@ -36,8 +36,7 @@ enum GmailOAuthHelper {
     }
 
     static func generateState() -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let bytes = (0..<16).map { _ in UInt8.random(in: .min ... .max) }
         return base64URLEncode(Data(bytes))
     }
 
@@ -83,15 +82,14 @@ enum GmailOAuthHelper {
         clientId: String,
         redirectURI: String,
         codeChallenge: String,
-        state: String,
-        scope: String = readonlyScope
+        state: String
     ) -> URL? {
         var comps = URLComponents(string: authEndpoint)
         comps?.queryItems = [
             URLQueryItem(name: "client_id", value: clientId),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "scope", value: readonlyScope),
             URLQueryItem(name: "code_challenge", value: codeChallenge),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "state", value: state),
@@ -125,7 +123,7 @@ enum GmailOAuthHelper {
         return nil
     }
 
-    private static func isLikelyGmailHexId(_ s: String) -> Bool {
+    static func isLikelyGmailHexId(_ s: String) -> Bool {
         guard s.count >= 10 && s.count <= 32 else { return false }
         return s.allSatisfy { $0.isASCII && ($0.isHexDigit) }
     }
@@ -142,23 +140,30 @@ enum GmailOAuthHelper {
     }
 
     /// Parses `code` and validates `state` from the OAuth callback URL.
-    static func extractAuthorizationCode(from callbackURL: URL, expectedState: String) throws -> String {
-        guard let comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+    static func extractAuthorizationCode(from callbackURL: URL, expectedState: String, redirectURI: String) throws -> String {
+        guard var comps = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
             throw GmailConnectorError.invalidCallback("Malformed callback URL.")
         }
         let items = comps.queryItems ?? []
-        if let err = items.first(where: { $0.name == "error" })?.value, !err.isEmpty {
-            let desc = items.first(where: { $0.name == "error_description" })?.value ?? ""
-            throw GmailConnectorError.oauthDenied(desc.isEmpty ? err : "\(err): \(desc)")
+        comps.query = nil
+        let states = items.filter { $0.name == "state" }
+        guard comps.string == redirectURI, !expectedState.isEmpty, states.count == 1, states.first?.value == expectedState else {
+            throw GmailConnectorError.invalidCallback("Unexpected redirect or sign-in state. Please try again.")
         }
-        let gotState = items.first(where: { $0.name == "state" })?.value ?? ""
-        guard gotState == expectedState else {
-            throw GmailConnectorError.invalidCallback("OAuth state mismatch (CSRF check failed).")
+        guard !items.contains(where: { $0.name == "error" }) else {
+            throw GmailConnectorError.oauthDenied("Google did not grant access.")
         }
-        guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
-            throw GmailConnectorError.invalidCallback("Callback URL did not contain an authorization code.")
+        let codes = items.filter { $0.name == "code" }
+        guard codes.count == 1, let code = codes.first?.value, !code.isEmpty else {
+            throw GmailConnectorError.invalidCallback("Missing or ambiguous authorization code.")
         }
         return code
+    }
+
+    static func checkScope(_ scope: String) throws {
+        guard scope == readonlyScope else {
+            throw GmailConnectorError.tokenExchangeFailed("Expected read-only Gmail permission. Review Google Account access and sign in again.")
+        }
     }
 }
 
@@ -206,11 +211,11 @@ struct GmailFullMessage: Sendable, Equatable, Identifiable {
     var id: String { summary.id }
     let summary: GmailMessageSummary
     let body: String
-    let htmlBody: String?
     let links: [AgentSourceLink]
 }
 
 enum GmailConnectorError: LocalizedError, Equatable {
+    case keychain
     case missingClientId
     case invalidClientId(String)
     case notConnected
@@ -223,6 +228,8 @@ enum GmailConnectorError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .keychain:
+            return "Could not update Keychain. Unlock your device and try again."
         case .missingClientId:
             return "Enter a Google OAuth Client ID first (Settings → Gmail Connector)."
         case .invalidClientId(let msg):
@@ -296,7 +303,6 @@ enum GmailMessageParser {
         return GmailFullMessage(
             summary: summary,
             body: clipped,
-            htmlBody: htmlParts.isEmpty ? nil : joinedHTML,
             links: extractedLinks
         )
     }
@@ -474,18 +480,21 @@ private enum GmailKeychainStore {
     private static let service = "com.anemll.forge.gmail"
     private static let tokenAccount = "oauth_token_bundle_v1"
 
-    static func save(_ bundle: GmailTokenBundle) {
-        guard let data = try? JSONEncoder().encode(bundle) else { return }
+    static func save(_ bundle: GmailTokenBundle) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: tokenAccount,
+            kSecAttrAccount as String: tokenAccount
         ]
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(add as CFDictionary, nil)
+        let values: [String: Any] = [
+            kSecValueData as String: try JSONEncoder().encode(bundle),
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(values) { _, new in new } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw GmailConnectorError.keychain }
     }
 
     static func load() -> GmailTokenBundle? {
@@ -502,13 +511,14 @@ private enum GmailKeychainStore {
         return try? JSONDecoder().decode(GmailTokenBundle.self, from: data)
     }
 
-    static func delete() {
+    static func delete() throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: tokenAccount,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw GmailConnectorError.keychain }
     }
 }
 
@@ -626,7 +636,7 @@ private final class LoopbackOAuthReceiver: @unchecked Sendable {
             let path = parts.count >= 2 ? String(parts[1]) : "/"
             let html = """
             <!doctype html><html><body style="font-family:-apple-system,sans-serif;text-align:center;padding:48px;background:#111;color:#eee;">
-            <h2>Anemll Forge — Gmail Connected</h2>
+            <h2>Anemll Forge — Return to the app to check sign-in</h2>
             <p>You can close this tab and return to Anemll Forge.</p>
             </body></html>
             """
@@ -650,29 +660,65 @@ private final class LoopbackOAuthReceiver: @unchecked Sendable {
 
 // MARK: - Single-Flight Token Manager Actor
 
-private actor GmailTokenActor {
+/// The native browser handles consent. API calls never need redirects, cookies or a disk cache.
+final class GmailTransport: NSObject, URLSessionTaskDelegate {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: GmailTransport(), delegateQueue: nil)
+    }()
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+actor GmailTokenActor {
     private var bundle: GmailTokenBundle?
     private var activeRefreshTask: Task<String, Error>?
+    private var generation = UUID()
+    private let persist: @Sendable (GmailTokenBundle?) throws -> Void
+    private let session: URLSession
 
     init() {
-        self.bundle = GmailKeychainStore.load()
-    }
-
-    func currentBundle() -> GmailTokenBundle? {
-        bundle
-    }
-
-    func setBundle(_ newBundle: GmailTokenBundle?) {
-        bundle = newBundle
-        if let newBundle {
-            GmailKeychainStore.save(newBundle)
-        } else {
-            GmailKeychainStore.delete()
+        bundle = GmailKeychainStore.load()
+        session = GmailTransport.session
+        persist = { value in
+            if let value { try GmailKeychainStore.save(value) }
+            else { try GmailKeychainStore.delete() }
         }
+    }
+
+    init(initial: GmailTokenBundle?, session: URLSession, persist: @escaping @Sendable (GmailTokenBundle?) throws -> Void) {
+        bundle = initial
+        self.session = session
+        self.persist = persist
+    }
+
+    func currentBundle() -> GmailTokenBundle? { bundle }
+
+    func setBundle(_ newBundle: GmailTokenBundle?) throws {
+        if let newBundle { try GmailOAuthHelper.checkScope(newBundle.scope) }
+        try persist(newBundle)
+        generation = UUID()
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        bundle = newBundle
+    }
+
+    func expireIfCurrent(_ access: String) throws -> Bool {
+        guard bundle?.accessToken == access else { return false }
+        try setBundle(nil)
+        return true
     }
 
     func validAccessToken(forceRefresh: Bool = false) async throws -> String {
         guard let cur = bundle else { throw GmailConnectorError.notConnected }
+        try GmailOAuthHelper.checkScope(cur.scope)
         if !forceRefresh && cur.expiresAt > Date().addingTimeInterval(90) {
             return cur.accessToken
         }
@@ -682,15 +728,16 @@ private actor GmailTokenActor {
         guard !cur.refreshToken.isEmpty else {
             throw GmailConnectorError.tokenExchangeFailed("Refresh token missing. Please sign in to Gmail again.")
         }
+        let version = generation
         let task = Task<String, Error> {
-            try await self.performRefresh(using: cur)
+            try await self.performRefresh(using: cur, version: version)
         }
         activeRefreshTask = task
-        defer { activeRefreshTask = nil }
+        defer { if version == generation { activeRefreshTask = nil } }
         return try await task.value
     }
 
-    private func performRefresh(using cur: GmailTokenBundle) async throws -> String {
+    private func performRefresh(using cur: GmailTokenBundle, version: UUID) async throws -> String {
         guard let url = URL(string: GmailOAuthHelper.tokenEndpoint) else {
             throw GmailConnectorError.tokenExchangeFailed("Invalid token endpoint.")
         }
@@ -707,15 +754,16 @@ private actor GmailTokenActor {
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = GmailOAuthHelper.formURLEncodedBody(params)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await session.data(for: req)
+        guard generation == version, !Task.isCancelled else { throw CancellationError() }
         guard let http = resp as? HTTPURLResponse else {
             throw GmailConnectorError.networkError("No HTTP response during token refresh.")
         }
         let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         guard http.statusCode == 200, let access = json["access_token"] as? String, !access.isEmpty else {
             let err = (json["error_description"] as? String) ?? (json["error"] as? String) ?? "HTTP \(http.statusCode)"
-            if err.contains("invalid_grant") {
-                setBundle(nil)
+            if json["error"] as? String == "invalid_grant" {
+                try setBundle(nil)
                 throw GmailConnectorError.tokenExchangeFailed("Google session expired (invalid_grant). Please tap Sign In with Google again.")
             }
             throw GmailConnectorError.tokenExchangeFailed(err)
@@ -727,7 +775,9 @@ private actor GmailTokenActor {
         if let newRefresh = json["refresh_token"] as? String, !newRefresh.isEmpty {
             updated.refreshToken = newRefresh
         }
-        setBundle(updated)
+        try GmailOAuthHelper.checkScope((json["scope"] as? String) ?? cur.scope)
+        try persist(updated)
+        bundle = updated
         return access
     }
 }
@@ -765,17 +815,20 @@ final class GmailConnector: ObservableObject {
         self.hasBundledClientId = !infoClientId.isEmpty
         let savedClientId = (UserDefaults.standard.string(forKey: Self.clientIdPrefKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let savedSecret = (UserDefaults.standard.string(forKey: Self.clientSecretPrefKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.removeObject(forKey: Self.clientSecretPrefKey)
         self.clientId = savedClientId.isEmpty ? infoClientId : savedClientId
-        self.clientSecret = savedSecret
+        self.clientSecret = ""
 
         if let existing = GmailKeychainStore.load() {
+            // Migrate older AfterFirstUnlock entries without deleting the last usable token.
+            do { try GmailKeychainStore.save(existing) }
+            catch { self.lastError = error.localizedDescription }
             self.isConnected = !existing.accessToken.isEmpty || !existing.refreshToken.isEmpty
             self.connectedEmail = existing.email
             if self.clientId.isEmpty && !existing.clientId.isEmpty {
                 self.clientId = existing.clientId
             }
+            if existing.clientId == self.clientId { self.clientSecret = existing.clientSecret }
             if !existing.email.isEmpty {
                 self.statusMessage = "Connected (read-only)"
             }
@@ -788,11 +841,11 @@ final class GmailConnector: ObservableObject {
         self.clientId = trimmedId
         self.clientSecret = trimmedSecret
         UserDefaults.standard.set(trimmedId, forKey: Self.clientIdPrefKey)
-        UserDefaults.standard.set(trimmedSecret, forKey: Self.clientSecretPrefKey)
     }
 
     /// Starts native OAuth 2.0 + PKCE (`gmail.readonly`) directly on-device with zero external server.
     func authorize() async {
+        guard !isAuthorizing, !isConnected else { return }
         let cid = clientId.trimmingCharacters(in: .whitespacesAndNewlines)
         let csec = clientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         saveClientConfig(clientId: cid, clientSecret: csec)
@@ -839,7 +892,7 @@ final class GmailConnector: ObservableObject {
                 statusMessage = "Waiting for Google sign-in in browser..."
                 NSWorkspace.shared.open(authURL)
                 let callbackURL = try await receiver.waitForCallback(timeoutSeconds: 180)
-                code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state)
+                code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state, redirectURI: redirectURI)
             } else {
                 // iOS OAuth Client ID flow via ASWebAuthenticationSession (zero client secret!)
                 guard let scheme = GmailOAuthHelper.reversedClientScheme(for: cid),
@@ -854,7 +907,7 @@ final class GmailConnector: ObservableObject {
                 }
                 redirectURI = uri
                 let callbackURL = try await runWebAuthSession(url: authURL, callbackScheme: scheme)
-                code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state)
+                code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state, redirectURI: redirectURI)
             }
             #else
             guard let scheme = GmailOAuthHelper.reversedClientScheme(for: cid),
@@ -869,7 +922,7 @@ final class GmailConnector: ObservableObject {
             }
             redirectURI = uri
             let callbackURL = try await runWebAuthSession(url: authURL, callbackScheme: scheme)
-            code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state)
+            code = try GmailOAuthHelper.extractAuthorizationCode(from: callbackURL, expectedState: state, redirectURI: redirectURI)
             #endif
 
             statusMessage = "Exchanging authorization code..."
@@ -880,13 +933,16 @@ final class GmailConnector: ObservableObject {
                 redirectURI: redirectURI,
                 codeVerifier: pkce.codeVerifier
             )
-            await tokenActor.setBundle(bundle)
+            try GmailOAuthHelper.checkScope(bundle.scope)
 
             statusMessage = "Verifying Gmail profile..."
-            let profile = try await fetchProfile()
+            let profile = try await fetchProfile(candidate: bundle.accessToken)
+            guard !profile.emailAddress.isEmpty else {
+                throw GmailConnectorError.apiError(200, "Missing account identity.")
+            }
             var finalBundle = bundle
             finalBundle.email = profile.emailAddress
-            await tokenActor.setBundle(finalBundle)
+            try await tokenActor.setBundle(finalBundle)
 
             isConnected = true
             connectedEmail = profile.emailAddress
@@ -960,7 +1016,7 @@ final class GmailConnector: ObservableObject {
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.httpBody = GmailOAuthHelper.formURLEncodedBody(params)
 
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await GmailTransport.session.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw GmailConnectorError.networkError("No HTTP response during token exchange.")
         }
@@ -986,8 +1042,13 @@ final class GmailConnector: ObservableObject {
     }
 
     func disconnect() async {
+        guard !isAuthorizing else { return }
+        isAuthorizing = true
+        defer { isAuthorizing = false }
         let existing = await tokenActor.currentBundle()
-        await tokenActor.setBundle(nil)
+        do { try await tokenActor.setBundle(nil) }
+        catch { lastError = error.localizedDescription; return }
+        clientSecret = ""
         isConnected = false
         connectedEmail = ""
         statusMessage = "Disconnected"
@@ -1000,11 +1061,21 @@ final class GmailConnector: ObservableObject {
             req.httpMethod = "POST"
             req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
             req.httpBody = GmailOAuthHelper.formURLEncodedBody([("token", token)])
-            _ = try? await URLSession.shared.data(for: req)
+            do {
+                let (_, response) = try await GmailTransport.session.data(for: req)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw GmailConnectorError.networkError("Google did not confirm revocation.")
+                }
+            } catch {
+                lastError = "Disconnected on this device. Google could not confirm revocation. Remove Anemll Forge in your Google Account."
+            }
         }
     }
 
     func testConnection() async {
+        guard isConnected, !isAuthorizing else { return }
+        isAuthorizing = true
+        defer { isAuthorizing = false }
         lastError = nil
         statusMessage = "Testing Gmail connection..."
         do {
@@ -1021,7 +1092,7 @@ final class GmailConnector: ObservableObject {
 
     // MARK: - Authenticated Gmail REST API Calls
 
-    nonisolated private func authorizedJSON(path: String, queryItems: [URLQueryItem] = []) async throws -> [String: Any] {
+    nonisolated private func authorizedJSON(path: String, queryItems: [URLQueryItem] = [], candidate: String? = nil) async throws -> [String: Any] {
         var comps = URLComponents(string: "\(Self.gmailAPIBase)\(path)")
         if !queryItems.isEmpty {
             comps?.queryItems = queryItems
@@ -1031,25 +1102,46 @@ final class GmailConnector: ObservableObject {
         }
 
         for attempt in 0..<2 {
-            let token = try await tokenActor.validAccessToken(forceRefresh: attempt == 1)
+            let token: String
+            if let candidate {
+                token = candidate
+            } else {
+                do { token = try await tokenActor.validAccessToken(forceRefresh: attempt == 1) }
+                catch {
+                    if await tokenActor.currentBundle() == nil {
+                        await MainActor.run {
+                            self.isConnected = false
+                            self.connectedEmail = ""
+                            self.clientSecret = ""
+                            self.lastError = "Please sign in to Gmail again."
+                        }
+                    }
+                    throw error
+                }
+            }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
 
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await GmailTransport.session.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
                 throw GmailConnectorError.networkError("No HTTP response from Gmail API.")
             }
-            if http.statusCode == 401 && attempt == 0 {
+            if candidate == nil, await tokenActor.currentBundle()?.accessToken != token {
+                throw GmailConnectorError.notConnected
+            }
+            if candidate == nil && http.statusCode == 401 && attempt == 0 {
                 continue
             }
             let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
             guard http.statusCode == 200 else {
                 let errObj = json["error"] as? [String: Any]
                 let msg = (errObj?["message"] as? String) ?? "HTTP \(http.statusCode)"
-                if http.statusCode == 401 {
+                if candidate == nil, http.statusCode == 401, try await tokenActor.expireIfCurrent(token) {
                     await MainActor.run {
                         self.isConnected = false
+                        self.connectedEmail = ""
+                        self.clientSecret = ""
                         self.lastError = "Gmail authorization expired. Sign in again in Settings."
                     }
                 }
@@ -1060,8 +1152,8 @@ final class GmailConnector: ObservableObject {
         throw GmailConnectorError.apiError(401, "Unauthorized after token refresh.")
     }
 
-    nonisolated func fetchProfile() async throws -> GmailProfile {
-        let json = try await authorizedJSON(path: "/profile")
+    nonisolated func fetchProfile(candidate: String? = nil) async throws -> GmailProfile {
+        let json = try await authorizedJSON(path: "/profile", candidate: candidate)
         let email = (json["emailAddress"] as? String) ?? ""
         let msgs = (json["messagesTotal"] as? Int) ?? 0
         let threads = (json["threadsTotal"] as? Int) ?? 0
@@ -1091,7 +1183,7 @@ final class GmailConnector: ObservableObject {
 
         let listJSON = try await authorizedJSON(path: "/messages", queryItems: qItems)
         let rawMsgs = (listJSON["messages"] as? [[String: Any]]) ?? []
-        let ids = rawMsgs.compactMap { $0["id"] as? String }.prefix(clampedMax)
+        let ids = rawMsgs.compactMap { $0["id"] as? String }.filter(GmailOAuthHelper.isLikelyGmailHexId).prefix(clampedMax)
         if ids.isEmpty { return [] }
 
         let orderedIds = Array(ids)
@@ -1124,8 +1216,8 @@ final class GmailConnector: ObservableObject {
 
     nonisolated func readMessage(id: String, maxBodyChars: Int = 3600) async throws -> GmailFullMessage {
         let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else {
-            throw GmailConnectorError.apiError(400, "Missing message_id.")
+        guard GmailOAuthHelper.isLikelyGmailHexId(cleanId) else {
+            throw GmailConnectorError.apiError(400, "Invalid message_id.")
         }
         let json = try await authorizedJSON(
             path: "/messages/\(cleanId)",
@@ -1139,8 +1231,8 @@ final class GmailConnector: ObservableObject {
 
     nonisolated func readThread(id: String, maxBodyChars: Int = 4600) async throws -> [GmailFullMessage] {
         let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanId.isEmpty else {
-            throw GmailConnectorError.apiError(400, "Missing thread_id.")
+        guard GmailOAuthHelper.isLikelyGmailHexId(cleanId) else {
+            throw GmailConnectorError.apiError(400, "Invalid thread_id.")
         }
         let json = try await authorizedJSON(
             path: "/threads/\(cleanId)",

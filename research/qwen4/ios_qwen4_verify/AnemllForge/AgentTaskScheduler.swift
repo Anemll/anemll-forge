@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Combine
 import UserNotifications
 
 // MARK: - Periodic Agent Task Model & Pure Schedule Math
@@ -18,6 +20,14 @@ struct AgentScheduledTask: Codable, Identifiable, Equatable, Sendable {
     var lastStatus: String
     var lastOutputPreview: String
     var lastOutputPath: String?
+    // Optional for old schedules. A value here alone never authorizes mailbox access.
+    var privateGmail: Bool?
+
+    func grantFingerprint(account: String) -> String {
+        let fields = [id, title, prompt, dailyTime ?? "", String(intervalMinutes ?? 0), account]
+        let data = Data(fields.map { "\($0.utf8.count):\($0)" }.joined().utf8)
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
 
     var scheduleSummary: String {
         if let dt = dailyTime, !dt.isEmpty {
@@ -105,11 +115,45 @@ final class AgentTaskScheduler: ObservableObject {
     /// Returns `true` if the turn was started (engine loaded & idle), `false` to retry on the next tick.
     var onExecuteTask: ((AgentScheduledTask) -> Bool)?
 
+    @Published private(set) var privateResults: [String: String] = [:]
+    private let preferences: UserDefaults
+
+    // Grants live outside the agent-writable task file, and bind the entire instruction and account.
+    func permitsGmail(_ task: AgentScheduledTask, account: String) -> Bool {
+        task.privateGmail == true && !account.isEmpty &&
+        preferences.string(forKey: "forge.mail.task." + task.id) == task.grantFingerprint(account: account)
+    }
+
+    func authorizeGmail(_ task: AgentScheduledTask, account: String) {
+        guard !account.isEmpty, let index = tasks.firstIndex(of: task) else { return }
+        privateResults[task.id] = nil
+        tasks[index].privateGmail = true
+        tasks[index].lastOutputPreview = ""
+        tasks[index].lastOutputPath = nil
+        preferences.set(task.grantFingerprint(account: account), forKey: "forge.mail.task." + task.id)
+        save()
+    }
+
+    func clearPrivateResults() {
+        privateResults.removeAll()
+    }
+
+    func forgetGmailAccess() {
+        clearPrivateResults()
+        let privateIds = Set(tasks.filter { $0.privateGmail == true }.map(\.id))
+        queuedManualTaskIds.removeAll { privateIds.contains($0) }
+        for task in tasks where task.privateGmail == true {
+            preferences.removeObject(forKey: "forge.mail.task." + task.id)
+            setEnabled(id: task.id, enabled: false)
+        }
+    }
+
     private let customStorageURL: URL?
     private var tickTask: Task<Void, Never>? = nil
     private var queuedManualTaskIds: [String] = []
 
-    init(storageURL: URL? = nil) {
+    init(storageURL: URL? = nil, preferences: UserDefaults = .standard) {
+        self.preferences = preferences
         self.customStorageURL = storageURL
         load()
     }
@@ -135,18 +179,44 @@ final class AgentTaskScheduler: ObservableObject {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         if let decoded = try? dec.decode([AgentScheduledTask].self, from: data) {
-            tasks = decoded
+            var seen = Set<String>()
+            tasks = decoded.filter { task in
+                !task.id.isEmpty && !task.id.contains("/") && !task.id.contains("..") && seen.insert(task.id).inserted
+            }
+            // Recognize old presets for the upgrade UI only. Never infer permission from their text.
+            for index in tasks.indices where tasks[index].privateGmail == nil &&
+                tasks[index].prompt.lowercased().contains("gmail(action=") {
+                tasks[index].privateGmail = true
+                tasks[index].enabled = false
+                tasks[index].lastOutputPreview = ""
+                tasks[index].lastOutputPath = nil
+            }
         }
     }
 
+    func clearHistory() throws {
+        try ForgeHistory.clear(in: storeURL.deletingLastPathComponent())
+        clearPrivateResults()
+        for index in tasks.indices {
+            tasks[index].lastOutputPreview = ""
+            tasks[index].lastOutputPath = nil
+        }
+        try writeTasks()
+    }
+
     func save() {
+        do { try writeTasks() }
+        catch { lastSchedulerMessage = "Could not save tasks." }
+    }
+
+    private func writeTasks() throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(tasks) else { return }
+        let data = try enc.encode(tasks)
         let dir = storeURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: storeURL, options: .atomic)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try data.write(to: storeURL, options: .atomic)
     }
 
     func startHeartbeat() {
@@ -252,6 +322,8 @@ final class AgentTaskScheduler: ObservableObject {
 
     @discardableResult
     func deleteTask(id: String) -> Bool {
+        privateResults[id] = nil
+        preferences.removeObject(forKey: "forge.mail.task." + id)
         let before = tasks.count
         tasks.removeAll { $0.id == id }
         queuedManualTaskIds.removeAll { $0 == id }
@@ -288,6 +360,7 @@ final class AgentTaskScheduler: ObservableObject {
                     markTaskStarted(id: task.id)
                     return
                 } else {
+                    if task.privateGmail == true && !tasks.contains(where: { $0.id == manualId && $0.enabled }) { continue }
                     // Engine busy or not loaded yet — put back at front
                     queuedManualTaskIds.insert(manualId, at: 0)
                     return
@@ -314,12 +387,7 @@ final class AgentTaskScheduler: ObservableObject {
         }
     }
 
-    func recordTaskCompletion(id: String, output: String, ok: Bool, now: Date = Date()) {
-        if activeTaskId == id {
-            activeTaskId = nil
-        }
-        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
-        let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func writeOrdinaryResult(_ cleaned: String, id: String, idx: Int, ok: Bool, now: Date) {
         let relPath = "tasks/\(id)_last.md"
         let outURL = tasksOutputDir.appendingPathComponent("\(id)_last.md")
         let histURL = tasksOutputDir.appendingPathComponent("\(id)_history.md")
@@ -342,10 +410,26 @@ final class AgentTaskScheduler: ObservableObject {
             try? ("# History: \(tasks[idx].title)\n" + entry).write(to: histURL, atomically: true, encoding: .utf8)
         }
 
-        tasks[idx].lastRunAt = now
-        tasks[idx].lastStatus = ok ? "ok" : "error"
         tasks[idx].lastOutputPreview = String(cleaned.replacingOccurrences(of: "\n", with: " ").prefix(240))
         tasks[idx].lastOutputPath = relPath
+    }
+
+    func recordTaskCompletion(id: String, output: String, ok: Bool, conversation: ForgeConversation = .ordinary, now: Date = Date()) {
+        if activeTaskId == id {
+            activeTaskId = nil
+        }
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        let cleaned = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPrivate = conversation.isPrivate || tasks[idx].privateGmail == true
+        if isPrivate {
+            privateResults[id] = ok ? cleaned : nil
+            tasks[idx].lastOutputPreview = ""
+            tasks[idx].lastOutputPath = nil
+        } else {
+            writeOrdinaryResult(cleaned, id: id, idx: idx, ok: ok, now: now)
+        }
+        tasks[idx].lastRunAt = now
+        tasks[idx].lastStatus = ok ? "ok" : "error"
         tasks[idx].nextRunAt = AgentTaskScheduleMath.computeNextRun(
             after: now,
             intervalMinutes: tasks[idx].intervalMinutes,
@@ -354,7 +438,8 @@ final class AgentTaskScheduler: ObservableObject {
         let title = tasks[idx].title
         lastSchedulerMessage = "Completed '\(title)'"
         save()
-        postLocalNotification(title: "Anemll Forge · \(title)", body: tasks[idx].lastOutputPreview)
+        let notification = Self.notification(for: tasks[idx], privateRun: isPrivate, ok: ok)
+        postLocalNotification(title: notification.title, body: notification.body)
 
         // Immediately check if another queued/overdue task is waiting
         Task { @MainActor [weak self] in
@@ -363,13 +448,20 @@ final class AgentTaskScheduler: ObservableObject {
         }
     }
 
+    static func notification(for task: AgentScheduledTask, privateRun: Bool, ok: Bool) -> (title: String, body: String) {
+        if privateRun || task.privateGmail == true {
+            return ("Anemll Forge", ok ? "Private result ready in Periodic Agent Tasks." : "Check your private task in Settings.")
+        }
+        return ("Anemll Forge · \(task.title)", task.lastOutputPreview)
+    }
+
     // MARK: - Preset Helpers
 
     @discardableResult
     func addDailyGmailDigestPreset() -> AgentScheduledTask {
         addTask(
             title: "Daily Gmail Digest",
-            prompt: "Use gmail(action='unread', max_results=12) to check my unread emails. Group them by priority (Action Required, Updates, Newsletters), write a concise bullet summary with sender, subject, and clickable Gmail links, and highlight anything urgent.",
+            prompt: "Use gmail(action='unread', max_results=12) to check my unread emails. Group them by priority (Action Required, Updates, Newsletters), write a concise bullet summary with sender, subject, and dates, and highlight anything urgent.",
             dailyTime: "08:00"
         )
     }
@@ -378,7 +470,7 @@ final class AgentTaskScheduler: ObservableObject {
     func addHourlyGmailCheckPreset() -> AgentScheduledTask {
         addTask(
             title: "Hourly Unread Check",
-            prompt: "Use gmail(action='unread', query='newer_than:2h', max_results=8) to check for any new unread emails from the last 2 hours. Summarize only important or time-sensitive messages concisely with clickable Gmail links; if none are urgent, reply in one short sentence.",
+            prompt: "Use gmail(action='unread', query='newer_than:2h', max_results=8) to check for any new unread emails from the last 2 hours. Summarize only important or time-sensitive messages concisely; if none are urgent, reply in one short sentence.",
             intervalMinutes: 60
         )
     }
@@ -399,8 +491,12 @@ final class AgentTaskScheduler: ObservableObject {
             return nil
         }()
 
+        if tasks.contains(where: { $0.id == id && $0.privateGmail == true }) {
+            return ("Manage private tasks in Settings.", false)
+        }
         switch action {
         case "list":
+            let tasks = self.tasks.filter { $0.privateGmail != true }
             if tasks.isEmpty {
                 return ("No periodic agent tasks configured yet. Use schedule(action='add', title=..., prompt=..., daily_time='08:00' or interval_minutes=60) to create one.", true)
             }

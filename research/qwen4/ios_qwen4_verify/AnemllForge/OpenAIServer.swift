@@ -1391,7 +1391,9 @@ final class AnemllServerController: ObservableObject {
     }
 
     func enterServerMode(viewModel: HybridChatViewModel) {
+        guard !viewModel.conversation.isPrivate, !viewModel.isGenerating else { return }
         boundViewModel = viewModel
+        viewModel.serverActive = true
         isServerMode = true
         UserDefaults.standard.set(true, forKey: "q4_server_mode_enabled")
         refreshNetworkInfo()
@@ -1405,6 +1407,7 @@ final class AnemllServerController: ObservableObject {
 
     func exitServerMode() {
         stop()
+        boundViewModel?.serverActive = false
         isServerMode = false
         UserDefaults.standard.set(false, forKey: "q4_server_mode_enabled")
     }
@@ -1864,7 +1867,7 @@ final class AnemllServerController: ObservableObject {
         let snapshot = await MainActor.run { () -> (session: Qwen4HybridSession?, maxCtx: Int, defaultThink: Bool, isLoading: Bool, busy: Bool) in
             let vm = self.boundViewModel
             let defaultThink = (vm?.thinkingLevel ?? .off) != .off
-            return (vm?.activeSession, vm?.maxContextTokens ?? 16384, defaultThink, vm?.isLoading ?? false, self.activeRequests > 0)
+            return (vm?.serverActive == true && vm?.conversation == .ordinary ? vm?.activeSession : nil, vm?.maxContextTokens ?? 16384, defaultThink, vm?.isLoading ?? false, self.activeRequests > 0)
         }
 
         let normPath = req.path.count > 1 && req.path.hasSuffix("/") ? String(req.path.dropLast()) : req.path
@@ -2215,8 +2218,18 @@ final class AnemllServerController: ObservableObject {
                 return min(4096, availHeadroom)
             }()
 
-            await MainActor.run {
+            // A queued request may outlive server mode. Recheck and reserve the engine atomically.
+            let reserved = await MainActor.run {
+                guard self.isServerMode, let vm = self.boundViewModel, vm.serverActive,
+                      !vm.conversation.isPrivate, vm.activeSession === sess else { return false }
                 self.beginServerRequest()
+                return true
+            }
+            guard reserved else {
+                sendJSON(conn: conn, status: 503, statusText: "Service Unavailable", obj: [
+                    "error": ["message": "Server session ended", "type": "server_error"]
+                ])
+                return
             }
             defer {
                 Task { @MainActor in
