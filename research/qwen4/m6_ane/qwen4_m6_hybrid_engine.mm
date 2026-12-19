@@ -87,7 +87,8 @@ static void q4h_force_ane_bonded_mode2(void) {
         char brand[128] = {0};
         size_t sz = sizeof(brand) - 1;
         if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
-            if ((strstr(brand, "Apple M3") != nullptr && strstr(brand, "Ultra") == nullptr) ||
+            if ((strstr(brand, "Apple M1") != nullptr && strstr(brand, "Ultra") == nullptr) ||
+                (strstr(brand, "Apple M3") != nullptr && strstr(brand, "Ultra") == nullptr) ||
                 strstr(brand, "Apple M4") != nullptr || strstr(brand, "Apple M5") != nullptr ||
                 strstr(brand, "Apple A17") != nullptr || strstr(brand, "Apple A18") != nullptr ||
                 strstr(brand, "Apple A19") != nullptr) {
