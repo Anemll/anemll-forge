@@ -9093,9 +9093,8 @@ kernel void qsa_attend_sparse_prefill_m3u(
 // packed queries, does a streaming softmax, stages the same tokens' values and accumulates PV in a cooperative
 // tensor. Same block list and tile order as qsa_attend_sparse_prefill_m3u (64 selected-block tiles + the local
 // block), which staged keys and values once per 2 tokens with 8x8 simdgroup matrices.
-// KFmt / VFmt: 0 = fp16, 2 = int8 with a scale per token and KV head (K8: 2, 0; KV8: 2, 2). INT8 rows are staged
-// as FP16 integers (half the device traffic of an FP16 cache); the key scale multiplies the score and the value
-// scale the probability before PV, as the dense compressed-KV kernels do.
+// KFmt / VFmt: 0 = fp16, 2 = int8 with a scale per token and KV head (K8: 2, 0; KV8: 2, 2). The key scale
+// multiplies the score and the value scale the probability before PV, as the dense compressed-KV kernels do.
 template <int KFmt, int VFmt>
 kernel void qsa_attend_sparse_prefill_nax_fmt(
         device       half  *q_in    [[buffer(0)]], // [kvh, T_pad8, 8, 256]
@@ -9110,16 +9109,17 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
         uint3  tgpig [[threadgroup_position_in_grid]],
         uint3  tpg   [[threadgroups_per_grid]],
         uint   tid   [[thread_index_in_threadgroup]]) {
-    // KV8 stages INT8 rows as INT8, so a step holds 64 keys in the 16 KiB an FP16 step needs for 32: half the
-    // steps (and barriers) per query block. K8 keeps FP16 values, so it stages FP16 like the FP16 cache.
-    constexpr bool I8 = (KFmt == 2 && VFmt == 2);
-    constexpr ushort M = 32, N = I8 ? 64 : 32, D = 256;
-    constexpr uint CE = I8 ? 16u : 8u;          // elements per 16-byte chunk
-    constexpr uint CPR = D / CE;                 // chunks per staged row
+    // INT8 keys are staged as INT8, so a step holds 64 keys in the 16 KiB an FP16 step needs for 32: half the QK
+    // and softmax steps per query block. KV8 stages its 64 INT8 values the same way (one PV per step). K8 keeps
+    // FP16 values: they go through the same 16 KiB in two halves of 32 tokens (two PV per step).
+    constexpr bool KI8 = (KFmt == 2);
+    constexpr bool I8  = (KFmt == 2 && VFmt == 2);
+    constexpr bool HYB = (KFmt == 2 && VFmt != 2);
+    constexpr ushort M = 32, N = KI8 ? 64 : 32, D = 256, NH = 32;
     constexpr uint PER = N / 8u;                 // softmax columns per thread
     constexpr uint SPARSE_TILES = 2048u / N;     // tiles covering the 512 selected blocks
-    threadgroup half  stage_h[I8 ? 1 : N * D];
-    threadgroup int8_t stage_c[I8 ? N * D : 1];
+    threadgroup half  stage_h[KI8 ? 1 : N * D];
+    threadgroup int8_t stage_c[KI8 ? N * D : 1];
     threadgroup float scores[M * N];
     threadgroup half  probs[M * N];
     threadgroup float row_max[M];
@@ -9151,6 +9151,9 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
     auto pt = tensor(probs, dextents<int32_t, 2>(N, M), array<int, 2>({1, N}));
     auto kt_h = tensor(stage_h, dextents<int32_t, 2>(D, N), array<int, 2>({1, D}));
     auto kt_c = tensor(stage_c, dextents<int32_t, 2>(D, N), array<int, 2>({1, D}));
+    auto vt_y = tensor((threadgroup half *)stage_c, dextents<int32_t, 2>(D, NH), array<int, 2>({1, D}));
+    auto pt0  = tensor(probs, dextents<int32_t, 2>(NH, M), array<int, 2>({1, N}));
+    auto pt1  = tensor(probs + (N - NH), dextents<int32_t, 2>(NH, M), array<int, 2>({1, N}));
     mpp::tensor_ops::matmul2d<
         mpp::tensor_ops::matmul2d_descriptor(M, N, D, false, true, false,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
@@ -9159,37 +9162,41 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
         mpp::tensor_ops::matmul2d_descriptor(M, D, N, false, false, true,
             mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
         execution_simdgroups<8>> pv;
-#if 1
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(M, D, NH, false, false, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<8>> pvh;
     auto running_h = pv.template get_destination_cooperative_tensor<decltype(pt), decltype(kt_h), float>();
     auto running_c = pv.template get_destination_cooperative_tensor<decltype(pt), decltype(kt_c), float>();
-#endif
-#define QSA_RUNNING(i) (I8 ? running_c[i] : running_h[i])
-    #pragma unroll
-    for (ushort i = 0; i < (I8 ? running_c.get_capacity() : running_h.get_capacity()); ++i) {
-        if constexpr (I8) { if (running_c.is_valid_element(i)) running_c[i] = 0.0f; }
-        else              { if (running_h.is_valid_element(i)) running_h[i] = 0.0f; }
-    }
-
-    // Token `token` of the step: its position, and whether the tile reads it.
-    const auto stage_rows = [&](device const void *cache, int tile, bool sparse_main, int j_base) {
+    auto running_y = pvh.template get_destination_cooperative_tensor<decltype(pt0), decltype(vt_y), float>();
+    const auto zero_acc = [&](thread auto &r) {
         #pragma unroll
-        for (uint r = 0; r < (uint)N * CPR / 256u; ++r) {
-            const uint chunk = tid + r * 256u, token = chunk / CPR, part = chunk % CPR;
+        for (ushort i = 0; i < r.get_capacity(); ++i) if (r.is_valid_element(i)) r[i] = 0.0f;
+    };
+    const auto rescale_acc = [&](thread auto &r) {
+        #pragma unroll
+        for (ushort i = 0; i < r.get_capacity(); ++i) {
+            if (!r.is_valid_element(i)) continue;
+            auto c = r.get_multidimensional_index(i);
+            r[i] *= prev_scale[c[1]];
+        }
+    };
+    if constexpr (I8) zero_acc(running_c); else if constexpr (HYB) zero_acc(running_y); else zero_acc(running_h);
+
+    // Stages 16 KiB of cache rows: 64 INT8 tokens (as_i8) or 32 FP16 tokens starting at step token tok_off.
+    const auto stage_rows = [&](device const void *cache, int tile, bool sparse_main, int j_base, bool as_i8, uint tok_off) {
+        const uint ce = as_i8 ? 16u : 8u, cpr = (uint)D / ce;
+        #pragma unroll
+        for (uint r = 0; r < 4u; ++r) {
+            const uint chunk = tid + r * 256u, tl = chunk / cpr, part = chunk % cpr, token = tl + tok_off;
             const int j = sparse_main ? (int)(blk_row[tile * (int)(N / 4) + (int)(token >> 2)] * 4u + (token & 3u)) : (j_base + (int)token);
             const bool ok = sparse_main || j < max_seq_len;
-            const size_t elem = ((size_t)j * 2 + (size_t)kvh) * 256 + part * CE;
-            if constexpr (I8) {
-                *(threadgroup uint4 *)(stage_c + token * D + part * CE) = ok ? *(device const uint4 *)((device const char *)cache + elem) : uint4(0u);
+            const size_t elem = ((size_t)j * 2 + (size_t)kvh) * 256 + part * ce;
+            if (as_i8) {
+                *(threadgroup uint4 *)(stage_c + tl * D + part * ce) = ok ? *(device const uint4 *)((device const char *)cache + elem) : uint4(0u);
             } else {
-                // FP16 stage: an FP16 cache copies 8 halfs, an INT8 key cache (K8) converts 8 bytes.
-                threadgroup half *dst = stage_h + token * D + part * CE;
-                if (cache == k_cache && KFmt == 2) {
-                    device const char4 *src = (device const char4 *)cache + elem / 4;
-                    ((threadgroup half4 *)dst)[0] = ok ? half4(src[0]) : half4(0.0h);
-                    ((threadgroup half4 *)dst)[1] = ok ? half4(src[1]) : half4(0.0h);
-                } else {
-                    *(threadgroup uint4 *)dst = ok ? *(device const uint4 *)((device const half *)cache + elem) : uint4(0u);
-                }
+                threadgroup half *dst = (KI8 ? (threadgroup half *)stage_c : stage_h) + tl * D + part * ce;
+                *(threadgroup uint4 *)dst = ok ? *(device const uint4 *)((device const half *)cache + elem) : uint4(0u);
             }
         }
     };
@@ -9199,7 +9206,7 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
         const int  j_base      = (is_sparse && tile == (int)SPARSE_TILES) ? (n_vis_blk * 4) : (tile * (int)N);
         if (tid == 0) atomic_store_explicit(&rescale, 0u, memory_order_relaxed);
 
-        stage_rows(k_cache, tile, sparse_main, j_base);
+        stage_rows(k_cache, tile, sparse_main, j_base, KI8, 0u);
         if (KFmt == 2 || VFmt == 2) {
             if (tid < (uint)N) {
                 const int j = sparse_main ? (int)(blk_row[tile * (int)(N / 4) + (int)(tid >> 2)] * 4u + (tid & 3u)) : (j_base + (int)tid);
@@ -9210,7 +9217,7 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if constexpr (I8) {
+        if constexpr (KI8) {
             auto step_scores = qk.template get_destination_cooperative_tensor<decltype(qt), decltype(kt_c), float>();
             qk.run(qt, kt_c, step_scores);
             step_scores.store(st);
@@ -9222,7 +9229,7 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Values replace the keys while the softmax reads only the scores.
-        stage_rows(v_cache, tile, sparse_main, j_base);
+        stage_rows(v_cache, tile, sparse_main, j_base, I8, 0u);
         {   // Streaming softmax: thread -> fused row tid / 8, PER columns from (tid % 8) * PER; a row is 8 adjacent lanes.
             const uint row = tid >> 3, col0 = (tid & 7u) * PER;
             const int  tok = min((int)(row >> 3), active - 1);
@@ -9268,49 +9275,39 @@ kernel void qsa_attend_sparse_prefill_nax_fmt(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool resc = atomic_load_explicit(&rescale, memory_order_relaxed) != 0u;
         if constexpr (I8) {
-            if (atomic_load_explicit(&rescale, memory_order_relaxed)) {
-                #pragma unroll
-                for (ushort i = 0; i < running_c.get_capacity(); ++i) {
-                    if (!running_c.is_valid_element(i)) continue;
-                    auto c = running_c.get_multidimensional_index(i);
-                    running_c[i] *= prev_scale[c[1]];
-                }
-            }
+            if (resc) rescale_acc(running_c);
             pv.run(pt, kt_c, running_c);
+        } else if constexpr (HYB) {
+            if (resc) rescale_acc(running_y);
+            pvh.run(pt0, vt_y, running_y);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            stage_rows(v_cache, tile, sparse_main, j_base, false, (uint)NH);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pvh.run(pt1, vt_y, running_y);
         } else {
-            if (atomic_load_explicit(&rescale, memory_order_relaxed)) {
-                #pragma unroll
-                for (ushort i = 0; i < running_h.get_capacity(); ++i) {
-                    if (!running_h.is_valid_element(i)) continue;
-                    auto c = running_h.get_multidimensional_index(i);
-                    running_h[i] *= prev_scale[c[1]];
-                }
-            }
+            if (resc) rescale_acc(running_h);
             pv.run(pt, kt_h, running_h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Normalize, gate and write: o = (PV / sum) * sigmoid(gate).
-    #pragma unroll
-    for (ushort i = 0; i < (I8 ? running_c.get_capacity() : running_h.get_capacity()); ++i) {
-        int d, m; float val;
-        if constexpr (I8) {
-            if (!running_c.is_valid_element(i)) continue;
-            auto c = running_c.get_multidimensional_index(i); d = c[0]; m = c[1]; val = running_c[i];
-        } else {
-            if (!running_h.is_valid_element(i)) continue;
-            auto c = running_h.get_multidimensional_index(i); d = c[0]; m = c[1]; val = running_h[i];
+    const auto write_acc = [&](thread auto &r) {
+        #pragma unroll
+        for (ushort i = 0; i < r.get_capacity(); ++i) {
+            if (!r.is_valid_element(i)) continue;
+            auto c = r.get_multidimensional_index(i);
+            const int d = c[0], m = c[1], tok = m >> 3;
+            if (tok >= active) continue;
+            const float l = row_sum[m];
+            const size_t at = ((size_t)(t0 + tok) * 16 + (size_t)(kvh * 8 + (m & 7))) * 256 + (size_t)d;
+            o_out[at] = (l > 0.0f ? r[i] / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
         }
-        const int tok = m >> 3;
-        if (tok >= active) continue;
-        const float l = row_sum[m];
-        const size_t at = ((size_t)(t0 + tok) * 16 + (size_t)(kvh * 8 + (m & 7))) * 256 + (size_t)d;
-        o_out[at] = (l > 0.0f ? val / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
-    }
+    };
+    if constexpr (I8) write_acc(running_c); else if constexpr (HYB) write_acc(running_y); else write_acc(running_h);
 }
-#undef QSA_RUNNING
 #define INST_QSA_SPARSE_PF_NAX(NAME, KF, VF) \
 template [[host_name(NAME)]] kernel void qsa_attend_sparse_prefill_nax_fmt<KF, VF>( \
     device half *, device const void *, device const void *, device const float *, device float *, \
