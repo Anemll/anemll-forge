@@ -4964,6 +4964,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             }
             body += "Question: What is the secret passkey and verified target prefill rate mentioned in the CRITICAL AUDIT NOTE, and in which section did it appear? Reply in 2 concise sentences."
             promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(body)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
+        } else if let text = hybridContentPrompts[promptKind] {
+            promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
         } else {
             promptStr = String(cString: q4h_get_code_prompt())
         }
@@ -5239,3 +5241,18 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     fflush(stdout)
     Darwin.exit(0)
 }
+
+
+// Content-type decode prompts for `-prompt <kind>` (the same texts go to other engines through
+// build_m5max/splash_bench.py): speculative decoding accepts very different draft lengths on prose, code,
+// structured data and non-English text.
+let hybridContentPrompts: [String: String] = [
+    "math": "Explain why the sum of the first n odd numbers is n squared. Give a geometric proof and an algebraic proof with examples.",
+    "travel": "Plan a week of car-free travel through northern Italy for a visitor who enjoys gardens and architecture. Explain your choices.",
+    "data": "Give a CSV example with twelve fictional museum exhibits, their opening years, countries, themes and daily visitor counts. Then group by theme.",
+    "story": "Tell a short original story about two friends restoring an abandoned garden. Use dialogue and a surprising ending.",
+    "spanish": "Explain in Spanish why a rainbow forms, how dispersion works and why a secondary rainbow has reversed colors.",
+    "sql": "Design a small library database in SQL. Include tables, constraints, sample data and a query for overdue loans.",
+    "python": "Write a Python module that parses a large CSV file in streaming fashion, validates each row against a schema, and reports per-column statistics. Include type hints, docstrings and unit tests.",
+    "json": "Produce a JSON document describing a fictional company's organization: 4 departments, each with a manager, 5 employees with ids, roles, start dates and skills, and a list of 3 projects with budgets and milestones."
+]

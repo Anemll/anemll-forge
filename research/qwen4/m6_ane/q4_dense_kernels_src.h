@@ -9096,14 +9096,31 @@ kernel void qsa_attend_sparse_prefill_m3u(
 // packed queries, does a streaming softmax, stages the same tokens' values and accumulates PV in a cooperative
 // tensor. Same block list and tile order as qsa_attend_sparse_prefill_m3u (64 selected-block tiles + the local
 // block), which staged keys and values once per 2 tokens with 8x8 simdgroup matrices.
-kernel void qsa_attend_sparse_prefill_nax(
+// KFmt / VFmt: 0 = fp16, 2 = int8 with a scale per token and KV head (K8: 2, 0; KV8: 2, 2). INT8 rows are staged
+// as FP16 integers (half the device traffic of an FP16 cache); the key scale multiplies the score and the value
+// scale the probability before PV, as the dense compressed-KV kernels do.
+template <int Fmt>
+inline void qsa_stage_row8(threadgroup half *dst, device const void *cache, size_t elem, bool ok) {
+    if constexpr (Fmt == 2) {
+        device const char4 *src = (device const char4 *)cache + elem / 4;
+        ((threadgroup half4 *)dst)[0] = ok ? half4(src[0]) : half4(0.0h);
+        ((threadgroup half4 *)dst)[1] = ok ? half4(src[1]) : half4(0.0h);
+    } else {
+        *(threadgroup uint4 *)dst = ok ? *(device const uint4 *)((device const half *)cache + elem) : uint4(0u);
+    }
+}
+
+template <int KFmt, int VFmt>
+kernel void qsa_attend_sparse_prefill_nax_fmt(
         device       half  *q_in    [[buffer(0)]], // [kvh, T_pad8, 8, 256]
-        device       half  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
-        device       half  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
+        device const void  *k_cache [[buffer(1)]], // [max_ctx, 2, 256]
+        device const void  *v_cache [[buffer(2)]], // [max_ctx, 2, 256]
         device const float *g_in    [[buffer(3)]], // [T, 16, 256]
         device       float *o_out   [[buffer(4)]], // [T, 16, 256]
         constant     QsaFullArgs &a [[buffer(5)]],
         device const uint  *blocks  [[buffer(6)]], // [n_qblk, 512]
+        device const float *k_scales [[buffer(7)]], // [max_ctx, 2] (int8 keys)
+        device const float *v_scales [[buffer(8)]], // [max_ctx, 2] (int8 values)
         uint3  tgpig [[threadgroup_position_in_grid]],
         uint3  tpg   [[threadgroups_per_grid]],
         uint   tid   [[thread_index_in_threadgroup]]) {
@@ -9115,6 +9132,8 @@ kernel void qsa_attend_sparse_prefill_nax(
     threadgroup float row_sum[M];
     threadgroup float prev_scale[M];
     threadgroup atomic_uint rescale;
+    threadgroup float ksc[N];
+    threadgroup float vsc[N];
 
     const int kvh = (int)tgpig.x;
     const int yb  = (int)(tpg.y - 1u - tgpig.y);      // longest histories first
@@ -9160,8 +9179,16 @@ kernel void qsa_attend_sparse_prefill_nax(
         for (uint r = 0; r < 4; ++r) {
             const uint chunk = tid + r * 256u, token = chunk >> 5, part = chunk & 31u;
             const int j = sparse_main ? (int)(blk_row[tile * 8 + (int)(token >> 2)] * 4u + (token & 3u)) : (j_base + (int)token);
-            ((threadgroup uint4 *)(stage + token * D))[part] = (sparse_main || j < max_seq_len)
-                ? ((device const uint4 *)(k_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[part] : uint4(0u);
+            qsa_stage_row8<KFmt>(stage + token * D + part * 8, k_cache,
+                                 ((size_t)j * 2 + (size_t)kvh) * 256 + part * 8, sparse_main || j < max_seq_len);
+        }
+        if (KFmt == 2 || VFmt == 2) {
+            if (tid < (uint)N) {
+                const int j = sparse_main ? (int)(blk_row[tile * 8 + (int)(tid >> 2)] * 4u + (tid & 3u)) : (j_base + (int)tid);
+                const bool ok = sparse_main || j < max_seq_len;
+                if constexpr (KFmt == 2) ksc[tid] = ok ? k_scales[(size_t)j * 2 + (size_t)kvh] : 0.0f;
+                if constexpr (VFmt == 2) vsc[tid] = ok ? v_scales[(size_t)j * 2 + (size_t)kvh] : 0.0f;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -9175,8 +9202,8 @@ kernel void qsa_attend_sparse_prefill_nax(
         for (uint r = 0; r < 4; ++r) {
             const uint chunk = tid + r * 256u, token = chunk >> 5, part = chunk & 31u;
             const int j = sparse_main ? (int)(blk_row[tile * 8 + (int)(token >> 2)] * 4u + (token & 3u)) : (j_base + (int)token);
-            ((threadgroup uint4 *)(stage + token * D))[part] = (sparse_main || j < max_seq_len)
-                ? ((device const uint4 *)(v_cache + ((size_t)j * 2 + (size_t)kvh) * 256))[part] : uint4(0u);
+            qsa_stage_row8<VFmt>(stage + token * D + part * 8, v_cache,
+                                 ((size_t)j * 2 + (size_t)kvh) * 256 + part * 8, sparse_main || j < max_seq_len);
         }
         {   // Streaming softmax: thread -> fused row tid / 8, columns (tid % 8) * 4 .. + 3; a row is 8 adjacent lanes.
             const uint row = tid >> 3, col0 = (tid & 7u) * 4u;
@@ -9188,7 +9215,9 @@ kernel void qsa_attend_sparse_prefill_nax(
             #pragma unroll
             for (uint c = 0; c < 4; ++c) {
                 ok[c] = sparse_main || (j_base + (int)(col0 + c) < seq_len);
-                sc[c] = ok[c] ? scores[row * N + col0 + c] * scale : -INFINITY;
+                float raw = scores[row * N + col0 + c];
+                if constexpr (KFmt == 2) raw *= ksc[col0 + c];
+                sc[c] = ok[c] ? raw * scale : -INFINITY;
                 lmax = max(lmax, sc[c]);
             }
             lmax = max(lmax, simd_shuffle_xor(lmax, 1));
@@ -9214,7 +9243,11 @@ kernel void qsa_attend_sparse_prefill_nax(
                 if (sc_prev != 1.0f) atomic_store_explicit(&rescale, 1u, memory_order_relaxed);
             }
             #pragma unroll
-            for (uint c = 0; c < 4; ++c) probs[row * N + col0 + c] = half(pr[c]);
+            for (uint c = 0; c < 4; ++c) {
+                float w = pr[c];
+                if constexpr (VFmt == 2) w *= vsc[col0 + c];
+                probs[row * N + col0 + c] = half(w);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (atomic_load_explicit(&rescale, memory_order_relaxed)) {
@@ -9241,10 +9274,90 @@ kernel void qsa_attend_sparse_prefill_nax(
         o_out[at] = (l > 0.0f ? running[i] / l : 0.0f) / (1.0f + fast::exp(-g_in[at]));
     }
 }
+#define INST_QSA_SPARSE_PF_NAX(NAME, KF, VF) \
+template [[host_name(NAME)]] kernel void qsa_attend_sparse_prefill_nax_fmt<KF, VF>( \
+    device half *, device const void *, device const void *, device const float *, device float *, \
+    constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+INST_QSA_SPARSE_PF_NAX("qsa_attend_sparse_prefill_nax", 0, 0)
+INST_QSA_SPARSE_PF_NAX("qsa_attend_sparse_prefill_nax_k8", 2, 0)
+INST_QSA_SPARSE_PF_NAX("qsa_attend_sparse_prefill_nax_kv8", 2, 2)
 #endif // Q4_HAS_TENSOR
 
 // Batched Sparse Decode QSA Split-K (T = 1..8, Grid (2, T, splits), TG (256, 1, 1)):
 // Each token t uses its own top-512 block list blocks[t * 513 + 0..512]!
+// The same top-512 indexed batch attend for compressed KV (K8: 2, 0; KV8: 2, 2) on NAX builds; key and value
+// scales at buffers 7 and 8.
+template <int KFmt, int VFmt>
+kernel void qsa_gate_split_indexed_batch_fmt(
+        device const half   *q        [[buffer(0)]],
+        device const void   *k        [[buffer(1)]],
+        device const void   *v        [[buffer(2)]],
+        device       float4 *partial  [[buffer(3)]],
+        device       float2 *ml       [[buffer(4)]],
+        constant     QsaFullArgs &a   [[buffer(5)]],
+        device const uint   *blocks   [[buffer(6)]], // [T, 513]
+        device const float  *k_scales [[buffer(7)]],
+        device const float  *v_scales [[buffer(8)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 grid  [[threadgroups_per_grid]],
+        uint  tid   [[thread_index_in_threadgroup]]) {
+    const uint t = group.y;
+    if (t >= a.T) return;
+    const uint my_pos = a.pos_start + t;
+    const uint total  = 2048u + (my_pos & 3u) + 1u;
+    const uint begin  = (total / 4u) * group.z / grid.z * 4u;
+    const uint end    = (group.z + 1u < grid.z) ? ((total / 4u) * (group.z + 1u) / grid.z * 4u) : total;
+    const uint head   = t * 16u + group.x * 8u + (tid >> 5);
+    const uint lane   = tid & 31u;
+    device const uint *blks = blocks + (size_t)t * 513u;
+
+    device const half4 *query = (device const half4 *)q + (size_t)head * 64u + lane * 2u;
+    const float4 q0 = float4(query[0]), q1 = float4(query[1]);
+    QsaPartial part = QsaPartial{float4(0), float4(0), -1e30f, 0.0f};
+
+    for (uint j = begin; j < end; j += 4u) {
+        float4 logits, ks = float4(1.0f);
+        float4 v0[4], v1[4];
+        const uint blk = blks[j >> 2];
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            const uint pos = min(blk * 4u + i, my_pos);
+            const size_t row = (size_t)pos * 2u + group.x;
+            const size_t off = row * 64u + lane * 2u;
+            logits[i] = dot(q0, qsa_load_kv4_f32<KFmt>(k, off)) + dot(q1, qsa_load_kv4_f32<KFmt>(k, off + 1u));
+            if constexpr (KFmt == 2) ks[i] = k_scales[row];
+            float vs = 1.0f;
+            if constexpr (VFmt == 2) vs = v_scales[row];
+            v0[i] = qsa_load_kv4_f32<VFmt>(v, off) * vs;
+            v1[i] = qsa_load_kv4_f32<VFmt>(v, off + 1u) * vs;
+        }
+        float4 scores = simd_sum(logits) * ks * (1.0f / 16.0f);
+        scores = select(float4(-1e30f), scores, j + uint4(0, 1, 2, 3) < end);
+        float m = max(part.m, max(max(scores.x, scores.y), max(scores.z, scores.w)));
+        float sc = exp(part.m - m);
+        float4 w = exp(scores - m);
+        part.l = part.l * sc + dot(w, float4(1));
+        part.m = m;
+        part.acc0 *= sc;
+        part.acc1 *= sc;
+        #pragma unroll
+        for (uint i = 0; i < 4u; ++i) {
+            part.acc0 += w[i] * v0[i];
+            part.acc1 += w[i] * v1[i];
+        }
+    }
+    uint idx = head * grid.z + group.z;
+    partial[(size_t)idx * 64u + lane * 2u]      = part.acc0;
+    partial[(size_t)idx * 64u + lane * 2u + 1u] = part.acc1;
+    if (lane == 0) ml[idx] = float2(part.m, part.l);
+}
+template [[host_name("qsa_gate_split_indexed_batch_k8")]] kernel void qsa_gate_split_indexed_batch_fmt<2, 0>(
+    device const half *, device const void *, device const void *, device float4 *, device float2 *,
+    constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+template [[host_name("qsa_gate_split_indexed_batch_kv8")]] kernel void qsa_gate_split_indexed_batch_fmt<2, 2>(
+    device const half *, device const void *, device const void *, device float4 *, device float2 *,
+    constant QsaFullArgs &, device const uint *, device const float *, device const float *, uint3, uint3, uint);
+
 kernel void qsa_gate_split_indexed_batch_m3u(
         device const half   *q       [[buffer(0)]],
         device const half   *k       [[buffer(1)]],
