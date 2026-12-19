@@ -1,11 +1,11 @@
-# Anemll Forge (`v0.2.1`) — Qwen4-35B-A3B Local Chat, Agent & OpenAI Server for iPhone, iPad & Mac
+# Anemll Forge (`v0.2.2`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad & Mac
 
-![Anemll Forge v0.2.1: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.2: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.1` (branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
+> **Status: `v0.2.2` (branch `qwen4-35B`).**
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE + optional native CoreAI ANE INT8 Vision Adapter) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** (including visual browser & HTML inspection) and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
-> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk — install directly on supported iPhones/iPads (**iOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
+> **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev — install directly on supported iPhones/iPads (**iOS 27.0+**) or Apple Silicon Macs (**macOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
 | Fast On-Device Decode (`50–65 tok/s`) | 4K Prefill in Parallel (`791 tok/s` A20 / `456 tok/s` A19) |
 | :---: | :---: |
@@ -13,7 +13,26 @@
 
 ---
 
-## What's New in `v0.2.1`
+## What's New in `v0.2.2`
+
+- **Native CoreAI ANE Vision Adapter for Qwen4-35B-A3B (Optional `~450 MB` INT8 Download):**
+  - Exported the 27-layer ViT + `2×2` Spatial Merger as 3 universal per-channel INT8 `.aimodel` chunks (`vis_blk_00_08`, `vis_blk_09_17`, `vis_blk_18_26_merger` + `vis_pos_embed.f16`, hosted in [`anemll/Qwen4-35B-A3B-CoreAI-ANE/ane_universal_vision_int8/`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/tree/main/ane_universal_vision_int8)) with dynamic aspect-ratio buckets (`n256`, `n576`, `n1024`), audited **100% `mps.fullyPlacedOnANE` + `mps.noGPUActivity`** across `M6 (h18g)`, `M4 Pro (h16s)`, `A20 Pro (h19p)`, and `A19 Pro (h18p)` (`mean_cos = 0.99885` vs FP32), paired with interleaved 3D MRoPE & multimodal injection in `qwen4_m6_hybrid_engine`.
+  - **Optional 1-Tap Install/Remove in Weights:** Small-footprint devices stay at `0 MB` extra disk/RAM unless opted in; when installed, steady-state RAM is **`0 MB` idle** (`~7 MB` post-encode on iOS, `~24–54 MB` resident on macOS).
+  - **Optimized Host & Pipeline Runtime (`Qwen4VisionEncoder.swift`):** Cached `InferenceFunction`s + reusable `MTLBuffer`s + single-`ComputeStream` 3-chunk chaining on macOS (`1.42–1.48×` faster, within `2–3 ms` of bare ANE hardware floor), pipelined async chunk preloading on iOS (`1.90×` faster low-RAM streaming), and `6.7×` faster CPU preprocessing (EXIF smart-sized decode, FP16 pixel LUT, parallel contiguous `pos_embed` + geometry cache).
+  - **Cross-Device Vision Speeds (`n1024` / 252–256 vis tok):** **M6 (`h18g` Mode-2)** `111.7 ms` bare ANE / **`124.5 ms`** full encode (`14.1 ms` `n256`, `43.6 ms` `n576`; **`1.85–3.84×` faster than MPS FP16**); **M4 Pro (`h16s` Mode-1)** `197.2 ms` bare ANE / **`209.1 ms`** full encode (`24.3 ms` `n256`, `84.2 ms` `n576`; **`1.42–3.00×` faster & `91–180×` less RAM than M4 Pro 20-core GPU**); **iPhone Duo (`h19p` Mode-2)** **`205.7 ms`**; **iPhone 17 Pro (`h18p` Mode-1)** live end-to-end OCR verified (`100%` exact).
+- **Multimodal Paperclip Picker & Native Camera Capture (iOS & macOS):**
+  - Tap the paperclip button in Chat or Agent mode to **Take Photo** (native camera capture with explicit `AVCaptureDevice` permission request & Open Settings alert on both iOS and macOS), **Choose Image File...**, **Photo Library** (iOS), or **Paste Image**, with inline thumbnail strip & message previews.
+- **Agent Mode Visual Browser & Built-In HTML Preview Vision:**
+  - Added `web(mode="screenshot", target="https://...")` and visual `html_test` screenshot capture in `Qwen4AgentKernel.swift` so Agent Mode can see rendered pages/apps and self-correct visual layout bugs, plus a 1-tap **Vision** snapshot button (eye icon / **Ask Qwen4**) in the built-in HTML Preview toolbar.
+- **OpenAI Server Mode Vision & Live ANE Telemetry:**
+  - `/v1/chat/completions` now decodes OpenAI `image_url` base64 data URIs; `/v1/models` (`"vision": true`) and the 1-click **`pi`** config (`'input': ['text', 'image']`) automatically advertise vision capability when the Vision Adapter is installed.
+  - Vision's 3 ANE chunk calls and active time now feed directly into the live UI ANE counter.
+- **Read-Only Gmail OAuth Connector, Scheduled Agent Tasks & Decode Loop Guard:**
+  - Added opt-in read-only Gmail OAuth (`gmail.readonly`, Keychain-only tokens, `LocalSecrets.xcconfig` gitignored with [`LocalSecrets.xcconfig.example`](research/qwen4/ios_qwen4_verify/LocalSecrets.xcconfig.example)), `GmailReaderSheet` for opening specific emails, periodic `AgentTaskScheduler`, and a decode repetition loop guard.
+
+---
+
+## Previous Highlights (`v0.2.1`)
 
 - **Adaptive GPU → 40L ANE Shared Expert Switching on Apple A20 Pro (`h19p`):**
   - Discovered and solved iOS CLPC's ~30s `3.10×` GPU clock cliff (`head_ms` `5.7 → 17.7 ms` while `thermal: nominal`) during sustained Server/Agent runs. Proactive `< 1 µs` runtime switching (`GPU ShExp` `0–15s` burst → `40L ANE ShExp` `15s+`, zero reload / zero KV reset) delivers **`33.3–39.4 tok/s`** short bursts, **`+54%` more tokens over 3 min (`4,260` vs `2,760` tok, `23.9` vs `15.5 tok/s`, `-60s` to `-86s` faster on 2K–4K coding tasks)**, and **`16.4 avg / 21–26 tok/s` code at `28K` context** (`thermal: nominal`). See the full [Shared Experts ANE vs. GPU Study](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md) with 3-minute benchmark graphs.
@@ -108,7 +127,7 @@ For warm interactive chat on **iPhone 18 Pro Max**, try **Engine Settings → De
 ## Quick Start: Install via Public TestFlight (or Build in Xcode)
 
 ### Option 1 — Install via Public TestFlight (Recommended, No Mac Needed)
-1. On your **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo** running **iOS 27.0+** (with at least **~32 GB free**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/Z9vasyqk**.
+1. On your **iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo** running **iOS 27.0+** (with at least **~32 GB free**), or Apple Silicon Mac (**macOS 27.0+**), install Apple's **TestFlight** app and open: **https://testflight.apple.com/join/ThyEupev**.
 2. Tap **Accept → Install**, open **Anemll Forge**, and follow **Step 5** below to download the open-source model weights directly on device (`~27.0 GB` on iPhone 17 Pro A19 Pro; `~28.4 GB` on iPhone 18 Pro / Duo A20 Pro).
 
 ### Option 2 — Build & Run from Source in Xcode
@@ -153,6 +172,7 @@ open research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj
    - Safe to pause or relaunch—downloads automatically resume where they left off.
    - **iPhone 17 Pro / 17 Pro Max (`h18p`):** Automatically fetches only the `126 MB` `shexp_all40_t6.aimodel` ANE bundle alongside shared GGUF/PLE/MTP weights (`~27.0 GB` total).
    - **iPhone 18 Pro / 18 Pro Max / Duo (`h19p`):** Fetches `p128` + `t6` + `shexp40` universal `.aimodel` bundles (`~28.4 GB` total).
+   - **Optional Vision Adapter (`~450 MB`, all chips):** In **Weights**, tap **Download Vision Adapter** anytime to enable on-device CoreAI ANE image/camera/browser understanding (or remove it independently to reclaim storage).
 3. Keep the app open for **~15–25 seconds** after download finishes while CoreAI compiles natively for your iPhone's chip and iOS version (`Mode-1` on A19 Pro; `Mode-2` on A20 Pro). Subsequent app launches load in **`< 1–3 seconds`**.
 4. Wait for the green **`ANE h18p 40Sh`** (17 Pro) or **`ANE h19p 6L+40Sh`** (18 Pro / Duo) badge and **`Ready`** status, then tap **C11 SPSC Ring**, **Tetris HTML**, **2K/4K/8K Prefill**, or **Agent**—or type any prompt (**100% offline**, even in Airplane Mode).
    - *Note (A20 Pro `h19p`):* Your very first **2K** or **4K Prefill** compiles the 10 streamed `p128` ANE prefill chunks once (~90–120s); every 2K/4K prefill after that runs at full speed (`647–791 tok/s`). On **A19 Pro `h18p`**, 4K/8K prefill runs on Metal 4 NAX with **`0s`** extra compile (`431–456 tok/s` 4K, `396 tok/s` 8K).
@@ -337,9 +357,18 @@ Measured on physical **Mac Studio M3 Ultra (`h15d`, 60-core Apple9 GPU, `Q4H_M3U
 
 *(KV8 4K verified with exact `token_hash=19d0bf9efcf28e9c` and `PASSKEY PASS`: `2,383 t/s` cold prefill, `235.0 t/s` decode; `Q4H_M3U_OPT=0` parity verified with identical `token_hash`.)*
 
+### Native CoreAI ANE INT8 Vision Adapter (`v0.2.2`, 100% ANE-Placed, `mean_cos = 0.99885` vs FP32)
+
+| Device (Chip / ANE Mode) | `n256` (64 tok) | `n576` (144 tok) | `n1024` (256 tok) | Comparison & Notes |
+| --- | ---: | ---: | ---: | --- |
+| **Apple M6 (`h18g`, Mode-2)** | **`14.10 ms`** | **`43.57 ms`** | **`111.72 ms`** (`124.5 ms` full) | **`1.85–3.84×` faster** than MPS FP16 (`54.1 / 104.3 / 206.2 ms`); end-to-end OCR `93.1 tok/s` decode |
+| **Apple M4 Pro (`h16s`, Mode-1)** | **`24.27 ms`** | **`84.15 ms`** | **`197.20 ms`** (`209.1 ms` full) | **`1.42–3.00×` faster** & **`91–180×` less RAM** (`10.6–23.5 MB` vs `1.9–2.1 GB`) than M4 Pro 20-core GPU (`cos=0.9995`) |
+| **iPhone Duo (`h19p`, A20 Pro, Mode-2)** | — | — | **`205.7 ms`** (full) | End-to-end OCR: Prefill `88.6 t/s`, Decode `22.06 t/s` (`MTP5 4.14 t/c`), `RAM=3.07 GB`, 100% exact OCR |
+| **iPhone 17 Pro (`h18p`, A19 Pro, Mode-1)** | — | — | `342.6 ms` pre-opt (`1.90×` pipelined iOS opt) | End-to-end OCR (`iOS 27.4`): Prefill `47.1 t/s`, Decode `11.39 t/s` (`MTP5 4.40 t/c`), `RAM=3.42 GB`, 100% exact OCR |
+
 ### Key Project & Research Files
 - **Xcode Project (iOS `AnemllForge` & macOS `AnemllForgeMac`):** [`research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj`](research/qwen4/ios_qwen4_verify/AnemllForge.xcodeproj)
-- **SwiftUI App, OpenAI Server, Hardware Profiles, Local Agent Kernel & CoreAI ANE Runner:** [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
+- **SwiftUI App, Vision Runtime, OpenAI Server, Gmail Connector & Local Agent Kernel:** [`Qwen4VisionEncoder.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4VisionEncoder.swift), [`export_qwen4_vision_coreai.py`](research/qwen4/export_qwen4_vision_coreai.py), [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`GmailConnector.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/GmailConnector.swift), [`AgentTaskScheduler.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/AgentTaskScheduler.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
 - **Standalone Metal 4 NAX + ClassLRU + Resident MoE + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
 - **Optimization, Benchmark & Expert-Prefetch Studies:** [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)

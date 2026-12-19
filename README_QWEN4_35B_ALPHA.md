@@ -3,7 +3,7 @@
 > **Status: Research Preview (`v0.1.4-alpha`, branch `qwen4-35B`).**
 > This release is an early engineering and research preview demonstrating on-device hybrid **Apple Neural Engine (CoreAI)** + **Metal 4 NAX** + **NVMe SSD streaming** inference for the 56.4B-parameter **Qwen4-35B-A3B** model on **Apple A19 Pro (`h18p`, iPhone 17 Pro / 17 Pro Max)**, **Apple A20 Pro (`h19p`, iPhone 18 Pro / Pro Max / Duo)**, and **Apple M6 (`h18g`)**. Interfaces, bundle layouts, and download sizes are under active iteration and may change between alpha builds.
 >
-> **iOS Public TestFlight (Live Now):** https://testflight.apple.com/join/Z9vasyqk *(Supports iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo on **iOS 27.0+** using Universal `.aimodel` bundles.)*
+> **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev *(Supports iPhone 17 Pro / 17 Pro Max / 18 Pro / 18 Pro Max / Duo on **iOS 27.0+** and Apple Silicon Macs on **macOS 27.0+** using Universal `.aimodel` bundles.)*
 
 ## 0.1.3 development update
 

@@ -1,9 +1,25 @@
+import AVFoundation
+import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 #if os(iOS)
 import SafariServices
+import UIKit
+#else
+import AppKit
 #endif
 import WebKit
 import os
+
+private func platformSwiftUIImage(from data: Data) -> Image? {
+    #if os(iOS)
+    guard let ui = UIImage(data: data) else { return nil }
+    return Image(uiImage: ui)
+    #else
+    guard let ns = NSImage(data: data) else { return nil }
+    return Image(nsImage: ns)
+    #endif
+}
 
 enum Qwen4ThinkingLevel: String, CaseIterable, Identifiable, Sendable {
     case off   = "off"
@@ -57,7 +73,20 @@ private final class WeakVMBox: @unchecked Sendable {
 final class HybridChatViewModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var inputText: String = ""
+    @Published var pendingImages: [Data] = []
     @Published var statusText: String = "Starting Anemll Forge · Qwen4-35B-A3B (CoreAI ANE + Metal 4)..."
+
+    var isVisionInstalled: Bool { ModelWeightsManager.hasVisionAdapter() }
+
+    func attachImageData(_ data: Data) {
+        guard !data.isEmpty, pendingImages.count < 4 else { return }
+        pendingImages.append(data)
+    }
+
+    func removePendingImage(at index: Int) {
+        guard pendingImages.indices.contains(index) else { return }
+        pendingImages.remove(at: index)
+    }
     @Published var isLoaded: Bool = false
     @Published var isLoading: Bool = false
     @Published var isGenerating: Bool = false
@@ -206,6 +235,8 @@ final class HybridChatViewModel: ObservableObject {
     @Published var cacheOsVersion: String = ProcessInfo.processInfo.operatingSystemVersionString
     @Published var cacheEntryCount: Int = 0
     @Published var showAboutSheet: Bool = false
+    @Published var presentedGmailMessage: GmailFullMessage? = nil
+    @Published var isLoadingGmailMessage: Bool = false
 
     private var session: Qwen4HybridSession? = nil
     var activeSession: Qwen4HybridSession? { session }
@@ -238,11 +269,26 @@ final class HybridChatViewModel: ObservableObject {
             }
             return await vm.testOrPatchLatestHTML(relativePath: relPath, find: find, replace: replace)
         }
+        Qwen4AgentToolExecutor.webScreenshotHandler = { urlString in
+            guard let vm = box.vm else {
+                return ("No active chat session.", false, nil)
+            }
+            vm.unlockPinnedCacheForExternalUI()
+            return await WebPageScreenshotRunner.capture(urlString: urlString)
+        }
         Qwen4AgentToolExecutor.onSavedHTMLUpdated = { _, newHTML in
             box.vm?.syncSavedHTMLIntoChat(newHTML: newHTML)
         }
         InAppHTMLPreviewPresenter.onWillPresent = {
             box.vm?.unlockPinnedCacheForExternalUI()
+        }
+        InAppHTMLPreviewPresenter.onAskWithSnapshot = { jpegData in
+            guard let vm = box.vm else { return }
+            vm.attachImageData(jpegData)
+            if vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                vm.inputText = "Inspect this rendered page screenshot and tell me if anything looks wrong or how to improve it."
+            }
+            vm.statusText = "Attached browser screenshot — tap Send to analyze with CoreAI ANE Vision."
         }
         InAppHTMLPreviewPresenter.onFixWithAI = { errorReport in
             guard let vm = box.vm, !vm.isGenerating else { return }
@@ -255,6 +301,20 @@ final class HybridChatViewModel: ObservableObject {
                 prompt = "The HTML game threw a JS runtime error when run in the browser:\n\(errorReport)\(ctxPart)\nPlease fix the bug and output the corrected complete single-file HTML."
             }
             vm.send(prompt)
+        }
+        AgentTaskScheduler.shared.onExecuteTask = { task in
+            guard let vm = box.vm, vm.isLoaded, !vm.isGenerating else { return false }
+            vm.send(
+                task.prompt,
+                displayText: "⏰ [Scheduled: \(task.title)]\n\(task.prompt)",
+                forceAgentMode: true,
+                scheduledTaskId: task.id
+            )
+            return true
+        }
+        AgentTaskScheduler.shared.startHeartbeat()
+        GmailConnector.onOpenEmail = { msg in
+            box.vm?.presentedGmailMessage = msg
         }
         HybridMemoryPressureMonitor.shared.setHandler { level in
             Task { @MainActor in
@@ -315,6 +375,24 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
+    func openGmailMessage(id: String) {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, GmailConnector.shared.isConnected else { return }
+        isLoadingGmailMessage = true
+        let prevStatus = statusText
+        statusText = "Opening email..."
+        Task { @MainActor [weak self] in
+            defer { self?.isLoadingGmailMessage = false }
+            do {
+                let full = try await GmailConnector.shared.readMessage(id: cleanId, maxBodyChars: 12000)
+                self?.presentedGmailMessage = full
+                self?.statusText = prevStatus
+            } catch {
+                self?.statusText = "Could not open email: \(error.localizedDescription)"
+            }
+        }
+    }
+
     /// Opens a saved HTML file from Documents/agent/ or the most recent HTML fenced code block in the built-in WKWebView runner.
     @discardableResult
     func openLatestGeneratedHTML(relativePath: String? = nil) -> Bool {
@@ -340,7 +418,8 @@ final class HybridChatViewModel: ObservableObject {
                 return ("PATCH FAILED: \(hint)", false)
             }
             unlockPinnedCacheForExternalUI()
-            let (report, ok) = await HTMLSmokeTester.test(html: patchedHTML)
+            let (report, ok, snap) = await HTMLSmokeTester.test(html: patchedHTML, captureSnapshot: isVisionInstalled)
+            if let snap { Qwen4AgentToolExecutor.appendCapturedToolImage(snap) }
             if report.hasPrefix("PASS:") {
                 return ("PATCHED & " + report, ok)
             }
@@ -355,7 +434,9 @@ final class HybridChatViewModel: ObservableObject {
             return ("No HTML file found at Documents/agent/\(targetFile). Generate an HTML block first.", false)
         }
         unlockPinnedCacheForExternalUI()
-        return await HTMLSmokeTester.test(html: html)
+        let (report, ok, snap) = await HTMLSmokeTester.test(html: html, captureSnapshot: isVisionInstalled)
+        if let snap { Qwen4AgentToolExecutor.appendCapturedToolImage(snap) }
+        return (report, ok)
     }
 
     /// Applies an in-place snippet patch to Documents/agent/<relativePath> and mirrors into chat.
@@ -409,6 +490,66 @@ final class HybridChatViewModel: ObservableObject {
         out.append(contentsOf: newHTML.components(separatedBy: "\n"))
         out.append(contentsOf: lines[r.end...])
         return out.joined(separator: "\n")
+    }
+
+    /// Collapses trailing consecutive duplicate blocks (e.g. `A + A + A` -> `A`) when decode loop guard triggers.
+    nonisolated static func collapseRepeatedTail(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 40 else { return text }
+        let chars = Array(trimmed)
+        let n = chars.count
+        // Look for the shortest unit of length 16...(n/2) that repeats >= 2 times at the end (allowing minor trailing partial cut)
+        let maxPeriod = min(600, n / 2)
+        if maxPeriod >= 16 {
+            for p in 16...maxPeriod {
+                // Check if last 2*p chars are identical
+                let aStart = n - 2 * p
+                let bStart = n - p
+                var match = true
+                for i in 0..<p {
+                    if chars[aStart + i] != chars[bStart + i] {
+                        match = false
+                        break
+                    }
+                }
+                if match {
+                    // Walk backwards while the exact same period repeats
+                    var keepEnd = bStart
+                    while keepEnd >= p {
+                        var prevMatch = true
+                        for i in 0..<p {
+                            if chars[keepEnd - p + i] != chars[bStart + i] {
+                                prevMatch = false
+                                break
+                            }
+                        }
+                        if prevMatch {
+                            keepEnd -= p
+                        } else {
+                            break
+                        }
+                    }
+                    // Keep 1 copy of the repeated period (up to keepEnd + p)
+                    let finalLen = min(n, keepEnd + p)
+                    return String(chars[0..<finalLen]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        // Fallback: collapse identical consecutive paragraphs separated by blank lines
+        let paras = trimmed.components(separatedBy: "\n\n")
+        if paras.count >= 3 {
+            var dedup: [String] = []
+            for p in paras {
+                let norm = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                if norm.isEmpty { continue }
+                if let last = dedup.last, last == norm { continue }
+                dedup.append(norm)
+            }
+            if dedup.count < paras.count {
+                return dedup.joined(separator: "\n\n")
+            }
+        }
+        return text
     }
 
     nonisolated static func extractLastHTMLBlock(from text: String, expectsThinking: Bool = false) -> String? {
@@ -892,6 +1033,7 @@ final class HybridChatViewModel: ObservableObject {
                     vm.statusText = String(format: "Ready · %@ · %dK ctx · MTP5%@", engineDesc, tel.ctxLimit / 1024, lpmSuffix)
                     vm.ramGB = hybridPhysFootprintMBPublic() / 1000.0
                     vm.thermal = hybridThermalStrPublic()
+                    AgentTaskScheduler.shared.checkDueTasks()
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -1171,6 +1313,7 @@ final class HybridChatViewModel: ObservableObject {
         let isAgent = agentModeEnabled
         let allowWeb = agentAllowWeb
         let codingTools = agentCodingTools
+        let enableGmail = GmailConnector.shared.isConnected
         let activeThinking = thinkingLevel
         let idleStatusText = statusText
         statusText = "⚡ Compacting context..."
@@ -1181,8 +1324,18 @@ final class HybridChatViewModel: ObservableObject {
             let digest = Self.buildFastCompactDigest(from: prior)
             do {
                 if isAgent {
-                    let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb, enableCodingTools: codingTools)
-                    let cKey = Qwen4AgentPromptBuilder.cacheKey(thinkingEffort: activeThinking.rawValue, allowWeb: allowWeb, enableCodingTools: codingTools)
+                    let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
+                        thinkingEffort: activeThinking.rawValue,
+                        allowWeb: allowWeb,
+                        enableCodingTools: codingTools,
+                        enableGmail: enableGmail
+                    )
+                    let cKey = Qwen4AgentPromptBuilder.cacheKey(
+                        thinkingEffort: activeThinking.rawValue,
+                        allowWeb: allowWeb,
+                        enableCodingTools: codingTools,
+                        enableGmail: enableGmail
+                    )
                     _ = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                     if !digest.isEmpty {
                         let dToks = await sess.tokenize("\n<|im_start|>user\n[Compacted earlier conversation]\n\(digest)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)Understood. Continuing with compact context.<|im_end|>")
@@ -1214,10 +1367,20 @@ final class HybridChatViewModel: ObservableObject {
         }
     }
 
-    func send(_ overridePrompt: String? = nil, displayText: String? = nil) {
-        let userText = (overridePrompt ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+    func send(
+        _ overridePrompt: String? = nil,
+        displayText: String? = nil,
+        forceAgentMode: Bool = false,
+        scheduledTaskId: String? = nil
+    ) {
+        let rawInput = (overridePrompt ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let turnImages: [Data] = (overridePrompt == nil) ? pendingImages : []
+        let userText = rawInput.isEmpty && !turnImages.isEmpty ? "Describe this image in detail." : rawInput
         guard !userText.isEmpty, let sess = session, !isGenerating else { return }
-        if overridePrompt == nil { inputText = "" }
+        if overridePrompt == nil {
+            inputText = ""
+            pendingImages.removeAll()
+        }
         isGenerating = true
         let reply = ChatReplyBuffer()
         activeReply = reply
@@ -1225,25 +1388,37 @@ final class HybridChatViewModel: ObservableObject {
         let activeThinking = thinkingLevel
         let maxCtx = maxContextTokens
         let maxOut = Self.resolvedMaxOutputTokens(setting: maxOutputTokens, maxCtx: maxCtx, thinking: activeThinking)
-        let isAgent = agentModeEnabled
+        let isAgent = forceAgentMode || agentModeEnabled
         let allowWeb = agentAllowWeb
         let codingTools = agentCodingTools
+        let enableGmail = GmailConnector.shared.isConnected
+        let enableVision = isVisionInstalled
         let autoCompact = autoCompactEnabled
         let carryRestored = needsRestoredContextCarry
         needsRestoredContextCarry = false
         let priorSnapshot = messages.map { (isUser: $0.isUser, text: $0.text) }
-        messages.append(ChatMessage(isUser: true, text: displayText ?? userText))
+        messages.append(ChatMessage(
+            isUser: true,
+            text: displayText ?? (rawInput.isEmpty ? "Analyze attached image\(turnImages.count > 1 ? "s" : "")" : userText),
+            attachedImages: turnImages
+        ))
         let assistantIdx = messages.count
         let assistantMsg = ChatMessage(isUser: false, text: "", statsLine: "", expectsThinking: activeThinking != .off)
         messages.append(assistantMsg)
         savePersistedChat()
         let idleStatusText = statusText
-        statusText = isAgent ? "Preparing Qwen4 Agent prefix..." : "Prefilling..."
+        statusText = !turnImages.isEmpty
+            ? "Encoding image on CoreAI Neural Engine..."
+            : (isAgent ? "Preparing Qwen4 Agent prefix..." : "Prefilling...")
 
+        let visionPrefix = turnImages.isEmpty
+            ? ""
+            : String(repeating: Qwen4HybridSession.imagePlaceholder, count: turnImages.count)
+        let promptUserBody = visionPrefix + userText
         let isFirstTurn = (messages.count == 2)
         let normalPromptTurn = isFirstTurn
-            ? "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
-            : "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+            ? "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(promptUserBody)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+            : "<|im_end|>\n<|im_start|>user\n\(promptUserBody)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
 
         self.pendingStreamText = ""
         self.activeHTMLMessageText = nil
@@ -1256,6 +1431,7 @@ final class HybridChatViewModel: ObservableObject {
             var caughtCoreAiErr: String? = nil
             var preservedVerifiedHTML: String? = nil
             var endedOnTokenLimit = false
+            var endedOnLoopGuard = false
             do {
                 var currentTurnPrompt: String
                 let curPos = await sess.currentPos
@@ -1273,23 +1449,27 @@ final class HybridChatViewModel: ObservableObject {
                         let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
                             thinkingEffort: activeThinking.rawValue,
                             allowWeb: allowWeb,
-                            enableCodingTools: codingTools
+                            enableCodingTools: codingTools,
+                            enableGmail: enableGmail,
+                            enableVision: enableVision
                         )
                         let cKey = Qwen4AgentPromptBuilder.cacheKey(
                             thinkingEffort: activeThinking.rawValue,
                             allowWeb: allowWeb,
-                            enableCodingTools: codingTools
+                            enableCodingTools: codingTools,
+                            enableGmail: enableGmail,
+                            enableVision: enableVision
                         )
                         let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                         let cmpMs = (CFAbsoluteTimeGetCurrent() - tCmp0) * 1e3
                         prefixNote = String(format: "⚡ AutoCompact %d→%dt/%.0fms | ", curPos, prep.tokens, cmpMs)
-                        let ctxBlock = digest.isEmpty ? userText : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(userText)"
+                        let ctxBlock = digest.isEmpty ? promptUserBody : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(promptUserBody)"
                         currentTurnPrompt = "\n<|im_start|>user\n\(ctxBlock)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
                     } else {
                         await sess.resetConversation()
                         let cmpMs = (CFAbsoluteTimeGetCurrent() - tCmp0) * 1e3
                         prefixNote = String(format: "⚡ AutoCompact %d→0t/%.0fms | ", curPos, cmpMs)
-                        let ctxBlock = digest.isEmpty ? userText : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(userText)"
+                        let ctxBlock = digest.isEmpty ? promptUserBody : "[Compacted earlier conversation]\n\(digest)\n\n[Current message]\n\(promptUserBody)"
                         currentTurnPrompt = "<|im_start|>system\nReasoning effort is set to \(activeThinking.rawValue).<|im_end|>\n<|im_start|>user\n\(ctxBlock)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
                     }
                 } else if isAgent {
@@ -1297,12 +1477,16 @@ final class HybridChatViewModel: ObservableObject {
                         let prefixStr = Qwen4AgentPromptBuilder.staticSystemPrefix(
                             thinkingEffort: activeThinking.rawValue,
                             allowWeb: allowWeb,
-                            enableCodingTools: codingTools
+                            enableCodingTools: codingTools,
+                            enableGmail: enableGmail,
+                            enableVision: enableVision
                         )
                         let cKey = Qwen4AgentPromptBuilder.cacheKey(
                             thinkingEffort: activeThinking.rawValue,
                             allowWeb: allowWeb,
-                            enableCodingTools: codingTools
+                            enableCodingTools: codingTools,
+                            enableGmail: enableGmail,
+                            enableVision: enableVision
                         )
                         let prep = try await sess.prepareStaticPrefix(prefixStr, cacheKey: cKey)
                         prefixNote = prep.cached
@@ -1313,9 +1497,9 @@ final class HybridChatViewModel: ObservableObject {
                                 ? String(format: "Agent prefix restored (%d tok in %.0f ms)...", prep.tokens, prep.ms)
                                 : String(format: "Cached Agent prefix (%d tok) · Prefilling prompt...", prep.tokens)
                         }
-                        currentTurnPrompt = "\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                        currentTurnPrompt = "\n<|im_start|>user\n\(promptUserBody)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
                     } else {
-                        currentTurnPrompt = "<|im_end|>\n<|im_start|>user\n\(userText)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
+                        currentTurnPrompt = "<|im_end|>\n<|im_start|>user\n\(promptUserBody)<|im_end|>\n<|im_start|>assistant\n\(activeThinking.assistantThinkPrefix)"
                     }
                 } else {
                     currentTurnPrompt = normalPromptTurn
@@ -1323,11 +1507,15 @@ final class HybridChatViewModel: ObservableObject {
 
                 let maxRounds = isAgent ? 8 : 2
                 var seenToolSignatures = Set<String>()
+                var hostFetchCounts: [String: Int] = [:]
+                var prevRoundVisNorm = ""
+                var repeatPreambleHit = false
                 var htmlTestRuns = 0
                 var hadAnyToolCall = false
                 var forceFinalNextRound = false
                 var continueInPlaceNextRound = false
                 var autoContinueCount = 0
+                var nextRoundImages: [Data] = turnImages
                 var lastRawText = ""
                 var lastHitEog = true
                 var lastExpectsThinking = (activeThinking != .off)
@@ -1376,8 +1564,11 @@ final class HybridChatViewModel: ObservableObject {
                     let thinkCharLimit = roundExpectsThinking ? activeThinking.thinkingCharBudget : 0
                     let runawayToolGuard = OSAllocatedUnfairLock(initialState: (inTool: false, tail: "", toolChars: 0, toolBuf: "", aborted: false))
                     let thinkCapGuard = OSAllocatedUnfairLock(initialState: (closed: !roundExpectsThinking, tail: "", chars: 0, capped: false))
+                    let roundImages = nextRoundImages
+                    nextRoundImages = []
                     let res = try await sess.generateTurnWithResult(
                         promptText: currentTurnPrompt,
+                        images: roundImages,
                         maxNewTokens: maxOut,
                         enableMtp: true,
                         stopOnSubstrings: (isAgent && !isFinalRound) ? ["</tool_call>"] : [],
@@ -1385,6 +1576,12 @@ final class HybridChatViewModel: ObservableObject {
                             reply.stopped || Task.isCancelled
                                 || runawayToolGuard.withLock { $0.aborted }
                                 || thinkCapGuard.withLock { $0.capped }
+                        },
+                        onVisionStatus: { msg in
+                            Task { @MainActor in
+                                guard let vm = box.vm, vm.activeReply === reply else { return }
+                                vm.statusText = msg
+                            }
                         },
                         onPrefillProgress: { p in
                             Task { @MainActor in
@@ -1489,12 +1686,19 @@ final class HybridChatViewModel: ObservableObject {
                     let posAfter = await sess.currentPos
                     let turnDiag = await sess.lastTurnDiag
                     await MainActor.run { box.vm?.currentCtxPos = posAfter }
-                    let visCount = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking).count
-                    let calls = (isAgent && !abortedRunawayTool && !cappedThinkBudget) ? Qwen4ToolCallParser.parse(res.text) : []
-                    let hitMaxTokens = !res.hitEog && !res.stoppedByTag && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
+                    let visText = Qwen4ToolCallParser.extractVisibleAnswer(from: res.text, expectsThinking: roundExpectsThinking)
+                    let visCount = visText.count
+                    let visNorm = visText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !visNorm.isEmpty && visNorm.count >= 24 && visNorm == prevRoundVisNorm {
+                        repeatPreambleHit = true
+                    }
+                    if !visNorm.isEmpty { prevRoundVisNorm = visNorm }
+                    let calls = (isAgent && !abortedRunawayTool && !cappedThinkBudget && res.loopStoppedPeriod == 0) ? Qwen4ToolCallParser.parse(res.text) : []
+                    let hitMaxTokens = !res.hitEog && !res.stoppedByTag && res.loopStoppedPeriod == 0 && !reply.stopped && !Task.isCancelled && !abortedRunawayTool
+                    if res.loopStoppedPeriod > 0 { endedOnLoopGuard = true }
                     let shStateEnd = sess.liveShExpStateLock.withLock { $0 }
                     let shReasonEnd = sess.liveShExpReasonLock.withLock { $0 }
-                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | shExp=\(shStateEnd.mode):\(shStateEnd.zone)[\(shReasonEnd)] | \(turnDiag)")
+                    turnLog.append("[round \(round)] pos=\(posBefore)->\(posAfter)/\(maxCtx) hitEog=\(res.hitEog) stopTag=\(res.stoppedByTag) loopPer=\(res.loopStoppedPeriod) hitMax=\(hitMaxTokens) thinkCap=\(cappedThinkBudget) userStop=\(reply.stopped) runawayAbort=\(abortedRunawayTool) calls=\(calls.count) rawChars=\(res.text.count) visChars=\(visCount) | \(res.summary) | shExp=\(shStateEnd.mode):\(shStateEnd.zone)[\(shReasonEnd)] | \(turnDiag)")
 
                     // Harness-level max_tokens / thinking-budget recovery (zero system-prompt overhead):
                     // 1) If cut off inside <think>, close </think> and run 1 seamless answer pass.
@@ -1571,6 +1775,7 @@ final class HybridChatViewModel: ObservableObject {
 
                     var toolResults: [String] = []
                     var htmlTestPassedThisRound = false
+                    _ = await MainActor.run { Qwen4AgentToolExecutor.drainCapturedToolImages() }
                     for call in calls {
                         let isHtmlTest = (call.name == "html_test")
                             || (call.name == "ios" && (call.arguments["action"] ?? "").lowercased() == "test_html")
@@ -1642,6 +1847,11 @@ final class HybridChatViewModel: ObservableObject {
                                 preservedVerifiedHTML = nil
                             }
                         }
+                        if call.name == "web" && (call.arguments["mode"] ?? "").lowercased() == "fetch",
+                           let rawTarget = call.arguments["target"],
+                           let host = URL(string: rawTarget)?.host?.lowercased() {
+                            hostFetchCounts[host, default: 0] += 1
+                        }
                         let toolMs = (CFAbsoluteTimeGetCurrent() - tTool0) * 1e3
                         turnLog.append("  [tool] \(call.shortSummary) status=\(finalStatus) ms=\(Int(toolMs)) chars=\(toolOut.count) links=\(toolLinks.count)")
                         toolResults.append(toolOut)
@@ -1662,20 +1872,31 @@ final class HybridChatViewModel: ObservableObject {
                     let maxToolChars = remToks < 2400 ? 1500 : (remToks >= 4800 ? 6000 : 3800)
                     let combinedToolOut = String(toolResults.joined(separator: "\n\n").prefix(maxToolChars))
                     let closePrev = res.hitEog ? "\n" : "<|im_end|>\n"
-                    let nextIsFinal = htmlTestPassedThisRound || (round + 2 >= maxRounds) || (remToks < 1800)
+                    let tooManySameHostFetches = hostFetchCounts.values.contains(where: { $0 >= 3 })
+                    let capturedToolImages = await MainActor.run { Qwen4AgentToolExecutor.drainCapturedToolImages() }
+                    if !capturedToolImages.isEmpty && enableVision && remToks >= 1024 {
+                        nextRoundImages = capturedToolImages
+                    }
+                    let hasVisualHtmlSnap = htmlTestPassedThisRound && !nextRoundImages.isEmpty
+                    let nextIsFinal = (htmlTestPassedThisRound && (!hasVisualHtmlSnap || htmlTestRuns >= 2)) || repeatPreambleHit || tooManySameHostFetches || (round + 2 >= maxRounds) || (remToks < 1800)
                     forceFinalNextRound = nextIsFinal
                     let finishHint: String
-                    if htmlTestPassedThisRound {
+                    if hasVisualHtmlSnap && !nextIsFinal {
+                        finishHint = "\n[HTML JS CHECK PASSED + VISUAL SCREENSHOT ATTACHED ABOVE: Inspect the rendered screenshot. If it looks clean and playable, reply in 1 short sentence confirming it is ready to tap Run HTML (do NOT repeat the HTML code). If you see a clear visual defect (blank canvas, clipped/overlapping UI), call edit(path=\"latest.html\", edits=...) once to fix it.]"
+                    } else if htmlTestPassedThisRound {
                         finishHint = "\n[HTML CHECK PASSED: Do NOT repeat the HTML code block (it is already shown above). Reply in 1 short sentence confirming the check passed and the game is ready to tap Run HTML.]"
                     } else if nextIsFinal {
-                        finishHint = "\n[FINAL ANSWER REQUIRED: Do NOT call any more tools. Write the complete, direct Markdown answer for the user now using the gathered results above, with clickable [title](url) links.]"
+                        finishHint = "\n[FINAL ANSWER REQUIRED: Do NOT call any more tools and do NOT repeat earlier sentences. Write one concise, direct Markdown answer for the user now using the gathered results above, with clickable [title](url) links.]"
                     } else {
                         finishHint = "\n[If the results above already answer the user's request, write the complete Markdown answer directly now instead of calling more tools.]"
                     }
+                    let toolImgPrefix = nextRoundImages.isEmpty
+                        ? ""
+                        : String(repeating: Qwen4HybridSession.imagePlaceholder, count: nextRoundImages.count) + "\n"
                     let nextThinkPrefix = nextIsFinal ? "<think>\n</think>\n" : activeThinking.assistantThinkPrefix
-                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(nextThinkPrefix)"
+                    currentTurnPrompt = "\(closePrev)<|im_start|>tool\n\(toolImgPrefix)\(combinedToolOut)\(finishHint)\n<|im_end|>\n<|im_start|>assistant\n\(nextThinkPrefix)"
                     if nextIsFinal && round + 2 < maxRounds {
-                        turnLog.append("[headroom-force-final] remToks=\(remToks)")
+                        turnLog.append("[force-final] remToks=\(remToks) repeatPreamble=\(repeatPreambleHit) sameHostCap=\(tooManySameHostFetches)")
                     }
                 }
 
@@ -1752,7 +1973,8 @@ final class HybridChatViewModel: ObservableObject {
                             }
                         )
                         summary = prefixNote + synthRes.summary
-                        turnLog.append("[forced-synthesis] done rawChars=\(synthRes.text.count) hitEog=\(synthRes.hitEog) | \(synthRes.summary)")
+                        if synthRes.loopStoppedPeriod > 0 { endedOnLoopGuard = true }
+                        turnLog.append("[forced-synthesis] done rawChars=\(synthRes.text.count) hitEog=\(synthRes.hitEog) loopPer=\(synthRes.loopStoppedPeriod) | \(synthRes.summary)")
                     }
                 }
             } catch {
@@ -1767,6 +1989,7 @@ final class HybridChatViewModel: ObservableObject {
             let finalCoreAiErr = caughtCoreAiErr
             let finalVerifiedHTML = preservedVerifiedHTML
             let finalEndedOnTokenLimit = endedOnTokenLimit
+            let finalEndedOnLoopGuard = endedOnLoopGuard
             let finalPos = await sess.currentPos
             await MainActor.run {
                 if let vm = box.vm, vm.activeReply === reply {
@@ -1791,12 +2014,17 @@ final class HybridChatViewModel: ObservableObject {
                             let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                             message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
                         }
+                        if finalEndedOnLoopGuard {
+                            message.text = Self.collapseRepeatedTail(message.text)
+                        }
                         if let finalHTML = Self.extractLastHTMLBlock(from: message.text, expectsThinking: message.expectsThinking) {
                             _ = Qwen4AgentToolExecutor.saveHTMLFile(finalHTML, relativePath: "latest.html")
                         }
                         let stopSuffix: String
                         if reply.stopped {
                             stopSuffix = " | Stopped"
+                        } else if finalEndedOnLoopGuard {
+                            stopSuffix = " | 🛑 Loop guard"
                         } else if finalEndedOnTokenLimit {
                             stopSuffix = " | ⚠️ Max tokens (\(maxOut))"
                         } else {
@@ -1814,6 +2042,18 @@ final class HybridChatViewModel: ObservableObject {
                     vm.isPrefilling = false
                     vm.isGenerating = false
                     vm.savePersistedChat()
+                    if let taskId = scheduledTaskId {
+                        let rawText = assistantIdx < vm.messages.count ? vm.messages[assistantIdx].text : ""
+                        let visible = Qwen4ToolCallParser.extractVisibleAnswer(from: rawText, expectsThinking: activeThinking != .off)
+                        let finalText = visible.isEmpty ? rawText : visible
+                        AgentTaskScheduler.shared.recordTaskCompletion(
+                            id: taskId,
+                            output: finalText,
+                            ok: !reply.stopped && finalCoreAiErr == nil
+                        )
+                    } else {
+                        AgentTaskScheduler.shared.checkDueTasks()
+                    }
                 }
             }
         }
@@ -1957,19 +2197,135 @@ private enum HTMLJSErrorProbe {
     """
 }
 
+/// Headless `WKWebView` screenshot capturer for Agent `web(mode="screenshot", target="https://...")`.
+@MainActor
+private final class WebPageScreenshotRunner: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<(String, Bool, Data?), Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var finished = false
+    private var targetURLString: String = ""
+
+    static func capture(urlString: String) async -> (String, Bool, Data?) {
+        let runner = WebPageScreenshotRunner()
+        return await runner.run(urlString: urlString)
+    }
+
+    private func run(urlString: String) async -> (String, Bool, Data?) {
+        let normalized = urlString.contains("://") ? urlString : "https://\(urlString)"
+        guard let url = URL(string: normalized),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https") else {
+            return ("Invalid URL for screenshot: \(urlString)", false, nil)
+        }
+        self.targetURLString = normalized
+        return await withCheckedContinuation { cont in
+            self.continuation = cont
+            let cfg = WKWebViewConfiguration()
+            cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+            cfg.mediaTypesRequiringUserActionForPlayback = .all
+            #if os(macOS)
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: cfg)
+            #else
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 760), configuration: cfg)
+            #endif
+            wv.navigationDelegate = self
+            self.webView = wv
+            wv.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0))
+            self.timeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                self?.snapAndFinish(timedOut: true, navError: nil)
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            self?.snapAndFinish(timedOut: false, navError: nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        snapAndFinish(timedOut: false, navError: error.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        snapAndFinish(timedOut: false, navError: error.localizedDescription)
+    }
+
+    private func snapAndFinish(timedOut: Bool, navError: String?) {
+        guard !finished else { return }
+        finished = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        guard let wv = webView else {
+            complete(report: "Browser screenshot aborted.", ok: false, data: nil)
+            return
+        }
+        if let navError {
+            complete(report: "Failed to load \(targetURLString): \(navError)", ok: false, data: nil)
+            return
+        }
+        let title = wv.title ?? targetURLString
+        wv.takeSnapshot(with: nil) { [weak self] image, err in
+            Task { @MainActor in
+                guard let self else { return }
+                var jpeg: Data? = nil
+                #if os(iOS)
+                if let ui = image { jpeg = ui.jpegData(compressionQuality: 0.86) }
+                #else
+                if let ns = image,
+                   let tiff = ns.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff) {
+                    jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86])
+                }
+                #endif
+                let note = timedOut ? " (partial render after 6s timeout)" : ""
+                if let jpeg {
+                    self.complete(
+                        report: "Captured browser screenshot of '\(title)' (\(self.targetURLString))\(note) [\(jpeg.count / 1024) KB]. The screenshot image is attached above for visual inspection.",
+                        ok: true,
+                        data: jpeg
+                    )
+                } else {
+                    self.complete(
+                        report: "Loaded '\(title)' but snapshot failed: \(err?.localizedDescription ?? "unknown error")",
+                        ok: false,
+                        data: nil
+                    )
+                }
+            }
+        }
+    }
+
+    private func complete(report: String, ok: Bool, data: Data?) {
+        if let wv = webView {
+            wv.navigationDelegate = nil
+            wv.stopLoading()
+            wv.loadHTMLString("", baseURL: nil)
+            webView = nil
+        }
+        let cont = continuation
+        continuation = nil
+        cont?.resume(returning: (report, ok, data))
+    }
+}
+
 /// Fast headless `WKWebView` smoke tester (390×760 iPhone portrait viewport, ~350 ms post-load check, immediate teardown).
 @MainActor
 private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var webView: WKWebView?
     private var htmlSource: String = ""
+    private var captureSnapshot: Bool = false
     private var errors: [String] = []
-    private var continuation: CheckedContinuation<(String, Bool), Never>?
+    private var continuation: CheckedContinuation<(String, Bool, Data?), Never>?
     private var timeoutTask: Task<Void, Never>?
     private var finished = false
 
-    static func test(html: String) async -> (String, Bool) {
+    static func test(html: String, captureSnapshot: Bool = false) async -> (String, Bool, Data?) {
         let tester = HTMLSmokeTester()
-        return await tester.run(html: html)
+        return await tester.run(html: html, captureSnapshot: captureSnapshot)
     }
 
     /// Extracts a compact verbatim snippet around the JS error line so the model can call html_test(find, replace).
@@ -1996,8 +2352,9 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
         return snippet
     }
 
-    private func run(html: String) async -> (String, Bool) {
+    private func run(html: String, captureSnapshot: Bool) async -> (String, Bool, Data?) {
         self.htmlSource = html
+        self.captureSnapshot = captureSnapshot
         return await withCheckedContinuation { cont in
             self.continuation = cont
             let cfg = WKWebViewConfiguration()
@@ -2050,7 +2407,7 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
         timeoutTask = nil
 
         guard let wv = webView else {
-            finish(report: "HTML smoke test aborted.", ok: false)
+            finish(report: "HTML smoke test aborted.", ok: false, snapshot: nil)
             return
         }
 
@@ -2073,20 +2430,42 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
             Task { @MainActor in
                 guard let self else { return }
                 let domSummary = (result as? String) ?? "DOM unavailable"
+                let baseReport: String
                 if self.errors.isEmpty {
                     let note = timedOut ? " (timeout)" : ""
-                    self.finish(report: "PASS: 0 JS errors after load+350ms\(note). \(domSummary).", ok: true)
+                    baseReport = "PASS: 0 JS errors after load+350ms\(note). \(domSummary)."
                 } else {
                     let list = self.errors.map { "- \($0)" }.joined(separator: "\n")
                     let ctx = Self.extractErrorContext(html: self.htmlSource, errorText: self.errors[0])
                     let ctxBlock = ctx.isEmpty ? "" : "\nCode around error:\n\(ctx)\n"
-                    self.finish(report: "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\(ctxBlock)Patch only the buggy lines using edit(path=\"latest.html\", edits=[{\"oldText\":\"...\",\"newText\":\"...\"}]) — do NOT rewrite the whole HTML file.", ok: true)
+                    baseReport = "FAIL: \(self.errors.count) JS error(s) detected:\n\(list)\n\(domSummary).\(ctxBlock)Patch only the buggy lines using edit(path=\"latest.html\", edits=[{\"oldText\":\"...\",\"newText\":\"...\"}]) — do NOT rewrite the whole HTML file."
+                }
+                if self.captureSnapshot, let activeWV = self.webView {
+                    activeWV.takeSnapshot(with: nil) { [weak self] image, _ in
+                        Task { @MainActor in
+                            guard let self else { return }
+                            var jpeg: Data? = nil
+                            #if os(iOS)
+                            if let ui = image { jpeg = ui.jpegData(compressionQuality: 0.85) }
+                            #else
+                            if let ns = image,
+                               let tiff = ns.tiffRepresentation,
+                               let rep = NSBitmapImageRep(data: tiff) {
+                                jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+                            }
+                            #endif
+                            let visNote = jpeg != nil ? " Visual screenshot attached above for layout inspection." : ""
+                            self.finish(report: baseReport + visNote, ok: true, snapshot: jpeg)
+                        }
+                    }
+                } else {
+                    self.finish(report: baseReport, ok: true, snapshot: nil)
                 }
             }
         }
     }
 
-    private func finish(report: String, ok: Bool) {
+    private func finish(report: String, ok: Bool, snapshot: Data?) {
         if let wv = webView {
             wv.navigationDelegate = nil
             wv.configuration.userContentController.removeScriptMessageHandler(forName: HTMLJSErrorProbe.handlerName)
@@ -2096,7 +2475,7 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
         }
         let cont = continuation
         continuation = nil
-        cont?.resume(returning: (report, ok))
+        cont?.resume(returning: (report, ok, snapshot))
     }
 }
 
@@ -2108,14 +2487,16 @@ private final class HTMLSmokeTester: NSObject, WKNavigationDelegate, WKScriptMes
 private final class HTMLPreviewViewController: UIViewController, WKScriptMessageHandler {
     private let htmlString: String
     private let onFixWithAI: ((String) -> Void)?
+    private let onAskWithSnapshot: ((Data) -> Void)?
     private var webView: WKWebView?
     private var capturedErrors: [String] = []
     private var errorBanner: UIView?
     private var errorLabel: UILabel?
 
-    init(html: String, title: String, onFixWithAI: ((String) -> Void)?) {
+    init(html: String, title: String, onFixWithAI: ((String) -> Void)?, onAskWithSnapshot: ((Data) -> Void)? = nil) {
         self.htmlString = html
         self.onFixWithAI = onFixWithAI
+        self.onAskWithSnapshot = onAskWithSnapshot
         super.init(nibName: nil, bundle: nil)
         self.title = title
     }
@@ -2147,7 +2528,18 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
             target: self,
             action: #selector(shareHTML)
         )
-        navigationItem.leftBarButtonItems = [reloadBtn, shareBtn]
+        var leftItems = [reloadBtn, shareBtn]
+        if onAskWithSnapshot != nil && ModelWeightsManager.hasVisionAdapter() {
+            let askBtn = UIBarButtonItem(
+                image: UIImage(systemName: "eye"),
+                style: .plain,
+                target: self,
+                action: #selector(askWithSnapshotTapped)
+            )
+            askBtn.accessibilityLabel = "Ask Qwen4 with Vision screenshot"
+            leftItems.append(askBtn)
+        }
+        navigationItem.leftBarButtonItems = leftItems
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             barButtonSystemItem: .done,
             target: self,
@@ -2269,6 +2661,19 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
         }
     }
 
+    @objc private func askWithSnapshotTapped() {
+        guard let wv = webView, let callback = onAskWithSnapshot else { return }
+        wv.takeSnapshot(with: nil) { [weak self] image, _ in
+            guard let self, let ui = image, let jpeg = ui.jpegData(compressionQuality: 0.88) else { return }
+            Task { @MainActor in
+                self.teardownWebView()
+                self.dismiss(animated: true) {
+                    callback(jpeg)
+                }
+            }
+        }
+    }
+
     @objc private func reloadHTML() {
         capturedErrors.removeAll()
         errorBanner?.isHidden = true
@@ -2307,6 +2712,7 @@ private final class HTMLPreviewViewController: UIViewController, WKScriptMessage
 private enum InAppHTMLPreviewPresenter {
     static var onWillPresent: (() -> Void)? = nil
     static var onFixWithAI: ((String) -> Void)? = nil
+    static var onAskWithSnapshot: ((Data) -> Void)? = nil
 
     static func present(html: String, title: String = "Local HTML Runner") {
         onWillPresent?()
@@ -2326,12 +2732,12 @@ private enum InAppHTMLPreviewPresenter {
             }
             top = next
         }
-        let vc = HTMLPreviewViewController(html: html, title: title, onFixWithAI: onFixWithAI)
+        let vc = HTMLPreviewViewController(html: html, title: title, onFixWithAI: onFixWithAI, onAskWithSnapshot: onAskWithSnapshot)
         let nav = UINavigationController(rootViewController: vc)
         nav.modalPresentationStyle = .fullScreen
         top.present(nav, animated: true)
         #elseif os(macOS)
-        MacHTMLPreviewBridge.present(html: html, title: title, onFixWithAI: onFixWithAI)
+        MacHTMLPreviewBridge.present(html: html, title: title, onFixWithAI: onFixWithAI, onAskWithSnapshot: onAskWithSnapshot)
         #endif
     }
 }
@@ -2428,6 +2834,63 @@ struct HybridChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isInputFocused: Bool
     @State private var userScrolledUp: Bool = false
+    @State private var photoPickerItems: [PhotosPickerItem] = []
+    @State private var showPhotoLibraryPicker: Bool = false
+    @State private var showImageFileImporter: Bool = false
+    @State private var showCameraCapture: Bool = false
+    @State private var showCameraPermissionAlert: Bool = false
+    @State private var cameraPermissionMessage: String = "Camera access is required to take a photo. Enable Camera for Anemll Forge in Settings."
+
+    private func presentCameraIfAvailable() {
+        #if os(iOS)
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            cameraPermissionMessage = "No camera is available on this device."
+            showCameraPermissionAlert = true
+            return
+        }
+        #else
+        guard AVCaptureDevice.default(for: .video) != nil else {
+            cameraPermissionMessage = "No camera is connected to this Mac."
+            showCameraPermissionAlert = true
+            return
+        }
+        #endif
+        vm.unlockPinnedCacheForExternalUI()
+        showCameraCapture = true
+    }
+
+    private func requestCameraAndPresent() {
+        #if os(iOS)
+        isInputFocused = false
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            cameraPermissionMessage = "No camera is available on this device."
+            showCameraPermissionAlert = true
+            return
+        }
+        #endif
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            presentCameraIfAvailable()
+        case .notDetermined:
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                await MainActor.run {
+                    if granted {
+                        presentCameraIfAvailable()
+                    } else {
+                        cameraPermissionMessage = "Camera permission was denied. Enable Camera access for Anemll Forge in Settings to take photos."
+                        showCameraPermissionAlert = true
+                    }
+                }
+            }
+        case .denied, .restricted:
+            cameraPermissionMessage = "Camera access is disabled for Anemll Forge. Open Settings to allow Camera access."
+            showCameraPermissionAlert = true
+        @unknown default:
+            cameraPermissionMessage = "Camera access is unavailable. Check Settings."
+            showCameraPermissionAlert = true
+        }
+    }
     @ScaledMetric(relativeTo: .body) private var compactUserFont: CGFloat = 15
     @ScaledMetric(relativeTo: .body) private var wideUserFont: CGFloat = 18
     @ScaledMetric(relativeTo: .body) private var compactInputFont: CGFloat = 16
@@ -3284,14 +3747,30 @@ struct HybridChatView: View {
                             ForEach(vm.messages) { msg in
                                 VStack(alignment: msg.isUser ? .trailing : .leading, spacing: 4) {
                                     if msg.isUser {
-                                        Text(msg.text)
-                                            .font(.system(size: isCompactPortrait ? compactUserFont : wideUserFont, weight: .medium))
-                                            .foregroundColor(.white)
-                                            .textSelection(.enabled)
-                                            .padding(.horizontal, isCompactPortrait ? 12 : 14)
-                                            .padding(.vertical, isCompactPortrait ? 9 : 14)
-                                            .background(Color.blue.opacity(0.45))
-                                            .cornerRadius(isCompactPortrait ? 12 : 14)
+                                        VStack(alignment: .trailing, spacing: 6) {
+                                            if !msg.attachedImages.isEmpty {
+                                                HStack(spacing: 6) {
+                                                    ForEach(Array(msg.attachedImages.enumerated()), id: \.offset) { _, imgData in
+                                                        if let img = platformSwiftUIImage(from: imgData) {
+                                                            img
+                                                                .resizable()
+                                                                .scaledToFill()
+                                                                .frame(width: 110, height: 110)
+                                                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.cyan.opacity(0.45), lineWidth: 1))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text(msg.text)
+                                                .font(.system(size: isCompactPortrait ? compactUserFont : wideUserFont, weight: .medium))
+                                                .foregroundColor(.white)
+                                                .textSelection(.enabled)
+                                                .padding(.horizontal, isCompactPortrait ? 12 : 14)
+                                                .padding(.vertical, isCompactPortrait ? 9 : 14)
+                                                .background(Color.blue.opacity(0.45))
+                                                .cornerRadius(isCompactPortrait ? 12 : 14)
+                                        }
                                     } else {
                                         let isMsgStreaming = vm.isGenerating && (msg.id == vm.messages.last?.id)
                                         AssistantBubbleView(msg: msg, isStreaming: isMsgStreaming, onApproveTool: { approved in
@@ -3491,6 +3970,44 @@ struct HybridChatView: View {
 
             Divider().background(Color.white.opacity(0.15))
 
+            // Pending image attachment strip (CoreAI ANE Vision)
+            if !vm.pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(vm.pendingImages.enumerated()), id: \.offset) { idx, imgData in
+                            ZStack(alignment: .topTrailing) {
+                                if let img = platformSwiftUIImage(from: imgData) {
+                                    img
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 54, height: 54)
+                                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.cyan.opacity(0.6), lineWidth: 1))
+                                }
+                                Button(action: { vm.removePendingImage(at: idx) }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(.white)
+                                        .background(Circle().fill(Color.black.opacity(0.75)))
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 4, y: -4)
+                            }
+                        }
+                        Text("ANE Vision")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.cyan.opacity(0.14))
+                            .cornerRadius(8)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+                .background(Color(red: 0.08, green: 0.09, blue: 0.12))
+            }
+
             // Input Bar (generous typing field on compact portrait iPhones; wide layout on Duo, landscape & macOS)
             let compactBar = isLandscape || isCompactPortrait
             let iconOnlyAgent = isCompactPortrait && isInputFocused
@@ -3509,6 +4026,74 @@ struct HybridChatView: View {
                     .buttonStyle(.plain)
                 }
                 #endif
+
+                // Paperclip image attachment button (CoreAI ANE Vision — works in Chat & Agent modes)
+                if vm.isVisionInstalled {
+                    let hasPendingImages = !vm.pendingImages.isEmpty
+                    Menu {
+                        Button {
+                            requestCameraAndPresent()
+                        } label: {
+                            Label("Take Photo", systemImage: "camera")
+                        }
+                        Button {
+                            #if os(iOS)
+                            isInputFocused = false
+                            #endif
+                            showImageFileImporter = true
+                        } label: {
+                            Label("Choose Image File...", systemImage: "folder")
+                        }
+                        #if os(iOS)
+                        Button {
+                            isInputFocused = false
+                            showPhotoLibraryPicker = true
+                        } label: {
+                            Label("Photo Library", systemImage: "photo.on.rectangle")
+                        }
+                        #endif
+                        Button {
+                            #if os(iOS)
+                            if let uiImg = UIPasteboard.general.image,
+                               let jpeg = uiImg.jpegData(compressionQuality: 0.92) {
+                                vm.attachImageData(jpeg)
+                            }
+                            #else
+                            let pb = NSPasteboard.general
+                            if let tiff = pb.data(forType: .tiff),
+                               let rep = NSBitmapImageRep(data: tiff),
+                               let png = rep.representation(using: .png, properties: [:]) {
+                                vm.attachImageData(png)
+                            } else if let png = pb.data(forType: .png) {
+                                vm.attachImageData(png)
+                            }
+                            #endif
+                        } label: {
+                            Label("Paste Image", systemImage: "doc.on.clipboard")
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "paperclip")
+                                .font(.system(size: compactBar ? 15 : 18, weight: .semibold))
+                            if hasPendingImages {
+                                Text("\(vm.pendingImages.count)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                            }
+                        }
+                        .foregroundColor(hasPendingImages ? .cyan : .cyan.opacity(0.85))
+                        .padding(.horizontal, compactBar ? 8 : 10)
+                        .padding(.vertical, compactBar ? 9 : 12)
+                        .background(hasPendingImages ? Color.cyan.opacity(0.22) : Color.white.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: compactBar ? 10 : 12)
+                                .stroke(hasPendingImages ? Color.cyan.opacity(0.75) : Color.white.opacity(0.15), lineWidth: 1)
+                        )
+                        .cornerRadius(compactBar ? 10 : 12)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(vm.isGenerating || !vm.isLoaded)
+                }
 
                 Button(action: {
                     #if os(iOS)
@@ -3569,7 +4154,7 @@ struct HybridChatView: View {
                     .textFieldStyle(.plain)
                     .onKeyPress(.return, phases: .down) { press in
                         guard !press.modifiers.contains(.shift) else { return .ignored }
-                        if vm.isLoaded && !vm.isGenerating && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if vm.isLoaded && !vm.isGenerating && (!vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vm.pendingImages.isEmpty) {
                             vm.send()
                             return .handled
                         }
@@ -3590,6 +4175,7 @@ struct HybridChatView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
+                    let canSend = vm.isLoaded && (!vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty || !vm.pendingImages.isEmpty)
                     Button(action: {
                         #if os(iOS)
                         isInputFocused = false
@@ -3598,10 +4184,10 @@ struct HybridChatView: View {
                     }) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: compactBar ? 34 : 44))
-                            .foregroundColor(vm.isLoaded && !vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? .blue : .gray)
+                            .foregroundColor(canSend ? .blue : .gray)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!vm.isLoaded || vm.inputText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canSend)
                 }
             }
             .padding(.horizontal, compactBar ? 9 : 12)
@@ -3612,6 +4198,11 @@ struct HybridChatView: View {
         .animation(.easeInOut(duration: 0.20), value: hideChromeForKeyboard)
         .preferredColorScheme(.dark)
         .environment(\.openURL, OpenURLAction { url in
+            if let gmailId = GmailOAuthHelper.extractGmailMessageId(from: url),
+               GmailConnector.shared.isConnected {
+                vm.openGmailMessage(id: gmailId)
+                return .handled
+            }
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 vm.unlockPinnedCacheForExternalUI()
                 InAppSafariPresenter.present(url)
@@ -3619,12 +4210,91 @@ struct HybridChatView: View {
             }
             return .systemAction
         })
+        #if os(iOS)
+        .photosPicker(
+            isPresented: $showPhotoLibraryPicker,
+            selection: $photoPickerItems,
+            maxSelectionCount: 4,
+            matching: .images
+        )
+        #endif
+        .onChange(of: photoPickerItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let picked = newItems
+            photoPickerItems = []
+            Task {
+                for item in picked {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { vm.attachImageData(data) }
+                    }
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $showImageFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result {
+                for url in urls.prefix(4) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        vm.attachImageData(data)
+                    }
+                }
+            }
+        }
+        #if os(iOS)
+        .fullScreenCover(isPresented: $showCameraCapture) {
+            IOSCameraCaptureSheet(
+                onCapture: { data in
+                    vm.attachImageData(data)
+                    showCameraCapture = false
+                },
+                onCancel: {
+                    showCameraCapture = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        #else
+        .sheet(isPresented: $showCameraCapture) {
+            MacCameraCaptureSheet(
+                onCapture: { data in
+                    vm.attachImageData(data)
+                    showCameraCapture = false
+                },
+                onCancel: {
+                    showCameraCapture = false
+                }
+            )
+        }
+        #endif
+        .alert("Camera Permission Required", isPresented: $showCameraPermissionAlert) {
+            Button("Open Settings") {
+                #if os(iOS)
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+                #else
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                    NSWorkspace.shared.open(url)
+                }
+                #endif
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(cameraPermissionMessage)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
                 vm.savePersistedChat()
                 vm.trimColdCacheForBackground()
             } else if newPhase == .inactive {
                 vm.savePersistedChat()
+            } else if newPhase == .active {
+                AgentTaskScheduler.shared.checkDueTasks()
             }
         }
         .onAppear {
@@ -3668,6 +4338,7 @@ struct HybridChatView: View {
         }
         .sheet(isPresented: $vm.showWeightsSheet, onDismiss: {
             weightsMgr.refreshLocalStatus()
+            vm.objectWillChange.send()
             if !vm.isLoaded && !vm.isLoading && ModelWeightsManager.hasAllRequiredWeights() {
                 vm.boot()
             }
@@ -3683,6 +4354,23 @@ struct HybridChatView: View {
         }
         .sheet(isPresented: $vm.showAboutSheet) {
             AboutAnemllForgeSheet(vm: vm)
+        }
+        .sheet(item: $vm.presentedGmailMessage) { msg in
+            GmailReaderSheet(
+                message: msg,
+                onOpenExternalURL: { url in
+                    vm.unlockPinnedCacheForExternalUI()
+                    #if os(iOS)
+                    if url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" {
+                        InAppSafariPresenter.present(url)
+                    } else {
+                        UIApplication.shared.open(url)
+                    }
+                    #else
+                    NSWorkspace.shared.open(url)
+                    #endif
+                }
+            )
         }
         }
     }
@@ -4551,6 +5239,8 @@ private struct RamBudgetSheet: View {
     @ObservedObject var vm: HybridChatViewModel
     @ObservedObject var weightsMgr: ModelWeightsManager
     @ObservedObject var server: AnemllServerController
+    @ObservedObject private var gmail = GmailConnector.shared
+    @ObservedObject private var scheduler = AgentTaskScheduler.shared
     @Environment(\.dismiss) private var dismiss
     @State private var draftTotalGB: Double = 5.75
     @State private var draftMaxCtx: Int = 16384
@@ -4561,6 +5251,14 @@ private struct RamBudgetSheet: View {
     @State private var draftPinExpertCache = true
     @State private var draftPreemptPrefetchMode = 0
     @State private var draftThinking: Qwen4ThinkingLevel = .off
+    @State private var showGmailSetupHelp = false
+    @State private var showGmailAdvancedConfig = false
+    @State private var showAddTaskForm = false
+    @State private var newTaskTitle = ""
+    @State private var newTaskPrompt = ""
+    @State private var newTaskUseDaily = true
+    @State private var newTaskDailyTime = "08:00"
+    @State private var newTaskIntervalMins = 60
 
     private var previewCacheMiB: Int {
         HybridChatViewModel.moeCacheMiB(forTotalRamGB: draftTotalGB, maxCtx: draftMaxCtx)
@@ -4747,7 +5445,283 @@ private struct RamBudgetSheet: View {
                 } header: {
                     Text("Local Qwen4 Agent Mode")
                 } footer: {
-                    Text("Pi-style minimal tools (web, ios, read, write; plus edit & html_test when Coding Tools is on) with ~20 ms .q4state prefix cache. Add optional AGENTS.md or skills/*.md in Files → Anemll Forge → agent/ to customize behavior without code changes.")
+                    Text("Pi-style minimal tools (web, ios, read, write, schedule; plus gmail when connected, and edit & html_test when Coding Tools is on) with ~20 ms .q4state prefix cache. Add optional AGENTS.md or skills/*.md in Files → Anemll Forge → agent/ to customize behavior without code changes.")
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(gmail.isConnected ? Color.green : Color.gray)
+                            .frame(width: 8, height: 8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(gmail.isConnected
+                                 ? (gmail.connectedEmail.isEmpty ? "Connected (Read-Only)" : gmail.connectedEmail)
+                                 : "Gmail Not Connected")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(gmail.isConnected ? .green : .primary)
+                            if !gmail.statusMessage.isEmpty {
+                                Text(gmail.statusMessage)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if gmail.isAuthorizing {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+
+                    if !gmail.hasBundledClientId {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Google OAuth Client ID (iOS client recommended)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            #if os(iOS)
+                            TextField("123456789-abc.apps.googleusercontent.com", text: $gmail.clientId)
+                                .font(.system(size: 12, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .textFieldStyle(.roundedBorder)
+                            #else
+                            TextField("123456789-abc.apps.googleusercontent.com", text: $gmail.clientId)
+                                .font(.system(size: 12, design: .monospaced))
+                                .autocorrectionDisabled(true)
+                                .textFieldStyle(.roundedBorder)
+                            #endif
+                            #if os(macOS)
+                            SecureField("Optional Desktop Client Secret (leave blank for iOS Client ID)", text: $gmail.clientSecret)
+                                .font(.system(size: 12, design: .monospaced))
+                                .textFieldStyle(.roundedBorder)
+                            #endif
+                        }
+                    }
+
+                    if let err = gmail.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            Task {
+                                await gmail.authorize()
+                            }
+                        } label: {
+                            Label(
+                                gmail.isConnected ? "Re-Authorize" : "Sign In with Google",
+                                systemImage: "envelope.badge.shield.half.filled"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.blue)
+                        .disabled(gmail.isAuthorizing || gmail.clientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if gmail.isConnected {
+                            Button {
+                                Task { await gmail.testConnection() }
+                            } label: {
+                                Label("Test", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(gmail.isAuthorizing)
+
+                            Button(role: .destructive) {
+                                Task { await gmail.disconnect() }
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(gmail.isAuthorizing)
+                        }
+                    }
+
+                    if gmail.hasBundledClientId {
+                        DisclosureGroup("Advanced: Custom OAuth Client ID", isExpanded: $showGmailAdvancedConfig) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Override the bundled app OAuth Client ID with your own Google Cloud iOS Client ID.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                #if os(iOS)
+                                TextField("123456789-abc.apps.googleusercontent.com", text: $gmail.clientId)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .textFieldStyle(.roundedBorder)
+                                #else
+                                TextField("123456789-abc.apps.googleusercontent.com", text: $gmail.clientId)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .autocorrectionDisabled(true)
+                                    .textFieldStyle(.roundedBorder)
+                                SecureField("Optional Desktop Client Secret", text: $gmail.clientSecret)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .textFieldStyle(.roundedBorder)
+                                #endif
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.medium))
+                    } else {
+                        DisclosureGroup("How to set up Google OAuth (2 min)", isExpanded: $showGmailSetupHelp) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("1. Open console.cloud.google.com → create/select a project → APIs & Services → Library → enable **Gmail API**.")
+                                Text("2. OAuth Consent Screen → choose **External** (Testing mode) → add your Gmail address under **Test users** (no Google review needed).")
+                                Text("3. Credentials → Create Credentials → **OAuth client ID** → Application type: **iOS** → Bundle ID: `com.anemll.forge` (no client secret needed; works on both iOS & macOS via Apple Web Auth + PKCE).")
+                                Text("4. Paste the `*.apps.googleusercontent.com` Client ID above and tap **Sign In with Google**. Tokens are stored read-only (`gmail.readonly`) in your device Keychain only.")
+                            }
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                } header: {
+                    Text("Gmail Connector (Read-Only OAuth)")
+                } footer: {
+                    Text("100% direct on-device OAuth 2.0 + PKCE (zero proxy server). Strictly read-only (`gmail.readonly`) — the agent can check latest/unread emails, search history, and summarize threads, never send or delete.")
+                }
+
+                Section {
+                    if scheduler.tasks.isEmpty {
+                        Text("No periodic tasks yet. Add a preset below or ask Agent Mode in chat (e.g. \"Every morning at 8 AM summarize my unread Gmail\").")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        ForEach(scheduler.tasks) { task in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(task.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("\(task.scheduleSummary) · Next: \(AgentTaskScheduler.shortStamp(task.nextRunAt))")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(.cyan)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { task.enabled },
+                                        set: { scheduler.setEnabled(id: task.id, enabled: $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .tint(.purple)
+                                }
+                                Text(task.prompt)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(2)
+                                if let lastAt = task.lastRunAt {
+                                    Text("Last: \(AgentTaskScheduler.shortStamp(lastAt)) (\(task.lastStatus))\(task.lastOutputPreview.isEmpty ? "" : " — \(task.lastOutputPreview)")")
+                                        .font(.caption2)
+                                        .foregroundColor(task.lastStatus == "error" ? .orange : .green)
+                                        .lineLimit(2)
+                                }
+                                HStack(spacing: 8) {
+                                    Button {
+                                        dismiss()
+                                        _ = scheduler.runNow(id: task.id)
+                                    } label: {
+                                        Label("Run Now", systemImage: "play.fill")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.purple)
+                                    .disabled(!vm.isLoaded || vm.isGenerating)
+
+                                    Spacer()
+
+                                    Button(role: .destructive) {
+                                        _ = scheduler.deleteTask(id: task.id)
+                                    } label: {
+                                        Label("Delete", systemImage: "trash")
+                                            .font(.caption)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            _ = scheduler.addDailyGmailDigestPreset()
+                        } label: {
+                            Label("Daily Digest 08:00", systemImage: "sun.max")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.purple)
+
+                        Button {
+                            _ = scheduler.addHourlyGmailCheckPreset()
+                        } label: {
+                            Label("Hourly Check", systemImage: "clock.arrow.circlepath")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.cyan)
+                    }
+
+                    DisclosureGroup("Add Custom Periodic Task", isExpanded: $showAddTaskForm) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField("Task title (e.g. Morning Inbox Summary)", text: $newTaskTitle)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Picker("Schedule", selection: $newTaskUseDaily) {
+                                Text("Daily Time").tag(true)
+                                Text("Interval").tag(false)
+                            }
+                            .pickerStyle(.segmented)
+                            if newTaskUseDaily {
+                                HStack {
+                                    Text("Local time (24h HH:MM)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    TextField("08:00", text: $newTaskDailyTime)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textFieldStyle(.roundedBorder)
+                                        .frame(width: 84)
+                                }
+                            } else {
+                                Stepper("Every \(newTaskIntervalMins) min", value: $newTaskIntervalMins, in: 5...1440, step: 15)
+                                    .font(.caption)
+                            }
+                            TextField("Prompt for Qwen4 Agent...", text: $newTaskPrompt, axis: .vertical)
+                                .lineLimit(2...4)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                            Button {
+                                let cleanPrompt = newTaskPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !cleanPrompt.isEmpty else { return }
+                                _ = scheduler.addTask(
+                                    title: newTaskTitle.isEmpty ? "Scheduled Task" : newTaskTitle,
+                                    prompt: cleanPrompt,
+                                    intervalMinutes: newTaskUseDaily ? nil : newTaskIntervalMins,
+                                    dailyTime: newTaskUseDaily ? newTaskDailyTime : nil
+                                )
+                                newTaskTitle = ""
+                                newTaskPrompt = ""
+                                showAddTaskForm = false
+                            } label: {
+                                Label("Save Periodic Task", systemImage: "plus.circle.fill")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.purple)
+                            .disabled(newTaskPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.medium))
+                } header: {
+                    Text("Periodic Agent Tasks")
+                } footer: {
+                    Text("Tasks execute locally via Qwen4 Agent Mode whenever Anemll Forge is open or resumed (and continuously on macOS / Server Mode). Full outputs are saved to agent/tasks/<id>_last.md. iOS background limits prevent running a 4 GB LLM while suspended, so overdue tasks catch up automatically when you reopen Forge.")
                 }
 
                 Section {
@@ -5292,7 +6266,7 @@ private struct AboutAnemllForgeSheet: View {
                     linkRow("Anemll Forge (qwen4-35B)", subtitle: "github.com/Anemll/anemll-forge/tree/qwen4-35B", icon: "chevron.left.forwardslash.chevron.right", url: "https://github.com/Anemll/anemll-forge/tree/qwen4-35B")
                     linkRow("Hugging Face Weights", subtitle: "huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE", icon: "cube.box.fill", url: "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE")
                     linkRow("ANEMLL Flash-MoE (llama.cpp)", subtitle: "github.com/Anemll/anemll-flash-llama.cpp", icon: "bolt.fill", url: "https://github.com/Anemll/anemll-flash-llama.cpp")
-                    linkRow("Public TestFlight Beta", subtitle: "testflight.apple.com/join/Z9vasyqk", icon: "airplane.circle.fill", url: "https://testflight.apple.com/join/Z9vasyqk")
+                    linkRow("Public TestFlight Beta", subtitle: "testflight.apple.com/join/ThyEupev", icon: "airplane.circle.fill", url: "https://testflight.apple.com/join/ThyEupev")
                     linkRow("ANEMLL Project", subtitle: "anemll.com", icon: "globe", url: "https://anemll.com")
                 }
 
@@ -5781,3 +6755,427 @@ private struct ServerModeDashboardView: View {
         }
     }
 }
+
+// MARK: - Native In-App Gmail Email Reader Sheet (Opens Exact Email Directly on iOS & macOS)
+
+private struct GmailReaderSheet: View {
+    let message: GmailFullMessage
+    let onOpenExternalURL: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var renderedHTML: String {
+        if let rawHTML = message.htmlBody, !rawHTML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lower = rawHTML.lowercased()
+            if lower.contains("<html") {
+                return rawHTML
+            }
+            return """
+            <!doctype html>
+            <html>
+            <head>
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 15px; line-height: 1.5; margin: 14px; color: #1c1c1e; background: #ffffff; word-wrap: break-word; }
+            img { max-width: 100%; height: auto; }
+            a { color: #0a66c2; }
+            pre, code { white-space: pre-wrap; word-break: break-word; }
+            </style>
+            </head>
+            <body>\(rawHTML)</body>
+            </html>
+            """
+        }
+        let escaped = message.body
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\n", with: "<br>")
+        return """
+        <!doctype html>
+        <html>
+        <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 15px; line-height: 1.55; margin: 16px; color: #f2f2f7; background: #14161c; word-wrap: break-word; }
+        a { color: #64d2ff; }
+        </style>
+        </head>
+        <body>\(escaped)</body>
+        </html>
+        """
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(message.summary.subject)
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text("From:")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.secondary)
+                        Text(message.summary.from)
+                            .font(.caption)
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    }
+                    if !message.summary.date.isEmpty {
+                        Text(message.summary.date)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    if !message.links.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(message.links.prefix(5)) { link in
+                                    if let u = URL(string: link.url) {
+                                        Button {
+                                            dismiss()
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                                onOpenExternalURL(u)
+                                            }
+                                        } label: {
+                                            Label(link.title, systemImage: "arrow.up.right.square")
+                                                .font(.caption2.weight(.semibold))
+                                                .lineLimit(1)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(.cyan)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(red: 0.10, green: 0.11, blue: 0.15))
+
+                Divider()
+
+                GmailHTMLWebView(html: renderedHTML) { url in
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        onOpenExternalURL(url)
+                    }
+                }
+            }
+            .navigationTitle("Email")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if let mailURL = message.summary.appleMailURL {
+                        Button {
+                            onOpenExternalURL(mailURL)
+                        } label: {
+                            Label("Mail", systemImage: "envelope.open")
+                        }
+                    }
+                    if let webURL = URL(string: message.summary.webURL) {
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                onOpenExternalURL(webURL)
+                            }
+                        } label: {
+                            Label("Web", systemImage: "safari")
+                        }
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 640, minHeight: 560)
+        #endif
+    }
+}
+
+#if os(iOS)
+private struct GmailHTMLWebView: UIViewRepresentable {
+    let html: String
+    let onOpenLink: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onOpenLink: onOpenLink) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.loadHTMLString(html, baseURL: nil)
+        return wv
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onOpenLink: (URL) -> Void
+        init(onOpenLink: @escaping (URL) -> Void) { self.onOpenLink = onOpenLink }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                onOpenLink(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
+#elseif os(macOS)
+private struct GmailHTMLWebView: NSViewRepresentable {
+    let html: String
+    let onOpenLink: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onOpenLink: onOpenLink) }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = false
+        let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        wv.loadHTMLString(html, baseURL: nil)
+        return wv
+    }
+
+    func updateNSView(_ nsView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let onOpenLink: (URL) -> Void
+        init(onOpenLink: @escaping (URL) -> Void) { self.onOpenLink = onOpenLink }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {
+                onOpenLink(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+    }
+}
+#endif
+
+// MARK: - Camera Capture Sheet (iOS UIImagePickerController + macOS AVCaptureSession)
+
+#if os(iOS)
+private struct IOSCameraCaptureSheet: UIViewControllerRepresentable {
+    let onCapture: (Data) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCapture: onCapture, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.allowsEditing = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let onCapture: (Data) -> Void
+        let onCancel: () -> Void
+        init(onCapture: @escaping (Data) -> Void, onCancel: @escaping () -> Void) {
+            self.onCapture = onCapture
+            self.onCancel = onCancel
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            if let img = info[.originalImage] as? UIImage,
+               let jpeg = img.jpegData(compressionQuality: 0.90) {
+                onCapture(jpeg)
+            } else {
+                onCancel()
+            }
+        }
+    }
+}
+#elseif os(macOS)
+private final class UncheckedAVSessionBox: @unchecked Sendable {
+    let session: AVCaptureSession
+    init(_ session: AVCaptureSession) { self.session = session }
+}
+
+@MainActor
+private final class MacCameraController: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
+    let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "com.anemll.forge.macCamera")
+    private let photoOutput = AVCapturePhotoOutput()
+    @Published var errorMessage: String? = nil
+    @Published var isCapturing: Bool = false
+    private var onCaptured: ((Data) -> Void)?
+    private var isConfigured: Bool = false
+
+    func start() {
+        guard !session.isRunning else { return }
+        if !isConfigured {
+            session.beginConfiguration()
+            session.sessionPreset = .photo
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else {
+                session.commitConfiguration()
+                errorMessage = "Could not open camera input."
+                return
+            }
+            session.addInput(input)
+            if session.canAddOutput(photoOutput) {
+                session.addOutput(photoOutput)
+            }
+            session.commitConfiguration()
+            isConfigured = true
+        }
+        let box = UncheckedAVSessionBox(session)
+        sessionQueue.async {
+            if !box.session.isRunning {
+                box.session.startRunning()
+            }
+        }
+    }
+
+    func stop() {
+        let box = UncheckedAVSessionBox(session)
+        sessionQueue.async {
+            if box.session.isRunning {
+                box.session.stopRunning()
+            }
+        }
+    }
+
+    func capturePhoto(completion: @escaping (Data) -> Void) {
+        guard !isCapturing else { return }
+        isCapturing = true
+        onCaptured = completion
+        let settings = AVCapturePhotoSettings()
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    nonisolated func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingPhoto photo: AVCapturePhoto,
+        error: Error?
+    ) {
+        let errDesc = error?.localizedDescription
+        let raw = errDesc == nil ? photo.fileDataRepresentation() : nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isCapturing = false
+            if let errDesc {
+                self.errorMessage = errDesc
+                return
+            }
+            guard let raw else {
+                self.errorMessage = "Failed to capture image data."
+                return
+            }
+            self.stop()
+            let cb = self.onCaptured
+            self.onCaptured = nil
+            cb?(raw)
+        }
+    }
+}
+
+private struct MacCameraPreviewNSView: NSViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.wantsLayer = true
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        preview.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        view.layer?.addSublayer(preview)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        nsView.layer?.sublayers?.first?.frame = nsView.bounds
+    }
+}
+
+private struct MacCameraCaptureSheet: View {
+    let onCapture: (Data) -> Void
+    let onCancel: () -> Void
+    @StateObject private var cam = MacCameraController()
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Take Photo (CoreAI ANE Vision)")
+                    .font(.headline)
+                Spacer()
+                Button("Cancel") {
+                    cam.stop()
+                    onCancel()
+                }
+            }
+
+            if let err = cam.errorMessage {
+                Text(err)
+                    .foregroundColor(.red)
+                    .font(.caption)
+                    .frame(maxWidth: .infinity, minHeight: 280)
+            } else {
+                MacCameraPreviewNSView(session: cam.session)
+                    .frame(minWidth: 480, minHeight: 340)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+
+            HStack {
+                Spacer()
+                Button {
+                    cam.capturePhoto(completion: onCapture)
+                } label: {
+                    Label(cam.isCapturing ? "Capturing..." : "Capture Photo", systemImage: "camera.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.cyan)
+                .foregroundColor(.black)
+                .disabled(cam.isCapturing || cam.errorMessage != nil)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 520, minHeight: 430)
+        .onAppear { cam.start() }
+        .onDisappear { cam.stop() }
+    }
+}
+#endif

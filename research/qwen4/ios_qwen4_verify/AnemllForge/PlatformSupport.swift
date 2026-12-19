@@ -246,15 +246,17 @@ private final class MacHTMLPreviewWindowController: NSWindowController, NSWindow
     private var html: String
     private let pageTitle: String
     private let onFixWithAI: ((String) -> Void)?
+    private let onAskWithSnapshot: ((Data) -> Void)?
     private var reportedErrors: [String] = []
     private var errorBannerView: NSView?
     private var errorLabel: NSTextField?
     private static var openControllers: [MacHTMLPreviewWindowController] = []
 
-    init(html: String, title: String, onFixWithAI: ((String) -> Void)?) {
+    init(html: String, title: String, onFixWithAI: ((String) -> Void)?, onAskWithSnapshot: ((Data) -> Void)? = nil) {
         self.html = html
         self.pageTitle = title
         self.onFixWithAI = onFixWithAI
+        self.onAskWithSnapshot = onAskWithSnapshot
 
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 960, height: 720),
@@ -294,9 +296,15 @@ private final class MacHTMLPreviewWindowController: NSWindowController, NSWindow
         browserBtn.bezelStyle = .rounded
         browserBtn.translatesAutoresizingMaskIntoConstraints = false
 
+        let askAiBtn = NSButton(title: "Ask Qwen4 (Vision)", target: self, action: #selector(askWithSnapshotTapped))
+        askAiBtn.bezelStyle = .rounded
+        askAiBtn.translatesAutoresizingMaskIntoConstraints = false
+        askAiBtn.isHidden = (onAskWithSnapshot == nil || !ModelWeightsManager.hasVisionAdapter())
+
         bar.addSubview(reloadBtn)
         bar.addSubview(saveBtn)
         bar.addSubview(browserBtn)
+        bar.addSubview(askAiBtn)
 
         let cfg = WKWebViewConfiguration()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -342,6 +350,8 @@ private final class MacHTMLPreviewWindowController: NSWindowController, NSWindow
             saveBtn.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             browserBtn.leadingAnchor.constraint(equalTo: saveBtn.trailingAnchor, constant: 8),
             browserBtn.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            askAiBtn.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
+            askAiBtn.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
 
             wv.topAnchor.constraint(equalTo: bar.bottomAnchor),
             wv.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -383,6 +393,22 @@ private final class MacHTMLPreviewWindowController: NSWindowController, NSWindow
         let summary = reportedErrors.prefix(6).joined(separator: "\n")
         close()
         onFixWithAI?(summary)
+    }
+
+    @objc private func askWithSnapshotTapped() {
+        guard let wv = webView, let cb = onAskWithSnapshot else { return }
+        wv.takeSnapshot(with: nil) { [weak self] image, _ in
+            guard let image,
+                  let tiff = image.tiffRepresentation,
+                  let rep = NSBitmapImageRep(data: tiff),
+                  let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.88]) else {
+                return
+            }
+            Task { @MainActor in
+                self?.close()
+                cb(jpeg)
+            }
+        }
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -445,8 +471,8 @@ private final class MacHTMLPreviewWindowController: NSWindowController, NSWindow
 
 @MainActor
 enum MacHTMLPreviewBridge {
-    static func present(html: String, title: String, onFixWithAI: ((String) -> Void)?) {
-        let wc = MacHTMLPreviewWindowController(html: html, title: title, onFixWithAI: onFixWithAI)
+    static func present(html: String, title: String, onFixWithAI: ((String) -> Void)?, onAskWithSnapshot: ((Data) -> Void)? = nil) {
+        let wc = MacHTMLPreviewWindowController(html: html, title: title, onFixWithAI: onFixWithAI, onAskWithSnapshot: onAskWithSnapshot)
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
         wc.focusWebView()

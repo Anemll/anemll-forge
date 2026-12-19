@@ -168,13 +168,44 @@ enum OpenAIServerHelpers {
         if let arr = raw as? [[String: Any]] {
             var parts: [String] = []
             for item in arr {
-                if let type = item["type"] as? String, type == "text", let text = item["text"] as? String {
-                    parts.append(text)
+                if let type = item["type"] as? String {
+                    if type == "text", let text = item["text"] as? String {
+                        parts.append(text)
+                    } else if type == "image_url" || type == "input_image" {
+                        parts.append(Qwen4HybridSession.imagePlaceholder)
+                    }
                 }
             }
             return parts.joined()
         }
         return ""
+    }
+
+    /// Extracts base64 `data:image/...;base64,...` image payloads across OpenAI messages in order.
+    static func extractImages(from messages: [[String: Any]]) -> [Data] {
+        var images: [Data] = []
+        for m in messages {
+            guard let arr = m["content"] as? [[String: Any]] else { continue }
+            for item in arr {
+                guard let type = item["type"] as? String,
+                      (type == "image_url" || type == "input_image") else { continue }
+                let urlStr: String?
+                if let obj = item["image_url"] as? [String: Any] {
+                    urlStr = obj["url"] as? String
+                } else if let s = item["image_url"] as? String {
+                    urlStr = s
+                } else {
+                    urlStr = item["url"] as? String
+                }
+                guard let urlStr, urlStr.hasPrefix("data:"),
+                      let commaIdx = urlStr.firstIndex(of: ",") else { continue }
+                let b64 = String(urlStr[urlStr.index(after: commaIdx)...])
+                if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters), !data.isEmpty {
+                    images.append(data)
+                }
+            }
+        }
+        return images
     }
 
     static func compactJSON(_ obj: Any) -> String {
@@ -638,6 +669,8 @@ enum OpenAIServerHelpers {
 
     static func piProviderJSON(baseURL: String, maxCtx: Int, maxOut: Int) -> String {
         let label = deviceLabel
+        let hasVision = ModelWeightsManager.hasVisionAdapter()
+        let inputModalities = hasVision ? ["text", "image"] : ["text"]
         let obj: [String: Any] = [
             "name": "Anemll Forge (\(label))",
             "baseUrl": baseURL,
@@ -654,9 +687,9 @@ enum OpenAIServerHelpers {
             "models": [
                 [
                     "id": modelId,
-                    "name": "Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)",
+                    "name": "Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K\(hasVision ? ", Vision" : ""))",
                     "reasoning": true,
-                    "input": ["text"],
+                    "input": inputModalities,
                     "contextWindow": maxCtx,
                     "maxTokens": max(maxCtx >= 49152 ? 16384 : (maxCtx >= 32768 ? 12288 : 8192), maxOut),
                     "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0],
@@ -687,8 +720,11 @@ enum OpenAIServerHelpers {
         let label = deviceLabel.replacingOccurrences(of: "'", with: "")
         let resTok = maxCtx >= 65536 ? 16384 : (maxCtx >= 32768 ? 8192 : 4096)
         let keepTok = maxCtx >= 65536 ? 8192 : (maxCtx >= 32768 ? 4096 : 2048)
+        let hasVision = ModelWeightsManager.hasVisionAdapter()
+        let pyInput = hasVision ? "['text', 'image']" : "['text']"
+        let visNameSuffix = hasVision ? ", Vision" : ""
         let py = """
-        import json, pathlib; hd = pathlib.Path.home() / '.pi/agent'; hd.mkdir(parents=True, exist_ok=True); p = hd / 'models.json'; d = json.loads(p.read_text()) if p.exists() else {}; v = chr(36) + 'var'; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K)', 'reasoning': True, 'input': ['text'], 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'thinkingTokenBudgetField': 'thinking_budget', 'chatTemplateKwargs': {'enable_thinking': {v: 'thinking.enabled'}, 'reasoning_effort': {v: 'thinking.effort', 'omitWhenOff': True}, 'preserve_thinking': True}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); sp = hd / 'settings.json'; sd = json.loads(sp.read_text()) if sp.exists() else {}; sd.setdefault('compaction', {}).setdefault('modelOverrides', {})['\(providerId)/\(modelId)'] = {'reserveTokens': \(resTok), 'keepRecentTokens': \(keepTok)}; sp.write_text(json.dumps(sd, indent=2) + '\\n'); print('Updated', p, 'and', sp)
+        import json, pathlib; hd = pathlib.Path.home() / '.pi/agent'; hd.mkdir(parents=True, exist_ok=True); p = hd / 'models.json'; d = json.loads(p.read_text()) if p.exists() else {}; v = chr(36) + 'var'; prov = d.setdefault('providers', {}); prov['\(providerId)'] = {'name': 'Anemll Forge (\(label))', 'baseUrl': '\(baseURL)', 'api': 'openai-completions', 'apiKey': 'local', 'compat': {'supportsStore': False, 'supportsDeveloperRole': False, 'supportsReasoningEffort': False, 'supportsUsageInStreaming': True, 'maxTokensField': 'max_tokens', 'supportsStrictMode': False}, 'models': [{'id': '\(modelId)', 'name': 'Qwen4-35B-A3B (\(label), \(maxCtx / 1024)K\(visNameSuffix))', 'reasoning': True, 'input': \(pyInput), 'contextWindow': \(maxCtx), 'maxTokens': \(effMaxOut), 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}, 'compat': {'thinkingFormat': 'chat-template', 'thinkingTokenBudgetField': 'thinking_budget', 'chatTemplateKwargs': {'enable_thinking': {v: 'thinking.enabled'}, 'reasoning_effort': {v: 'thinking.effort', 'omitWhenOff': True}, 'preserve_thinking': True}}}]}; p.write_text(json.dumps(d, indent=2) + '\\n'); sp = hd / 'settings.json'; sd = json.loads(sp.read_text()) if sp.exists() else {}; sd.setdefault('compaction', {}).setdefault('modelOverrides', {})['\(providerId)/\(modelId)'] = {'reserveTokens': \(resTok), 'keepRecentTokens': \(keepTok)}; sp.write_text(json.dumps(sd, indent=2) + '\\n'); print('Updated', p, 'and', sp)
         """
         return "python3 -c \"\(py)\" && pi --provider \(providerId) --model \(modelId)"
     }
@@ -1876,7 +1912,7 @@ final class AnemllServerController: ObservableObject {
                 decodeLiveDict["recent_ms_per_cycle"] = liveProf.jsonDict()
             }
             let decodeLiveObj: Any = hs.decodeLiveActive ? decodeLiveDict : NSNull()
-            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.1"
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
             let kvFmtStr: String
             let slruInfo: (filled: Int, active: Int, total: Int)
             if let sess = snapshot.session {
@@ -1956,6 +1992,7 @@ final class AnemllServerController: ObservableObject {
         }
 
         if req.method == "GET" && (normPath == "/v1/models" || normPath == "/models") {
+            let hasVision = ModelWeightsManager.hasVisionAdapter()
             sendJSON(conn: conn, status: 200, statusText: "OK", obj: [
                 "object": "list",
                 "data": [[
@@ -1964,6 +2001,8 @@ final class AnemllServerController: ObservableObject {
                     "owned_by": "anemll-forge",
                     "max_model_len": snapshot.maxCtx,
                     "context_window": snapshot.maxCtx,
+                    "vision": hasVision,
+                    "input": hasVision ? ["text", "image"] : ["text"],
                 ]],
             ])
             await MainActor.run {
@@ -2095,6 +2134,7 @@ final class AnemllServerController: ObservableObject {
                 }
             }
 
+            let reqImages = OpenAIServerHelpers.extractImages(from: workMessages)
             var prompt = OpenAIServerHelpers.formatQwen4Prompt(
                 messages: workMessages,
                 tools: tools,
@@ -2104,7 +2144,7 @@ final class AnemllServerController: ObservableObject {
             )
 
             // Pre-check context overflow before sending HTTP 200 / SSE headers so `pi` can auto-compact cleanly!
-            var promptTokCount = await sess.countTokens(prompt)
+            var promptTokCount = await sess.countTokens(prompt) + reqImages.count * 256
             let maxAllowedPrompt = max(1, snapshot.maxCtx - 32)
 
             // Tier 2: Emergency post-compaction deadlock guard — normal multi-turn history (>8 msgs)
@@ -2190,6 +2230,7 @@ final class AnemllServerController: ObservableObject {
                     let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                     let res = try await sess.generateServerTurn(
                         promptText: prompt,
+                        images: reqImages,
                         maxNewTokens: effMaxTokens,
                         stopSequences: stopSeqs,
                         enableMtp: true,
@@ -2334,6 +2375,7 @@ final class AnemllServerController: ObservableObject {
                 let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                 let res = try await sess.generateServerTurn(
                     promptText: prompt,
+                    images: reqImages,
                     maxNewTokens: effMaxTokens,
                     stopSequences: stopSeqs,
                     enableMtp: true,

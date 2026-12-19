@@ -25,7 +25,14 @@ enum Qwen4AgentPromptBuilder {
 
     /// Pi-style minimal, modular static system prefix assembled ONLY from active tools and optional workspace files.
     /// Zero hardcoded HTML/game slop in General mode; strictly invariant per cacheKey so `.q4state` hits 100% (~15-30 ms restore).
-    static func staticSystemPrefix(thinkingEffort: String, allowWeb: Bool, enableCodingTools: Bool = true) -> String {
+    static func staticSystemPrefix(
+        thinkingEffort: String,
+        allowWeb: Bool,
+        enableCodingTools: Bool = true,
+        enableGmail: Bool = false,
+        enableScheduler: Bool = true,
+        enableVision: Bool = false
+    ) -> String {
         var tools: [String] = []
         var rules: [String] = [
             "- Use tools only when needed; never fabricate tool results.",
@@ -33,9 +40,15 @@ enum Qwen4AgentPromptBuilder {
         ]
 
         if allowWeb {
-            tools.append("""
-            {"type":"function","function":{"name":"web","description":"Live news, arXiv papers, web search, weather, or webpage fetch.","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["search","news","papers","weather","fetch"]},"target":{"type":"string","description":"Query, city, or https URL"}},"required":["mode","target"]}}}
-            """)
+            if enableVision {
+                tools.append("""
+                {"type":"function","function":{"name":"web","description":"Live news, arXiv papers, web search, weather, webpage fetch, or visual browser screenshot.","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["search","news","papers","weather","fetch","screenshot"]},"target":{"type":"string","description":"Query, city, or https URL"}},"required":["mode","target"]}}}
+                """)
+            } else {
+                tools.append("""
+                {"type":"function","function":{"name":"web","description":"Live news, arXiv papers, web search, weather, or webpage fetch.","parameters":{"type":"object","properties":{"mode":{"type":"string","enum":["search","news","papers","weather","fetch"]},"target":{"type":"string","description":"Query, city, or https URL"}},"required":["mode","target"]}}}
+                """)
+            }
         }
 
         if enableCodingTools {
@@ -59,11 +72,31 @@ enum Qwen4AgentPromptBuilder {
             tools.append("""
             {"type":"function","function":{"name":"edit","description":"Apply non-overlapping exact text replacements in one call. Auto-runs a headless JS check on .html files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Relative path (e.g. latest.html)"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]},"description":"Exact replacements matched against the original file"}},"required":["path","edits"]}}}
             """)
+            let htmlDesc = enableVision
+                ? "Headless browser check on latest.html (or path) for JS errors, viewport fit, and visual screenshot inspection."
+                : "Headless browser check on latest.html (or path) for JS errors and viewport fit."
             tools.append("""
-            {"type":"function","function":{"name":"html_test","description":"Headless browser check on latest.html (or path) for JS errors and viewport fit.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Optional .html path"}}}}}
+            {"type":"function","function":{"name":"html_test","description":"\(htmlDesc)","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Optional .html path"}}}}}
             """)
             rules.append("- For new HTML pages/games, output a ```html block in Markdown first (auto-saved as latest.html) instead of passing full HTML to write().")
             rules.append("- To modify a file already written in this chat, call edit(path, edits) directly without re-reading it or printing diffs in prose.")
+        }
+
+        if enableGmail {
+            tools.append("""
+            {"type":"function","function":{"name":"gmail","description":"Read-only Gmail connector: list latest or unread emails, search with Gmail query syntax, read full message/thread, open a specific email directly on screen, or check profile.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["latest","unread","search","read","thread","open","profile"]},"query":{"type":"string","description":"Gmail search query (e.g. 'from:apple newer_than:7d', 'invoice', 'is:unread')"},"message_id":{"type":"string","description":"Message ID for action='read' or 'open'"},"thread_id":{"type":"string","description":"Thread ID for action='thread'"},"max_results":{"type":"integer","description":"Max messages (1-20, default 8)"}},"required":["action"]}}}
+            """)
+            rules.append("- Gmail is connected read-only. Use gmail(action='unread'|'latest'|'search'|'read'|'thread'|'open') to inspect or open real emails; use action='open' when the user asks to open/view a specific email.")
+        }
+
+        if enableScheduler {
+            tools.append("""
+            {"type":"function","function":{"name":"schedule","description":"Manage periodic on-device agent tasks (e.g. daily email digest or hourly inbox check) that run automatically while Anemll Forge is open or resumed.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","update","delete","run_now"]},"id":{"type":"string","description":"Task ID for update/delete/run_now"},"title":{"type":"string","description":"Short task name"},"prompt":{"type":"string","description":"Instruction the agent executes on each run"},"interval_minutes":{"type":"integer","description":"Run every N minutes (>= 5)"},"daily_time":{"type":"string","description":"Optional 24h local time 'HH:MM' (e.g. '08:00')"},"enabled":{"type":"boolean","description":"Enable or pause task"}},"required":["action"]}}}
+            """)
+        }
+
+        if enableVision {
+            rules.append("- You have native on-device vision: you can see user-attached images, use web(mode='screenshot', target='https://...') to visually inspect webpages/charts/layouts, and inspect rendered screenshots returned by html_test.")
         }
 
         let customSkills = Qwen4AgentToolExecutor.listCustomSkillNames()
@@ -106,7 +139,14 @@ enum Qwen4AgentPromptBuilder {
         """
     }
 
-    static func cacheKey(thinkingEffort: String, allowWeb: Bool, enableCodingTools: Bool = true) -> String {
+    static func cacheKey(
+        thinkingEffort: String,
+        allowWeb: Bool,
+        enableCodingTools: Bool = true,
+        enableGmail: Bool = false,
+        enableScheduler: Bool = true,
+        enableVision: Bool = false
+    ) -> String {
         let custom = Qwen4AgentToolExecutor.listCustomSkillNames().joined(separator: ",")
         let agentsSig: String = {
             guard let text = loadCustomAgentsInstructions() else { return "0" }
@@ -114,7 +154,8 @@ enum Qwen4AgentPromptBuilder {
             for b in text.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
             return "\(text.count)_\(String(h, radix: 16))"
         }()
-        return "pi_v1|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|code=\(enableCodingTools ? 1 : 0)|ag=\(agentsSig)|sk=\(custom)"
+        let visTag = enableVision ? "|vis=2" : ""
+        return "pi_v3|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|code=\(enableCodingTools ? 1 : 0)|gm=\(enableGmail ? 1 : 0)|sch=\(enableScheduler ? 1 : 0)\(visTag)|ag=\(agentsSig)|sk=\(custom)"
     }
 }
 
@@ -251,6 +292,27 @@ enum Qwen4AgentToolExecutor {
     @MainActor
     static var testLatestHTMLHandler: ((_ relativePath: String?, _ find: String?, _ replace: String?) async -> (String, Bool))? = nil
 
+    /// Registered by the UI layer to capture a headless WKWebView screenshot of an https URL for CoreAI ANE Vision.
+    @MainActor
+    static var webScreenshotHandler: ((_ urlString: String) async -> (String, Bool, Data?))? = nil
+
+    /// Images captured during the current agent tool round (from `web(mode="screenshot")` or `html_test`), consumed before the next multimodal turn.
+    @MainActor
+    private static var capturedToolImages: [Data] = []
+
+    @MainActor
+    static func appendCapturedToolImage(_ data: Data) {
+        guard !data.isEmpty, capturedToolImages.count < 4 else { return }
+        capturedToolImages.append(data)
+    }
+
+    @MainActor
+    static func drainCapturedToolImages() -> [Data] {
+        let out = capturedToolImages
+        capturedToolImages.removeAll()
+        return out
+    }
+
     /// Registered by the UI layer so file(op="edit") on latest.html mirrors the patched HTML into the active chat card.
     @MainActor
     static var onSavedHTMLUpdated: ((_ relativePath: String, _ newHTML: String) -> Void)? = nil
@@ -340,10 +402,15 @@ enum Qwen4AgentToolExecutor {
         }
     }
 
-    /// Shared personal memory, AGENTS.md, and skills live at workspace root; session artifacts live in sessions/<id>/.
+    /// Shared personal memory, AGENTS.md, scheduled tasks, and skills live at workspace root; session artifacts live in sessions/<id>/.
     static func isSharedWorkspacePath(_ rel: String) -> Bool {
         let lower = rel.lowercased()
-        return lower == "memory.md" || lower == "user.md" || lower == "agents.md" || lower.hasPrefix("skills/")
+        return lower == "memory.md"
+            || lower == "user.md"
+            || lower == "agents.md"
+            || lower == "scheduled_tasks.json"
+            || lower.hasPrefix("skills/")
+            || lower.hasPrefix("tasks/")
     }
 
     static func resolveFileURL(relativePath: String) -> URL? {
@@ -378,7 +445,20 @@ enum Qwen4AgentToolExecutor {
             let target = (call.arguments["target"] ?? call.arguments["query"] ?? call.arguments["url"] ?? call.arguments["city"] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !target.isEmpty else { return ("Error: missing 'target' parameter.", false, []) }
-            if mode == "fetch" {
+            if mode == "screenshot" || mode == "browse" || mode == "visual" {
+                guard let handler = await MainActor.run(body: { Self.webScreenshotHandler }) else {
+                    return ("Browser screenshot tool is unavailable in this session.", false, [])
+                }
+                let (report, ok, imgData) = await handler(target)
+                if let imgData {
+                    await MainActor.run { Self.appendCapturedToolImage(imgData) }
+                }
+                var links: [AgentSourceLink] = []
+                if let u = URL(string: target), let host = u.host {
+                    links.append(AgentSourceLink(title: host, url: target))
+                }
+                return (report, ok, links)
+            } else if mode == "fetch" {
                 let r = await webFetch(urlString: target)
                 return (r.output, r.ok, r.links)
             } else if mode == "weather" {
@@ -476,13 +556,20 @@ enum Qwen4AgentToolExecutor {
             let r = await handler(pathArg?.isEmpty == true ? nil : pathArg, findStr, replaceStr)
             return (r.0, r.1, [])
 
+        case "gmail":
+            return await GmailConnector.shared.executeToolCall(call.arguments)
+
+        case "schedule", "tasks":
+            let r = await MainActor.run { AgentTaskScheduler.shared.executeToolCall(call.arguments) }
+            return (r.0, r.1, [])
+
         case "skill":
             let name = (call.arguments["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let r = loadSkill(name: name)
             return (r.0, r.1, [])
 
         default:
-            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, read, write, edit, html_test.", false, [])
+            return ("Unknown tool '\(call.name)'. Available tools: \(allowWeb ? "web, " : "")ios, read, write, edit, html_test, gmail, schedule.", false, [])
         }
     }
 

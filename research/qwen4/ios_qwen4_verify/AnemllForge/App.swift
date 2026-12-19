@@ -54,6 +54,7 @@ struct Qwen4PhoneVerifyApp: App {
         return args.contains("-autoexit") || args.contains("-hybrid_full") || args.contains("-hybrid_bench")
             || args.contains("-qsa_blk3_ane") || args.contains("-real_gdn_only_ane")
             || args.contains("-real_blk0_ane") || args.contains("-ane_probe") || args.contains("-test_ane_bundle")
+            || args.contains("-vision_test")
             || args.contains("-prompt") || args.contains("-ple_io_bench") || args.contains("-singlepass_prefill_bench")
     }
     var body: some Scene {
@@ -115,7 +116,75 @@ struct VerifyView: View {
             let qsaBlk3 = args.contains("-qsa_blk3_ane")
             let hybridFull = args.contains("-hybrid_full")
 
-            if let idx = args.firstIndex(of: "-test_ane_bundle"), idx + 1 < args.count {
+            if let idx = args.firstIndex(of: "-vision_test"), idx + 1 < args.count {
+                let imgRel = args[idx + 1]
+                let userQ: String = {
+                    if let qIdx = args.firstIndex(of: "-q"), qIdx + 1 < args.count { return args[qIdx + 1] }
+                    return "Describe what you see in this image in detail, including any text or numbers."
+                }()
+                let encOnly = args.contains("-encode_only")
+                Task.detached(priority: .userInitiated) {
+                    let emit: @Sendable (String) -> Void = { line in
+                        print(line)
+                        fflush(stdout)
+                        DispatchQueue.main.async { text += line + "\n" }
+                    }
+                    setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
+                    let docs = ModelWeightsManager.documentsDir
+                    let imgURL = imgRel.hasPrefix("/") ? URL(fileURLWithPath: imgRel) : docs.appendingPathComponent(imgRel)
+                    let visDir = ModelWeightsManager.activeVisionDir()
+                    emit("[vision_test] arch=\(AIModel.deviceArchitectureName) mode=\(ModelWeightsManager.aneBondedMode) visDir=\(visDir.path) installed=\(Qwen4VisionEncoder.isInstalled(at: visDir))")
+                    do {
+                        let imgData = try Data(contentsOf: imgURL)
+                        emit("[vision_test] image=\(imgURL.lastPathComponent) bytes=\(imgData.count)")
+                        if encOnly {
+                            let enc = try Qwen4VisionEncoder(visionDir: visDir)
+                            let res = try await enc.encodeImageData(imgData) { s in emit("[vision_test] \(s)") }
+                            let maxAbs = res.embeddings.map { abs($0) }.max() ?? 0
+                            let meanAbs = res.embeddings.reduce(0.0) { $0 + Double(abs($1)) } / Double(max(1, res.embeddings.count))
+                            let allFinite = res.embeddings.allSatisfy { $0.isFinite }
+                            emit(String(format: "[vision_test] ENCODE PASS: %dx%d -> grid %dx%d (%d tok, bucket n%d) in %.1f ms | finite=%@ maxAbs=%.3f meanAbs=%.4f | fp=%.1f MB",
+                                        res.resizedWidth, res.resizedHeight, res.gridH, res.gridW, res.tokenCount, res.bucketPatches,
+                                        res.encodeMs, allFinite ? "true" : "false", maxAbs, meanAbs, hybridPhysFootprintMBPublic()))
+                        } else {
+                            let cacheMiB: Int = {
+                                #if os(macOS)
+                                return 16384
+                                #else
+                                return 2048
+                                #endif
+                            }()
+                            let sess = try await Qwen4HybridSession(
+                                moeCacheMiB: cacheMiB,
+                                maxCtx: 8192,
+                                onProgress: { s in emit("[load] \(s)") }
+                            )
+                            let prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n\(Qwen4HybridSession.imagePlaceholder)\(userQ)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+                            let out = try await sess.generateTurnWithResult(
+                                promptText: prompt,
+                                images: [imgData],
+                                maxNewTokens: 256,
+                                enableMtp: true,
+                                shouldStop: { false },
+                                onVisionStatus: { s in emit("[vision] \(s)") },
+                                onPrefillDone: { tps, ms, nTok, calls in
+                                    emit(String(format: "[prefill] %d tok in %.1f ms (%.1f t/s) aneCalls=%llu", nTok, ms, tps, calls))
+                                },
+                                onToken: { piece, _, _, _, _, _ in
+                                    print(piece, terminator: "")
+                                    fflush(stdout)
+                                }
+                            )
+                            emit("\n[vision_test] SUMMARY: \(out.summary)")
+                            emit("[vision_test] RESPONSE:\n\(out.text)")
+                        }
+                    } catch {
+                        emit("[vision_test] FAILED: \(error)")
+                    }
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    exit(0)
+                }
+            } else if let idx = args.firstIndex(of: "-test_ane_bundle"), idx + 1 < args.count {
                 let relPath = args[idx + 1]
                 let modeOverride: String? = {
                     if let m = args.firstIndex(of: "-ane_mode"), m + 1 < args.count { return args[m + 1] }

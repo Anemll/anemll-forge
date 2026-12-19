@@ -4,9 +4,19 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 - **Branch:** `qwen4-35B` ([github.com/Anemll/anemll-forge/tree/qwen4-35B](https://github.com/Anemll/anemll-forge/tree/qwen4-35B))
 - **Weights:** [huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
-- **Public TestFlight Beta:** [testflight.apple.com/join/Z9vasyqk](https://testflight.apple.com/join/Z9vasyqk)
+- **Public TestFlight Beta:** [testflight.apple.com/join/ThyEupev](https://testflight.apple.com/join/ThyEupev)
 
 ---
+
+## v0.2.2 (Build 1) — 2026-12-18
+
+December 18, 2026
+
+- **Native CoreAI ANE Vision Adapter for Qwen4-35B-A3B (`INT8`, ~450 MB Optional Download):** Exported 3 universal per-channel INT8 `.aimodel` chunks (`vis_blk_00_08`, `vis_blk_09_17`, `vis_blk_18_26_merger` + `vis_pos_embed.f16`) audited 100% `mps.fullyPlacedOnANE` / `mps.noGPUActivity` across `M6 (h18g Mode-2)`, `M4 Pro (h16s Mode-1)`, `A20 Pro (h19p Mode-2)`, and `A19 Pro (h18p Mode-1)`, with interleaved 3D MRoPE + multimodal injection in `qwen4_m6_hybrid_engine` (`mean_cos = 0.99885` vs FP32). Runs in **`14.1 / 43.6 / 111.7 ms`** on M6 (`1.85–3.84×` faster than MPS FP16), **`24.3 / 84.2 / 197.2 ms`** on M4 Pro (`1.42–3.00×` faster & `91–180×` less RAM than M4 Pro 20-core GPU), and **`205.7 ms`** (`n1024`) on iPhone Duo with `0 MB` idle RAM.
+- **Vision Host & Pipeline Optimizations (`Qwen4VisionEncoder.swift`):** Added cached `InferenceFunction`s + reusable `MTLBuffer`s + single-`ComputeStream` 3-chunk chaining on macOS (`M4 Pro` `310.5 → 209.1 ms`, `M6` `162.3 → 124.5 ms`), pipelined async chunk preloading on iOS (`1.90×` faster low-RAM streaming, `cos = 1.000000`), and `6.7×` faster CPU preprocessing (`40.7 → 6.1 ms` via EXIF smart-sized decode, FP16 pixel LUT, contiguous parallel `pos_embed` + geometry cache, and parallel FP16→FP32 transpose).
+- **Multimodal Paperclip UI, Camera Capture & Visual Browser (iOS + macOS):** Added paperclip image attachment menu (**Take Photo** with explicit `AVCaptureDevice` permission prompt & Settings alert, **Choose Image File...**, **Photo Library** on iOS, and **Paste Image**), optional 1-tap Vision download/removal in Weights, Agent Mode `web(mode="screenshot")` & visual `html_test` inspection loop, and 1-tap Vision snapshot button in the built-in HTML preview toolbar.
+- **OpenAI Server Mode Vision & Telemetry:** Added OpenAI `image_url` base64 data URI parsing in `OpenAIServer.swift`, automatic `'input': ['text', 'image']` in Pi quick-connect snippets + `"vision": true` on `/v1/models` when Vision is installed, and wired Vision ANE calls/active ms into the UI ANE counter.
+- **Read-Only Gmail OAuth Connector, Periodic Agent Scheduler & Decode Loop Guard:** Added opt-in read-only Gmail OAuth (`gmail.readonly`, Keychain-only tokens, `LocalSecrets.xcconfig` gitignored), `GmailReaderSheet` for opening specific emails, periodic `AgentTaskScheduler`, and a decode repetition loop guard.
 
 ## v0.1.5 (Build 1) — 2026-12-14
 

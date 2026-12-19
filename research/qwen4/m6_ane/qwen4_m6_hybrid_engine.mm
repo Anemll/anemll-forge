@@ -487,6 +487,19 @@ struct q4h_engine {
     std::vector<uint32_t> ple_head_offsets;
     std::vector<uint32_t> ple_head_vocab_sizes;
     std::vector<int32_t>  token_history;
+    struct VisionSpan {
+        int token_start = 0;
+        int token_count = 0;
+        int grid_h = 0;
+        int grid_w = 0;
+        int mrope_base = -1;
+        bool delta_applied = false;
+        std::vector<float> emb_f32; // [token_count * Q4_D]
+    };
+    std::vector<VisionSpan> vision_spans;
+    int32_t                 mrope_delta = 0;
+    id<MTLBuffer>           buf_mrope_pos = nil; // uint4[mrope_pos_cap]: (t, h, w, 0)
+    int                     mrope_pos_cap = 0;
     std::vector<float>    ple_emb_cur;      // [Q4_MAX_T * 2048]
     std::vector<float>    ple_conv_hist;    // [9 * 8192] (dil=3, kern=4 -> hist=9)
     size_t                snap_tok_hist_len = 0;
@@ -3496,8 +3509,120 @@ void q4h_free(q4h_engine_t *eng) {
     delete eng;
 }
 
+static void q4h_ensure_mrope_buf(q4h_engine_t *eng, int min_cap) {
+    if (!eng || !eng->dev) return;
+    int need = std::max(min_cap, 4096);
+    if (eng->buf_mrope_pos && eng->mrope_pos_cap >= need) return;
+    int new_cap = std::max(need, eng->mrope_pos_cap > 0 ? eng->mrope_pos_cap * 2 : 32768);
+    id<MTLBuffer> nb = [eng->dev newBufferWithLength:(size_t)new_cap * 4u * sizeof(uint32_t)
+                                            options:MTLResourceStorageModeShared];
+    uint32_t *dst = (uint32_t *)nb.contents;
+    int old_cap = eng->mrope_pos_cap;
+    if (eng->buf_mrope_pos && old_cap > 0) {
+        memcpy(dst, eng->buf_mrope_pos.contents, (size_t)old_cap * 4u * sizeof(uint32_t));
+    }
+    for (int p = old_cap; p < new_cap; ++p) {
+        uint32_t v = (uint32_t)std::max(0, p + eng->mrope_delta);
+        dst[p * 4 + 0] = v;
+        dst[p * 4 + 1] = v;
+        dst[p * 4 + 2] = v;
+        dst[p * 4 + 3] = 0u;
+    }
+    eng->buf_mrope_pos = nb;
+    eng->mrope_pos_cap = new_cap;
+}
+
+static inline const float *q4h_find_vision_emb(const q4h_engine_t *eng, int cur_pos) {
+    if (!eng || eng->vision_spans.empty()) return nullptr;
+    for (const auto &sp : eng->vision_spans) {
+        if (cur_pos >= sp.token_start && cur_pos < sp.token_start + sp.token_count) {
+            return sp.emb_f32.data() + (size_t)(cur_pos - sp.token_start) * Q4_D;
+        }
+    }
+    return nullptr;
+}
+
+static void q4h_update_mrope_range(q4h_engine_t *eng, int pos_start, int T) {
+    if (!eng || T <= 0) return;
+    q4h_ensure_mrope_buf(eng, pos_start + T + 64);
+    uint32_t *dst = (uint32_t *)eng->buf_mrope_pos.contents;
+    const bool has_spans = !eng->vision_spans.empty();
+    for (int t = 0; t < T; ++t) {
+        int p = pos_start + t;
+        bool hit = false;
+        if (has_spans) {
+            for (auto &sp : eng->vision_spans) {
+                if (p >= sp.token_start && p < sp.token_start + sp.token_count) {
+                    int k = p - sp.token_start;
+                    int gw = sp.grid_w > 0 ? sp.grid_w : sp.token_count;
+                    int gh = sp.grid_h > 0 ? sp.grid_h : 1;
+                    if (sp.mrope_base < 0) {
+                        sp.mrope_base = std::max(0, sp.token_start + eng->mrope_delta);
+                    }
+                    uint32_t base = (uint32_t)sp.mrope_base;
+                    dst[p * 4 + 0] = base;
+                    dst[p * 4 + 1] = base + (uint32_t)(k / gw);
+                    dst[p * 4 + 2] = base + (uint32_t)(k % gw);
+                    dst[p * 4 + 3] = 0u;
+                    if (k + 1 == sp.token_count && !sp.delta_applied) {
+                        eng->mrope_delta -= sp.token_count - std::max(gh, gw);
+                        sp.delta_applied = true;
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            uint32_t v = (uint32_t)std::max(0, p + eng->mrope_delta);
+            dst[p * 4 + 0] = v;
+            dst[p * 4 + 1] = v;
+            dst[p * 4 + 2] = v;
+            dst[p * 4 + 3] = 0u;
+        }
+    }
+}
+
+void q4h_m4_clear_vision_spans(q4h_engine_t *eng) {
+    if (!eng) return;
+    eng->vision_spans.clear();
+}
+
+void q4h_m4_add_vision_span(q4h_engine_t *eng, int token_start, int token_count,
+                            int grid_h, int grid_w, const float *emb_f32) {
+    if (!eng || !emb_f32 || token_count <= 0 || token_start < 0) return;
+    q4h_engine::VisionSpan sp;
+    sp.token_start = token_start;
+    sp.token_count = token_count;
+    sp.grid_h = grid_h > 0 ? grid_h : 1;
+    sp.grid_w = grid_w > 0 ? grid_w : token_count;
+    sp.emb_f32.assign(emb_f32, emb_f32 + (size_t)token_count * Q4_D);
+    eng->vision_spans.push_back(std::move(sp));
+}
+
+int32_t q4h_m4_get_mrope_delta(q4h_engine_t *eng) {
+    return eng ? eng->mrope_delta : 0;
+}
+
+void q4h_m4_set_mrope_delta(q4h_engine_t *eng, int32_t delta) {
+    if (!eng) return;
+    eng->mrope_delta = delta;
+}
+
 void q4h_reset(q4h_engine_t *eng) {
     eng->token_history.clear();
+    eng->vision_spans.clear();
+    eng->mrope_delta = 0;
+    if (eng->buf_mrope_pos && eng->mrope_pos_cap > 0) {
+        uint32_t *dst = (uint32_t *)eng->buf_mrope_pos.contents;
+        for (int p = 0; p < eng->mrope_pos_cap; ++p) {
+            uint32_t v = (uint32_t)p;
+            dst[p * 4 + 0] = v;
+            dst[p * 4 + 1] = v;
+            dst[p * 4 + 2] = v;
+            dst[p * 4 + 3] = 0u;
+        }
+    }
     std::fill(eng->ple_conv_hist.begin(), eng->ple_conv_hist.end(), 0.0f);
     std::fill(eng->snap_ple_padded.begin(), eng->snap_ple_padded.end(), 0.0f);
     std::fill(eng->saved_trunk_h.begin(), eng->saved_trunk_h.end(), 0.0f);
@@ -3559,20 +3684,26 @@ void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) {
     float *res_hc = (float *)eng->buf_res_hc.contents;
 
     // 1. Token embeddings from resident BF16 RAM table (or F_NOCACHE pread fallback on iOS / low-RAM)
+    //    plus native multimodal vision embedding injection & 3D MRoPE position update!
     size_t prev_len = eng->token_history.size();
     for (int t = 0; t < T; t++) eng->token_history.push_back(tokens[t]);
+    q4h_update_mrope_range(eng, (int)prev_len, T);
 
     const uint16_t *tok_tbl = !eng->tok_embd_ram.empty() ? eng->tok_embd_ram.data() : eng->tok_embd_mmap;
     const uint64_t tok_off  = eng->tok_embd_info.file_off;
     const int      gguf_fd  = eng->gguf_fd;
     auto do_tok = ^(size_t t) {
-        uint16_t row_buf[Q4_D];
-        const uint16_t *src_bf16 = tok_tbl ? (tok_tbl + (size_t)tokens[t] * Q4_D) : row_buf;
-        if (!tok_tbl) {
-            ::pread(gguf_fd, row_buf, Q4_D * sizeof(uint16_t), (off_t)(tok_off + (uint64_t)tokens[t] * Q4_D * 2));
-        }
         float *dst0 = res_hc + (t * Q4_HC) * Q4_D;
-        for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+        if (const float *vis = q4h_find_vision_emb(eng, (int)prev_len + (int)t)) {
+            memcpy(dst0, vis, Q4_D * sizeof(float));
+        } else {
+            uint16_t row_buf[Q4_D];
+            const uint16_t *src_bf16 = tok_tbl ? (tok_tbl + (size_t)tokens[t] * Q4_D) : row_buf;
+            if (!tok_tbl) {
+                ::pread(gguf_fd, row_buf, Q4_D * sizeof(uint16_t), (off_t)(tok_off + (uint64_t)tokens[t] * Q4_D * 2));
+            }
+            for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+        }
         for (int h = 1; h < Q4_HC; h++) memcpy(res_hc + (t * Q4_HC + h) * Q4_D, dst0, Q4_D * sizeof(float));
     };
     if (T == 1) do_tok(0);
@@ -5864,6 +5995,48 @@ void q4h_moe_combine_and_head_mix(
         double mms = (prev_moe_cb.GPUEndTime - prev_moe_cb.GPUStartTime) * 1000.0;
         eng->stats.ms_moe_compute += mms;
         eng->stats.ms_moe_gpu += mms;
+    }
+}
+
+void q4h_fill_mrope_fp16(q4h_engine_t *eng, int pos_start, int T, void *cos_fp16, void *sin_fp16) {
+    if (!eng || T <= 0) {
+        q4h_fill_rope_fp16(pos_start, T, cos_fp16, sin_fp16);
+        return;
+    }
+    constexpr int ROT = 64;
+    constexpr double BASE = 10000000.0;
+    uint16_t *c_out = (uint16_t *)cos_fp16;
+    uint16_t *s_out = (uint16_t *)sin_fp16;
+    const uint32_t *pos3 = (eng->buf_mrope_pos) ? (const uint32_t *)eng->buf_mrope_pos.contents : nullptr;
+    const int hist_len = (int)eng->token_history.size();
+    const int cap = eng->mrope_pos_cap;
+    const int32_t delta = eng->mrope_delta;
+    double inv_freq[ROT / 2];
+    for (int i = 0; i < ROT / 2; i++) {
+        inv_freq[i] = 1.0 / pow(BASE, (2.0 * i) / (double)ROT);
+    }
+    for (int t = 0; t < T; t++) {
+        int p = pos_start + t;
+        uint32_t px, py, pz;
+        if (pos3 && p >= 0 && p < cap && p < hist_len) {
+            px = pos3[p * 4 + 0];
+            py = pos3[p * 4 + 1];
+            pz = pos3[p * 4 + 2];
+        } else {
+            uint32_t v = (uint32_t)std::max(0, p + delta);
+            px = py = pz = v;
+        }
+        for (int i = 0; i < ROT / 2; i++) {
+            int m = i % 3;
+            double pv = (double)(m == 0 ? px : (m == 1 ? py : pz));
+            double ang = pv * inv_freq[i];
+            uint16_t cv = f32_to_fp16((float)cos(ang));
+            uint16_t sv = f32_to_fp16((float)sin(ang));
+            c_out[t * ROT + i]            = cv;
+            c_out[t * ROT + i + ROT / 2]  = cv;
+            s_out[t * ROT + i]            = sv;
+            s_out[t * ROT + i + ROT / 2]  = sv;
+        }
     }
 }
 

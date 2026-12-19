@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>GMAIL_OAUTH_CLIENT_ID</key>
+	<string>$(GMAIL_OAUTH_CLIENT_ID)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>UIFileSharingEnabled</key>
@@ -28,6 +30,8 @@
 	<false/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Anemll Forge uses the camera to capture photos for on-device CoreAI Neural Engine visual analysis.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Anemll Forge uses local network access in Server Mode so tools like pi and OpenAI-compatible clients on your Mac or LAN can connect to this device.</string>
 	<key>NSBonjourServices</key>

@@ -253,9 +253,10 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
     // 3. Kick off async Layer 0 SSD prefetch IMMEDIATELY while CPU embeds + gathers PLE!
     ane_pf_start_layer_io(eng, pf, 0, 0);
 
-    // 4. Deduplicated BF16 token embed (4x fewer F_NOCACHE preads!) + save tok_emb_bf16 for ZERO-SSD MTP40 catchup!
+    // 4. Deduplicated BF16 token embed (4x fewer F_NOCACHE preads!) + vision span override + MRoPE positions!
     size_t prev_len = eng->token_history.size();
     for (int t = 0; t < n_tokens; t++) eng->token_history.push_back(tokens[t]);
+    q4h_update_mrope_range(eng, (int)prev_len, n_tokens);
 
     float *res_hc = (float *)pf.buf_res_hc.contents;
     if (pf.n_pad > n_tokens) {
@@ -266,12 +267,23 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
     const uint16_t *tok_tbl = !eng->tok_embd_ram.empty() ? eng->tok_embd_ram.data() : eng->tok_embd_mmap;
     const uint64_t tok_off  = eng->tok_embd_info.file_off;
     const int      gguf_fd  = eng->gguf_fd;
+    auto f32_to_bf16_bits = [](float v) -> uint16_t {
+        uint32_t u = 0;
+        memcpy(&u, &v, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return (uint16_t)(u >> 16);
+    };
     if (tok_tbl) {
         dispatch_apply((size_t)n_tokens, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
-            const uint16_t *src_bf16 = tok_tbl + (size_t)tokens[t] * Q4_D;
-            memcpy(emb_save + t * Q4_D, src_bf16, Q4_D * sizeof(uint16_t));
             float *dst0 = res_hc + (t * Q4_HC) * Q4_D;
-            for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+            if (const float *vis = q4h_find_vision_emb(eng, (int)prev_len + (int)t)) {
+                memcpy(dst0, vis, Q4_D * sizeof(float));
+                for (int d = 0; d < Q4_D; d++) emb_save[t * Q4_D + d] = f32_to_bf16_bits(vis[d]);
+            } else {
+                const uint16_t *src_bf16 = tok_tbl + (size_t)tokens[t] * Q4_D;
+                memcpy(emb_save + t * Q4_D, src_bf16, Q4_D * sizeof(uint16_t));
+                for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+            }
             for (int h = 1; h < Q4_HC; h++) memcpy(res_hc + (t * Q4_HC + h) * Q4_D, dst0, Q4_D * sizeof(float));
         });
     } else {
@@ -302,10 +314,15 @@ bool q4h_ane_pf_begin(q4h_engine_t *eng, const int32_t *tokens, int n_tokens, in
         });
         const int *uidp = tok_uidx.data();
         dispatch_apply((size_t)n_tokens, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t t) {
-            const uint16_t *src_bf16 = ubp + (size_t)uidp[t] * Q4_D;
-            memcpy(emb_save + t * Q4_D, src_bf16, Q4_D * sizeof(uint16_t));
             float *dst0 = res_hc + (t * Q4_HC) * Q4_D;
-            for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+            if (const float *vis = q4h_find_vision_emb(eng, (int)prev_len + (int)t)) {
+                memcpy(dst0, vis, Q4_D * sizeof(float));
+                for (int d = 0; d < Q4_D; d++) emb_save[t * Q4_D + d] = f32_to_bf16_bits(vis[d]);
+            } else {
+                const uint16_t *src_bf16 = ubp + (size_t)uidp[t] * Q4_D;
+                memcpy(emb_save + t * Q4_D, src_bf16, Q4_D * sizeof(uint16_t));
+                for (int d = 0; d < Q4_D; d++) dst0[d] = bf16_to_f32(src_bf16[d]);
+            }
             for (int h = 1; h < Q4_HC; h++) memcpy(res_hc + (t * Q4_HC + h) * Q4_D, dst0, Q4_D * sizeof(float));
         });
     }
