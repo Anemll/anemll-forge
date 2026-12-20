@@ -1521,9 +1521,6 @@ actor Qwen4HybridSession {
             try Task.checkCancellation()
             let itemOpts = item.isVision ? visionOpts : aneOpts
             let backendTag = (item.isVision && Qwen4VisionEncoder.preferredComputeUnit == .gpu) ? "GPU" : "ANE"
-            if item.isVision && Qwen4VisionEncoder.preferredComputeUnit == .gpu {
-                try? AIModelCache.default.deleteEntry(for: item.url, options: aneOpts)
-            }
             let actionVerb = isStartupCheck ? "Checking" : "Compiling"
             onProgress(idx, total, "\(actionVerb) CoreAI \(backendTag) \(idx + 1)/\(total): \(item.label)...")
             let res = try await verifyOrRecompileSingleBundle(

@@ -101,12 +101,15 @@ Microbenchmarking the 32-core Apple7 GPU on M1 Max revealed three key difference
 
 We evaluated all three ANE execution paths on M1 Max (`h13c`, 16-core H13 ANE):
 
-| Path | Status on M1 Max (`h13c`) | Solo Throughput (`2048->8192, T=512`) | Overlapped w/ Metal GPU | App-Store Safe? |
+| Path | Status on M1 Max (`h13c`) | Solo Throughput (`2048->8192, T=512` / ViT) | Overlapped w/ Metal GPU | App-Store Safe? |
 |---|---|---:|---:|---|
-| CoreAI `.aimodel` (INT8 W8A16, M4/M5 path) | **Unsupported** (`ndxRuntimeError 0x15`) | — | — | Private |
+| CoreAI `.aimodel` (INT8 W8A16, **Mode-1/Mode-2**) | **Fails at runtime** (`ndxRuntimeError 0x15`) | — | — | Public (OS 27) |
+| **CoreAI `.aimodel` (INT8 W8A16, Mode-0)** | **Works natively on H13 ANE!** (27L ViT: `43 / 129 / 318 ms` for `n256/n576/n1024`, `cos=0.9996` vs GPU) | **43.3 ms (`n256`, 32% faster than GPU)** | Zero GPU contention | **Yes (OS 27)** |
 | Public CoreML `MLModel` (`MLMultiArray` CPU copy) | Works (`MLNeuralEngineComputeDevice`) | 3.19 TFLOPS (5.39 ms) | 5.07 TFLOPS (**0.73×**, copy overhead) | Yes |
 | **Public CoreML Zero-Copy (`CVPixelBuffer` -> `MLMultiArray`)** | **Works (`MLNeuralEngineComputeDevice`, 51 ms load)** | **5.87 TFLOPS (2.92 ms)** | **13.32 TFLOPS (1.77× vs GPU solo!)** | **Yes** |
 | Bare-Metal `_ANEClient` FP16 MIL (zero-copy `IOSurface`) | Works (40–225 ms compile) | **6.07–6.93 TFLOPS** | **14.39–14.77 TFLOPS (1.70–1.85×)** | Private |
+
+*Critical H13 ANE finding:* Bonded compile modes (`MPSGRAPH_ANE_BONDED_COMPILE_MODE=1` or `2`) are unsupported on Apple H13 ANE (`h13g/h13s/h13c/h13d`) and trigger `MPSGraphDelegateError.ndxRuntimeError (underlying=0x15)` at runtime. Setting `aneBondedMode = "0"` on M1 family unlocks native CoreAI INT8 execution on the H13 Neural Engine (used by the Qwen4 27L Vision Adapter).
 
 ### Measured Qwen4-35B-A3B `T=4096` Prefill Offload Prototype (`bench_h13_ane_prefill`)
 

@@ -75,9 +75,9 @@ struct HardwareProfile: Sendable {
         hasMetalNax ? "Metal 4 NAX" : "Metal 4 GPU"
     }
 
-    /// CoreAI compute unit for the universal INT8 Vision Adapter (`.gpu` on M1 h13*, `.neuralEngine` on M3+/A17 Pro+).
+    /// CoreAI compute unit for the universal INT8 Vision Adapter (runs natively on ANE across M1–M6 & A17 Pro–A20).
     var visionComputeUnit: ComputeUnitKind {
-        family == .m1 ? .gpu : .neuralEngine
+        Qwen4VisionEncoder.preferredComputeUnit
     }
 
     var ramBudgetFooterNote: String {
@@ -206,8 +206,10 @@ struct HardwareProfile: Sendable {
         } else {
             aneArchTag = "h19p"
         }
-        let aneBondedMode: String = (arch == "h18p" || arch.hasPrefix("h17") || arch.hasPrefix("h16") || (arch.hasPrefix("h15") && arch != "h15d") || (arch.hasPrefix("h13") && arch != "h13d")) ? "1" : "2"
-        let isSingleAne = (aneBondedMode == "1")
+        let aneBondedMode: String = arch.hasPrefix("h13")
+            ? "0"
+            : ((arch == "h18p" || arch.hasPrefix("h17") || arch.hasPrefix("h16") || (arch.hasPrefix("h15") && arch != "h15d")) ? "1" : "2")
+        let isSingleAne = (aneBondedMode == "0" || aneBondedMode == "1")
         let usesZeroAne = isMac && (family == .m3 || family == .m1 || arch == "h17c" || arch == "h17d")
         let usesShExpOnlyAne = isMac || isSingleAne
         let defaultAneGdnLayers = usesShExpOnlyAne ? 0 : 6

@@ -197,13 +197,19 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         return dir.appendingPathComponent(name)
     }
 
-    /// Optimal CoreAI compute unit for the universal INT8 Vision Adapter on the active chip.
-    /// Apple M1 family (`h13*`) H13 ANE lacks CoreAI INT8 palettization support (`ndxRuntimeError 0x15`),
-    /// so Vision `.aimodel` bundles execute on Metal GPU (57–210 ms across n256–n1024 on M1 Max,
-    /// zero re-export needed). M3+ / A17 Pro+ execute natively on Neural Engine.
+    /// Optimal CoreAI compute unit for the universal INT8 Vision Adapter.
+    /// Runs natively on `.neuralEngine` across all supported chips (including Apple M1 `h13*` with
+    /// `MPSGRAPH_ANE_BONDED_COMPILE_MODE=0`: 43 ms n256 / 129 ms n576 / 318 ms n1024 on M1 Max, cos=0.9996 vs GPU).
+    /// Optional debug override: `Q4H_VISION_COMPUTE=gpu|cpu|ane`.
     public static var preferredComputeUnit: ComputeUnitKind {
-        let arch = AIModel.deviceArchitectureName.lowercased()
-        return arch.hasPrefix("h13") ? .gpu : .neuralEngine
+        if let raw = getenv("Q4H_VISION_COMPUTE") {
+            switch String(cString: raw).lowercased() {
+            case "gpu": return .gpu
+            case "cpu": return .cpu
+            default:    return .neuralEngine
+            }
+        }
+        return .neuralEngine
     }
 
     public static var specializationOptions: SpecializationOptions {
@@ -211,7 +217,11 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
     }
 
     public static var computeBackendLabel: String {
-        preferredComputeUnit == .gpu ? "Metal GPU" : "Neural Engine"
+        switch preferredComputeUnit {
+        case .gpu: return "Metal GPU"
+        case .cpu: return "CPU"
+        default:   return "Neural Engine"
+        }
     }
 
     /// Precompiles all 3 CoreAI vision chunks into `AIModelCache` (called during startup or cache rebuild).
@@ -224,9 +234,6 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         let opts = specializationOptions
         for i in 0..<chunkFileNames.count {
             let url = resolveChunkURL(in: dir, index: i)
-            if preferredComputeUnit == .gpu {
-                try? AIModelCache.default.deleteEntry(for: url, options: SpecializationOptions(preferredComputeUnitKind: .neuralEngine))
-            }
             onProgress?(i, chunkFileNames.count, url.lastPathComponent)
             _ = try await AIModel.specialize(contentsOf: url, options: opts, cache: .default, cachePolicy: .default)
         }

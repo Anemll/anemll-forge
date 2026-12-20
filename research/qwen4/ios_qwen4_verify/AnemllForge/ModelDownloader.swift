@@ -2164,9 +2164,6 @@ final class ModelWeightsManager: ObservableObject {
                         try await Task.detached(priority: .userInitiated) {
                             setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", modeStr, 1)
                             let opts = Qwen4VisionEncoder.specializationOptions
-                            if Qwen4VisionEncoder.preferredComputeUnit == .gpu {
-                                try? AIModelCache.default.deleteEntry(for: url, options: SpecializationOptions(preferredComputeUnitKind: .neuralEngine))
-                            }
                             let verifyAllBuckets: (AIModel) throws -> Void = { model in
                                 for fn in ["n256", "n576", "n1024"] {
                                     guard (try model.loadFunction(named: fn)) != nil else {
