@@ -197,6 +197,23 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         return dir.appendingPathComponent(name)
     }
 
+    /// Optimal CoreAI compute unit for the universal INT8 Vision Adapter on the active chip.
+    /// Apple M1 family (`h13*`) H13 ANE lacks CoreAI INT8 palettization support (`ndxRuntimeError 0x15`),
+    /// so Vision `.aimodel` bundles execute on Metal GPU (57–210 ms across n256–n1024 on M1 Max,
+    /// zero re-export needed). M3+ / A17 Pro+ execute natively on Neural Engine.
+    public static var preferredComputeUnit: ComputeUnitKind {
+        let arch = AIModel.deviceArchitectureName.lowercased()
+        return arch.hasPrefix("h13") ? .gpu : .neuralEngine
+    }
+
+    public static var specializationOptions: SpecializationOptions {
+        SpecializationOptions(preferredComputeUnitKind: preferredComputeUnit)
+    }
+
+    public static var computeBackendLabel: String {
+        preferredComputeUnit == .gpu ? "Metal GPU" : "Neural Engine"
+    }
+
     /// Precompiles all 3 CoreAI vision chunks into `AIModelCache` (called during startup or cache rebuild).
     public static func precompileBundles(
         at dir: URL,
@@ -204,13 +221,16 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
     ) async throws {
         guard isInstalled(at: dir) else { return }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
-        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let opts = specializationOptions
         for i in 0..<chunkFileNames.count {
             let url = resolveChunkURL(in: dir, index: i)
+            if preferredComputeUnit == .gpu {
+                try? AIModelCache.default.deleteEntry(for: url, options: SpecializationOptions(preferredComputeUnitKind: .neuralEngine))
+            }
             onProgress?(i, chunkFileNames.count, url.lastPathComponent)
             _ = try await AIModel.specialize(contentsOf: url, options: opts, cache: .default, cachePolicy: .default)
         }
-        onProgress?(chunkFileNames.count, chunkFileNames.count, "Vision ANE ready")
+        onProgress?(chunkFileNames.count, chunkFileNames.count, "Vision \(computeBackendLabel) ready")
     }
 
     public init(visionDir: URL, device: MTLDevice? = nil, keepModelsResident: Bool? = nil) throws {
@@ -668,7 +688,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
             return m
         }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
-        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let opts = Self.specializationOptions
         let url = Self.resolveChunkURL(in: visionDir, index: index)
         let m = try await AIModel(contentsOf: url, options: opts)
         if keepLoaded {
@@ -805,7 +825,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
             let patchesF16 = Self.packPatchesF16(rgba: rgba, width: rw, height: rh, nBucket: nBucket)
             let grid = getOrBuildGridTensors(gh: gh, gw: gw, nBucket: nBucket)
 
-            onStatus?("Encoding image on Neural Engine (1/3)...")
+            onStatus?("Encoding image on \(Self.computeBackendLabel) (1/3)...")
             let (_, fn0) = try await loadChunkFunction(0, fnName: fnName)
             let (_, fn1) = try await loadChunkFunction(1, fnName: fnName)
             let (_, fn2) = try await loadChunkFunction(2, fnName: fnName)
@@ -887,7 +907,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
             let grid = getOrBuildGridTensors(gh: gh, gw: gw, nBucket: nBucket)
 
             // Chunk 0: patch_embed + ViT blocks 0..8
-            onStatus?("Encoding image on Neural Engine (1/3)...")
+            onStatus?("Encoding image on \(Self.computeBackendLabel) (1/3)...")
             let bH0: MTLBuffer
             let dH0: NDArrayDescriptor
             let bCos: MTLBuffer
@@ -937,7 +957,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
             }
 
             // Chunk 1: ViT blocks 9..17
-            onStatus?("Encoding image on Neural Engine (2/3)...")
+            onStatus?("Encoding image on \(Self.computeBackendLabel) (2/3)...")
             let bH1: MTLBuffer
             let dH1: NDArrayDescriptor
             let load2Task: Task<(AIModel, InferenceFunction), Error>
@@ -976,7 +996,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
             }
 
             // Chunk 2: ViT blocks 18..26 + post_ln + 2x2 Spatial Merger -> [1, 2048, 1, nBucket/4]
-            onStatus?("Encoding image on Neural Engine (3/3)...")
+            onStatus?("Encoding image on \(Self.computeBackendLabel) (3/3)...")
             do {
                 let (_, fn2) = try await load2Task.value
                 let dX2    = try descIn(fn2, "x")

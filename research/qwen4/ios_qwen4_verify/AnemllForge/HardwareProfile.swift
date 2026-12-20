@@ -75,6 +75,11 @@ struct HardwareProfile: Sendable {
         hasMetalNax ? "Metal 4 NAX" : "Metal 4 GPU"
     }
 
+    /// CoreAI compute unit for the universal INT8 Vision Adapter (`.gpu` on M1 h13*, `.neuralEngine` on M3+/A17 Pro+).
+    var visionComputeUnit: ComputeUnitKind {
+        family == .m1 ? .gpu : .neuralEngine
+    }
+
     var ramBudgetFooterNote: String {
         if ramBudget.supportsHardwiredResident {
             return "Resident (32+ GB Mac) hardwires all 41×256 MoE experts in UMA RAM and enables the continuous single-CB 40-layer + LM Head GPU graph with 8-way direct dispatch (zero inter-layer CPU syncs)."

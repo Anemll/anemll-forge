@@ -1270,6 +1270,15 @@ actor Qwen4HybridSession {
         let url: URL
         let requiredFns: [String]
         let fallbackFns: [String]?
+        let isVision: Bool
+
+        init(label: String, url: URL, requiredFns: [String], fallbackFns: [String]?, isVision: Bool = false) {
+            self.label = label
+            self.url = url
+            self.requiredFns = requiredFns
+            self.fallbackFns = fallbackFns
+            self.isVision = isVision
+        }
     }
 
     private static func installedCoreAIBundleTargets() -> [CoreAIBundleTarget] {
@@ -1288,7 +1297,8 @@ actor Qwen4HybridSession {
                             label: "Vision \(i + 1)/3 (\(u.lastPathComponent))",
                             url: u,
                             requiredFns: ["n256", "n576", "n1024"],
-                            fallbackFns: ["n256"]
+                            fallbackFns: ["n256"],
+                            isVision: true
                         ))
                     }
                 }
@@ -1312,7 +1322,8 @@ actor Qwen4HybridSession {
                             label: "Vision \(i + 1)/3 (\(u.lastPathComponent))",
                             url: u,
                             requiredFns: ["n256", "n576", "n1024"],
-                            fallbackFns: ["n256"]
+                            fallbackFns: ["n256"],
+                            isVision: true
                         ))
                     }
                 }
@@ -1366,7 +1377,8 @@ actor Qwen4HybridSession {
                         label: "Vision \(i + 1)/3 (\(u.lastPathComponent))",
                         url: u,
                         requiredFns: ["n256", "n576", "n1024"],
-                        fallbackFns: ["n256"]
+                        fallbackFns: ["n256"],
+                        isVision: true
                     ))
                 }
             }
@@ -1493,7 +1505,8 @@ actor Qwen4HybridSession {
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let docs = ModelWeightsManager.documentsDir
         let arch = AIModel.deviceArchitectureName
-        let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let aneOpts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+        let visionOpts = Qwen4VisionEncoder.specializationOptions
         let targets = installedCoreAIBundleTargets()
         let total = targets.count
         guard total > 0 else {
@@ -1506,28 +1519,33 @@ actor Qwen4HybridSession {
         var recompiledCount = 0
         for (idx, item) in targets.enumerated() {
             try Task.checkCancellation()
+            let itemOpts = item.isVision ? visionOpts : aneOpts
+            let backendTag = (item.isVision && Qwen4VisionEncoder.preferredComputeUnit == .gpu) ? "GPU" : "ANE"
+            if item.isVision && Qwen4VisionEncoder.preferredComputeUnit == .gpu {
+                try? AIModelCache.default.deleteEntry(for: item.url, options: aneOpts)
+            }
             let actionVerb = isStartupCheck ? "Checking" : "Compiling"
-            onProgress(idx, total, "\(actionVerb) CoreAI ANE \(idx + 1)/\(total): \(item.label)...")
+            onProgress(idx, total, "\(actionVerb) CoreAI \(backendTag) \(idx + 1)/\(total): \(item.label)...")
             let res = try await verifyOrRecompileSingleBundle(
                 target: item,
-                opts: opts,
+                opts: itemOpts,
                 arch: arch,
                 onStaleRecompile: {
-                    let msg = "Stale CoreAI ANE cache detected at startup (\(idx + 1)/\(total): \(item.label)) — purging & recompiling now so prefill runs at full speed..."
+                    let msg = "Stale CoreAI \(backendTag) cache detected at startup (\(idx + 1)/\(total): \(item.label)) — purging & recompiling now so prefill runs at full speed..."
                     onRecompileNotice?(msg)
-                    onProgress(idx, total, "Recompiling stale ANE \(idx + 1)/\(total): \(item.label)...")
+                    onProgress(idx, total, "Recompiling stale \(backendTag) \(idx + 1)/\(total): \(item.label)...")
                 }
             )
             if res.recompiled {
                 recompiledCount += 1
                 HybridMemoryPressureMonitor.shared.clearPending()
                 if isStartupCheck {
-                    onRecompileNotice?(String(format: "Compiled CoreAI ANE cache at startup (%d/%d: %@ in %.1fs) — finishing remaining bundles before Ready...", idx + 1, total, item.label, res.elapsedSec))
+                    onRecompileNotice?(String(format: "Compiled CoreAI %@ cache at startup (%d/%d: %@ in %.1fs) — finishing remaining bundles before Ready...", backendTag, idx + 1, total, item.label, res.elapsedSec))
                 }
             }
             doneCount += 1
             let doneVerb = res.recompiled ? "Compiled" : (isStartupCheck ? "Verified" : "Cached")
-            onProgress(doneCount, total, String(format: "%@ CoreAI ANE %d/%d: %@ (%.1fs)", doneVerb, doneCount, total, item.label, res.elapsedSec))
+            onProgress(doneCount, total, String(format: "%@ CoreAI %@ %d/%d: %@ (%.1fs)", doneVerb, backendTag, doneCount, total, item.label, res.elapsedSec))
         }
         let totalSec = CFAbsoluteTimeGetCurrent() - tAll
         print(String(format: "[CoreAICache] %@ complete: %d/%d bundles ready (%d compiled, %.1fs total)",

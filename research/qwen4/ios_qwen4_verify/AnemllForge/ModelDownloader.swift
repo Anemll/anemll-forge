@@ -2158,11 +2158,15 @@ final class ModelWeightsManager: ObservableObject {
                         try Task.checkCancellation()
                         let url = Qwen4VisionEncoder.resolveChunkURL(in: visDir, index: i)
                         self.visionCompileStep = i
-                        self.currentFileName = "ANE Cache [\(i + 1)/\(totalChunks)] \(url.lastPathComponent)"
-                        self.statusLine = "Compiling Vision CoreAI ANE cache (\(i + 1)/\(totalChunks))..."
+                        let backendLabel = Qwen4VisionEncoder.computeBackendLabel
+                        self.currentFileName = "Vision Cache [\(i + 1)/\(totalChunks)] \(url.lastPathComponent)"
+                        self.statusLine = "Compiling Vision CoreAI \(backendLabel) cache (\(i + 1)/\(totalChunks))..."
                         try await Task.detached(priority: .userInitiated) {
                             setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", modeStr, 1)
-                            let opts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
+                            let opts = Qwen4VisionEncoder.specializationOptions
+                            if Qwen4VisionEncoder.preferredComputeUnit == .gpu {
+                                try? AIModelCache.default.deleteEntry(for: url, options: SpecializationOptions(preferredComputeUnitKind: .neuralEngine))
+                            }
                             let verifyAllBuckets: (AIModel) throws -> Void = { model in
                                 for fn in ["n256", "n576", "n1024"] {
                                     guard (try model.loadFunction(named: fn)) != nil else {
@@ -2199,7 +2203,7 @@ final class ModelWeightsManager: ObservableObject {
                     self.visionCompileStep = totalChunks
                     self.currentFileName = ""
                     self.refreshLocalStatus()
-                    self.statusLine = "CoreAI ANE Vision Adapter installed & compiled! Attach images via the paperclip button."
+                    self.statusLine = "CoreAI \(Qwen4VisionEncoder.computeBackendLabel) Vision Adapter installed & compiled! Attach images via the paperclip button."
                     onComplete?()
                 }
             } catch is CancellationError {
