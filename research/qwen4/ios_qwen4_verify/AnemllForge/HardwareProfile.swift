@@ -88,7 +88,10 @@ struct HardwareProfile: Sendable {
         if ramBudget.usesZeroCopyMmapMoe {
             return "12.0 GB enables zero-copy mmap MoE (all 256/256 experts direct from disk, 0 MB dirty anonymous expert RAM, cached in macOS UBC across restarts)."
         }
-        if !isMac && (family == .m4 || family == .m5 || family == .m6) && physicalRamGB >= 15.0 {
+        if !isMac && (PlatformDevice.hwModelString.hasPrefix("RealityDevice") || archRaw.contains(".n301")) {
+            return "5.00 GB (~4.0 GiB SLRU, ~93% hit rate) is the peak-speed sweet spot on Apple Vision Pro (~6.4 GB iPad-compat app ceiling alongside visionOS passthrough & compositing)."
+        }
+        if !isMac && (family == .m1 || family == .m2 || family == .m4 || family == .m5 || family == .m6) && physicalRamGB >= 15.0 {
             return "7.50 GB (~6.0 GiB SLRU, 98–99% hit rate) is the peak-speed sweet spot on 16 GB iPad Pro (0 MB XNU compression). Above 16K context, KV cache and SLRU dynamically share RAM as context grows."
         }
         if !isMac && physicalRamGB < 10.0 {
@@ -255,8 +258,9 @@ struct HardwareProfile: Sendable {
 
         // 5. RAM budget & zero-copy mmap MoE policy
         let usesZeroCopyMmap = isMac && ProcessInfo.processInfo.physicalMemory >= 20_000_000_000
-        let isHighRamIpad = !isMac && (family == .m1 || family == .m2 || family == .m4 || family == .m5 || family == .m6) && physGB >= 15.0
-        let hasExpandedIpadMem = !isMac && (processMemoryCeilingGB >= 10.0 || isHighRamIpad)
+        let isVisionPro = !isMac && (PlatformDevice.hwModelString.hasPrefix("RealityDevice") || arch.contains(".n301"))
+        let isHighRamIpad = !isMac && !isVisionPro && (family == .m1 || family == .m2 || family == .m4 || family == .m5 || family == .m6) && physGB >= 15.0
+        let hasExpandedIpadMem = !isMac && !isVisionPro && (processMemoryCeilingGB >= 10.0 || (processMemoryCeilingGB <= 0 && isHighRamIpad))
         let ramBudget: HardwareRamBudget
         #if os(macOS)
         let minGB: Double = physGB < 10.0 ? 2.00 : 4.25
@@ -297,6 +301,14 @@ struct HardwareProfile: Sendable {
             maxGB = 9.25
             recGB = 7.50
             rawPresets = [5.75, 7.5, 8.5, 9.25]
+        } else if isVisionPro {
+            // Apple Vision Pro (16 GB unified RAM, ~6.44 GB iPad-compat app ceiling because visionOS reserves
+            // ~10 GB for passthrough/compositing/R1): 5.00 GB (~4.0 GiB SLRU, 93% hit rate) jumps decode +48%
+            // from 12.4 -> 18.4 tok/s on M2 h14g.n301 with ~1.6 GB headroom and zero critical pressure trims.
+            minGB = 3.50
+            maxGB = 5.25
+            recGB = 5.00
+            rawPresets = [3.75, 4.5, 5.0, 5.25]
         } else {
             minGB = physGB < 10.0 ? 2.75 : 4.25
             let isGameMode = processMemoryCeilingGB >= 7.5
