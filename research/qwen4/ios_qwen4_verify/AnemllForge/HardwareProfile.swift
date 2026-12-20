@@ -11,6 +11,7 @@ enum AppleSiliconFamily: String, Sendable {
     case m5 = "Apple M5"
     case m4 = "Apple M4"
     case m3 = "Apple M3"
+    case m2 = "Apple M2"
     case m1 = "Apple M1"
     case a20 = "Apple A20"
     case a19Pro = "Apple A19 Pro"
@@ -107,14 +108,14 @@ struct HardwareProfile: Sendable {
     }
 
     var unsupportedChipTitle: String {
-        isMac ? "Apple M1, M3, M4, M5, or M6 Required" : "Apple A17 Pro–A20 or M1/M4/M5 Required"
+        isMac ? "Apple M1–M6 Required" : "Apple A17 Pro–A20 or M1–M5 Required"
     }
 
     var unsupportedChipDetail: String {
         if isMac {
-            return "This build uses CoreAI ANE + Metal GPU bundles for Apple M1 (h13*), M3 (h15*), M4 (h16*), M5 (h17*), and M6 (h18*) silicon.\n\nDetected chip: \(archRaw)"
+            return "This build uses CoreAI ANE + Metal GPU bundles for Apple M1 (h13*), M2 (h14*), M3 (h15*), M4 (h16*), M5 (h17*), and M6 (h18*) silicon.\n\nDetected chip: \(archRaw)"
         }
-        return "This build uses CoreAI ANE bundles optimized for Apple A17 Pro (h16p), A18 (h17*), A19 Pro (h18p), A20 (h19p), and M1/M4/M5 iPad (h13*/h16*/h17*) silicon.\n\nDetected chip: \(archRaw)"
+        return "This build uses CoreAI ANE bundles optimized for Apple A17 Pro (h16p), A18 (h17*), A19 Pro (h18p), A20 (h19p), and M1/M2/M4/M5 iPad & Vision Pro (h13*/h14*/h16*/h17*) silicon.\n\nDetected chip: \(archRaw)"
     }
 
     // MARK: - Resolution
@@ -154,6 +155,9 @@ struct HardwareProfile: Sendable {
         } else if arch.hasPrefix("h15") {
             family = .m3
             isSupported = true
+        } else if arch.hasPrefix("h14") {
+            family = .m2
+            isSupported = true
         } else if arch.hasPrefix("h13") {
             family = .m1
             isSupported = true
@@ -176,6 +180,9 @@ struct HardwareProfile: Sendable {
             isSupported = true
         } else if arch.hasPrefix("h15") {
             family = .m3
+            isSupported = true
+        } else if arch.hasPrefix("h14") {
+            family = .m2
             isSupported = true
         } else if arch.hasPrefix("h13") {
             family = .m1
@@ -201,16 +208,16 @@ struct HardwareProfile: Sendable {
         let aneArchTag: String
         if arch == "h18p" {
             aneArchTag = "h18p"
-        } else if arch.hasPrefix("h18") || arch.hasPrefix("h17") || arch.hasPrefix("h16") || arch.hasPrefix("h15") || arch.hasPrefix("h13") {
+        } else if arch.hasPrefix("h18") || arch.hasPrefix("h17") || arch.hasPrefix("h16") || arch.hasPrefix("h15") || arch.hasPrefix("h14") || arch.hasPrefix("h13") {
             aneArchTag = arch
         } else {
             aneArchTag = "h19p"
         }
-        let aneBondedMode: String = arch.hasPrefix("h13")
+        let aneBondedMode: String = (arch.hasPrefix("h13") || arch.hasPrefix("h14"))
             ? "0"
             : ((arch == "h18p" || arch.hasPrefix("h17") || arch.hasPrefix("h16") || (arch.hasPrefix("h15") && arch != "h15d")) ? "1" : "2")
         let isSingleAne = (aneBondedMode == "0" || aneBondedMode == "1")
-        let usesZeroAne = isMac && (family == .m3 || family == .m1 || arch == "h17c" || arch == "h17d")
+        let usesZeroAne = (family == .m1 || family == .m2) || (isMac && (family == .m3 || arch == "h17c" || arch == "h17d"))
         let usesShExpOnlyAne = isMac || isSingleAne
         let defaultAneGdnLayers = usesShExpOnlyAne ? 0 : 6
         let expectedAneBundles = usesZeroAne ? 0 : (usesShExpOnlyAne ? 1 : 3)
@@ -234,7 +241,7 @@ struct HardwareProfile: Sendable {
         switch family {
         case .m4, .a18:
             defaultGpuDecodeShared = lpm
-        case .m6, .m5, .m3, .m1, .a20, .a19Pro, .a17Pro, .unsupported:
+        case .m6, .m5, .m3, .m2, .m1, .a20, .a19Pro, .a17Pro, .unsupported:
             defaultGpuDecodeShared = true
         }
         #else
@@ -242,13 +249,13 @@ struct HardwareProfile: Sendable {
         #endif
 
         // Apple9 M4/A18/A17P (no NAX): offload 30L GDN prefill to ANE p128 when installed on disk.
-        // H13/H15 (M1/M3 family) ANE lacks H16+ native INT8xINT8 GDN ops (ANECCompile failure / bad output),
-        // and M1 Max/Pro & M3 Ultra GPUs run the optimized non-NAX Metal path natively.
-        let autoStreamZeroLayerP128Prefill = !hasNax && !lpm && family != .m3 && family != .m1
+        // H13/H14/H15 (M1/M2/M3 family) ANE lacks H16+ native INT8xINT8 GDN ops (ANECCompile failure / bad output),
+        // and M1/M2/M3 GPUs run the optimized non-NAX Metal path natively.
+        let autoStreamZeroLayerP128Prefill = !hasNax && !lpm && family != .m3 && family != .m2 && family != .m1
 
         // 5. RAM budget & zero-copy mmap MoE policy
         let usesZeroCopyMmap = isMac && ProcessInfo.processInfo.physicalMemory >= 20_000_000_000
-        let isHighRamIpad = !isMac && (family == .m4 || family == .m5 || family == .m6) && physGB >= 15.0
+        let isHighRamIpad = !isMac && (family == .m1 || family == .m2 || family == .m4 || family == .m5 || family == .m6) && physGB >= 15.0
         let hasExpandedIpadMem = !isMac && (processMemoryCeilingGB >= 10.0 || isHighRamIpad)
         let ramBudget: HardwareRamBudget
         #if os(macOS)
@@ -350,7 +357,7 @@ struct HardwareProfile: Sendable {
         //    - 16 GB+ iPads (98-99.5% warm SLRU): 1 (D1 Adaptive — fastest cold, shuts off warm for zero penalty!)
         //    - 8-12 GB iPhones/iPads: 2 (D1 Always 82%)
         let defaultPrefetch: Int = usesZeroCopyMmap ? 0 : (hasExpandedIpadMem ? 1 : 2)
-        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15d" || arch == "h13c" || arch == "h13d" || family == .m6 || family == .m5)) ? 7 : 5
+        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15d" || arch == "h14c" || arch == "h14d" || arch == "h13c" || arch == "h13d" || family == .m6 || family == .m5)) ? 7 : 5
 
         return HardwareProfile(
             archRaw: arch,

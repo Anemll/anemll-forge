@@ -67,14 +67,16 @@ static void q4h_force_ane_bonded_mode2(void) {
         char machine[64] = {0};
         size_t sz = sizeof(machine) - 1;
         if (sysctlbyname("hw.machine", machine, &sz, nullptr, 0) == 0) {
-            // H13 ANE (M1 iPad13,*) does not support bonded compile modes 1/2 -> Mode 0!
+            // H13/H14 ANE (M1 iPad13,*, M2 iPad14,*, Vision Pro M2 RealityDevice14,*) -> Mode 0!
             // Single-ANE iOS/iPadOS devices -> Mode 1:
             //   iPhone16,* = iPhone 15 Pro / 15 Pro Max (A17 Pro, h16p)
             //   iPhone17,* = iPhone 16 / 16 Pro (A18 / A18 Pro, h17p)
             //   iPhone18,* = iPhone 17 / 17 Pro / 17 Pro Max (A19 / A19 Pro, h18p)
-            //   iPad15,*/iPad16,*/iPad17,* = M2/M3/M4/M5 iPad (h15/h16/h17 single-ANE)
+            //   iPad15,*/iPad16,*/iPad17,* = M3/M4/M5 iPad (h15/h16/h17 single-ANE)
             // Dual-ANE devices (iPhone19,*+ A20/A20 Pro h19p, future M6+ iPad) -> Mode 2.
-            if (strncmp(machine, "iPad13,", 7) == 0) {
+            if (strncmp(machine, "iPad13,", 7) == 0 ||
+                strncmp(machine, "iPad14,", 7) == 0 ||
+                strncmp(machine, "RealityDevice14,", 16) == 0) {
                 mode = "0";
             } else if (strncmp(machine, "iPhone16,", 9) == 0 ||
                 strncmp(machine, "iPhone17,", 9) == 0 ||
@@ -86,12 +88,12 @@ static void q4h_force_ane_bonded_mode2(void) {
             }
         }
 #else
-        // macOS Apple Silicon: M1 (H13) -> Mode 0 (bonded modes 1/2 fail with 0x15 on H13 ANE);
+        // macOS Apple Silicon: M1/M2 (H13/H14) -> Mode 0 (pre-bonded ANE);
         // M3/M4/M5 single-ANE -> Mode 1; M3 Ultra / M6 (H18g) & H19+ -> Mode 2.
         char brand[128] = {0};
         size_t sz = sizeof(brand) - 1;
         if (sysctlbyname("machdep.cpu.brand_string", brand, &sz, nullptr, 0) == 0) {
-            if (strstr(brand, "Apple M1") != nullptr) {
+            if (strstr(brand, "Apple M1") != nullptr || strstr(brand, "Apple M2") != nullptr) {
                 mode = "0";
             } else if ((strstr(brand, "Apple M3") != nullptr && strstr(brand, "Ultra") == nullptr) ||
                 strstr(brand, "Apple M4") != nullptr || strstr(brand, "Apple M5") != nullptr ||

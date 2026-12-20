@@ -8082,9 +8082,9 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     {
         NSString *gname = eng->dev.name ?: @"";
         s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
-        // M3 Ultra, M1 family (M1 / M1 Pro / M1 Max / M1 Ultra, Apple7), and Apple A18 Pro (non-NAX)
+        // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
         s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
-        s->is_m1_mac   = !eng->has_nax && [gname containsString:@"M1"];
+        s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
         s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || s->is_m1_mac || s->is_a18_mac);
         const char *amx_env = getenv("Q4H_A18_AMX");
         s->a18_amx = amx_env ? (atoi(amx_env) != 0) : s->is_a18_mac;
@@ -8247,23 +8247,6 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_m3u_deq_f16[Q4_TYPE_Q8_0]   = mk("q4_deq_w_f16_m3u_q8_0");
         s->pso_m3u_deq_f16[Q4_TYPE_IQ4_XS] = mk("q4_deq_w_f16_m3u_iq4_xs");
         s->pso_m3u_deq_f16[Q4_TYPE_BF16]   = mk("q4_deq_w_f16_m3u_bf16");
-        if (s->is_m1_mac) {
-            const char *em1 = getenv("Q4H_M1_MMA");
-            if (!em1 || atoi(em1) != 0) {
-                s->pso_m1_q5k_nt2_sg2      = mk("q4_mma_q5_K_m1_nt2_sg2");
-                s->pso_m1_q5k_nt2_sg4      = mk("q4_mma_q5_K_m1_nt2_sg4");
-                s->pso_m1_q5k_nt2_sg8      = mk("q4_mma_q5_K_m1_nt2_sg8");
-                s->pso_m1_q4k_nt2_sg8      = mk("q4_mma_q4_K_m1_nt2_sg8");
-                s->pso_m1_iq4xs_nt2_sg8    = mk("q4_mma_iq4_xs_m1_nt2_sg8");
-                s->pso_m1_iq4xs_ks_nt2_sg8 = mk("q4_mma_iq4_xs_m1_ks_nt2_sg8");
-                s->pso_m1_bf16_nt1_sg8     = mk("q4_mma_bf16_m1_nt1_sg8");
-                s->pso_m1_bf16_nt1_sg16    = mk("q4_mma_bf16_m1_nt1_sg16");
-                if (s->pso_m1_q5k_nt2_sg2 && s->pso_m1_iq4xs_nt2_sg8) {
-                    s->m1_mma = true;
-                    printf("[q4h_m4] Apple M1 superblock-loop + BF16 decode MMA on (Q4H_M1_MMA=1)\n");
-                }
-            }
-        }
         if (!s->pso_m3u_dense_x2h || !s->pso_m3u_deq_f16[Q4_TYPE_IQ4_XS]) {
             fprintf(stderr, "[q4h_m4] WARN: M3 Ultra MPS dense dequant kernels unavailable, using shared kernels\n");
             s->m3u_mps_dense = false;
@@ -8275,6 +8258,23 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         }
     }
 #endif
+    if (s->is_m1_mac) {
+        const char *em1 = getenv("Q4H_M1_MMA");
+        if (!em1 || atoi(em1) != 0) {
+            s->pso_m1_q5k_nt2_sg2      = mk("q4_mma_q5_K_m1_nt2_sg2");
+            s->pso_m1_q5k_nt2_sg4      = mk("q4_mma_q5_K_m1_nt2_sg4");
+            s->pso_m1_q5k_nt2_sg8      = mk("q4_mma_q5_K_m1_nt2_sg8");
+            s->pso_m1_q4k_nt2_sg8      = mk("q4_mma_q4_K_m1_nt2_sg8");
+            s->pso_m1_iq4xs_nt2_sg8    = mk("q4_mma_iq4_xs_m1_nt2_sg8");
+            s->pso_m1_iq4xs_ks_nt2_sg8 = mk("q4_mma_iq4_xs_m1_ks_nt2_sg8");
+            s->pso_m1_bf16_nt1_sg8     = mk("q4_mma_bf16_m1_nt1_sg8");
+            s->pso_m1_bf16_nt1_sg16    = mk("q4_mma_bf16_m1_nt1_sg16");
+            if (s->pso_m1_q5k_nt2_sg2 && s->pso_m1_iq4xs_nt2_sg8) {
+                s->m1_mma = true;
+                printf("[q4h_m4] Apple M1/M2 superblock-loop + BF16 decode MMA on (Q4H_M1_MMA=1)\n");
+            }
+        }
+    }
     if (s->m3u_moe_prefill) {
         const double tc0 = CFAbsoluteTimeGetCurrent();
         NSError *me = nil;
