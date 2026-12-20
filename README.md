@@ -1,9 +1,9 @@
-# Anemll Forge (`v0.2.2`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad & Mac
+# Anemll Forge (`v0.2.3`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad & Mac
 
-![Anemll Forge v0.2.2: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.3: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.2` (branch `qwen4-35B`).**
-> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE + optional native CoreAI ANE INT8 Vision Adapter) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M4)**, and **Apple Silicon Mac (`MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** (including visual browser & HTML inspection) and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
+> **Status: `v0.2.3` (branch `qwen4-35B`).**
+> Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE + optional native CoreAI ANE INT8 Vision Adapter) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M1 / M4 / M5)**, and **Apple Silicon Mac (`M1 / M1 Pro / M1 Max / M1 Ultra`, `MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** (including visual browser & HTML inspection) and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
 > **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev — install directly on supported iPhones/iPads (**iOS 27.0+**) or Apple Silicon Macs (**macOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
 
@@ -13,7 +13,23 @@
 
 ---
 
-## What's New in `v0.2.2`
+## What's New in `v0.2.3`
+
+- **Apple M1 / M1 Pro / M1 Max / M1 Ultra (`h13g/h13s/h13c/h13d`) Support & Apple7 GPU Kernels:**
+  - Added full M1 family hardware profiles (`HardwareProfile.swift` + `qwen4_m6_hybrid_engine.mm`), Resident `MTP7` + zero-copy `mmap` MoE on 32+ GB Macs (`0.41 s` boot), and ClassLRU SSD streaming on 8–16 GB M1 Base/Pro (`47.6 tok/s` 8 GB sim / `743.5 tok/s` 4K prefill on 16 GB sim).
+  - **Apple7 Superblock-Loop Low-Register Decode MMA (`Q4H_M1_MMA=1`):** Dedicated `Q5_K` (`lm_head` `1.57×`), `Q4_K` (`1.63×`), row-parallel + K-split `IQ4_XS` (`1.97×`), and `BF16` (`5.3–5.6×`) MMA kernels eliminating register spilling on Apple7's tighter register file.
+  - **Apple7 Chunk-2 Low-Reg MoE Decode (`Q4H_M1_MOE=1`):** Caps expert chunks at `MAX_CNT=2` (`maxTG` `448 → 704–832`) with selective `<= 4 KB` FP16 constant codebooks (`iq2_xxs`, `iq3_s`, `iq3_xxs`) tuned for Apple7's 8 KB constant cache (`40L` verify `41.04 → 34.87 ms`).
+  - **Dense `t6_q1_s0` & Sparse `K8`/`KV8` QSA Prefill/Decode (`Q4H_M3U_QSA_SPARSE`):** Templated `qsa_attend_sparse_prefill_m3u_fmt<KFmt, VFmt>` (`_k8`, `_kv8`) + indexed `K8`/`KV8` decode halves KV RAM (`715 MiB` at 64K) and hits **`1,011 tok/s`** 4K prefill and **`911 tok/s`** flat at 32K on M1 Max.
+  - **Verified Faster Than Inco Splash on M1 Max (Same `IQ2_S` Model):** Short decode avg **`115.0 tok/s` (FP16) / `115.7 tok/s` (KV8)** vs Splash **`100.9 tok/s`** (**`+14.0%` to `+17.4%`**, `tetris` **`151.4 tok/s`**, **`+30.3%`**); prefill **`897–1,011 tok/s`** vs Splash **`469–540 tok/s`** (**`+75%` to `+94%`**); post-prefill decode **`116–143 tok/s`** (**`+16%` to `+102%`**, `16/16 PASSKEY=OK`). Full benchmark & H13 ANE prefill study: [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md).
+- **Native H13 Neural Engine CoreAI INT8 Vision on Apple M1 (`Mode 0`):**
+  - Root-caused CoreAI's `MPSGraphDelegateError.ndxRuntimeError (0x15)` on M1 (`h13*`): H13 ANE does not support bonded compile modes `1`/`2`. Setting `aneBondedMode = "0"` specifically on `h13*` (preserving Mode `1` on M3–M5/A17–A19 and Mode `2` on dual-ANE chips) enables native H13 ANE execution of all 3 universal INT8 Vision chunks (`43.3 ms` `n256` — **32% faster than M1 Max GPU**, `128.9 ms` `n576`, `317.7 ms` `n1024`, **`412.3 ms` cold 1st `n1024` encode** = **5.1× faster** & **-340 MB RAM** vs GPU, `cos = 0.9996` vs GPU).
+- **Upstream & Apple7 Reliability Fixes:**
+  - Fixed missing `buf_mrope_pos` binding in `m4_attend_qsa_cb` (`pso_m3u_idx_qbatch`) that faulted sparse prefill past 2K on non-NAX GPUs.
+  - Fixed an Apple7 / macOS `MPSMatrixMultiplication` silent-NaN corruption bug when any input/output `MTLBuffer` crosses or falls near a `2 GiB` GPU virtual address boundary (`m4_va_near_2gb` + `m4_alloc_metal_buf_no2g` 32 MiB guard band).
+
+---
+
+## Previous Highlights (`v0.2.2`)
 
 - **Native CoreAI ANE Vision Adapter for Qwen4-35B-A3B (Optional `~450 MB` INT8 Download):**
   - Exported the 27-layer ViT + `2×2` Spatial Merger as 3 universal per-channel INT8 `.aimodel` chunks (`vis_blk_00_08`, `vis_blk_09_17`, `vis_blk_18_26_merger` + `vis_pos_embed.f16`, hosted in [`anemll/Qwen4-35B-A3B-CoreAI-ANE/ane_universal_vision_int8/`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/tree/main/ane_universal_vision_int8)) with dynamic aspect-ratio buckets (`n256`, `n576`, `n1024`), audited **100% `mps.fullyPlacedOnANE` + `mps.noGPUActivity`** across `M6 (h18g)`, `M4 Pro (h16s)`, `A20 Pro (h19p)`, and `A19 Pro (h18p)` (`mean_cos = 0.99885` vs FP32), paired with interleaved 3D MRoPE & multimodal injection in `qwen4_m6_hybrid_engine`.
@@ -390,12 +406,32 @@ Measured on physical **Mac Studio M3 Ultra (`h15d`, 60-core Apple9 GPU, `Q4H_M3U
 
 *(KV8 4K verified with exact `token_hash=19d0bf9efcf28e9c` and `PASSKEY PASS`: `2,383 t/s` cold prefill, `235.0 t/s` decode; `Q4H_M3U_OPT=0` parity verified with identical `token_hash`.)*
 
-### Native CoreAI ANE INT8 Vision Adapter (`v0.2.2`, 100% ANE-Placed, `mean_cos = 0.99885` vs FP32)
+### Apple M1 Max (`h13c`, 32-core Apple7 GPU, 64 GB, Resident MoE + MTP7)
+
+Measured on physical **MacBook Pro 16" M1 Max (`h13c`, 32-core Apple7 GPU, 400 GB/s peak / 314.7 GB/s measured read, macOS 27.2.1, 94W AC, `thermal=nominal`)** in Resident mode (`-ane_layers 0 -mtp 7 -moe_cache_mib 24000 -max_ctx 65536`, matched against Inco Splash on the exact same `IQ2_S` model; full report in [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md)):
+
+| Prompt | Context | Forge `FP16` Prefill | Forge `KV8` Prefill | Splash Prefill (`INT8`) | Forge `FP16` / `KV8` Decode | Splash Decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`tetris`** (512 tok) | 59 | 292.7 tok/s | 290.9 tok/s | — | **144.7 / 151.4 tok/s** | 116.2 tok/s |
+| **`c11`** (512 tok) | 62 | 286.3 tok/s | 296.0 tok/s | — | **91.9 / 91.0 tok/s** | 80.7 tok/s |
+| **`json`** (512 tok) | 69 | 282.8 tok/s | 285.5 tok/s | — | **145.0 / 139.5 tok/s** | 113.5 tok/s |
+| **`math`** (512 tok) | 50 | 265.5 tok/s | 265.4 tok/s | — | **108.8 / 109.0 tok/s** | 112.6 tok/s |
+| **`prose`** (512 tok) | 80 | 313.3 tok/s | 315.9 tok/s | — | **84.7 / 87.5 tok/s** | 81.4 tok/s |
+| **5-prompt short avg** | — | — | — | — | **115.0 / 115.7 tok/s** (`+14.7%`) | 100.9 tok/s |
+| **`prefill4k`** | 4,067 | **946.8 tok/s** | **1,011.1 tok/s** (`+87%`) | 540.2 tok/s | **115.9 / 121.7 tok/s** (`PASS`) | 99.9 tok/s |
+| **`prefill8k`** | 8,034 | **940.7 tok/s** | **966.2 tok/s** (`+88%`) | 515.2 tok/s | **133.1 / 142.9 tok/s** (`PASS`) | 70.9 tok/s |
+| **`prefill16k`** | 15,134 | **897.0 tok/s** | **933.1 tok/s** (`+90%`) | 491.9 tok/s | **138.0 / 121.5 tok/s** (`PASS`) | 70.1 tok/s |
+| **`prefill32k`** | 31,146 | **901.0 tok/s** | **910.9 tok/s** (`+94%`) | 469.1 tok/s | **121.5 / 98.4 tok/s** (`PASS`) | 88.8 tok/s |
+
+*(Run2 warm shown; `PASSKEY=OK` 16/16 across FP16 & KV8. Non-resident SLRU streaming also verified: M1 Base 8 GB sim `47.6 tok/s` `tetris`, M1 Pro 16 GB sim `743.5 tok/s` 4K prefill + `PASSKEY=OK`.)*
+
+### Native CoreAI ANE INT8 Vision Adapter (`v0.2.2–v0.2.3`, 100% ANE-Placed, `mean_cos = 0.99885` vs FP32)
 
 | Device (Chip / ANE Mode) | `n256` (64 tok) | `n576` (144 tok) | `n1024` (256 tok) | Comparison & Notes |
 | --- | ---: | ---: | ---: | --- |
 | **Apple M6 (`h18g`, Mode-2)** | **`14.10 ms`** | **`43.57 ms`** | **`111.72 ms`** (`124.5 ms` full) | **`1.85–3.84×` faster** than MPS FP16 (`54.1 / 104.3 / 206.2 ms`); end-to-end OCR `93.1 tok/s` decode |
 | **Apple M4 Pro (`h16s`, Mode-1)** | **`24.27 ms`** | **`84.15 ms`** | **`197.20 ms`** (`209.1 ms` full) | **`1.42–3.00×` faster** & **`91–180×` less RAM** (`10.6–23.5 MB` vs `1.9–2.1 GB`) than M4 Pro 20-core GPU (`cos=0.9995`) |
+| **Apple M1 Max (`h13c`, Mode-0)** | **`43.3 ms`** | **`128.9 ms`** | **`317.7 ms`** (`412.3 ms` cold 1st) | **`32%` faster** than M1 Max GPU at `n256` (`5.1×` faster cold 1st `n1024`, `-340 MB` RAM, `cos=0.9996`); end-to-end OCR `97.2 tok/s` decode |
 | **iPhone Duo (`h19p`, A20 Pro, Mode-2)** | — | — | **`205.7 ms`** (full) | End-to-end OCR: Prefill `88.6 t/s`, Decode `22.06 t/s` (`MTP5 4.14 t/c`), `RAM=3.07 GB`, 100% exact OCR |
 | **iPhone 17 Pro (`h18p`, A19 Pro, Mode-1)** | — | — | `342.6 ms` pre-opt (`1.90×` pipelined iOS opt) | End-to-end OCR (`iOS 27.4`): Prefill `47.1 t/s`, Decode `11.39 t/s` (`MTP5 4.40 t/c`), `RAM=3.42 GB`, 100% exact OCR |
 
@@ -404,13 +440,13 @@ Measured on physical **Mac Studio M3 Ultra (`h15d`, 60-core Apple9 GPU, `Q4H_M3U
 - **SwiftUI App, Vision Runtime, OpenAI Server, Gmail Connector & Local Agent Kernel:** [`Qwen4VisionEncoder.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4VisionEncoder.swift), [`export_qwen4_vision_coreai.py`](research/qwen4/export_qwen4_vision_coreai.py), [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`GmailConnector.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/GmailConnector.swift), [`AgentTaskScheduler.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/AgentTaskScheduler.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
 - **Standalone Metal 4 NAX + ClassLRU + Resident MoE + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
-- **Optimization, Benchmark & Expert-Prefetch Studies:** [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
+- **Optimization, Benchmark & Expert-Prefetch Studies:** [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md), [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md), [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
 
 ---
 
 ## Known Preview (`v0.2.x`) Limitations
 
-- **Supported Hardware & OS:** Supports **iPhone 15 Pro Max (`A17 Pro`)**, **iPhone 17 Pro / Pro Max (`A19 Pro`)**, **iPhone 18 Pro / Pro Max / Duo (`A20 Pro`)**, **iPad Pro (`M4`)** on **iOS/iPadOS 27.0+**, and **Apple Silicon Macs (`MacBook Neo A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** on **macOS 27.0+** using universal `.aimodel` bundles compiled natively on-device (or pure Metal 4 NAX / GPU on M3 Ultra & M5 Max).
+- **Supported Hardware & OS:** Supports **iPhone 15 Pro Max (`A17 Pro`)**, **iPhone 17 Pro / Pro Max (`A19 Pro`)**, **iPhone 18 Pro / Pro Max / Duo (`A20 Pro`)**, **iPad Pro (`M1 / M4 / M5`)** on **iOS/iPadOS 27.0+**, and **Apple Silicon Macs (`M1 / M1 Pro / M1 Max / M1 Ultra`, `MacBook Neo A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** on **macOS 27.0+** using universal `.aimodel` bundles compiled natively on-device (or pure Metal 4 NAX / GPU on M1, M3 Ultra & M5 Max, with native Mode-0 H13 ANE Vision on M1).
 - **Download Footprint (`~27.0–28.4 GB`):** Includes the `11.52 GB` `IQ4_NL` Engram PLE table, `13.39 GB` `IQ2_S` routed MoE backbone, `1.58 GB` `Q4_K` MTP5 drafter, `0.51 GB` `small_weights.bin`, and `0.13 GB` (`h18p`) or `1.54 GB` (`h19p`) of universal CoreAI ANE `.aimodel` bundles.
 - **Thermal & Long-Session Variance:** Sustained cold decode after very long prompts and thermal throttling under back-to-back long mobile prefills remain active areas of optimization.
 
