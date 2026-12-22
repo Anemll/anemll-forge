@@ -62,7 +62,7 @@ let hybridDefaultExpertCapMiB: Int = {
     let limitMB = hybridPhysFootprintMBPublic() + hybridAvailMemMBPublic()
     if limitMB > 0 && limitMB < 6700 {
         // Reserve 128 MiB SLRU headroom on 12 GB iOS NAX (A19 Pro / A20 Pro Duo) for the 65.6 MB 1-bit Hadamard head.
-        return (!hw.isMac && hw.hasNax && hw.physicalRamGB >= 10.0) ? 4416 : 4544
+        return (!hw.isMac && hw.hasMetalNax && hw.physicalRamGB >= 10.0) ? 4416 : 4544
     }
     return 4800
 }()
