@@ -1626,7 +1626,7 @@ actor Qwen4HybridSession {
         return (chunks, ls)
     }
 
-    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = HardwareProfile.current().defaultGpuDecodeShared, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil, onCacheStageProgress: (@Sendable (Int, Int, String) -> Void)? = nil) async throws {
+    init(moeCacheMiB: Int = hybridDefaultExpertCapMiB, maxCtx: Int = 16384, aneLayers: Int = Qwen4HybridSession.defaultAneLayers, aneMaskOverride: UInt64? = nil, aneQuant: String = "int8", longPrefill: HybridLongPrefill = .automatic, kvCacheFormat: HybridKVCacheFormat = .fp16, gpuDecodeShared: Bool = HardwareProfile.current().defaultGpuDecodeShared, decodeSharedMode: HybridDecodeSharedMode? = nil, pinExpertCache: Bool = false, preemptPrefetchMode: Int = 0, naxInt8Prefill: Bool? = nil, onProgress: @escaping @Sendable (String) -> Void, onCacheRecompileNotice: (@Sendable (String) -> Void)? = nil, onCacheStageProgress: (@Sendable (Int, Int, String) -> Void)? = nil) async throws {
         let hwProfile = HardwareProfile.current()
         // Keep interactive defaults aligned with CLI: 1500 us SharedEvent poll window prevents XNU CLPC
         // from demoting low-duty-cycle waitUntilCompleted() decode threads to E-cores on sustained runs;
@@ -1635,6 +1635,13 @@ actor Qwen4HybridSession {
         setenv("Q4H_SPIN_US", "\(hwProfile.defaultSpinUs)", 0)
         setenv("Q4H_POLL_NS", "6000", 0)
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", hwProfile.aneBondedMode, 1)
+        if let i8Prefill = naxInt8Prefill {
+            if i8Prefill {
+                unsetenv("Q4H_I8_PREFILL")
+            } else {
+                setenv("Q4H_I8_PREFILL", "0", 1)
+            }
+        }
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
         for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {

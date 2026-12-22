@@ -166,6 +166,12 @@ final class HybridChatViewModel: ObservableObject {
         let hw = HardwareProfile.current()
         return (hw.isMac && hw.physicalRamGB < 10.0) ? .kv8 : .fp16
     }()
+    @Published var naxInt8Prefill: Bool = {
+        if UserDefaults.standard.object(forKey: "q4_nax_i8_prefill_v1") != nil {
+            return UserDefaults.standard.bool(forKey: "q4_nax_i8_prefill_v1")
+        }
+        return true
+    }()
     /// `0` = Auto (scales dynamically with Context Window and Thinking Level); otherwise explicit token cap (128...16384).
     @Published var maxOutputTokens: Int = {
         guard UserDefaults.standard.object(forKey: "q4_ane_max_out_tokens") != nil else { return 0 }
@@ -784,6 +790,7 @@ final class HybridChatViewModel: ObservableObject {
         decodeSharedMode newDecodeSharedMode: HybridDecodeSharedMode,
         pinExpertCache newPinExpertCache: Bool,
         preemptPrefetchMode newPreemptPrefetchMode: Int? = nil,
+        naxInt8Prefill newNaxInt8Prefill: Bool? = nil,
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(minSelectableTotalRamGB, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
@@ -793,11 +800,13 @@ final class HybridChatViewModel: ObservableObject {
         let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
         let clampedPrefetch = max(0, min(3, newPreemptPrefetchMode ?? preemptPrefetchMode))
         let effKvFmt = newKvFormat ?? kvCacheFormat
+        let effInt8Prefill = newNaxInt8Prefill ?? naxInt8Prefill
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
             || (validCtx > 16384 && newPrefill != longPrefill)
             || effKvFmt != kvCacheFormat
             || newDecodeSharedMode != decodeSharedMode
+            || effInt8Prefill != naxInt8Prefill
         let thinkingChanged = (newThinking != thinkingLevel)
         let pinChanged = (newPinExpertCache != pinExpertCache)
         let prefetchChanged = (clampedPrefetch != preemptPrefetchMode)
@@ -811,6 +820,7 @@ final class HybridChatViewModel: ObservableObject {
         decodeSharedMode = newDecodeSharedMode
         pinExpertCache = newPinExpertCache
         preemptPrefetchMode = clampedPrefetch
+        naxInt8Prefill = effInt8Prefill
 
         UserDefaults.standard.set(clampedRam, forKey: "q4_ane_target_total_ram_gb")
         UserDefaults.standard.set(validCtx, forKey: "q4_ane_max_ctx")
@@ -822,6 +832,7 @@ final class HybridChatViewModel: ObservableObject {
         UserDefaults.standard.set(newDecodeSharedMode == .gpu, forKey: "q4_gpu_decode_shared_v4")
         UserDefaults.standard.set(newPinExpertCache, forKey: "q4_pin_expert_cache_v2")
         UserDefaults.standard.set(clampedPrefetch, forKey: "q4_preempt_prefetch_mode_v2")
+        UserDefaults.standard.set(effInt8Prefill, forKey: "q4_nax_i8_prefill_v1")
 
         if needsEngineReload && reloadIfNeeded {
             unloadEngine()
@@ -919,6 +930,7 @@ final class HybridChatViewModel: ObservableObject {
         let gpuShared = (sharedMode == .gpu)
         let pinCache = pinExpertCache
         let prefetchMode = preemptPrefetchMode
+        let int8Prefill = naxInt8Prefill
         statusText = String(format: "Loading Qwen4-35B-A3B Engine (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let loadStart = CFAbsoluteTimeGetCurrent()
         let box = WeakVMBox(self)
@@ -983,6 +995,7 @@ final class HybridChatViewModel: ObservableObject {
                     decodeSharedMode: sharedMode,
                     pinExpertCache: pinCache,
                     preemptPrefetchMode: prefetchMode,
+                    naxInt8Prefill: int8Prefill,
                     onProgress: { progress in
                         Task { @MainActor in
                             guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
@@ -5355,6 +5368,7 @@ private struct RamBudgetSheet: View {
     @State private var draftDecodeSharedMode: HybridDecodeSharedMode = .adaptive
     @State private var draftPinExpertCache = true
     @State private var draftPreemptPrefetchMode = 0
+    @State private var draftNaxInt8Prefill = true
     @State private var draftThinking: Qwen4ThinkingLevel = .off
     @State private var showGmailSetupHelp = false
     @State private var showGmailAdvancedConfig = false
@@ -5386,6 +5400,7 @@ private struct RamBudgetSheet: View {
             || (draftMaxCtx > 16384 && draftLongPrefill != vm.longPrefill)
             || draftKvFormat != vm.kvCacheFormat
             || draftDecodeSharedMode != vm.decodeSharedMode
+            || draftNaxInt8Prefill != vm.naxInt8Prefill
     }
 
     // Stage the two measured chat configurations. Apply owns persistence
@@ -5409,6 +5424,7 @@ private struct RamBudgetSheet: View {
             decodeSharedMode: draftDecodeSharedMode,
             pinExpertCache: draftPinExpertCache,
             preemptPrefetchMode: draftPreemptPrefetchMode,
+            naxInt8Prefill: draftNaxInt8Prefill,
             reloadIfNeeded: vm.isLoaded || ModelWeightsManager.hasAllRequiredWeights()
         )
         dismiss()
@@ -5879,6 +5895,17 @@ private struct RamBudgetSheet: View {
                     #endif
                 }
 
+                if vm.activeHardwareProfile.hasMetalNax && vm.activeHardwareProfile.ramBudget.supportsHardwiredResident {
+                    Section {
+                        Toggle("INT8 NAX Prefill Activations (Default)", isOn: $draftNaxInt8Prefill)
+                            .tint(.cyan)
+                    } header: {
+                        Text("Metal 4 NAX Prefill")
+                    } footer: {
+                        Text("Runs prefill on Metal 4 NAX INT8 matrix units (+15–57% faster 4K–16K prefill; −0.0006 loss delta, 96.9% top-1 vs 98.1% FP16 noise floor). Turn off to use pure FP16 prefill activations & weights (reloads engine).")
+                    }
+                }
+
                 if ModelWeightsManager.isSupportedIphoneA20 {
                     Section {
                         Picker("Decode shared experts", selection: $draftDecodeSharedMode) {
@@ -6240,6 +6267,7 @@ private struct RamBudgetSheet: View {
                 draftDecodeSharedMode = vm.decodeSharedMode
                 draftPinExpertCache = vm.pinExpertCache
                 draftPreemptPrefetchMode = vm.preemptPrefetchMode
+                draftNaxInt8Prefill = vm.naxInt8Prefill
             }
         }
         #if os(macOS)
