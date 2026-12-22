@@ -5136,6 +5136,7 @@ kernel void gdn_recur_norm_gate_kernel(
     threadgroup float sh_k[128];
     threadgroup float sh_v[32];
     threadgroup float sh_tmp[4][32];
+    threadgroup float sh_out[4][32];
     threadgroup float sh_q2[4];
     threadgroup float sh_k2[4];
     threadgroup float sh_bg[2];
@@ -5200,11 +5201,11 @@ kernel void gdn_recur_norm_gate_kernel(
             p_o = fma(sh_q[dk0 + i + 2], s2, p_o);
             p_o = fma(sh_q[dk0 + i + 3], s3, p_o);
         }
-        sh_tmp[ck][lane] = p_o;
+        sh_out[ck][lane] = p_o;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (ck == 0) {
-            gdn_out[(size_t)t * 4096 + h * 128 + dv] = sh_tmp[0][lane] + sh_tmp[1][lane] + sh_tmp[2][lane] + sh_tmp[3][lane];
+            gdn_out[(size_t)t * 4096 + h * 128 + dv] = sh_out[0][lane] + sh_out[1][lane] + sh_out[2][lane] + sh_out[3][lane];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
