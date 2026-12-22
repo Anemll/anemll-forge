@@ -462,7 +462,44 @@ Measured on physical **MacBook Pro 16" M1 Max (`h13c`, 32-core Apple7 GPU, 400 G
 - **SwiftUI App, Vision Runtime, OpenAI Server, Gmail Connector & Local Agent Kernel:** [`Qwen4VisionEncoder.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4VisionEncoder.swift), [`export_qwen4_vision_coreai.py`](research/qwen4/export_qwen4_vision_coreai.py), [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`GmailConnector.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/GmailConnector.swift), [`AgentTaskScheduler.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/AgentTaskScheduler.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
 - **Standalone Metal 4 NAX + ClassLRU + Resident MoE + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
-- **Optimization, Benchmark & Expert-Prefetch Studies:** [`M6_C_OPTIMIZE.md`](research/qwen4/M6_C_OPTIMIZE.md), [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md), [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md), [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
+- **Optimization, Benchmark & Expert-Prefetch Studies:** [`GPU_PROFILING.md`](research/qwen4/GPU_PROFILING.md), [`profile_mac_gpu.sh`](research/qwen4/profile_mac_gpu.sh), [`M6_C_OPTIMIZE.md`](research/qwen4/M6_C_OPTIMIZE.md), [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md), [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md), [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
+
+---
+
+## Profiling & Submitting Mac GPU Results
+
+Want to benchmark your Apple Silicon Mac (M5 Ultra, M5 Max, M5, M6, M3 Ultra, M1 Max, etc.) and help tune kernel dispatches for your hardware? Use the standardized GPU profiling script [`research/qwen4/profile_mac_gpu.sh`](research/qwen4/profile_mac_gpu.sh) and full human + AI agent guide [`research/qwen4/GPU_PROFILING.md`](research/qwen4/GPU_PROFILING.md).
+
+### 1. Run the Profiler
+```bash
+# Full suite (builds Release AnemllForgeMac, runs clean FP16/KV8 decode + 4K/16K/64K prefill + isolated GPU stage profiles):
+./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
+
+# Or reuse an already-installed /Applications/AnemllForgeMac.app:
+./research/qwen4/profile_mac_gpu.sh
+
+# Fast ~2-minute smoke profile (skips 64K & prose/tetris):
+./research/qwen4/profile_mac_gpu.sh --quick
+```
+
+Every run writes a timestamped folder `forge_profile_<chip>_<timestamp>/` containing two **privacy-sanitized** files (automatically scrubbing `/Users/<name>` paths and omitting hostnames/usernames):
+- **`profile_results.json`** (`schema_version: 1`) — structured decode, prefill, `PASSKEY`, 40-layer verify `by_T`, 1-step MTP drafter µs, GPU busy/idle gap, and 4K/64K prefill stage metrics.
+- **`SUMMARY.md`** — human-readable Markdown tables plus an embedded collapsible copy of `profile_results.json`.
+
+### 2. Submit Results
+- **GitHub Issue (1 command via `gh`, or add `--submit` to the command above):**
+  ```bash
+  gh issue create -R Anemll/anemll-forge \
+    --title "GPU Profile: $(sysctl -n machdep.cpu.brand_string) @ $(git rev-parse --short HEAD)" \
+    --body-file ./forge_profile_*/SUMMARY.md
+  ```
+- **GitHub Gist (best for X / Discord replies):**
+  ```bash
+  gh gist create ./forge_profile_*/SUMMARY.md ./forge_profile_*/profile_results.json
+  ```
+- **Browser / PR / Email:** Paste `SUMMARY.md` into a [new GitHub Issue](https://github.com/Anemll/anemll-forge/issues/new), attach `profile_results.json`, or open a PR adding `results/profiles/<chip>_<cores>c_<ram>gb_<sha>.json`.
+
+See [`research/qwen4/GPU_PROFILING.md`](research/qwen4/GPU_PROFILING.md) for thermal/power guidelines, the full JSON schema, and a copy-pasteable runbook for autonomous AI coding agents.
 
 ---
 
