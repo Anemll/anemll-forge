@@ -2146,6 +2146,7 @@ struct q4_m4_state {
     // Resident NAX Macs that run the M5 Max prefill paths: Max / Ultra, and the M6 (12 cores, measured 21 Dec 2026:
     // 4K prefill 1,228 -> 1,505 tok/s). The FP16 weight cache stays off on the M6: no gain there, 2.8 GB more footprint.
     bool                         nax_resident_opt    = false;
+    bool                         resident_decode_opt = false; // NAX + non-NAX resident Macs (M1/M2/M3/M4/M5/M6): hardware-agnostic v0.2.4 decode wins
     int                          i8_prefill          = 0;     // M6: INT8 prefill products (Q4H_I8_PREFILL bits: 1 experts, 2 dense, 4 mHC mix, 8 FP16 router)
     id<MTLComputePipelineState>  pso_i8_quant = nil, pso_i8_quant_f16 = nil, pso_i8_dense = nil, pso_i8_deq[32] = {}, pso_i8_pack = nil, pso_i8_gu[32] = {}, pso_i8_down[32] = {}, pso_i8_hc_comb[3] = {}, pso_i8_hc_down = nil, pso_i8_hc_up = nil, pso_pf_router = nil;
     id<MTLBuffer>                buf_i8_x = nil, buf_i8_w = nil, buf_i8_moe = nil, buf_i8_hc = nil;
@@ -8386,7 +8387,11 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
         s->nax_resident_opt = eng->has_nax && eng->all_experts_resident &&
                               (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
-        { const char *sc = getenv("Q4H_SPLIT_COMMIT"); s->split_commit = s->nax_resident_opt && (!sc || atoi(sc));
+        s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
+        s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
+        s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || s->is_m1_mac || s->is_a18_mac);
+        s->resident_decode_opt = s->nax_resident_opt || (!eng->has_nax && eng->all_experts_resident && !s->is_a18_mac);
+        { const char *sc = getenv("Q4H_SPLIT_COMMIT"); s->split_commit = sc ? atoi(sc) != 0 : s->resident_decode_opt;
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
           if (s->split_commit && !s->ple_group) s->ple_group = dispatch_group_create(); }
         const char *layout = getenv("Q4H_M6_LAYOUT");
@@ -8397,9 +8402,6 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 3 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
         // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
-        s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
-        s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
-        s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || s->is_m1_mac || s->is_a18_mac);
         const char *amx_env = getenv("Q4H_A18_AMX");
         s->a18_amx = amx_env ? (atoi(amx_env) != 0) : s->is_a18_mac;
         if (s->a18_amx) {
@@ -8500,7 +8502,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     if (want_nax) printf("[q4h_m4] NAX prefill attention keys=%zu duo=%d layer_views=%d\n",
                          size_t(s->qsa_prefill_keys), s->duo_defaults, s->decode_layer_views);
     s->mma_lib = lib;
-        if (const char *eq = getenv("Q4H_EH_Q8"); (eq ? atoi(eq) != 0 : s->nax_resident_opt) && eng->small_map.count("blk.40.nextn.eh_proj.weight")) {
+        if (const char *eq = getenv("Q4H_EH_Q8"); (eq ? atoi(eq) != 0 : s->resident_decode_opt) && eng->small_map.count("blk.40.nextn.eh_proj.weight")) {
             const __fp16 *w = (const __fp16 *)((const uint8_t *)eng->buf_small.contents + eng->small_map.at("blk.40.nextn.eh_proj.weight").offset);
             const int K = 2 * Q4_D, nb = K / 32; const size_t rb = q4_row_size(Q4_TYPE_Q8_0, K); s->buf_eh_q8 = [eng->dev newBufferWithLength:rb * Q4_D options:MTLResourceStorageModeShared];
             uint8_t *out = (uint8_t *)s->buf_eh_q8.contents;
@@ -8511,14 +8513,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                     for (int i = 0; i < 32; ++i) ((int8_t *)o)[2 + i] = (int8_t)std::clamp((int)lrintf((float)x[i] * inv), -127, 127);
                 } });
         }
-        if (const char *mg = getenv("Q4H_MTP_GATE"); (mg ? atoi(mg) != 0 : s->nax_resident_opt)) if (auto f = [lib newFunctionWithName:@"q4_mtp_gate"]) {
+        if (const char *mg = getenv("Q4H_MTP_GATE"); (mg ? atoi(mg) != 0 : s->resident_decode_opt)) if (auto f = [lib newFunctionWithName:@"q4_mtp_gate"]) {
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
-        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : s->nax_resident_opt)) { int n = 0;
+        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : s->resident_decode_opt)) { int n = 0;
             for (int t = 2; t <= 4; ++t) if (auto f = [lib newFunctionWithName:[NSString stringWithFormat:@"hc_down_vrow_%d_2", t]]) n += (s->pso_hc_down_vrow[t] = [eng->dev newComputePipelineStateWithFunction:f error:nil]) != nil;
             printf("[q4h_m4] exact-row hyper-connection kernels: %d of 3\n", n); }
-        if (const char *vr = getenv("Q4H_VROW"); (vr ? atoi(vr) != 0 : s->nax_resident_opt) && s->mma_lib) {
+        if (const char *vr = getenv("Q4H_VROW"); (vr ? atoi(vr) != 0 : s->resident_decode_opt) && s->mma_lib) {
             static const struct { int tp, rows; NSString *tag; } k[] = {{Q4_TYPE_IQ4_XS, 2, @"iq4_xs"}, {Q4_TYPE_Q4_K, 2, @"q4_K"}, {Q4_TYPE_Q5_K, 2, @"q5_K"}, {Q4_TYPE_Q5_K, 3, @"q5_K"},
                                                                         {Q4_TYPE_Q8_0, 2, @"q8_0"}, {Q4_TYPE_Q8_0, 3, @"q8_0"}, {Q4_TYPE_Q8_0, 4, @"q8_0"}};
             for (auto &v : k) if (auto f = [s->mma_lib newFunctionWithName:[NSString stringWithFormat:@"q4_vrow_%@_%d", v.tag, v.rows]]) s->pso_vrow[v.tp][v.rows] = [eng->dev newComputePipelineStateWithFunction:f error:nil];
@@ -8890,7 +8892,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *m3u_sp_env = getenv("Q4H_M3U_QSA_SPARSE");
         if ((s->nax_qsa_sparse || !m3u_sp_env || atoi(m3u_sp_env) != 0) && s->pso_gate_split_reduce) {
             const char *so = getenv("Q4H_QSA_SORTED");   // block lists in a fixed order: repeatable output
-            const bool sel_sorted = s->nax_resident_opt && (!so || atoi(so)) && s->max_ctx <= 131072;
+            const bool sel_sorted = (so ? atoi(so) != 0 : s->resident_decode_opt) && s->max_ctx <= 131072;
             printf("[q4h_m4] sparse attention block order: %s (max_ctx %d)\n", sel_sorted ? "sorted" : "as found", (int)s->max_ctx);
             s->pso_m3u_idx_pool       = mk("qsa_index_pool");
             s->pso_m3u_idx_qbatch     = mk("qsa_index_query_batch_m3u");
@@ -8922,7 +8924,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
 #else
         const bool ios_nax_12g = false;
 #endif
-        s->head1b_want = h1 ? atoi(h1) != 0 : (s->nax_resident_opt || ios_nax_12g);
+        s->head1b_want = h1 ? atoi(h1) != 0 : (s->resident_decode_opt || ios_nax_12g);
         if (s->head1b_want) {
             s->pso_h1_rotate = mk("h1_rotate"); s->pso_h1_exact = mk("h1_exact");
             s->pso_h1_best = mk("h1_best"); s->pso_h1_best_draft = mk("h1_best_draft");
@@ -13880,7 +13882,7 @@ int q4h_m4_hybrid_mtp_draft_batch(
     static int s_mtp_early = -1;
     if (s_mtp_early < 0) {
         const char *e = getenv("Q4H_MTP_EARLY");
-        s_mtp_early = e ? atoi(e) : (s->has_nax && !s->is_wide_gpu ? 1 : 0);
+        s_mtp_early = e ? atoi(e) : (((s->has_nax && !s->is_wide_gpu) || s->is_m1_mac) ? 1 : 0);
     }
     // Gated: all steps in one command buffer, step k+1 switched off on the GPU by the margin of draft k. `bad` counts dispatches the
     // table cannot express; one of them disables the gate for the session and the step loop below runs instead.
