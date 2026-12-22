@@ -1823,6 +1823,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState> pso_gdn_save_qkv    = nil;
     id<MTLComputePipelineState> pso_gdn_conv_rb     = nil;
     id<MTLComputePipelineState> pso_gdn_recur       = nil;
+    id<MTLComputePipelineState> pso_gdn_recur_w8    = nil; // 256-TG decode GDN recurrence for Ultra GPUs (Q4H_GDN_REC_W8)
     id<MTLComputePipelineState> pso_gdn_chunk16     = nil;
     id<MTLComputePipelineState> pso_gdn_norm_gate   = nil;
     id<MTLComputePipelineState> pso_gdn_rec_rb      = nil;
@@ -2143,6 +2144,7 @@ struct q4_m4_state {
     bool                         is_wide_a9_resident = false;
     bool                         is_resident_mac     = false;
     bool                         is_wide_gpu         = false;
+    bool                         is_ultra            = false; // M1/M2/M3/M5 Ultra (60-80 core dual-die GPU)
     // Resident NAX Macs that run the M5 Max prefill paths: Max / Ultra, and the M6 (12 cores, measured 21 Dec 2026:
     // 4K prefill 1,228 -> 1,505 tok/s). The FP16 weight cache stays off on the M6: no gain there, 2.8 GB more footprint.
     bool                         nax_resident_opt    = false;
@@ -2220,6 +2222,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_m3u_gdn_prep    = nil;   // M3U in-place GDN Q/K L2-norm + beta/log_g
     id<MTLComputePipelineState>  pso_m3u_gdn_c8      = nil;   // M3U register-resident C=8 GDN recurrence
     id<MTLComputePipelineState>  pso_m3u_gdn_pipe12  = nil;   // M3U software-pipelined 12-tok FP32-state GDN recurrence
+    id<MTLComputePipelineState>  pso_m3u_gdn_pipe12_w16 = nil; // 512-TG pipelined-12 GDN recurrence for 60-80c Ultra GPUs (Q4H_GDN_PIPE12_W16)
     id<MTLComputePipelineState>  pso_m3u_mhc_comb_moe    = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_comb_single = nil;
     id<MTLComputePipelineState>  pso_m3u_mhc_norm        = nil;
@@ -6936,10 +6939,33 @@ static void m4_save_prefill_h(q4h_engine_t *eng, q4_m4_state *s, int T) {
     }
 }
 
+static inline void m4_encode_gdn_recur_decode(
+        const q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
+        const M4LayerWeights &L, int g, int rd_ping, int wr_ping, const GdnArgsHost &ga) {
+    const bool w8 = (s->pso_gdn_recur_w8 != nil);
+    [enc setComputePipelineState:(w8 ? s->pso_gdn_recur_w8 : s->pso_gdn_recur)];
+    [enc setBuffer:s->buf_conv_out                         offset:0 atIndex:0];
+    [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
+    [enc setBuffer:s->buf_ba                               offset:0 atIndex:2];
+    [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]          offset:L.ssm_a.off    atIndex:3];
+    [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]         offset:L.ssm_dt.off   atIndex:4];
+    [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:5];
+    [enc setBuffer:s->gdn_rec_state[rd_ping][g]            offset:0 atIndex:6];
+    [enc setBuffer:s->gdn_rec_state[wr_ping][g]            offset:0 atIndex:7];
+    [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:8];
+    [enc setBuffer:s->gdn_step_kvbg[g]                     offset:0 atIndex:9];
+    [enc setBytes:&ga length:sizeof(ga) atIndex:10];
+    if (w8) {
+        [enc dispatchThreadgroups:MTLSizeMake(32, 8, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    }
+}
+
 static inline void m4_encode_gdn_recur_chunk(
         q4_m4_state *s, id<MTLComputeCommandEncoder> enc,
         const M4LayerWeights &L, int g, int rd_ping, int wr_ping, const GdnArgsHost &ga) {
-    if ((s->m3u_opt || (s->nax_gdn && ga.T >= 256u)) && s->pso_m3u_gdn_prep && (s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) {   // NAX: long prefill chunks only
+    if ((s->m3u_opt || (s->nax_gdn && ga.T >= 256u)) && s->pso_m3u_gdn_prep && (s->pso_m3u_gdn_pipe12_w16 || s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) {   // NAX: long prefill chunks only
         const uint32_t uT = ga.T;
         [enc setComputePipelineState:s->pso_m3u_gdn_prep];
         [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
@@ -6949,6 +6975,17 @@ static inline void m4_encode_gdn_recur_chunk(
         [enc setBytes:&uT length:4 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(32, uT, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         m4_conc_barrier(enc);
+        if (s->pso_m3u_gdn_pipe12_w16) {
+            [enc setComputePipelineState:s->pso_m3u_gdn_pipe12_w16];
+            [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
+            [enc setBuffer:s->buf_ba                         offset:0 atIndex:1];
+            [enc setBuffer:s->gdn_rec_state[rd_ping][g]      offset:0 atIndex:2];
+            [enc setBuffer:s->gdn_rec_state[wr_ping][g]      offset:0 atIndex:3];
+            [enc setBuffer:s->buf_gdn_out                    offset:0 atIndex:4];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(16, 32, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            return;
+        }
         if (s->pso_m3u_gdn_pipe12) {
             [enc setComputePipelineState:s->pso_m3u_gdn_pipe12];
             [enc setBuffer:s->buf_conv_out                   offset:0 atIndex:0];
@@ -7249,19 +7286,7 @@ static void m4_forward_trunk(
             if (((T >= 32 && s->pso_gdn_chunk16) || (T >= 16 && s->m3u_opt && s->pso_m3u_gdn_c8)) && !save_gdn_rb) {
                 m4_encode_gdn_recur_chunk(s, enc, L, g, rd_ping, wr_ping, ga);
             } else {
-                [enc setComputePipelineState:s->pso_gdn_recur];
-                [enc setBuffer:s->buf_conv_out                         offset:0 atIndex:0];
-                [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
-                [enc setBuffer:s->buf_ba                               offset:0 atIndex:2];
-                [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]          offset:L.ssm_a.off    atIndex:3];
-                [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]         offset:L.ssm_dt.off   atIndex:4];
-                [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:5];
-                [enc setBuffer:s->gdn_rec_state[rd_ping][g]            offset:0 atIndex:6];
-                [enc setBuffer:s->gdn_rec_state[wr_ping][g]            offset:0 atIndex:7];
-                [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:8];
-                [enc setBuffer:s->gdn_step_kvbg[g]                     offset:0 atIndex:9];
-                [enc setBytes:&ga length:sizeof(ga) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                m4_encode_gdn_recur_decode(s, enc, L, g, rd_ping, wr_ping, ga);
             }
 
             [enc setComputePipelineState:s->pso_gdn_norm_gate];
@@ -8389,7 +8414,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->is_resident_mac     = eng->mmap_direct_experts;
     {
         NSString *gname = eng->dev.name ?: @"";
-        s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
+        s->is_ultra = [gname containsString:@"Ultra"];
+        s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || s->is_ultra;
         s->nax_resident_opt = eng->has_nax && eng->all_experts_resident &&
                               (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
         s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
@@ -8772,6 +8798,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_gdn_save_qkv       = mk("gdn_save_qkv_kernel");
     s->pso_gdn_conv_rb        = mk("gdn_conv_rollback_kernel");
     s->pso_gdn_recur          = mk("gdn_recur_norm_gate_kernel");
+    {
+        const char *gw8 = getenv("Q4H_GDN_REC_W8");
+        if (gw8 ? (atoi(gw8) != 0) : s->is_ultra) {
+            s->pso_gdn_recur_w8 = mk("gdn_recur_norm_gate_w8_kernel");
+            if (s->pso_gdn_recur_w8) printf("[q4h_m4] Ultra 256-TG decode GDN recurrence on (Q4H_GDN_REC_W8=1)\n");
+        }
+    }
     s->pso_gdn_chunk16        = mk("gdn_recur_chunk16_kernel");
     s->pso_gdn_norm_gate      = mk("gdn_norm_gate_inplace_kernel");
     s->pso_gdn_rec_rb         = mk("gdn_rec_rollback_kernel");
@@ -8793,9 +8826,15 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->nax_gdn = ng ? atoi(ng) : (s->nax_resident_opt ? 2 : 0);   // M5 Max resident: pipelined-12 by default
         if (s->nax_gdn) {
             s->pso_m3u_gdn_prep = mk("gdn_prep_qk_m3u");
-            if (s->nax_gdn == 2) s->pso_m3u_gdn_pipe12 = mk("gdn_recur_pipe12_m3u");
-            else                 s->pso_m3u_gdn_c8     = mk("gdn_recur_c8_m3u");
-            if (!s->pso_m3u_gdn_prep || !(s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) s->nax_gdn = 0;
+            if (s->nax_gdn == 2) {
+                s->pso_m3u_gdn_pipe12 = mk("gdn_recur_pipe12_m3u");
+                const char *gp16 = getenv("Q4H_GDN_PIPE12_W16");
+                if (gp16 ? (atoi(gp16) != 0) : s->is_ultra) {
+                    s->pso_m3u_gdn_pipe12_w16 = mk("gdn_recur_pipe12_w16");
+                    if (s->pso_m3u_gdn_pipe12_w16) printf("[q4h_m4] Ultra 512-TG prefill GDN pipe12 on (Q4H_GDN_PIPE12_W16=1)\n");
+                }
+            } else s->pso_m3u_gdn_c8 = mk("gdn_recur_c8_m3u");
+            if (!s->pso_m3u_gdn_prep || !(s->pso_m3u_gdn_pipe12_w16 || s->pso_m3u_gdn_pipe12 || s->pso_m3u_gdn_c8)) s->nax_gdn = 0;
             printf("[q4h_m4] NAX GDN recurrence variant %d\n", s->nax_gdn);
         }
     }
@@ -8830,8 +8869,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_m3u_gdn_prep        = mk("gdn_prep_qk_m3u");
         s->pso_m3u_gdn_c8          = mk("gdn_recur_c8_m3u");
         const char *m3u_gp_env     = getenv("Q4H_M3U_GDN_PIPE");
-        if (!m3u_gp_env || atoi(m3u_gp_env) != 0)
+        if (!m3u_gp_env || atoi(m3u_gp_env) != 0) {
             s->pso_m3u_gdn_pipe12  = mk("gdn_recur_pipe12_m3u");
+            const char *gp16 = getenv("Q4H_GDN_PIPE12_W16");
+            if (gp16 ? (atoi(gp16) != 0) : s->is_ultra) {
+                s->pso_m3u_gdn_pipe12_w16 = mk("gdn_recur_pipe12_w16");
+                if (s->pso_m3u_gdn_pipe12_w16) printf("[q4h_m4] Ultra 512-TG prefill GDN pipe12 on (Q4H_GDN_PIPE12_W16=1)\n");
+            }
+        }
         s->pso_m3u_mhc_comb_moe    = mk("mhc_combine_moe_sh_norm_f16_m3u");
         s->pso_m3u_mhc_comb_single = mk("mhc_combine_single_norm_f16_m3u");
         s->pso_m3u_mhc_norm        = mk("mhc_norm_f16_m3u");
@@ -11155,9 +11200,22 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
         int max_want = std::min(M4_PREFILL_MAX_T, ((n_tokens + 63) & ~63));
         const int cands[] = { M4_PREFILL_MAX_T, 2560, 2112, 1280, 512, 256 };
         if (eng->all_experts_resident) {
-            for (int c : cands) {
-                int cap = std::min(c, max_want);
+            const char *rc_env = getenv("Q4H_RESIDENT_PF_CAP");
+            const int res_max = rc_env
+                ? std::clamp(atoi(rc_env), 256, kMaxWide)
+                : ((s->is_wide_gpu && eng->has_nax && avail >= (24ULL << 30)) ? 8192 : M4_PREFILL_MAX_T);
+            int res_want = std::min(res_max, ((n_tokens + 63) & ~63));
+            const int res_cands[] = { res_max, M4_PREFILL_MAX_T, 2560, 2112, 1280, 512, 256 };
+            for (int c : res_cands) {
+                int cap = std::min(c, res_want);
                 if (cap > M4_MAX_T && avail >= scr_delta_bytes(cap) + kGuard) { step_cap = cap; break; }
+            }
+            if (step_cap > M4_PREFILL_MAX_T) {
+                static int last_wide_cap = 0;
+                if (step_cap != last_wide_cap) {
+                    last_wide_cap = step_cap;
+                    printf("[q4h_m4] wide resident prefill chunk cap=%d (Q4H_RESIDENT_PF_CAP)\n", step_cap);
+                }
             }
             if (step_cap > M4_MAX_T) m4_set_scratch_cap(eng, s, step_cap);
         } else {
@@ -11866,19 +11924,7 @@ static void m4_hybrid_run_gpu_layers_impl(
                         [penc setBytes:&ga length:sizeof(ga) atIndex:5];
                         [penc dispatchThreadgroups:MTLSizeMake(8192 / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                        [penc setComputePipelineState:s->pso_gdn_recur];
-                        [penc setBuffer:s->buf_conv_out                       offset:0 atIndex:0];
-                        [penc setBuffer:s->buf_qkvz                           offset:0 atIndex:1];
-                        [penc setBuffer:s->buf_ba                             offset:0 atIndex:2];
-                        [penc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]        offset:L.ssm_a.off    atIndex:3];
-                        [penc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]       offset:L.ssm_dt.off   atIndex:4];
-                        [penc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]     offset:L.ssm_norm.off atIndex:5];
-                        [penc setBuffer:s->gdn_rec_state[rd_ping][g]          offset:0 atIndex:6];
-                        [penc setBuffer:s->gdn_rec_state[wr_ping][g]          offset:0 atIndex:7];
-                        [penc setBuffer:s->buf_gdn_out                        offset:0 atIndex:8];
-                        [penc setBuffer:s->gdn_step_kvbg[g]                   offset:0 atIndex:9];
-                        [penc setBytes:&ga length:sizeof(ga) atIndex:10];
-                        [penc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                        m4_encode_gdn_recur_decode(s, penc, L, g, rd_ping, wr_ping, ga);
 
                         [penc setComputePipelineState:s->pso_gdn_norm_gate];
                         [penc setBuffer:s->buf_gdn_out                        offset:0 atIndex:0];
@@ -12094,19 +12140,7 @@ static void m4_hybrid_run_gpu_layers_impl(
                 if (m3u_short_pf_graph) {
                     m4_encode_gdn_recur_chunk(s, enc, L, g, rd_ping, wr_ping, ga);
                 } else {
-                    [enc setComputePipelineState:s->pso_gdn_recur];
-                    [enc setBuffer:s->buf_conv_out                       offset:0 atIndex:0];
-                    [enc setBuffer:s->buf_qkvz                           offset:0 atIndex:1];
-                    [enc setBuffer:s->buf_ba                             offset:0 atIndex:2];
-                    [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]        offset:L.ssm_a.off    atIndex:3];
-                    [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]       offset:L.ssm_dt.off   atIndex:4];
-                    [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]     offset:L.ssm_norm.off atIndex:5];
-                    [enc setBuffer:s->gdn_rec_state[rd_ping][g]          offset:0 atIndex:6];
-                    [enc setBuffer:s->gdn_rec_state[wr_ping][g]          offset:0 atIndex:7];
-                    [enc setBuffer:s->buf_gdn_out                        offset:0 atIndex:8];
-                    [enc setBuffer:s->gdn_step_kvbg[g]                   offset:0 atIndex:9];
-                    [enc setBytes:&ga length:sizeof(ga) atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                    m4_encode_gdn_recur_decode(s, enc, L, g, rd_ping, wr_ping, ga);
                 }
                 m4_conc_barrier(enc);
 
@@ -12599,19 +12633,7 @@ static void m4_hybrid_run_gpu_layers_impl(
             if (((T >= 32 && s->pso_gdn_chunk16) || (T >= 16 && s->m3u_opt && s->pso_m3u_gdn_c8)) && !save_gdn_rb) {
                 m4_encode_gdn_recur_chunk(s, enc, L, g, rd_ping, wr_ping, ga);
             } else {
-                [enc setComputePipelineState:s->pso_gdn_recur];
-                [enc setBuffer:s->buf_conv_out                         offset:0 atIndex:0];
-                [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
-                [enc setBuffer:s->buf_ba                               offset:0 atIndex:2];
-                [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]          offset:L.ssm_a.off    atIndex:3];
-                [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]         offset:L.ssm_dt.off   atIndex:4];
-                [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:5];
-                [enc setBuffer:s->gdn_rec_state[rd_ping][g]            offset:0 atIndex:6];
-                [enc setBuffer:s->gdn_rec_state[wr_ping][g]            offset:0 atIndex:7];
-                [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:8];
-                [enc setBuffer:s->gdn_step_kvbg[g]                     offset:0 atIndex:9];
-                [enc setBytes:&ga length:sizeof(ga) atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+                m4_encode_gdn_recur_decode(s, enc, L, g, rd_ping, wr_ping, ga);
             }
 
             [enc setComputePipelineState:s->pso_gdn_norm_gate];
@@ -12964,6 +12986,15 @@ static void m4_hybrid_run_gpu_layers_impl(
 
                     [enc endEncoding];
                     if (!shared_cb) {
+                        if (g_q4h_cb_prof) {
+                            const int lt = L.is_qsa ? 1 : 0;
+                            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                                if (c.GPUEndTime > c.GPUStartTime) {
+                                    std::lock_guard<std::mutex> hold(g_q4h_cb_mu);
+                                    s->pf_trunk_type_ms[lt] += (c.GPUEndTime - c.GPUStartTime) * 1000.0;
+                                }
+                            }];
+                        }
                         [cb commit];
                         last_cb = cb;
                     }
@@ -13887,7 +13918,7 @@ int q4h_m4_hybrid_mtp_draft_batch(
     static int s_mtp_early = -1;
     if (s_mtp_early < 0) {
         const char *e = getenv("Q4H_MTP_EARLY");
-        s_mtp_early = e ? atoi(e) : (((s->has_nax && !s->is_wide_gpu) || s->is_m1_mac) ? 1 : 0);
+        s_mtp_early = e ? atoi(e) : ((s->has_nax || s->is_m1_mac) ? 1 : 0);
     }
     // Gated: all steps in one command buffer, step k+1 switched off on the GPU by the margin of draft k. `bad` counts dispatches the
     // table cannot express; one of them disables the gate for the session and the step loop below runs instead.
@@ -14628,19 +14659,7 @@ static inline void m4_encode_gpu_gdn_slice(
     if ((T_slice >= 32 && s->pso_gdn_chunk16) || (T_slice >= 16 && s->m3u_opt && s->pso_m3u_gdn_c8)) {
         m4_encode_gdn_recur_chunk(s, enc, L, g, rd_ping, wr_ping, ga);
     } else {
-        [enc setComputePipelineState:s->pso_gdn_recur];
-        [enc setBuffer:s->buf_conv_out                         offset:0 atIndex:0];
-        [enc setBuffer:s->buf_qkvz                             offset:0 atIndex:1];
-        [enc setBuffer:s->buf_ba                               offset:0 atIndex:2];
-        [enc setBuffer:s->dense_bufs[L.ssm_a.buf_idx]          offset:L.ssm_a.off    atIndex:3];
-        [enc setBuffer:s->dense_bufs[L.ssm_dt.buf_idx]         offset:L.ssm_dt.off   atIndex:4];
-        [enc setBuffer:s->dense_bufs[L.ssm_norm.buf_idx]       offset:L.ssm_norm.off atIndex:5];
-        [enc setBuffer:s->gdn_rec_state[rd_ping][g]            offset:0 atIndex:6];
-        [enc setBuffer:s->gdn_rec_state[wr_ping][g]            offset:0 atIndex:7];
-        [enc setBuffer:s->buf_gdn_out                          offset:0 atIndex:8];
-        [enc setBuffer:s->gdn_step_kvbg[g]                     offset:0 atIndex:9];
-        [enc setBytes:&ga length:sizeof(ga) atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake(32, 4, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        m4_encode_gdn_recur_decode(s, enc, L, g, rd_ping, wr_ping, ga);
     }
 
     [enc setComputePipelineState:s->pso_gdn_norm_gate];
