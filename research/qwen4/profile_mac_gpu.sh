@@ -527,8 +527,13 @@ if p1_logs:
         )
     lines.append("")
 
-# Phase 2: Prefill
-p2_logs = sorted(glob.glob(os.path.join(out_dir, "p2_*.log")))
+# Phase 2: Prefill (sorted numerically by context length: 4k -> 16k -> 64k)
+def pf_sort_key(path):
+    base = os.path.basename(path)
+    m = re.search(r"prefill(\d+)k", base)
+    return (int(m.group(1)) if m else 999999, base)
+
+p2_logs = sorted(glob.glob(os.path.join(out_dir, "p2_*.log")), key=pf_sort_key)
 if p2_logs:
     lines.append("## Phase 2 — Prefill Sweep (Warm)")
     lines.append("| Case | Prompt tok | Prefill ms | Prefill tok/s | Post-PF Decode tok/s | PASSKEY | thermal |")
@@ -678,7 +683,6 @@ if pf64k_sites:
     r64 = parse_run(pf64k_sites, prefer_warm=False)
     d64["prefill_ms"] = r64.get("pf_ms")
     d64["prefill_tok_s"] = r64.get("pf_tps")
-    d64["passkey"] = r64.get("passkey")
     payload["gpu_profiles"]["prefill_64k_sites_i8_15"] = d64
 
 qsa_rep = {}
@@ -730,7 +734,7 @@ add_extract(
 add_extract(
     "64K Prefill GDN vs QSA Split & Idle Gaps — Q4H_I8_PREFILL=15",
     "p3_prof_pf64k_sites_i8_15",
-    ["trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "prefill:", "PASSKEY"],
+    ["trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "prefill:"],
 )
 
 for qname, qtitle in [
@@ -738,7 +742,7 @@ for qname, qtitle in [
     ("p3_prof_pf64k_qsa_select", "64K QSA Repeat: Block Select (5x)"),
     ("p3_prof_pf64k_qsa_attend", "64K QSA Repeat: Sparse Attend (5x)"),
 ]:
-    add_extract(qtitle, qname, ["prefill:", "PASSKEY"])
+    add_extract(qtitle, qname, ["prefill:"])
 
 with open(json_path, "w") as f:
     json.dump(payload, f, indent=2)
