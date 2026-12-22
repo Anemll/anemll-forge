@@ -255,6 +255,8 @@ echo ""
 echo "=== Phase 2: Clean Prefill Sweep ==="
 run_case "p2_prefill4k_fp16_i8def" "" \
     -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+    -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
 run_case "p2_prefill16k_fp16_i8def" "" \
     -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
 
@@ -432,13 +434,14 @@ if first_logs:
     t0 = open(first_logs[0], errors="replace").read()
     for ln in t0.splitlines():
         if any(k in ln for k in [
-            "Metal4 NAX=", "INT8 prefill:", "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
+            "Metal4 NAX=", "INT8 prefill:", "two-stage", "exact-row", "draft loop",
+            "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
         ]):
             banner.append(sanitize(ln))
             m_nax = re.search(r"Metal4 NAX=(\d+)", ln)
             if m_nax:
                 nax_enabled = (m_nax.group(1) == "1")
-    banner = banner[:24]
+    banner = banner[:30]
 
 # Structured JSON payload (sanitized, safe to email or upload publicly)
 payload = {
@@ -666,6 +669,13 @@ def parse_pf_stages(txt):
             "sum_s": float(m_busy.group(3)),
             "span_s": float(m_busy.group(4)),
         }
+    m_sites = re.search(r"\[q4h_m4\] gpu sites([^\n]+)", txt)
+    if m_sites:
+        sites = {}
+        for sm in re.finditer(r"(\d+):([^=\s]+)=([\d.]+)", m_sites.group(1)):
+            sites[sm.group(2)] = float(sm.group(3))
+        if sites:
+            out["gpu_sites_ms"] = sites
     return out
 
 pf4k_def = read("p3_prof_pf4k_i8def")
@@ -724,17 +734,17 @@ add_extract(
 add_extract(
     "4K Prefill GPU Stages — Default I8 (Q4H_PROFILE_PF=1)",
     "p3_prof_pf4k_i8def",
-    ["INT8 prefill:", "[PROFILE_PF", "[PF_STAGE", "trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "prefill:"],
+    ["INT8 prefill:", "[PROFILE_PF", "[PF_STAGE", "trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "gpu sites", "prefill:"],
 )
 add_extract(
     "4K Prefill GPU Stages — Q4H_I8_PREFILL=15 (Q4H_PROFILE_PF=1)",
     "p3_prof_pf4k_i8_15",
-    ["INT8 prefill:", "[PROFILE_PF", "[PF_STAGE", "trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "prefill:"],
+    ["INT8 prefill:", "[PROFILE_PF", "[PF_STAGE", "trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "gpu sites", "prefill:"],
 )
 add_extract(
     "64K Prefill GDN vs QSA Split & Idle Gaps — Q4H_I8_PREFILL=15",
     "p3_prof_pf64k_sites_i8_15",
-    ["trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "prefill:"],
+    ["trunk by layer type:", "gpu busy buffers=", "gpu idle gaps:", "gpu sites", "prefill:"],
 )
 
 for qname, qtitle in [
