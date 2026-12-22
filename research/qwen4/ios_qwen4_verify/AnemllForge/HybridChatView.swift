@@ -1580,7 +1580,10 @@ final class HybridChatViewModel: ObservableObject {
                                 }
                             } else {
                                 vm.pendingStreamText = ""
-                                vm.messages[assistantIdx].text = keepHTML.map { $0 + "\n\n" } ?? ""
+                                // Never seed verified HTML before a thinking round: the round streams raw
+                                // thinking ending in `</think>`, which would swallow any pre-seeded HTML
+                                // into the collapsed Thinking box. Turn-end recovery re-attaches it after `</think>`.
+                                vm.messages[assistantIdx].text = (!roundExpectsThinking ? keepHTML.map { $0 + "\n\n" } : nil) ?? ""
                             }
                             vm.messages[assistantIdx].expectsThinking = roundExpectsThinking
                         }
@@ -2023,6 +2026,7 @@ final class HybridChatViewModel: ObservableObject {
             let finalPos = await sess.currentPos
             await MainActor.run {
                 if let vm = box.vm, vm.activeReply === reply {
+                    let latestDraftHTML = vm.activeHTMLMessageText
                     vm.activeReply = nil
                     vm.activeHTMLMessageText = nil
                     vm.trickleTask?.cancel()
@@ -2039,10 +2043,25 @@ final class HybridChatViewModel: ObservableObject {
                         if !last.text.isEmpty {
                             message.text.append(last.text)
                         }
-                        if let verifiedHTML = finalVerifiedHTML,
+                        let resolvedVerifiedHTML: String? = {
+                            if let draft = latestDraftHTML, Self.extractLastHTMLBlock(from: draft) != nil {
+                                return draft
+                            }
+                            return finalVerifiedHTML
+                        }()
+                        if let verifiedHTML = resolvedVerifiedHTML,
                            Self.extractLastHTMLBlock(from: message.text, expectsThinking: message.expectsThinking) == nil {
-                            let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                            message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
+                            if let endThink = message.text.range(of: "</think>") {
+                                let thinkPrefix = String(message.text[..<endThink.upperBound])
+                                let tail = String(message.text[endThink.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                                message.text = tail.isEmpty ? (thinkPrefix + verifiedHTML) : (thinkPrefix + verifiedHTML + "\n\n" + tail)
+                            } else if message.expectsThinking || message.text.hasPrefix("<think>") {
+                                let thought = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                message.text = (thought.isEmpty ? "" : (thought + "</think>")) + verifiedHTML
+                            } else {
+                                let tail = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                message.text = tail.isEmpty ? verifiedHTML : (verifiedHTML + "\n\n" + tail)
+                            }
                         }
                         if finalEndedOnLoopGuard {
                             message.text = Self.collapseRepeatedTail(message.text)
