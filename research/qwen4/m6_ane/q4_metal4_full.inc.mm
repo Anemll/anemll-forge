@@ -8915,7 +8915,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_argmax_s2          = mk("argmax_f32_s2");
     {
         const char *h1 = getenv("Q4H_HEAD1B");
-        s->head1b_want = h1 ? atoi(h1) != 0 : s->nax_resident_opt;
+#if TARGET_OS_IPHONE
+        // 12 GB+ iOS NAX (A19 Pro / A20 Pro Duo / M5+ iPad): +17-18% decode (-35% CPU/tok) when paired
+        // with compensated SLRU (4,416 MiB CLI / 4,288 MiB GUI) so the 65.6 MB h1_bits fits without comp spike.
+        const bool ios_nax_12g = eng->has_nax && [NSProcessInfo processInfo].physicalMemory >= (10ULL << 30);
+#else
+        const bool ios_nax_12g = false;
+#endif
+        s->head1b_want = h1 ? atoi(h1) != 0 : (s->nax_resident_opt || ios_nax_12g);
         if (s->head1b_want) {
             s->pso_h1_rotate = mk("h1_rotate"); s->pso_h1_exact = mk("h1_exact");
             s->pso_h1_best = mk("h1_best"); s->pso_h1_best_draft = mk("h1_best_draft");

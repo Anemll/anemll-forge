@@ -2,9 +2,9 @@
 
 > **Production integration (`v0.2.4`, merged into `qwen4-35B` and `qwen4-35B-agentic`):**
 > The `c-optimize` optimizations were ported and hardened for all Apple Silicon targets:
-> - **M5 Max (40-core NAX, 128 GB) & M6 (12-core NAX, 32 GB Resident):** `Q4H_I8_PREFILL` (default `3`: INT8 NAX prefill for experts + dense at `T >= 2048` via `Q4H_I8_MIN_T`, keeping exact FP32 MoE router and FP16 mHC; bits `4` mHC and `8` FP16 router opt-in via `11`/`15`) and `Q4H_HEAD1B=1` (two-stage 1-bit Hadamard output head) are decoupled from `Q4H_M6_LAYOUT` and enabled automatically on all `nax_resident_opt` Macs.
-> - **Safety & Reliability:** Added pre-check OOM fallback to FP16 packed MoE in `m4_group_prefill_routes` (no hard `abort()`), fixed missing `m4_conc_barrier(enc)` after QSA query projection, added deterministic `Q4H_QSA_SORTED` sparse block selection, cached `isResidentM6` in `HybridEngine.swift`, and fixed iOS compilation guards (`#if !TARGET_OS_IPHONE`) with opt-in env-var toggles for iOS NAX testing.
-> - **iPhone 18 Pro / Duo (`A20 Pro h19p`, 12 GB):** Keeps default dual Mode-2 ANE + GPU paths (`722.8 tok/s` 4K prefill, `33.0 tok/s` warm `c11`, `PASSKEY 2/2 PASS`). `Q4H_I8_PREFILL` regresses Duo (`-7.2%`, since Duo offloads 30L GDN to dual Mode-2 ANE) and `Q4H_HEAD1B` (`+65.6 MB`) pushes Duo's `4,544 MiB` SLRU over the iOS memory-trim threshold unless SLRU is reduced, so both remain off by default on iOS.
+> - **M5 (10-core NAX, 32 GB Resident), M5 Max (40-core NAX, 128 GB) & M6 (12-core NAX, 32 GB Resident):** `Q4H_I8_PREFILL` (default `3`: INT8 NAX prefill for experts + dense at `T >= 2048` via `Q4H_I8_MIN_T`, keeping exact FP32 MoE router and FP16 mHC; bits `4` mHC and `8` FP16 router opt-in via `11`/`15`) and `Q4H_HEAD1B=1` (two-stage 1-bit Hadamard output head) are enabled automatically on all `nax_resident_opt` Macs (with `Q4H_NAX_KEEP_SCRATCH=0` and `Q4H_NAX_MPS=0` on non-wide M5 to keep 32 GB memory compression at 0 MB).
+> - **Safety & Reliability:** Added pre-check OOM fallback to FP16 packed MoE in `m4_group_prefill_routes` (no hard `abort()`), fixed threadgroup WAR races in `gdn_recur_norm_gate_kernel` (`sh_out[4][32]`) and `mtp_step_prep_gpu_kernel` (`sh[0]` barrier), fixed missing `m4_conc_barrier(enc)` after QSA query projection, added deterministic `Q4H_QSA_SORTED` sparse block selection, cached `isResidentM6` in `HybridEngine.swift`, and fixed iOS compilation guards (`#if !TARGET_OS_IPHONE`) with opt-in env-var toggles for iOS NAX testing.
+> - **iPhone 18 Pro / Duo (`A20 Pro h19p`, 12 GB):** `Q4H_HEAD1B=1` is enabled by default on 12 GB+ iOS NAX devices paired with a `-128 MiB` compensated SLRU cap (`4,416 MiB` CLI / `4,288 MiB` GUI) so the `65.6 MB` `h1_bits` shortlist fits without triggering iOS memory compression — boosting `c11` cold/warm **`+17.9%`** (`26.7 → 31.5` / `30.9 → 36.4 tok/s`) and `tetris` **`+16.7%`** (`39.7 → 46.4 tok/s`, `-35%` CPU/tok), while `Q4H_I8_PREFILL` stays OFF on iOS (`-7.2%` since Duo runs 30L GDN on dual Mode-2 ANE).
 
 ## Verified Cross-Device Gains (`v0.2.3` Stock vs `v0.2.4` `c-optimize`)
 
@@ -21,7 +21,10 @@
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`c11` code) | 97.2 tok/s (35.5 ms) | **129.0–142.6 tok/s** (24.0 ms) | **+33–47%** |
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`math`) | 119.6 tok/s (36.3 ms) | **156.6 tok/s** (27.0 ms) | **+31%** |
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`tetris`) | — | **195.9 tok/s** | — |
-| **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | 4K Prefill / Warm `c11` | 722.8 / 33.0 tok/s | **722.8 / 33.0 tok/s** | Parity (0 reg.) |
+| **M5** (10-core NAX, 32 GB Resident, Mode 1) | 4K / 16K Prefill (`I8=3`, `PASSKEY PASS`) | 553 / 496 tok/s | **800 / 734 tok/s** | **+44.6% / +48.1%** |
+| **M5** (10-core NAX, 32 GB Resident, Mode 1) | Decode (`tetris` MTP7 / post-16K) | 73.6 / 33.3 tok/s | **91.9 / 46.0 tok/s** | **+24.7% / +38.4%** |
+| **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | `c11` Cold / Warm (`HEAD1B=1`, `SLRU 4416`) | 26.7 / 30.9 tok/s | **31.5 / 36.4 tok/s** | **+17.9% / +17.9%** |
+| **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | `tetris` (256 tok) / 4K Prefill | 39.7 / 806.1 tok/s | **46.4 / 817.3 tok/s** | **+16.7% / +1.4%** |
 
 ## Environment-Variable & Default Matrix (Reproducible A/B)
 
@@ -30,7 +33,7 @@ Every optimization can be toggled at runtime without recompiling. `nax_resident_
 | Env Var | `M5 Max` (Resident) | `M6` (Resident) | `iPhone Duo` (`A20 Pro` 12 GB) | Purpose |
 |---|---:|---:|---:|---|
 | `Q4H_I8_PREFILL` | `3` (`T>=2048`) | `3` (`T>=2048`) | `0` (opt-in) | INT8 NAX prefill bitmask (`1` MoE, `2` dense; opt-in `4` mHC mix, `8` FP16 NAX router; gated by `Q4H_I8_MIN_T`, default `2048`) |
-| `Q4H_HEAD1B` | `1` | `1` | `0` (opt-in) | Two-stage 1-bit Hadamard output head shortlist (`65.6 MB`) |
+| `Q4H_HEAD1B` | `1` | `1` | `1` (`12 GB+` iOS NAX, `SLRU 4416`) | Two-stage 1-bit Hadamard output head shortlist (`65.6 MB`) |
 | `Q4H_QSA_SORTED` | `1` | `1` | `0` | Deterministic sorted top-512 sparse QSA block selection (`max_ctx <= 131072`) |
 | `Q4H_SPLIT_COMMIT` | `1` | `1` | `0` | Split 40L verify CB into 4 commits; overlap layer 0 with async PLE gather |
 | `Q4H_VROW` | `1` | `1` | `0` (opt-in) | Exact-row verify dense dot kernels (2 rows all types; 3–4 rows `Q5_K`/`Q8_0`) |
@@ -58,10 +61,9 @@ Decoupling `Q4H_I8_PREFILL=15` and `Q4H_HEAD1B=1` from `Q4H_M6_LAYOUT` (M6-only)
 - **Decode:** `tetris` `346.9 → 397.5 tok/s` (`+14.6%`, cycle `16.7 → 15.1 ms`), `c11` `209.4 → 235.3 tok/s` (`+12.3%`, cycle `15.6 → 13.5 ms`), post-4K decode `309.9 → 363.1 tok/s` (`+17.2%`).
 
 ### iPhone Duo (`A20 Pro h19p`, 12 GB, Dual Mode-2 ANE)
-A cooled 5-case A/B (`Default`, `I8_PREFILL=14`, `HEAD1B=1`, `VROW+HC_VROW+EH_Q8+MTP_GATE`, `All`) confirmed why Resident-only defaults are optimal on 12 GB iOS devices while keeping env-var toggles for future tuning:
-- **Default parity:** `722.8 tok/s` 4K prefill (`PASSKEY 2/2 PASS`), `33.0 tok/s` warm `c11`, `16/16` Mode-2 ANE bundles, `0` regressions.
-- **Why `Q4H_I8_PREFILL` is off on Duo (`670.5 tok/s`, `-7.2%`):** Duo offloads all 30 GDN layers to dual Mode-2 ANE engines, leaving too little GPU dense/HC work to amortize INT8 activation quantization and weight dequantization scratch traffic.
-- **Why `Q4H_HEAD1B` is off by default on Duo:** On its own, `Q4H_HEAD1B=1` cuts Duo's `HeadWall` **`3.5×`** (`6.3 → 1.8 ms`), reduces `MTP` (`9.0 → 7.4 ms`), and accelerates cold `c11` (`20.3 → 28.0 tok/s`), **but** its `+65.6 MB` resident `h1_bits` buffer pushes Duo's `4,544 MiB` SLRU past the iOS memory-trim threshold (`comp 439 → 890 MB`), reducing sustained warm SLRU hit rate unless the SLRU budget is lowered to compensate.
+A cooled A/B sweep confirmed both why `Q4H_I8_PREFILL` stays off on iOS and how `Q4H_HEAD1B=1` delivers a clean `+17–18%` decode gain when SLRU is compensated by `-128 MiB`:
+- **Why `Q4H_I8_PREFILL` stays off on Duo (`670.5 tok/s`, `-7.2%`):** Duo offloads all 30 GDN layers to dual Mode-2 ANE engines, leaving too little GPU dense/HC work to amortize INT8 activation quantization and weight dequantization scratch traffic.
+- **Why `Q4H_HEAD1B=1` + `SLRU 4,416 MiB` (`-128 MiB`) is now default on 12 GB+ iOS NAX:** Without reducing SLRU, the `+65.6 MB` `h1_bits` buffer pushed `4,544 MiB` SLRU over the iOS compression cliff (`comp 439 → 890 MB`). Lowering Duo's CLI SLRU cap to `4,416 MiB` (the GUI's `5.25 GB` preset already maps to `4,288 MiB`) keeps compression **lower** than Default (`comp 302 → 286 MB` on `tetris`, `fp 775 → 696 MB` on `prefill4k`) while cutting `HeadWall` **`3.5×`** (`6.3 → 1.8 ms`) and accelerating `c11` cold **`26.7 → 31.5 tok/s` (`+17.9%`)**, `c11` warm **`30.9 → 36.4 tok/s` (`+17.9%`)**, `tetris` **`39.7 → 46.4 tok/s` (`+16.7%`, `-35%` CPU/tok)**, `prefill4k` **`806.1 → 817.3 tok/s` (`+1.4%`, post-4K cycle `160.3 → 138.0 ms`)**, and `prefill16k` post-prefill decode **`29.0 → 29.8 tok/s` (`PASSKEY PASS`, 100% bit-exact)** with only `+0.52 s` load time.
 
 ## Kernel & Algorithm Reference
 
