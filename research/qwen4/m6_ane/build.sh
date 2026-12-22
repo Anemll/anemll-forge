@@ -21,6 +21,7 @@ d = Path(sys.argv[1])
 for metal_name, hdr_name, var_name, delim in [
     ("q4_moe_kernels.metal",   "q4_moe_kernels_src.h",   "kQ4MoeMetalSource",   "Q4MOE"),
     ("q4_dense_kernels.metal", "q4_dense_kernels_src.h", "kQ4DenseMetalSource", "Q4DENSE"),
+    ("q4_i8_prefill.metal",    "q4_i8_prefill_src.h",    "kQ4I8PrefillSource",  "Q4I8"),
 ]:
     src = (d / metal_name).read_text()
     (d / hdr_name).write_text(

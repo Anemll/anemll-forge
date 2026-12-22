@@ -1,8 +1,8 @@
-# Anemll Forge (`v0.2.3`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad, Vision Pro & Mac
+# Anemll Forge (`v0.2.4`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad, Vision Pro & Mac
 
-![Anemll Forge v0.2.3: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.4: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.3` (branch `qwen4-35B`).**
+> **Status: `v0.2.4` (branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE + optional native CoreAI ANE INT8 Vision Adapter) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M1 / M2 / M4 / M5)**, **Apple Vision Pro (M2)**, and **Apple Silicon Mac (`M1 / M1 Pro / M1 Max / M1 Ultra`, `M2 / M2 Pro / M2 Max / M2 Ultra`, `MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** (including visual browser & HTML inspection) and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
 > **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev — install directly on supported iPhones/iPads (**iOS 27.0+**) or Apple Silicon Macs (**macOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
@@ -13,7 +13,24 @@
 
 ---
 
-## What's New in `v0.2.3`
+## What's New in `v0.2.4`
+
+- **Metal 4 NAX INT8 Prefill, 2-Stage 1-Bit Output Head & GPU-Gated MTP (`+15–57%` Prefill & `+12–44%` Decode on M5 Max & M6 Resident):**
+  - **INT8 NAX Matrix-Unit Prefill (`Q4H_I8_PREFILL=15`, `q4_i8_prefill.metal`):** Quantizes prefill activations & weights per row/128-group to INT8 on NAX `matmul2d` (experts, dense, hyper-connections) + FP16 NAX router (with clean pre-checked FP16 MoE fallback under memory pressure), matching reference quality (`loss 0.9240 → 0.9131`, median `KL 0.0009`, `96.2–96.9%` top-1 match).
+  - **Two-Stage 1-Bit Hadamard Output Head (`Q4H_HEAD1B=1`):** Builds a 65.6 MB 1-bit Hadamard shortlist at load (`~244 ms`) and rescores top-1024 candidates with exact `Q5_K` (`lm_head` `2.68 → 0.65 ms` verify, `0.62 → 0.16 ms` draft on M6; `2,048/2,048` verify & `1,639/1,640` draft exact match; `m4_full_logits()` lazily rebuilds full scores on demand).
+  - **GPU-Gated Early-Exit MTP Drafting (`Q4H_MTP_EARLY` + `Q4H_MTP_GATE`, `Q4GatedEncoder` + `q4_mtp_gate`):** Stops low-margin draft steps directly on GPU inside a single command buffer (`9.0 → 5.2 ms` prose / `9.1 → 7.0 ms` code on M6) with cached resident-M6 `1.4 / 3.0` stop margins and `Q8_0` draft `eh_proj` (`Q4H_EH_Q8`, `16.8 → 8.9 MB/step`).
+  - **Split Verify Commit + Exact-Row Kernels (`Q4H_SPLIT_COMMIT`, `Q4H_VROW`, `Q4H_HC_VROW`, `Q4H_M6_LAYOUT`, `Q4H_MOE_GU_F16`):** Overlaps layer 0 GPU work with async PLE n-gram gather, eliminates 8-row matrix waste at `T=2..4`, and tunes per-format verify layouts on 12-core M6.
+  - **Measured Resident Gains (FP16 KV, `thermal=nominal`, `PASSKEY PASS`):**
+    - **Apple M5 Max (`h17c`, 40-core NAX, 128 GB, `max_ctx=65536`):** `4K` prefill **`5,044 → 5,798.5 tok/s` (`+15.0%`)**, `16K` prefill **`4,646 → 5,613.5 tok/s` (`+20.8%`)**, `tetris` decode **`346.9 → 397.5 tok/s` (`+14.6%`)**, `c11` decode **`209.4 → 235.3 tok/s` (`+12.3%`)**, post-4K decode **`309.9 → 363.1 tok/s` (`+17.2%`)**.
+    - **Apple M6 (`h18g`, 12-core NAX, 32 GB, internal NVMe PLE):** `4K` prefill **`1,198–1,231 → 1,782–1,848 tok/s` (`+50%`)**, `16K` prefill **`1,093–1,098 → 1,712–1,729 tok/s` (`+57%`)**, prose decode **`55.5 → 79.8 tok/s` (`+44%`)**, `c11` **`97.2 → 129–142.6 tok/s` (`+33–47%`)**, `math` **`119.6 → 156.6 tok/s` (`+31%`)**, `tetris` **`195.9 tok/s`**. Full study: [`M6_C_OPTIMIZE.md`](research/qwen4/M6_C_OPTIMIZE.md).
+    - **iPhone Duo (`A20 Pro h19p`, Mode-2 ANE):** Verified zero regressions (`722.8 tok/s` 4K prefill, `33.0 tok/s` warm `c11`, `PASSKEY PASS 2/2`); Resident-only gating preserves Duo's `0.7 s` boot and 12 GB SLRU budget.
+- **Upstream Sparse QSA Correctness & Determinism Fixes:**
+  - Fixed a missing `m4_conc_barrier(enc)` after `idx.q_proj` in `m4_attend_qsa_cb` (preventing stale previous-layer queries past 2K).
+  - Added deterministic sorted top-512 block selection (`Q4H_QSA_SORTED`: `qsa_index_select_pf_sorted` / `qsa_index_select_dec_sorted`) eliminating run-to-run logit drift past 2K (`KL 0.001–0.006` → byte-identical, zero speed cost).
+
+---
+
+## Previous Highlights (`v0.2.3`)
 
 - **Apple M1 / M1 Pro / M1 Max / M1 Ultra (`h13g/h13s/h13c/h13d`) Support & Apple7 GPU Kernels:**
   - Added full M1 family hardware profiles (`HardwareProfile.swift` + `qwen4_m6_hybrid_engine.mm`), Resident `MTP7` + zero-copy `mmap` MoE on 32+ GB Macs (`0.41 s` boot), and ClassLRU SSD streaming on 8–16 GB M1 Base/Pro (`47.6 tok/s` 8 GB sim / `743.5 tok/s` 4K prefill on 16 GB sim).
@@ -443,7 +460,7 @@ Measured on physical **MacBook Pro 16" M1 Max (`h13c`, 32-core Apple7 GPU, 400 G
 - **SwiftUI App, Vision Runtime, OpenAI Server, Gmail Connector & Local Agent Kernel:** [`Qwen4VisionEncoder.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4VisionEncoder.swift), [`export_qwen4_vision_coreai.py`](research/qwen4/export_qwen4_vision_coreai.py), [`HybridEngine.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`OpenAIServer.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/OpenAIServer.swift), [`HardwareProfile.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HardwareProfile.swift), [`HybridChatView.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/HybridChatView.swift), [`Qwen4AgentKernel.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/Qwen4AgentKernel.swift), [`GmailConnector.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/GmailConnector.swift), [`AgentTaskScheduler.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/AgentTaskScheduler.swift), [`ChatStream.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ChatStream.swift), [`MTPDraftBudget.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/MTPDraftBudget.swift), [`ModelDownloader.swift`](research/qwen4/ios_qwen4_verify/AnemllForge/ModelDownloader.swift)
 - **Standalone Metal 4 NAX + ClassLRU + Resident MoE + NVMe Engine:** [`qwen4_m6_hybrid_engine.mm`](research/qwen4/m6_ane/qwen4_m6_hybrid_engine.mm), [`q4_metal4_full.inc.mm`](research/qwen4/m6_ane/q4_metal4_full.inc.mm), [`q4_dense_kernels.metal`](research/qwen4/m6_ane/q4_dense_kernels.metal), [`q4_moe_kernels.metal`](research/qwen4/m6_ane/q4_moe_kernels.metal)
 - **Hugging Face Weights Bundle:** [`anemll/Qwen4-35B-A3B-CoreAI-ANE`](https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE)
-- **Optimization, Benchmark & Expert-Prefetch Studies:** [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md), [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md), [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
+- **Optimization, Benchmark & Expert-Prefetch Studies:** [`M6_C_OPTIMIZE.md`](research/qwen4/M6_C_OPTIMIZE.md), [`M1MAX_VS_SPLASH.md`](research/qwen4/M1MAX_VS_SPLASH.md), [`M5MAX_VS_SPLASH.md`](research/qwen4/M5MAX_VS_SPLASH.md), [`SHARED_EXPERTS_ANE_VS_GPU_STUDY.md`](docs/SHARED_EXPERTS_ANE_VS_GPU_STUDY.md), [`HISTORY.md`](HISTORY.md), [`research/qwen4/ios_qwen4_verify/README.md`](research/qwen4/ios_qwen4_verify/README.md), [`OPTIMIZATIONS_SINCE_0.1.2.md`](research/qwen4/ios_qwen4_verify/OPTIMIZATIONS_SINCE_0.1.2.md), [`DUO_BENCHMARK.md`](research/qwen4/ios_qwen4_verify/DUO_BENCHMARK.md), [`TETRIS_012_VS_013.md`](research/qwen4/ios_qwen4_verify/TETRIS_012_VS_013.md), [`research/qwen4/expert_prefetch/`](research/qwen4/expert_prefetch/), [`PROVENANCE_AND_AUDIT.md`](research/qwen4/PROVENANCE_AND_AUDIT.md)
 
 ---
 

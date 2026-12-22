@@ -3768,6 +3768,11 @@ actor Qwen4HybridSession {
     //   2. Verify [lastTok, d0..d{k-1}] on Interleaved K ANE INT8 Mode-2 + (40 - K) Metal 4 NAX!
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
+    private static let draftLog = ProcessInfo.processInfo.environment["Q4H_DRAFT_LOG"] != nil
+    private static let isResidentM6: Bool = {
+        let hw = HardwareProfile.current()
+        return hw.family == .m6 && hw.ramBudget.supportsHardwiredResident
+    }()
     func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
@@ -3787,12 +3792,14 @@ actor Qwen4HybridSession {
             if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin"),
                i + 1 < ProcessInfo.processInfo.arguments.count,
                let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
+            if Self.isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
             return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
         }()
         let hiMargin: Float = {
             if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin_hi"),
                i + 1 < ProcessInfo.processInfo.arguments.count,
                let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
+            if Self.isResidentM6 { return max(minMargin, 3.0) }
             return max(minMargin, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
         }()
 
@@ -3804,13 +3811,16 @@ actor Qwen4HybridSession {
         var copied = 0
         var prevMargin = Float.infinity
         var batchedDone = false
+        var logMargins: [Float] = []   // Q4H_DRAFT_LOG: margins of every draft and the accepted count, for tuning the stop rule
         if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
             var bDrafts = [Int32](repeating: 0, count: capDrafts)
             var bMargins = [Float](repeating: 0, count: capDrafts)
-            let got = Int(q4h_m4_hybrid_mtp_draft_batch(eng, lastTok, Int32(pos0), Int32(capDrafts), &bDrafts, &bMargins))
-            if got == capDrafts {
+            let got = Int(q4h_m4_hybrid_mtp_draft_batch(eng, lastTok, Int32(pos0), Int32(capDrafts),
+                                                       allowFinish ? 0 : minMargin, allowFinish ? 0 : hiMargin,
+                                                       &bDrafts, &bMargins))
+            if got > 0 {
                 batchedDone = true
-                for k in 0..<capDrafts {
+                for k in 0..<got {
                     let mThresh = (k >= 3) ? hiMargin : minMargin
                     if mThresh > 0.0 && prevMargin < mThresh {
                         guard allowFinish, budget.canFinish(step: k, drafted: mtpDraftedTotal,
@@ -3822,6 +3832,7 @@ actor Qwen4HybridSession {
                     if q4h_is_eog(eng, dk) { break }
                     verifyBatch.append(dk)
                     prevMargin = bMargins[k]
+                    if Self.draftLog { logMargins.append(prevMargin) }
                 }
             }
         }
@@ -3879,6 +3890,7 @@ actor Qwen4HybridSession {
             mtpPosAcc[nAcc] += 1
             nAcc += 1
         }
+        if Self.draftLog { print("DLOG \(nAcc) " + logMargins.map { String(format: "%.3f", $0) }.joined(separator: " ")) }
         mtpCycles += 1
         mtpDraftedTotal += nDrafts
         mtpAcceptedTotal += nAcc
@@ -5167,6 +5179,8 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
             }
             body += "Question: What is the secret passkey and verified target prefill rate mentioned in the CRITICAL AUDIT NOTE, and in which section did it appear? Reply in 2 concise sentences."
             promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(body)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
+        } else if promptKind.hasPrefix("file:"), let text = try? String(contentsOfFile: String(promptKind.dropFirst(5)), encoding: .utf8) {
+            promptStr = text   // raw text, cut to -prompt_tokens (quality checks)
         } else if let text = hybridContentPrompts[promptKind] {
             promptStr = "<|im_start|>system\nReasoning effort is set to \(thinkEffort).<|im_end|>\n<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)"
         } else {
@@ -5186,8 +5200,12 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         let input = example.map { "<|im_start|>user\n\($0)<|im_end|>\n<|im_start|>assistant\n\(thinkSuffix)" } ?? promptStr
         let ptoks = await sess.tokenize(input)
         #else
-        let ptoks = await sess.tokenize(promptStr)
+        var ptoks = await sess.tokenize(promptStr)
+        if promptKind.hasPrefix("file:") { ptoks = Array(ptoks.prefix(argInt("-prompt_tokens", 4096))) }
         #endif
+        if let path = ProcessInfo.processInfo.environment["Q4H_PF_EVAL"] {
+            try? ptoks.map { String($0) }.joined(separator: " ").write(toFile: path + ".tok", atomically: true, encoding: .utf8)
+        }
         emit("PROMPT_TOKENS: count=\(ptoks.count) (first4=\(ptoks.prefix(4).map(String.init).joined(separator: ",")) last4=\(ptoks.suffix(4).map(String.init).joined(separator: ",")))")
 
         let followup = args.contains("-followup")

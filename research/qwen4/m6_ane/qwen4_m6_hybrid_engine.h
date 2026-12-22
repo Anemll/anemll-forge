@@ -399,7 +399,8 @@ int32_t q4h_m4_hybrid_mtp_draft_t1(
     int h_src, int trunk_idx, float *out_margin);
 int     q4h_m4_hybrid_mtp_draft_batch(
     q4h_engine_t *eng, int32_t last_tok, int pos0,
-    int max_drafts, int32_t *out_drafts, float *out_margins);
+    int max_drafts, float min_margin, float hi_margin,
+    int32_t *out_drafts, float *out_margins);   // returns the drafts run, which can stop early on the margins
 void    q4h_m4_hybrid_mtp_catchup(
     q4h_engine_t *eng, const int32_t *toks, int T, int pos0,
     bool use_pending_t0, bool from_prefill_step);

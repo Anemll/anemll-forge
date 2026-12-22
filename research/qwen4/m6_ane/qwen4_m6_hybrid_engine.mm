@@ -12,6 +12,7 @@
 #include "q4_bpe_tokenizer.h"
 #include "q4_moe_kernels_src.h"
 #include "q4_dense_kernels_src.h"
+#include "q4_i8_prefill_src.h"
 
 #include <algorithm>
 #include <atomic>
@@ -3687,7 +3688,8 @@ bool q4h_is_eog(q4h_engine_t *eng, int32_t tok) {
     return eng->tok.is_eog(tok);
 }
 
-void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) {
+// ple_out / group: write the n-gram rows to another buffer from a background group and return after the token embeddings.
+static void q4h_embed_and_ple_gather_to(q4h_engine_t *eng, const int32_t *tokens, int T, float *ple_out, dispatch_group_t group) {
     double t0 = CFAbsoluteTimeGetCurrent();
     float *res_hc = (float *)eng->buf_res_hc.contents;
 
@@ -3751,12 +3753,11 @@ void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) {
     const int n_thr = std::min(16, total_rows);
     uint64_t ple_off = eng->ple_embd_info.file_off;
     uint32_t ple_hdim = eng->ple_head_dim;
-    const int32_t *rids = row_ids.data();
-    float *ple_dst = (float *)eng->buf_ple_emb.contents;
+    float *ple_dst = ple_out ?: (float *)eng->buf_ple_emb.contents;
     const uint8_t *ple_base = (const uint8_t *)eng->ple_mmap;
     int ple_fd = eng->ple_fd;
 
-    dispatch_apply((size_t)n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t w) {
+    dispatch_block_t gather = ^{ const int32_t *rids = row_ids.data(); dispatch_apply((size_t)n_thr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t w) {
         uint8_t raw[256];
         for (int r = (int)w; r < total_rows; r += n_thr) {
             size_t off = (size_t)(ple_off + (uint64_t)rids[r] * row_bytes);
@@ -3767,12 +3768,15 @@ void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) {
                 q4_dequant_iq4_nl(raw, ple_dst + (size_t)r * ple_hdim, (int)ple_hdim);
             }
         }
-    });
+    }); };
+    if (group) dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), gather); else gather();
     eng->stats.ssd_bytes_read += (uint64_t)total_rows * row_bytes;
     double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     eng->stats.ms_embed_ple += ms;
     eng->stats.ms_ple_pread += ms;
 }
+
+void q4h_embed_and_ple_gather(q4h_engine_t *eng, const int32_t *tokens, int T) { q4h_embed_and_ple_gather_to(eng, tokens, T, nullptr, nil); }
 
 void q4h_apply_ple_blk1(q4h_engine_t *eng, int T) {
     // Exact qwen4exp.cpp build_ple (runs ONCE on blk.1) — GPU ple_kv_f16 + parallel CPU norm/conv!
