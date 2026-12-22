@@ -2665,7 +2665,8 @@ static inline void m4_encode_raw_mm_cb(
     const int mps_min_T = std::max(24, s_m3u_mps_min);
     const bool nax_mps = s->nax_mps_min_T > 0 && T >= s->nax_mps_min_T;
     if (!reuse_x_f16) s->x_f16_ok = s->x_i8_ok = false;
-    if ((nax_mps || (s->i8_prefill && T >= 256)) && s->pso_i8_dense && s->pso_i8_quant && qt < 32 && s->pso_i8_deq[qt] && K % 512 == 0 && N_use % 64 == 0) {
+    static const int i8_min_T = [] { const char *e = getenv("Q4H_I8_MIN_T"); return e ? std::max(256, atoi(e)) : 2048; }();
+    if (T >= i8_min_T && s->pso_i8_dense && s->pso_i8_quant && qt < 32 && s->pso_i8_deq[qt] && K % 512 == 0 && N_use % 64 == 0) {
         const size_t xb = (size_t)T * K, wb = (size_t)N_use * K;
         if (m4_i8_reserve(dev, s->buf_i8_x, xb + xb / 32) && m4_i8_reserve(dev, s->buf_i8_w, wb + wb / 32)) {
             if (!s->x_i8_ok) m4_i8_quant(enc, s->pso_i8_quant, buf_x, x_off, s->buf_i8_x, 0, xb, (uint32_t)T, K);
@@ -2928,7 +2929,8 @@ static inline void m4_encode_hc_mix_cb(
         }
     }
 #endif
-    if (s->pso_i8_hc_down && T >= 256 && !combine_moe8 && sd.dtype != 3 && su.dtype != 3) {   // NAX: INT8 products, gates stay in registers
+    static const int hc_i8_min_T = [] { const char *e = getenv("Q4H_I8_MIN_T"); return e ? std::max(256, atoi(e)) : 2048; }();
+    if (s->pso_i8_hc_down && T >= hc_i8_min_T && !combine_moe8 && sd.dtype != 3 && su.dtype != 3) {   // NAX: INT8 products, gates stay in registers
         const size_t n = (size_t)T * Q4_HC_DIM, q_off = 2 * n, sc_off = q_off + n, lo_off = sc_off + n / 32, lq_off = lo_off + (size_t)T * 512, ls_off = lq_off + (size_t)T * 256;
         if (m4_i8_reserve(eng->dev, s->buf_i8_hc, ls_off + (size_t)T * 8)) {
             const uint32_t uT = (uint32_t)T; const int mode = combine_moe ? 2 : combine_single ? 1 : 0; id<MTLBuffer> hb = s->buf_i8_hc;
@@ -8389,7 +8391,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *layout = getenv("Q4H_M6_LAYOUT");
         s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && [gname containsString:@"M6"]);
         const char *i8 = getenv("Q4H_I8_PREFILL");
-        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 15 : 0)) : 0;   // M6 4K 1,515->1,845, M5 Max 4K 5,044->5,798 / 16K 4,646->5,613 tok/s
+        // Default 11 = MoE (1) + dense (2) + FP16 NAX router (8) at T >= 2048 (pure FP16 for <2K system prompts & short turns; bit 4 mHC opt-in via Q4H_I8_PREFILL=15)
+        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 11 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
         // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
         s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];

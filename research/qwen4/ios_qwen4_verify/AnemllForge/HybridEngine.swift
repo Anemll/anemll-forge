@@ -2226,7 +2226,8 @@ actor Qwen4HybridSession {
         let dir = docs.appendingPathComponent("q4_prefix_cache")
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let hash = Self.fnv1a64("v2|\(aneLayerMask)|\(cacheKey)|\(prefixText)")
+        let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
+        let hash = Self.fnv1a64("v3|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
         let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
@@ -4272,16 +4273,22 @@ actor Qwen4HybridSession {
                 }
                 if genCount >= maxNewTokens { break }
             }
-            if !hitEog && !stoppedByTag && generatedIds.count >= 24 {
-                // Stop repeating sentence/paragraph loops (period 12..256 tokens repeated 3x)
-                // or short token-pattern loops (period 4..11 tokens repeated 6x).
-                let longPer = Self.detectLoopPeriod(generatedIds, reps: 3, span: 1024, minPeriod: 12, maxPeriod: 256)
+            if !hitEog && !stoppedByTag && generatedIds.count >= 32 {
+                // Stop repeating paragraph loops (period 32..256 repeated 3x),
+                // medium line loops (period 12..31 repeated 6x — avoids false positives on 4x4 matrices/tables/CSS),
+                // or short token-pattern loops (period 4..11 repeated 8x).
+                let longPer = Self.detectLoopPeriod(generatedIds, reps: 3, span: 1024, minPeriod: 32, maxPeriod: 256)
                 if longPer > 0 {
                     loopStoppedPeriod = longPer
                 } else {
-                    let shortPer = Self.detectLoopPeriod(generatedIds, reps: 6, span: 256, minPeriod: 4, maxPeriod: 11)
-                    if shortPer > 0 {
-                        loopStoppedPeriod = shortPer
+                    let medPer = Self.detectLoopPeriod(generatedIds, reps: 6, span: 512, minPeriod: 12, maxPeriod: 31)
+                    if medPer > 0 {
+                        loopStoppedPeriod = medPer
+                    } else {
+                        let shortPer = Self.detectLoopPeriod(generatedIds, reps: 8, span: 256, minPeriod: 4, maxPeriod: 11)
+                        if shortPer > 0 {
+                            loopStoppedPeriod = shortPer
+                        }
                     }
                 }
             }

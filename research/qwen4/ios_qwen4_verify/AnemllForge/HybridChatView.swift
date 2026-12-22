@@ -5953,7 +5953,7 @@ private struct RamBudgetSheet: View {
                     } header: {
                         Text("Metal 4 NAX Prefill")
                     } footer: {
-                        Text("Runs prefill on Metal 4 NAX INT8 matrix units (+15–57% faster 4K–16K prefill; −0.0006 loss delta, 96.9% top-1 vs 98.1% FP16 noise floor). Turn off to use pure FP16 prefill activations & weights (reloads engine).")
+                        Text("Uses Metal 4 NAX INT8 matrix units for long prefills (≥2K tokens; +15–50% faster 4K–16K prefill) while keeping <2K system prompts and short turns pure FP16. Turn off for pure FP16 everywhere (reloads engine).")
                     }
                 }
 
