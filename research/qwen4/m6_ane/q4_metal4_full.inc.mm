@@ -8385,7 +8385,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         NSString *gname = eng->dev.name ?: @"";
         s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || [gname containsString:@"Ultra"];
         s->nax_resident_opt = eng->has_nax && eng->all_experts_resident &&
-                              (s->is_wide_gpu || [gname containsString:@"M6"]);
+                              (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
         { const char *sc = getenv("Q4H_SPLIT_COMMIT"); s->split_commit = s->nax_resident_opt && (!sc || atoi(sc));
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
           if (s->split_commit && !s->ple_group) s->ple_group = dispatch_group_create(); }
@@ -8569,13 +8569,15 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     }
 #if !TARGET_OS_IPHONE
     if (s->has_nax) {
+        NSString *gname = eng->dev.name ?: @"";
+        const bool mps_scratch_default = s->nax_resident_opt && (s->is_wide_gpu || [gname containsString:@"M6"]);
         const char *nm = getenv("Q4H_NAX_MPS");
-        s->nax_mps_min_T = nm ? atoi(nm) : (s->nax_resident_opt ? 256 : 0);
+        s->nax_mps_min_T = nm ? atoi(nm) : (mps_scratch_default ? 256 : 0);
         if (s->nax_mps_min_T == 1) s->nax_mps_min_T = 256;
         const char *wc = getenv("Q4H_NAX_MPS_WCACHE_MB");   // FP16 weight cache for the MPS path, MiB (0 = dequantize per call)
         s->nax_w_f16_cap = (size_t)(wc ? std::max(0, atoi(wc)) : ((s->is_wide_gpu && eng->all_experts_resident) ? 4096 : 0)) << 20;
         const char *ks = getenv("Q4H_NAX_KEEP_SCRATCH");
-        s->nax_keep_scratch = ks ? atoi(ks) != 0 : s->nax_resident_opt;
+        s->nax_keep_scratch = ks ? atoi(ks) != 0 : mps_scratch_default;
     }
     if (s->m3u_mps_dense || s->nax_mps_min_T) {
         s->pso_m3u_dense_x2h = mk("q4_f32_to_f16_m3u");
