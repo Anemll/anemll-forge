@@ -1,4 +1,17 @@
-# Qwen4-35B-A3B on the M5 Max: forge vs Splash (18 Dec 2026)
+# Qwen4-35B-A3B on the M5 Max: forge vs Splash (18 Dec 2026, updated 21 Dec 2026)
+
+> **`v0.2.4` Update (21 Dec 2026 — `c-optimize` NAX INT8 Prefill + 1-Bit Head + Verify Kernels):**
+> Porting `Q4H_I8_PREFILL=15`, `Q4H_HEAD1B=1`, `Q4H_QSA_SORTED=1`, `Q4H_SPLIT_COMMIT=1`, `Q4H_VROW=1`, `Q4H_HC_VROW=1`, and `Q4H_EH_Q8=1` onto `nax_resident_opt` pushed M5 Max well past the original `+10%` prefill-over-Splash goal (matched single-binary A/B on the same M5 Max 128 GB, FP16 KV, `PASSKEY 2/2 PASS`):
+>
+> | Benchmark | `v0.2.3` Stock | **`v0.2.4` (`c-optimize`)** | Gain vs `v0.2.3` | vs Splash (`Q8_0`) |
+> |---|---:|---:|---:|---:|
+> | **4K Prefill** | 5,044 tok/s | **5,798.5 tok/s** | **+15.0%** | **+16.8%** (vs 4,964) |
+> | **16K Prefill** | 4,646 tok/s | **5,613.5 tok/s** | **+20.8%** | **+18.6%** (vs 4,733) |
+> | **Decode (`tetris`)** | 346.9 tok/s (16.7 ms) | **397.5 tok/s** (15.1 ms) | **+14.6%** | **+33.4%** (vs 298) |
+> | **Decode (`c11`)** | 209.4 tok/s (15.6 ms) | **235.3 tok/s** (13.5 ms) | **+12.3%** | **+30.0%** (vs 181) |
+> | **Post-4K Decode** | 309.9 tok/s | **363.1 tok/s** | **+17.2%** | — |
+>
+> See [`M6_C_OPTIMIZE.md`](M6_C_OPTIMIZE.md) for the full env-var matrix, quality/KL ablations, and kernel notes. The sections below preserve the original 18 Dec 2026 `m5max-35B` (`v0.2.3`) study.
 
 Branch `m5max-35B` (worktree `anemll-forge-35b-m5max`, from `qwen4-35B` at b80873b). Goal: forge 10 % faster than
 Splash on the M5 Max (h17c, 40-core NAX, 128 GB), decode and prefill. Status: decode goal met; prefill went from

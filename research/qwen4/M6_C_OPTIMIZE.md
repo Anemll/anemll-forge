@@ -23,6 +23,62 @@
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`tetris`) | — | **195.9 tok/s** | — |
 | **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | 4K Prefill / Warm `c11` | 722.8 / 33.0 tok/s | **722.8 / 33.0 tok/s** | Parity (0 reg.) |
 
+## Environment-Variable & Default Matrix (Reproducible A/B)
+
+Every optimization can be toggled at runtime without recompiling. `nax_resident_opt` is true on Apple Silicon GPUs with Metal 4 NAX (`Apple10+`) and resident MoE weights (`M5 Max`, `M5 Ultra`, `M6 32 GB+`).
+
+| Env Var | `M5 Max` (Resident) | `M6` (Resident) | `iPhone Duo` (`A20 Pro` 12 GB) | Purpose |
+|---|---:|---:|---:|---|
+| `Q4H_I8_PREFILL` | `15` | `15` | `0` (opt-in) | INT8 NAX prefill bitmask (`1` MoE, `2` dense, `4` mHC mix, `8` FP16 NAX router) |
+| `Q4H_HEAD1B` | `1` | `1` | `0` (opt-in) | Two-stage 1-bit Hadamard output head shortlist (`65.6 MB`) |
+| `Q4H_QSA_SORTED` | `1` | `1` | `0` | Deterministic sorted top-512 sparse QSA block selection (`max_ctx <= 131072`) |
+| `Q4H_SPLIT_COMMIT` | `1` | `1` | `0` | Split 40L verify CB into 4 commits; overlap layer 0 with async PLE gather |
+| `Q4H_VROW` | `1` | `1` | `0` (opt-in) | Exact-row verify dense dot kernels (2 rows all types; 3–4 rows `Q5_K`/`Q8_0`) |
+| `Q4H_HC_VROW` | `1` | `1` | `0` (opt-in) | Exact-row hyper-connection down projection (`2–4` rows) |
+| `Q4H_EH_Q8` | `1` | `1` | `0` (opt-in) | `Q8_0` copy of `blk.40.nextn.eh_proj` (`16.8 → 8.9 MB/step`) |
+| `Q4H_MTP_GATE` | `1` | `1` | `0` (opt-in) | GPU-side indirect dispatch gating of early-exit MTP loop (`q4_mtp_gate`) |
+| `Q4H_MTP_EARLY` | `0` | `1` | `1` | Early-exit MTP drafting when `min_margin > 0` (`has_nax && !is_wide_gpu`) |
+| `Q4H_M6_LAYOUT` | `0` | `1` | `0` | M6-tuned verify `(nsg, nt)` dispatch layouts per weight format |
+| `Q4H_MOE_GU_F16` | `1` | `1` | `0` | FP16 packed MoE gate/up activation inputs |
+
+**Diagnostic & Research Hooks:** `Q4H_PF_EVAL=<file>` (dumps full-head prefill logits at 192 positions for exact KL/loss comparison), `Q4H_DRAFT_LOG=1` (logs per-draft margins & accepted counts), `Q4H_PROFILE_SITES=1` (per-row verify ms & GPU busy/idle), `Q4H_PROFILE_40L=<T>` (per-stage breakdown at batch `T`), `Q4H_PROFILE_PF=1`, `Q4H_PROFILE_MTP=1`, `Q4H_PROFILE_CYCLES=1`.
+
+**Single-Binary Stock `v0.2.3` Baseline Recipe (disables all `v0.2.4` optimizations on M5 Max / M6):**
+```bash
+Q4H_I8_PREFILL=0 Q4H_HEAD1B=0 Q4H_QSA_SORTED=0 Q4H_SPLIT_COMMIT=0 \
+Q4H_VROW=0 Q4H_HC_VROW=0 Q4H_EH_Q8=0 Q4H_MTP_GATE=0 Q4H_M6_LAYOUT=0 \
+  ./AnemllForgeMac -hybrid_full -autoexit -ane_layers 0 -mtp 7 -moe_cache_mib 24000 ...
+```
+
+## Cross-Device Ablation Notes (M5 Max & iPhone Duo)
+
+### Apple M5 Max (`h17c`, 40-core NAX, 128 GB, Mode 1)
+Decoupling `Q4H_I8_PREFILL=15` and `Q4H_HEAD1B=1` from `Q4H_M6_LAYOUT` (M6-only) onto `nax_resident_opt` gave large gains across both prefill and decode on the 40-core NAX GPU (matched single-binary A/B, cooled runs, `PASSKEY 2/2 PASS`):
+- **Prefill:** `4K` `5,044 → 5,798.5 tok/s` (`+15.0%`), `16K` `4,646 → 5,613.5 tok/s` (`+20.8%`). This pushes Forge **`+16–18%` ahead of Splash Q8_0** on M5 Max prefill (see [`M5MAX_VS_SPLASH.md`](M5MAX_VS_SPLASH.md)).
+- **Decode:** `tetris` `346.9 → 397.5 tok/s` (`+14.6%`, cycle `16.7 → 15.1 ms`), `c11` `209.4 → 235.3 tok/s` (`+12.3%`, cycle `15.6 → 13.5 ms`), post-4K decode `309.9 → 363.1 tok/s` (`+17.2%`).
+
+### iPhone Duo (`A20 Pro h19p`, 12 GB, Dual Mode-2 ANE)
+A cooled 5-case A/B (`Default`, `I8_PREFILL=14`, `HEAD1B=1`, `VROW+HC_VROW+EH_Q8+MTP_GATE`, `All`) confirmed why Resident-only defaults are optimal on 12 GB iOS devices while keeping env-var toggles for future tuning:
+- **Default parity:** `722.8 tok/s` 4K prefill (`PASSKEY 2/2 PASS`), `33.0 tok/s` warm `c11`, `16/16` Mode-2 ANE bundles, `0` regressions.
+- **Why `Q4H_I8_PREFILL` is off on Duo (`670.5 tok/s`, `-7.2%`):** Duo offloads all 30 GDN layers to dual Mode-2 ANE engines, leaving too little GPU dense/HC work to amortize INT8 activation quantization and weight dequantization scratch traffic.
+- **Why `Q4H_HEAD1B` is off by default on Duo:** On its own, `Q4H_HEAD1B=1` cuts Duo's `HeadWall` **`3.5×`** (`6.3 → 1.8 ms`), reduces `MTP` (`9.0 → 7.4 ms`), and accelerates cold `c11` (`20.3 → 28.0 tok/s`), **but** its `+65.6 MB` resident `h1_bits` buffer pushes Duo's `4,544 MiB` SLRU past the iOS memory-trim threshold (`comp 439 → 890 MB`), reducing sustained warm SLRU hit rate unless the SLRU budget is lowered to compensate.
+
+## Kernel & Algorithm Reference
+
+1. **INT8 NAX Matrix-Unit Prefill ([`q4_i8_prefill.metal`](m6_ane/q4_i8_prefill.metal)):**
+   - **Activations (`i8_quant_f32` / `i8_quant_f16`):** Symmetric per-row, per-`NK=128` group quantization (`scale = max(|x|) / 127.0`, `q = rint(x * 127.0 / max)`).
+   - **Weights:** Routed MoE (`moe_gu_i8_128_*`, `moe_down_i8_128_*` across `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ1_S/M`) dequantizes each 256-weight block directly into threadgroup `int8_t` using the block's analytical peak `moe_peak(b)`; dense projections (`i8_deq_w_*` + `i8_dense_128_0`) convert `Q5_K`/`Q4_K`/`IQ4_XS`/`Q8_0` to per-row/128-group `int8_t`; hyper-connections (`hc_i8_comb_*`, `hc_i8_down`, `hc_i8_up_mix`) consume the already-INT8 low-rank weights; router (`router_pf_nax`) runs FP32×FP16 `matmul2d` directly on NAX.
+   - **Accumulation (`I8Acc<NT, 128>`):** Executes `mpp::tensor_ops::matmul2d` (`int8 × int8 → int32`) over `NK=128` slices and folds `int32` products into `float4` accumulators via `fma(c, sx * sw, f)` per 128-element group. Pre-checked `m4_i8_reserve` cleanly falls back to `group_size = 64` FP16 packed MoE under memory pressure (never `abort()`).
+2. **Two-Stage 1-Bit Hadamard Output Head (`h1_*` in [`q4_dense_kernels.metal`](m6_ane/q4_dense_kernels.metal)):**
+   - **Offline at Load (`~244 ms`, `65.6 MB`):** Applies a fixed random-sign Fast Walsh-Hadamard Transform (`d = 2048`) to every `Q5_K` `lm_head` row, storing 1-bit sign vectors (`h1_bits`, `256 B/row`) and per-row `(scale, bias)` metadata (`half2`).
+   - **Stage 1 (`h1_rotate` + `h1_scan_1..8`):** Rotates each hidden state via FWHT, quantizes to 4-bit unsigned bit-planes (`0..15`), and scores all vocab rows via 4-plane `popcount(w_bits & x_plane[b]) << b` across `512` row blocks, keeping the top-2 rows per block (`1,024` shortlist candidates).
+   - **Stage 2 (`h1_exact` + `h1_best` / `h1_best_draft`):** Re-evaluates all `1,024` candidates against the exact `Q5_K` weights to produce exact top-1 / top-2 logits and margin; `q4h_m4_hybrid_copy_logits_f32` lazily runs the full head when full-vocabulary logits are requested.
+3. **GPU-Gated Early-Exit MTP (`Q4GatedEncoder` + `q4_mtp_gate`):**
+   - Encodes all `max_drafts` MTP steps into a single `MTLCommandBuffer` using indirect threadgroup counts. After draft step `k`, `q4_mtp_gate` compares step `k`'s logit margin against `(min_margin, high_margin)` and zeros out step `k+1`'s indirect dispatch table on GPU when confidence drops, avoiding CPU round-trips and wasted draft steps.
+4. **Exact-Row Verify & Deterministic Sparse QSA (`q4_vrow`, `hc_down_vrow`, `qsa_index_select_*_sorted`):**
+   - `q4_vrow` and `hc_down_vrow` replace fixed 8-row `8×8` tile kernels with exact `2–4` row dot products when verify batch size `T ∈ {2, 3, 4}`.
+   - `qsa_index_select_pf_sorted` / `qsa_index_select_dec_sorted` emit top-512 block indices in deterministic order (fixing run-to-run KL drift `0.001–0.006` past 2K), paired with a missing `m4_conc_barrier(enc)` fix after `idx.q_proj` in `m4_attend_qsa_cb`.
+
 ---
 
 # M6 Optimization Study (branch `c-optimize`, from `qwen4-35B` `74bf502`)

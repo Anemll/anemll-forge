@@ -8,6 +8,27 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 ---
 
+## v0.2.4 (Build 1) — 2026-12-21
+
+December 21, 2026 · [Resident NAX optimization study (`M6_C_OPTIMIZE.md`)](research/qwen4/M6_C_OPTIMIZE.md) · [M5 Max vs Splash (`M5MAX_VS_SPLASH.md`)](research/qwen4/M5MAX_VS_SPLASH.md)
+
+- **Metal 4 NAX INT8 Matrix-Unit Prefill (`Q4H_I8_PREFILL=15`, `q4_i8_prefill.metal`):** Quantizes prefill activations & weights per row and 128-input group to INT8 on NAX `matmul2d` (routed MoE experts, dense projections, hyper-connection mix) plus FP32×FP16 NAX router (`router_pf_nax`), with pre-checked OOM fallback to FP16 packed MoE (`loss 0.9240 → 0.9131`, median `KL 0.0009`, `96.2–96.9%` top-1 match).
+- **Two-Stage 1-Bit Hadamard Output Head (`Q4H_HEAD1B=1`):** Builds a `65.6 MB` 1-bit FWHT shortlist at load (`~244 ms`) and rescores top-1,024 candidates against exact `Q5_K` weights (`lm_head` `2.68 → 0.65 ms` verify / `0.62 → 0.16 ms` draft on M6; `2,048/2,048` verify & `1,639/1,640` draft exact match; full logits rebuilt lazily on demand).
+- **GPU-Gated Early-Exit MTP, Split Verify Commit & Exact-Row Kernels (`Q4H_MTP_GATE`, `Q4H_EH_Q8`, `Q4H_SPLIT_COMMIT`, `Q4H_VROW`, `Q4H_HC_VROW`, `Q4H_M6_LAYOUT`, `Q4H_MOE_GU_F16`):** Stops low-margin draft steps directly on GPU inside one command buffer, overlaps layer 0 verify with async PLE n-gram gather, replaces 8-row verify/HC-down tiles with exact 2–4 row dot products, and caches `isResidentM6` in `HybridEngine.swift`.
+- **Verified Cross-Device Gains:**
+  - **Apple M5 Max (40-core NAX, 128 GB, Mode 1):** `4K` prefill **`5,044 → 5,798.5 tok/s` (`+15.0%`)**, `16K` prefill **`4,646 → 5,613.5 tok/s` (`+20.8%`)**, `tetris` **`346.9 → 397.5 tok/s` (`+14.6%`)**, `c11` **`209.4 → 235.3 tok/s` (`+12.3%`)**, post-4K decode **`309.9 → 363.1 tok/s` (`+17.2%`)**.
+  - **Apple M6 (12-core NAX, 32 GB Resident, Mode 2, internal NVMe PLE):** `4K` prefill **`1,198–1,231 → 1,782–1,848 tok/s` (`+50%`)**, `16K` prefill **`1,093–1,098 → 1,712–1,729 tok/s` (`+57%`)**, prose **`55.5 → 79.8 tok/s` (`+44%`)**, `c11` **`97.2 → 129–142.6 tok/s` (`+33–47%`)**, `math` **`119.6 → 156.6 tok/s` (`+31%`)**, `tetris` **`195.9 tok/s`**.
+  - **iPhone Duo (`A20 Pro h19p`, 12 GB, Mode 2):** Verified zero regressions (`722.8 tok/s` 4K prefill, `33.0 tok/s` warm `c11`, `PASSKEY 2/2 PASS`); Resident-only defaults preserve Duo's dual-ANE schedule and 12 GB SLRU budget while keeping opt-in env-var toggles for iOS NAX testing.
+- **Sparse QSA Correctness & Determinism Fixes:** Fixed missing `m4_conc_barrier(enc)` after `idx.q_proj` in `m4_attend_qsa_cb` and added deterministic sorted top-512 block selection (`Q4H_QSA_SORTED`, eliminating run-to-run KL drift `0.001–0.006` past 2K).
+
+## v0.2.3 (Build 1) — 2026-12-20
+
+December 20, 2026 · [M1 Max vs Splash (`M1MAX_VS_SPLASH.md`)](research/qwen4/M1MAX_VS_SPLASH.md) · [M5 Max vs Splash (`M5MAX_VS_SPLASH.md`)](research/qwen4/M5MAX_VS_SPLASH.md)
+
+- **Apple M1 & M2 Family (`h13*` / `h14*`) + Apple Vision Pro (`RealityDevice14,1`) Support:** Added full M1/M1 Pro/M1 Max/M1 Ultra and M2/M2 Pro/M2 Max/M2 Ultra hardware profiles, Apple7/Apple8 decode/prefill/KV8 kernels, native Mode-0 H13 CoreAI ANE Vision on M1, and tuned Vision Pro M2 (`6.44 GB` app ceiling) RAM budgets (`recGB = 5.00 GB`, `maxGB = 5.25 GB`, `defaultPrefetch = 2`) jumping warm Vision Pro decode **`+48%` (`12.43 → 18.39 tok/s`, `114 tok/s` long prefill, `0.32 s` boot)**.
+- **M5 Max Resident NAX & KV8 Optimizations:** Added top-512 sparse QSA tensor prefill (`qsa_attend_sparse_prefill_nax`), pipelined-12 GDN recurrence, packed 64-route MoE, MPS FP16 dense/HC GEMM, indexed drafter attention (`Q4H_MTP_SPARSE`), and K8/KV8 sparse attention (`5,032–5,151 tok/s` 4K prefill, `4,221–4,566 tok/s` 64K prefill, `354 tok/s` tetris).
+- **One-Time Vision Prompt & Agent Harness Hardening (`v0.2.2 (2)`):** Added one-time Vision Adapter download prompt with skip/dismiss and automatic CoreAI cache compilation on download/startup, plus self-syncing fence scanning and recoverable tool-call abort in `Qwen4AgentKernel.swift`.
+
 ## v0.2.2 (Build 1) — 2026-12-18
 
 December 18, 2026
