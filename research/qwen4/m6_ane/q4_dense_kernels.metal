@@ -4868,6 +4868,7 @@ kernel void mtp_step_prep_gpu_kernel(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const float ie = rsqrt(sh[0] / 2048.0f + 1e-6f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // 3. RMSNorm res_hc [8192]
     float ssh = 0.0f;
