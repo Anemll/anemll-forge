@@ -3444,7 +3444,8 @@ static inline void m4_encode_router(
 
     const bool is_f16 = (sr.dtype == 1);
     auto *s = (q4_m4_state *)eng->m4_state;
-    if (T >= 256 && s && s->pso_pf_router && (is_f16 || (s->pso_m3u_dense_x2h && m4_i8_reserve(eng->dev, s->buf_i8_w, 256 * Q4_D * sizeof(uint16_t))))) {
+    static const int router_i8_min_T = [] { const char *e = getenv("Q4H_I8_MIN_T"); return e ? std::max(256, atoi(e)) : 2048; }();
+    if (T >= router_i8_min_T && s && s->pso_pf_router && (is_f16 || (s->pso_m3u_dense_x2h && m4_i8_reserve(eng->dev, s->buf_i8_w, 256 * Q4_D * sizeof(uint16_t))))) {
         if (!is_f16) {   // FP32 router weights: round to FP16 first
             const uint32_t n4 = 256 * Q4_D / 4;
             [enc setComputePipelineState:s->pso_m3u_dense_x2h];
@@ -8391,8 +8392,9 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *layout = getenv("Q4H_M6_LAYOUT");
         s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && [gname containsString:@"M6"]);
         const char *i8 = getenv("Q4H_I8_PREFILL");
-        // Default 11 = MoE (1) + dense (2) + FP16 NAX router (8) at T >= 2048 (pure FP16 for <2K system prompts & short turns; bit 4 mHC opt-in via Q4H_I8_PREFILL=15)
-        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 11 : 0)) : 0;
+        // Default 3 = MoE (1) + dense (2) at T >= 2048 (pure FP16/FP32 for <2K system prompts & short turns;
+        // FP32 MoE router stays exact at all T; bit 4 mHC and bit 8 FP16 router are opt-in via Q4H_I8_PREFILL=11/15)
+        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 3 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
         // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
         s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];

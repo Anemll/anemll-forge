@@ -2227,7 +2227,7 @@ actor Qwen4HybridSession {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
-        let hash = Self.fnv1a64("v3|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
+        let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
         let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)

@@ -2,7 +2,7 @@
 
 > **Production integration (`v0.2.4`, merged into `qwen4-35B` and `qwen4-35B-agentic`):**
 > The `c-optimize` optimizations were ported and hardened for all Apple Silicon targets:
-> - **M5 Max (40-core NAX, 128 GB) & M6 (12-core NAX, 32 GB Resident):** `Q4H_I8_PREFILL=15` (INT8 NAX prefill for experts, dense projections, hyper-connections, and FP16 NAX router) and `Q4H_HEAD1B=1` (two-stage 1-bit Hadamard output head) are decoupled from `Q4H_M6_LAYOUT` and enabled automatically on all `nax_resident_opt` Macs.
+> - **M5 Max (40-core NAX, 128 GB) & M6 (12-core NAX, 32 GB Resident):** `Q4H_I8_PREFILL` (default `3`: INT8 NAX prefill for experts + dense at `T >= 2048` via `Q4H_I8_MIN_T`, keeping exact FP32 MoE router and FP16 mHC; bits `4` mHC and `8` FP16 router opt-in via `11`/`15`) and `Q4H_HEAD1B=1` (two-stage 1-bit Hadamard output head) are decoupled from `Q4H_M6_LAYOUT` and enabled automatically on all `nax_resident_opt` Macs.
 > - **Safety & Reliability:** Added pre-check OOM fallback to FP16 packed MoE in `m4_group_prefill_routes` (no hard `abort()`), fixed missing `m4_conc_barrier(enc)` after QSA query projection, added deterministic `Q4H_QSA_SORTED` sparse block selection, cached `isResidentM6` in `HybridEngine.swift`, and fixed iOS compilation guards (`#if !TARGET_OS_IPHONE`) with opt-in env-var toggles for iOS NAX testing.
 > - **iPhone 18 Pro / Duo (`A20 Pro h19p`, 12 GB):** Keeps default dual Mode-2 ANE + GPU paths (`722.8 tok/s` 4K prefill, `33.0 tok/s` warm `c11`, `PASSKEY 2/2 PASS`). `Q4H_I8_PREFILL` regresses Duo (`-7.2%`, since Duo offloads 30L GDN to dual Mode-2 ANE) and `Q4H_HEAD1B` (`+65.6 MB`) pushes Duo's `4,544 MiB` SLRU over the iOS memory-trim threshold unless SLRU is reduced, so both remain off by default on iOS.
 
@@ -29,7 +29,7 @@ Every optimization can be toggled at runtime without recompiling. `nax_resident_
 
 | Env Var | `M5 Max` (Resident) | `M6` (Resident) | `iPhone Duo` (`A20 Pro` 12 GB) | Purpose |
 |---|---:|---:|---:|---|
-| `Q4H_I8_PREFILL` | `15` | `15` | `0` (opt-in) | INT8 NAX prefill bitmask (`1` MoE, `2` dense, `4` mHC mix, `8` FP16 NAX router) |
+| `Q4H_I8_PREFILL` | `3` (`T>=2048`) | `3` (`T>=2048`) | `0` (opt-in) | INT8 NAX prefill bitmask (`1` MoE, `2` dense; opt-in `4` mHC mix, `8` FP16 NAX router; gated by `Q4H_I8_MIN_T`, default `2048`) |
 | `Q4H_HEAD1B` | `1` | `1` | `0` (opt-in) | Two-stage 1-bit Hadamard output head shortlist (`65.6 MB`) |
 | `Q4H_QSA_SORTED` | `1` | `1` | `0` | Deterministic sorted top-512 sparse QSA block selection (`max_ctx <= 131072`) |
 | `Q4H_SPLIT_COMMIT` | `1` | `1` | `0` | Split 40L verify CB into 4 commits; overlap layer 0 with async PLE gather |
@@ -145,7 +145,7 @@ gives 80 / 5 tok/s and is not used as a baseline.
   0.006), which the original M6 path did not do. Now byte-identical over 3 launches, 2 texts, INT8 on and off; same speed. The barrier was
   missing at HEAD too. Quality against the original engine, 576 positions: loss -0.0109 +- 0.0088, KL 0.0183, same top token 96.2%
   (FP16 products: -0.0037 +- 0.0071, 0.0069, 97.4%).
-- **INT8 prefill** (`Q4H_I8_PREFILL`, bits 1 experts, 2 dense, 4 hyper-connections, 8 FP16 router on the matrix units; default 15):
+- **INT8 prefill** (`Q4H_I8_PREFILL`, bits 1 experts, 2 dense, 4 hyper-connections, 8 FP16 router on the matrix units; default `3` at `T >= 2048` via `Q4H_I8_MIN_T`, keeping exact FP32 MoE router and FP16 mHC by default):
   INT8 activations per row and 128 inputs, weights decoded to INT8, INT32 sums. 4K 1,515 -> 1,581-1,603 (1), 1,733 (3), 1,769-1,789
   (7), 1,841-1,848 (15). Quality against the FP16 path, 576 positions of a manual, an article and C++:
 
