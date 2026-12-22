@@ -1536,6 +1536,17 @@ final class HybridChatViewModel: ObservableObject {
                 var prevRoundVisNorm = ""
                 var repeatPreambleHit = false
                 var htmlTestRuns = 0
+                let userRequestedOpenHTML: Bool = {
+                    let lc = userText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if lc == "run" || lc == "open" || lc == "launch" || lc == "play" || lc == "preview" { return true }
+                    let patterns = [
+                        "open_html", "open html", "open the html", "open it", "open latest",
+                        "open the game", "open the page", "open preview", "open in browser",
+                        "run it", "run html", "run the game", "run the html", "run latest", "run the page",
+                        "launch it", "launch the game", "launch the html", "preview it", "play it", "play the game"
+                    ]
+                    return patterns.contains { lc.contains($0) }
+                }()
                 var hadAnyToolCall = false
                 var runawayAbortPending = false
                 var forceFinalNextRound = false
@@ -1810,6 +1821,12 @@ final class HybridChatViewModel: ObservableObject {
                     for call in calls {
                         let isHtmlTest = (call.name == "html_test")
                             || (call.name == "ios" && (call.arguments["action"] ?? "").lowercased() == "test_html")
+                        let isOpenHtml = (call.name == "ios" && (call.arguments["action"] ?? "").lowercased() == "open_html")
+                        if isOpenHtml && !userRequestedOpenHTML {
+                            turnLog.append("  [auto-open-blocked] \(call.shortSummary) (user did not explicitly ask to open/run)")
+                            toolResults.append("HTML is saved and ready — do NOT auto-open it. Let the user tap Run HTML when ready, and reply with your concise final summary now.")
+                            continue
+                        }
                         let sig = "\(call.name)|\(call.shortSummary.lowercased())"
                         if isHtmlTest {
                             htmlTestRuns += 1

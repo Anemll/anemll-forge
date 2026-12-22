@@ -53,7 +53,7 @@ enum Qwen4AgentPromptBuilder {
 
         if enableCodingTools {
             tools.append("""
-            {"type":"function","function":{"name":"ios","description":"iPhone status (device_info), Apple Shortcut, external https URL, or open saved HTML (open_html).","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["device_info","shortcut","open_url","open_html"]},"arg":{"type":"string","description":"Shortcut name, https URL, or .html filename"},"input":{"type":"string","description":"Optional shortcut input"}},"required":["action"]}}}
+            {"type":"function","function":{"name":"ios","description":"iPhone status (device_info), Apple Shortcut, external https URL, or open saved HTML (open_html, only when the user explicitly asks to open or run it).","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["device_info","shortcut","open_url","open_html"]},"arg":{"type":"string","description":"Shortcut name, https URL, or .html filename"},"input":{"type":"string","description":"Optional shortcut input"}},"required":["action"]}}}
             """)
         } else {
             tools.append("""
@@ -80,6 +80,7 @@ enum Qwen4AgentPromptBuilder {
             """)
             rules.append("- For new HTML pages/games, output a ```html block in Markdown first (auto-saved as latest.html) instead of passing full HTML to write().")
             rules.append("- To modify a file already written in this chat, call edit(path, edits) directly without re-reading it or printing diffs in prose.")
+            rules.append("- Never call ios(action='open_html') automatically after writing, editing, or testing HTML; let the user tap Run HTML unless they explicitly ask you to open or run it.")
         }
 
         if enableGmail {
@@ -155,7 +156,7 @@ enum Qwen4AgentPromptBuilder {
             return "\(text.count)_\(String(h, radix: 16))"
         }()
         let visTag = enableVision ? "|vis=2" : ""
-        return "pi_v3|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|code=\(enableCodingTools ? 1 : 0)|gm=\(enableGmail ? 1 : 0)|sch=\(enableScheduler ? 1 : 0)\(visTag)|ag=\(agentsSig)|sk=\(custom)"
+        return "pi_v4|effort=\(thinkingEffort)|web=\(allowWeb ? 1 : 0)|code=\(enableCodingTools ? 1 : 0)|gm=\(enableGmail ? 1 : 0)|sch=\(enableScheduler ? 1 : 0)\(visTag)|ag=\(agentsSig)|sk=\(custom)"
     }
 }
 
