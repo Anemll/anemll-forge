@@ -1419,7 +1419,8 @@ actor Qwen4HybridSession {
     }
 
     /// Loads, verifies all required `InferenceFunction`s, and immediately releases a single `AIModel`
-    /// so peak RAM stays minimal. Automatically purges & recompiles a stale/corrupt cache entry on the spot.
+    /// so peak RAM stays minimal. Uses multi-step backoff retries before ever purging & recompiling
+    /// a cache entry so transient `coreaid`/`aned` settle delays never wipe healthy caches.
     private static func verifyOrRecompileSingleBundle(
         target: CoreAIBundleTarget,
         opts: SpecializationOptions,
@@ -1428,33 +1429,25 @@ actor Qwen4HybridSession {
     ) async throws -> (recompiled: Bool, elapsedSec: Double) {
         try Task.checkCancellation()
         let t0 = CFAbsoluteTimeGetCurrent()
+        let retryDelaysNs: [UInt64] = [250_000_000, 600_000_000, 1_200_000_000]
         var bm1: Data? = nil
-        do {
-            var m1: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
-            bm1 = m1?.bookmarkData
-            try verifyFunctions(in: m1!, target: target)
-            let bm = m1!.bookmarkData
-            m1 = nil
-            await CoreAICacheLedger.shared.record(
-                bundleName: target.url.lastPathComponent,
-                modelURL: target.url,
-                bookmarkData: bm,
-                deviceArch: arch
-            )
-            let dt = CFAbsoluteTimeGetCurrent() - t0
-            return (recompiled: dt > 2.5, elapsedSec: dt)
-        } catch let firstErr {
+        var lastErr: Error? = nil
+
+        for attempt in 0...retryDelaysNs.count {
             try Task.checkCancellation()
-            print("[CoreAICache] Boot verify \(target.label) failed (\(firstErr)); retrying once without purging...")
-            fflush(stdout)
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            try Task.checkCancellation()
+            if attempt > 0 {
+                let waitMs = retryDelaysNs[attempt - 1] / 1_000_000
+                CoreAIDebugLog.log("Qwen4CoreAI", "verify RETRY \(target.label) attempt=\(attempt) sleep=\(waitMs)ms")
+                try? await Task.sleep(nanoseconds: retryDelaysNs[attempt - 1])
+                try Task.checkCancellation()
+            }
+            let tAttempt = CFAbsoluteTimeGetCurrent()
             do {
-                var mRetry: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
-                if bm1 == nil { bm1 = mRetry?.bookmarkData }
-                try verifyFunctions(in: mRetry!, target: target)
-                let bm = mRetry!.bookmarkData
-                mRetry = nil
+                var m: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
+                if bm1 == nil { bm1 = m?.bookmarkData }
+                try verifyFunctions(in: m!, target: target)
+                let bm = m!.bookmarkData
+                m = nil
                 await CoreAICacheLedger.shared.record(
                     bundleName: target.url.lastPathComponent,
                     modelURL: target.url,
@@ -1462,32 +1455,39 @@ actor Qwen4HybridSession {
                     deviceArch: arch
                 )
                 let dt = CFAbsoluteTimeGetCurrent() - t0
+                CoreAIDebugLog.log("Qwen4CoreAI", String(format: "verify OK %@ attempt=%d elapsed=%.0fms", target.label, attempt, dt * 1000.0))
                 return (recompiled: dt > 2.5, elapsedSec: dt)
-            } catch let retryErr {
-                try Task.checkCancellation()
-                print("[CoreAICache] Stale cache entry for \(target.label) (\(retryErr)); purging single entry & recompiling at startup...")
-                fflush(stdout)
-                onStaleRecompile()
-                if let bm1 {
-                    try? AIModelCache.deleteEntry(referencedBy: bm1)
-                }
-                try? AIModelCache.default.deleteEntries(for: target.url)
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                try Task.checkCancellation()
-                var m2: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
-                try verifyFunctions(in: m2!, target: target)
-                let bm2 = m2!.bookmarkData
-                m2 = nil
-                await CoreAICacheLedger.shared.record(
-                    bundleName: target.url.lastPathComponent,
-                    modelURL: target.url,
-                    bookmarkData: bm2,
-                    deviceArch: arch
-                )
-                let dt = CFAbsoluteTimeGetCurrent() - t0
-                return (recompiled: true, elapsedSec: dt)
+            } catch let err {
+                if err is CancellationError || Task.isCancelled { throw err }
+                lastErr = err
+                let attemptMs = (CFAbsoluteTimeGetCurrent() - tAttempt) * 1000.0
+                CoreAIDebugLog.log("Qwen4CoreAI", String(format: "verify FAIL %@ attempt=%d elapsed=%.0fms err=%@", target.label, attempt, attemptMs, "\(err)"))
             }
         }
+
+        try Task.checkCancellation()
+        CoreAIDebugLog.log("Qwen4CoreAI", "verify PURGE_AND_RECOMPILE \(target.label) after \(retryDelaysNs.count + 1) attempts lastErr=\(String(describing: lastErr))")
+        onStaleRecompile()
+        if let bm1 {
+            try? AIModelCache.deleteEntry(referencedBy: bm1)
+        }
+        try? AIModelCache.default.deleteEntries(for: target.url)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        try Task.checkCancellation()
+        let tRebuild = CFAbsoluteTimeGetCurrent()
+        var m2: AIModel? = try await AIModel(contentsOf: target.url, options: opts)
+        try verifyFunctions(in: m2!, target: target)
+        let bm2 = m2!.bookmarkData
+        m2 = nil
+        await CoreAICacheLedger.shared.record(
+            bundleName: target.url.lastPathComponent,
+            modelURL: target.url,
+            bookmarkData: bm2,
+            deviceArch: arch
+        )
+        let dt = CFAbsoluteTimeGetCurrent() - t0
+        CoreAIDebugLog.log("Qwen4CoreAI", String(format: "verify POST_REBUILD_OK %@ rebuild=%.0fms total=%.0fms", target.label, (CFAbsoluteTimeGetCurrent() - tRebuild) * 1000.0, dt * 1000.0))
+        return (recompiled: true, elapsedSec: dt)
     }
 
     /// Sequentially verifies, repairs stale entries, and compiles every installed CoreAI ANE bundle on disk
@@ -1545,9 +1545,8 @@ actor Qwen4HybridSession {
             onProgress(doneCount, total, String(format: "%@ CoreAI %@ %d/%d: %@ (%.1fs)", doneVerb, backendTag, doneCount, total, item.label, res.elapsedSec))
         }
         let totalSec = CFAbsoluteTimeGetCurrent() - tAll
-        print(String(format: "[CoreAICache] %@ complete: %d/%d bundles ready (%d compiled, %.1fs total)",
-                     isStartupCheck ? "Startup verify" : "Full rebuild", doneCount, total, recompiledCount, totalSec))
-        fflush(stdout)
+        CoreAIDebugLog.log("Qwen4CoreAI", String(format: "%@ complete: %d/%d bundles ready (%d compiled, %.1fs total, arch=%@, mode=%@)",
+                     isStartupCheck ? "Startup verify" : "Full rebuild", doneCount, total, recompiledCount, totalSec, arch, ModelWeightsManager.aneBondedMode))
         _ = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(docs: docs, deviceArch: arch)
         await CoreAICacheLedger.shared.markVerifiedInCurrentProcess(true)
         return doneCount
@@ -1842,15 +1841,13 @@ actor Qwen4HybridSession {
             // Recover in steps: retry as is, then recompile only the decode
             // chunks that failed, and clear everything only as a last resort.
             var loaded: ([AIModel], [LayerSlot?])?
-            print("[CoreAICache] ANE setup failed (\(firstError)); retrying without purging")
-            fflush(stdout)
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            CoreAIDebugLog.log("Qwen4CoreAI", "ANE setup FAIL (\(firstError)); retrying without purging")
+            try? await Task.sleep(nanoseconds: 350_000_000)
             do {
                 loaded = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
-                print("[CoreAICache] ANE setup recovered on retry, cache kept")
+                CoreAIDebugLog.log("Qwen4CoreAI", "ANE setup RECOVERED on retry, cache kept")
             } catch let secondError {
-                print("[CoreAICache] ANE setup failed again (\(secondError)); recompiling \(chunkIndices.count) decode chunk(s) only")
-                fflush(stdout)
+                CoreAIDebugLog.log("Qwen4CoreAI", "ANE setup FAIL again (\(secondError)); recompiling \(chunkIndices.count) decode chunk(s) only")
                 onProgress("Recompiling \(chunkIndices.count) ANE decode chunk(s)...")
                 for c in chunkIndices {
                     let stem = String(format: "chunk_%02d_%02d", c * 4, c * 4 + 3)
@@ -1859,11 +1856,10 @@ actor Qwen4HybridSession {
                 }
                 do {
                     loaded = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
-                    print("[CoreAICache] ANE setup recovered after recompiling decode chunks, other entries kept")
+                    CoreAIDebugLog.log("Qwen4CoreAI", "ANE setup RECOVERED after recompiling decode chunks, other entries kept")
                 } catch {
                     let notice = "CoreAI ANE cache invalidated by OS/SDK runtime (\(error.localizedDescription)). Removed older cache and recompiling automatically..."
-                    print("[CoreAICache] FALLBACK RECOMPILE: \(notice)")
-                    fflush(stdout)
+                    CoreAIDebugLog.log("Qwen4CoreAI", "FALLBACK FULL PURGE RECOMPILE: \(notice)")
                     onCacheRecompileNotice?(notice)
                     onProgress("Rebuilding CoreAI ANE cache after OS/app change...")
                     _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
@@ -1903,26 +1899,40 @@ actor Qwen4HybridSession {
         if wantAneShExp && fm.fileExists(atPath: shURL.appendingPathComponent("metadata.json").path) {
             do {
                 onProgress("Compiling / loading 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
-                let r: AneShExpRunner
-                do {
-                    r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
-                } catch let firstErr {
-                    print("[CoreAICache] ShExp40 load failed (\(firstErr)); retrying without purging cache...")
-                    fflush(stdout)
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    do {
-                        r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
-                        print("[CoreAICache] ShExp40 recovered on retry, cache kept")
-                        fflush(stdout)
-                    } catch let secondErr {
-                        print("[CoreAICache] ShExp40 retry failed (\(secondErr)); deleting cached entry for \(shURL.lastPathComponent) and recompiling...")
-                        fflush(stdout)
-                        try? AIModelCache.default.deleteEntries(for: shURL)
-                        onProgress("Recompiling 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
-                        r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
-                        print("[CoreAICache] ShExp40 recovered after targeted cache delete")
-                        fflush(stdout)
+                let shDelaysNs: [UInt64] = [250_000_000, 600_000_000, 1_200_000_000]
+                var loadedSh: AneShExpRunner? = nil
+                var lastShErr: Error? = nil
+                for attempt in 0...shDelaysNs.count {
+                    if attempt > 0 {
+                        let waitMs = shDelaysNs[attempt - 1] / 1_000_000
+                        CoreAIDebugLog.log("Qwen4CoreAI", "ShExp40 RETRY attempt=\(attempt) sleep=\(waitMs)ms")
+                        try? await Task.sleep(nanoseconds: shDelaysNs[attempt - 1])
                     }
+                    let tSh = CFAbsoluteTimeGetCurrent()
+                    do {
+                        let candidate = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                        CoreAIDebugLog.log("Qwen4CoreAI", String(format: "ShExp40 OK attempt=%d elapsed=%.0fms", attempt, (CFAbsoluteTimeGetCurrent() - tSh) * 1000.0))
+                        loadedSh = candidate
+                        break
+                    } catch let err {
+                        if err is CancellationError || Task.isCancelled { throw err }
+                        lastShErr = err
+                        CoreAIDebugLog.log("Qwen4CoreAI", String(format: "ShExp40 FAIL attempt=%d elapsed=%.0fms err=%@", attempt, (CFAbsoluteTimeGetCurrent() - tSh) * 1000.0, "\(err)"))
+                    }
+                }
+                let r: AneShExpRunner
+                if let loadedSh {
+                    r = loadedSh
+                } else {
+                    try Task.checkCancellation()
+                    CoreAIDebugLog.log("Qwen4CoreAI", "ShExp40 PURGE_AND_RECOMPILE \(shURL.lastPathComponent) lastErr=\(String(describing: lastShErr))")
+                    try? AIModelCache.default.deleteEntries(for: shURL)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try Task.checkCancellation()
+                    onProgress("Recompiling 40/40L ANE Shared Expert (Mode-\(ModelWeightsManager.aneBondedMode) INT8)...")
+                    let tRebuild = CFAbsoluteTimeGetCurrent()
+                    r = try await AneShExpRunner(url: shURL, dev: dev, eng: e)
+                    CoreAIDebugLog.log("Qwen4CoreAI", String(format: "ShExp40 POST_REBUILD_OK elapsed=%.0fms", (CFAbsoluteTimeGetCurrent() - tRebuild) * 1000.0))
                 }
                 await CoreAICacheLedger.shared.record(
                     bundleName: shURL.lastPathComponent,

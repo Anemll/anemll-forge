@@ -254,6 +254,7 @@ final class HybridChatViewModel: ObservableObject {
     @Published var showAboutSheet: Bool = false
     @Published var presentedGmailMessage: GmailFullMessage? = nil
     @Published var isLoadingGmailMessage: Bool = false
+    @Published var hasSavedHTML: Bool = false
 
     private var session: Qwen4HybridSession? = nil
     var activeSession: Qwen4HybridSession? { session }
@@ -375,8 +376,16 @@ final class HybridChatViewModel: ObservableObject {
         return Qwen4AgentToolExecutor.readSavedFile(relativePath: "latest.html")
     }
 
+    func refreshSavedHTMLState() {
+        let available = latestGeneratedHTML() != nil
+        if hasSavedHTML != available {
+            hasSavedHTML = available
+        }
+    }
+
     /// Mirrors an on-disk HTML edit (`Documents/agent/latest.html` or saved `.html`) back into the chat card so Copy / Run HTML stay in sync.
     func syncSavedHTMLIntoChat(newHTML: String) {
+        hasSavedHTML = !newHTML.isEmpty
         if let draft = activeHTMLMessageText,
            Self.extractLastHTMLBlock(from: draft) != nil,
            let updatedDraft = Self.replaceLastHTMLBlock(in: draft, with: newHTML) {
@@ -642,6 +651,7 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     func savePersistedChat() {
+        refreshSavedHTMLState()
         let snapshot = Array(messages.suffix(40)).map { PersistedChatMessage(from: $0) }
         guard !snapshot.isEmpty else {
             try? FileManager.default.removeItem(at: Self.chatPersistURL)
@@ -653,6 +663,7 @@ final class HybridChatViewModel: ObservableObject {
     }
 
     private func loadPersistedChat() {
+        defer { refreshSavedHTMLState() }
         let data = (try? Data(contentsOf: Self.chatPersistURL))
             ?? (try? Data(contentsOf: Self.legacyChatPersistURL))
         guard let data,
@@ -931,6 +942,8 @@ final class HybridChatViewModel: ObservableObject {
         let pinCache = pinExpertCache
         let prefetchMode = preemptPrefetchMode
         let int8Prefill = naxInt8Prefill
+        let freeGBStr = CoreAIDebugLog.freeDiskGB().map { String(format: "%.1fGB", $0) } ?? "unknown"
+        CoreAIDebugLog.log("AppLifecycle", "boot START gen=\(myGen) ctx=\(ctxToks) cacheMiB=\(cacheMiB) kv=\(kvFmt.rawValue) i8pf=\(int8Prefill) freeDisk=\(freeGBStr) log=\(CoreAIDebugLog.logURL.path)")
         statusText = String(format: "Loading Qwen4-35B-A3B Engine (%.2f GB · %dK ctx)...", targetTotalRamGB, ctxToks / 1024)
         let loadStart = CFAbsoluteTimeGetCurrent()
         let box = WeakVMBox(self)
@@ -1824,6 +1837,7 @@ final class HybridChatViewModel: ObservableObject {
                         if let html = Self.extractLastHTMLBlock(from: vis) {
                             vm.activeHTMLMessageText = vis
                             _ = Qwen4AgentToolExecutor.saveHTMLFile(html, relativePath: "latest.html")
+                            vm.hasSavedHTML = true
                         }
                         return vis
                     }
@@ -2044,7 +2058,7 @@ final class HybridChatViewModel: ObservableObject {
                 let desc = error.localizedDescription
                 summary = "Error: \(desc)"
                 let nsErr = error as NSError
-                if nsErr.domain == "Qwen4Hybrid" || desc.localizedCaseInsensitiveContains("CoreAI") || desc.localizedCaseInsensitiveContains("loadFunction") || desc.localizedCaseInsensitiveContains("nilError") {
+                if nsErr.domain == "Qwen4Hybrid" || desc.localizedCaseInsensitiveContains("CoreAI") || desc.localizedCaseInsensitiveContains("loadFunction") || desc.localizedCaseInsensitiveContains("nilError") || desc.localizedCaseInsensitiveContains("_GenericObjCError") {
                     caughtCoreAiErr = desc
                 }
             }
@@ -2154,8 +2168,13 @@ final class HybridChatViewModel: ObservableObject {
         loadPollTask = nil
         bootGeneration &+= 1
         bootTask?.cancel()
+        if session != nil {
+            CoreAIDebugLog.log("AppLifecycle", "unloadEngine gen=\(bootGeneration) ctxPos=\(currentCtxPos) msgs=\(messages.count)")
+        }
         q4h_set_init_cancel(true)
         session = nil
+        currentCtxPos = 0
+        needsRestoredContextCarry = !messages.isEmpty
         isLoaded = false
         isLoading = false
         isPrefilling = false
@@ -4218,6 +4237,38 @@ struct HybridChatView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(vm.isGenerating)
+
+                if vm.hasSavedHTML {
+                    Button(action: {
+                        #if os(iOS)
+                        isInputFocused = false
+                        #endif
+                        _ = vm.openLatestGeneratedHTML()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: compactBar ? 12 : 13, weight: .bold))
+                            if !iconOnlyAgent {
+                                Text(compactBar ? "HTML" : "Run HTML")
+                                    .font(.system(size: compactBar ? 12 : 13.5, weight: .bold, design: .rounded))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, iconOnlyAgent ? 10 : (compactBar ? 9 : 11))
+                        .padding(.vertical, compactBar ? 9 : 12)
+                        .background(Color.green.opacity(0.28))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: compactBar ? 10 : 12)
+                                .stroke(Color.green.opacity(0.75), lineWidth: 1)
+                        )
+                        .foregroundColor(.green)
+                        .cornerRadius(compactBar ? 10 : 12)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open latest.html in the built-in HTML runner")
+                }
 
                 #if os(macOS)
                 let wideAgentPlaceholder = "Ask Qwen4 Agent (web, macOS, notes)..."

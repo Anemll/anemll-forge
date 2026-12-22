@@ -6,6 +6,89 @@ import SwiftUI
 import UIKit
 #endif
 
+// MARK: - Persistent CoreAI Lifecycle & Cache Debug Logger
+
+/// Thread-safe, immediately flushed persistent log at
+/// `~/Library/Application Support/AnemllForge/coreai_debug.log` (macOS) or `Documents/coreai_debug.log` (iOS).
+/// Captures every CoreAI model load, retry, purge, recompile, and lifecycle event even when launched as a GUI app.
+enum CoreAIDebugLog {
+    private static let lock = OSAllocatedUnfairLock<Void>(initialState: ())
+    private static let maxBytes: Int64 = 2 * 1024 * 1024 // 2 MiB rotation
+
+    static var logURL: URL {
+        #if os(macOS)
+        let dir = ModelWeightsManager.defaultMacDocumentsDir
+        #else
+        let dir = ModelWeightsManager.documentsDir
+        #endif
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("coreai_debug.log")
+    }
+
+    private static func timestampString() -> String {
+        var tv = timeval()
+        gettimeofday(&tv, nil)
+        var t = tv.tv_sec
+        var tmBuf = tm()
+        localtime_r(&t, &tmBuf)
+        let ms = Int(tv.tv_usec / 1000)
+        return String(
+            format: "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+            Int(tmBuf.tm_year) + 1900,
+            Int(tmBuf.tm_mon) + 1,
+            Int(tmBuf.tm_mday),
+            Int(tmBuf.tm_hour),
+            Int(tmBuf.tm_min),
+            Int(tmBuf.tm_sec),
+            ms
+        )
+    }
+
+    static func freeDiskGB() -> Double? {
+        let probe = logURL.deletingLastPathComponent()
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let vals = (try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]))
+            ?? (try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]))
+        guard let vals else { return nil }
+        if let bytes = vals.volumeAvailableCapacityForImportantUsage, bytes > 0 {
+            return Double(bytes) / 1_073_741_824.0
+        }
+        if let bytes = vals.volumeAvailableCapacity, bytes > 0 {
+            return Double(bytes) / 1_073_741_824.0
+        }
+        return nil
+    }
+
+    static func log(_ component: String, _ message: String) {
+        let pid = getpid()
+        let line = "\(timestampString()) [pid=\(pid)] [\(component)] \(message)\n"
+        print("[\(component)] \(message)")
+        fflush(stdout)
+        lock.withLock { _ in
+            let url = logURL
+            let path = url.path
+            var st = stat()
+            if stat(path, &st) == 0 && st.st_size >= maxBytes {
+                let prev = url.deletingLastPathComponent().appendingPathComponent("coreai_debug.prev.log")
+                try? FileManager.default.removeItem(at: prev)
+                try? FileManager.default.moveItem(at: url, to: prev)
+            }
+            let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            line.withCString { ptr in
+                let len = strlen(ptr)
+                var written = 0
+                while written < len {
+                    let n = write(fd, ptr.advanced(by: written), len - written)
+                    if n <= 0 { break }
+                    written += n
+                }
+            }
+        }
+    }
+}
+
 // MARK: - CoreAI Cache Ledger (Versioned tracking of every specialized .aimodelc bookmark + auto-purge & clean uninstall)
 
 struct CoreAICacheEntryRecord: Codable, Identifiable, Equatable {
@@ -310,7 +393,7 @@ actor CoreAICacheLedger {
             self.stamp = current
             self.verifiedInCurrentProcess = false
             saveStampToDisk()
-            print("[CoreAICache] Version mismatch detected (\(reason)) — purged old cache & stamped \(current.schemaVersion)")
+            CoreAIDebugLog.log("Qwen4CacheLedger", "audit PURGE (\(reason)) — purged old cache & stamped \(current.schemaVersion) (\(summary))")
             return CoreAICacheAuditResult(
                 requiresRecompile: true,
                 reason: reason,
@@ -381,7 +464,7 @@ actor CoreAICacheLedger {
         entries.append(rec)
         entries.sort { Self.logicalBundleKey(for: $0.modelPath) < Self.logicalBundleKey(for: $1.modelPath) }
         saveToDisk()
-        print("[CoreAICache] Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), schema=\(schemaVer), mode=\(modeStr))")
+        CoreAIDebugLog.log("Qwen4CacheLedger", "Logged \(bundleName) (\(rec.sourceBytes / 1_000_000) MB, arch=\(deviceArch), schema=\(schemaVer), mode=\(modeStr))")
     }
 
     /// Immediately purge any previously logged CoreAI cache entries whose source path is NOT inside `keepingSubdir`

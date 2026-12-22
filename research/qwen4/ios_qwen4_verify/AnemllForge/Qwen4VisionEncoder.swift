@@ -232,10 +232,43 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         guard isInstalled(at: dir) else { return }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let opts = specializationOptions
+        let retryDelaysNs: [UInt64] = [250_000_000, 600_000_000, 1_200_000_000]
         for i in 0..<chunkFileNames.count {
+            try Task.checkCancellation()
             let url = resolveChunkURL(in: dir, index: i)
             onProgress?(i, chunkFileNames.count, url.lastPathComponent)
-            _ = try await AIModel.specialize(contentsOf: url, options: opts, cache: .default, cachePolicy: .default)
+            var ok = false
+            var lastErr: Error? = nil
+            for attempt in 0...retryDelaysNs.count {
+                try Task.checkCancellation()
+                if attempt > 0 {
+                    let waitMs = retryDelaysNs[attempt - 1] / 1_000_000
+                    CoreAIDebugLog.log("Qwen4Vision", "precompile RETRY \(url.lastPathComponent) attempt=\(attempt) sleep=\(waitMs)ms")
+                    try? await Task.sleep(nanoseconds: retryDelaysNs[attempt - 1])
+                    try Task.checkCancellation()
+                }
+                let t0 = CFAbsoluteTimeGetCurrent()
+                do {
+                    _ = try await AIModel.specialize(contentsOf: url, options: opts, cache: .default, cachePolicy: .default)
+                    CoreAIDebugLog.log("Qwen4Vision", String(format: "precompile OK %@ attempt=%d elapsed=%.0fms", url.lastPathComponent, attempt, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                    ok = true
+                    break
+                } catch let err {
+                    if err is CancellationError || Task.isCancelled { throw err }
+                    lastErr = err
+                    CoreAIDebugLog.log("Qwen4Vision", String(format: "precompile FAIL %@ attempt=%d elapsed=%.0fms err=%@", url.lastPathComponent, attempt, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0, "\(err)"))
+                }
+            }
+            if !ok {
+                try Task.checkCancellation()
+                CoreAIDebugLog.log("Qwen4Vision", "precompile PURGE_AND_RECOMPILE \(url.lastPathComponent) lastErr=\(String(describing: lastErr))")
+                try? AIModelCache.default.deleteEntries(for: url)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                try Task.checkCancellation()
+                let tRebuild = CFAbsoluteTimeGetCurrent()
+                _ = try await AIModel.specialize(contentsOf: url, options: opts, cache: .default, cachePolicy: .default)
+                CoreAIDebugLog.log("Qwen4Vision", String(format: "precompile POST_REBUILD_OK %@ elapsed=%.0fms", url.lastPathComponent, (CFAbsoluteTimeGetCurrent() - tRebuild) * 1000.0))
+            }
         }
         onProgress?(chunkFileNames.count, chunkFileNames.count, "Vision \(computeBackendLabel) ready")
     }
@@ -690,8 +723,8 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         return nd
     }
 
-    private func loadChunkModel(_ index: Int) async throws -> AIModel {
-        if keepLoaded, let m = cachedModels[index] {
+    private func loadChunkModel(_ index: Int, forceReload: Bool = false) async throws -> AIModel {
+        if !forceReload, keepLoaded, let m = cachedModels[index] {
             return m
         }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
@@ -708,13 +741,56 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         if keepLoaded, let m = cachedModels[index], let fn = cachedFunctions[index][fnName] {
             return (m, fn)
         }
-        let m = try await loadChunkModel(index)
+        let url = Self.resolveChunkURL(in: visionDir, index: index)
+        let opts = Self.specializationOptions
+        let retryDelaysNs: [UInt64] = [250_000_000, 600_000_000, 1_200_000_000]
+        var lastErr: Error? = nil
+
+        for attempt in 0...retryDelaysNs.count {
+            try Task.checkCancellation()
+            if attempt > 0 {
+                let waitMs = retryDelaysNs[attempt - 1] / 1_000_000
+                CoreAIDebugLog.log("Qwen4Vision", "loadChunkFunction RETRY chunk\(index):\(fnName) attempt=\(attempt) sleep=\(waitMs)ms")
+                try? await Task.sleep(nanoseconds: retryDelaysNs[attempt - 1])
+                try Task.checkCancellation()
+            }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            do {
+                let m = try await loadChunkModel(index, forceReload: attempt > 0)
+                guard let fn = try m.loadFunction(named: fnName) else {
+                    throw Qwen4VisionError.missingFunction("chunk\(index):\(fnName)")
+                }
+                if keepLoaded { cachedFunctions[index][fnName] = fn }
+                CoreAIDebugLog.log("Qwen4Vision", String(format: "loadChunkFunction OK chunk%d:%@ attempt=%d elapsed=%.0fms", index, fnName, attempt, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0))
+                return (m, fn)
+            } catch let err {
+                if err is CancellationError || Task.isCancelled { throw err }
+                lastErr = err
+                cachedModels[index] = nil
+                cachedFunctions[index].removeAll()
+                CoreAIDebugLog.log("Qwen4Vision", String(format: "loadChunkFunction FAIL chunk%d:%@ attempt=%d elapsed=%.0fms err=%@", index, fnName, attempt, (CFAbsoluteTimeGetCurrent() - t0) * 1000.0, "\(err)"))
+            }
+        }
+
+        // All backoff retries exhausted: purge ONLY this vision chunk's stale cache entry & recompile cleanly.
+        try Task.checkCancellation()
+        cachedModels[index] = nil
+        cachedFunctions[index].removeAll()
+        CoreAIDebugLog.log("Qwen4Vision", "loadChunkFunction PURGE_AND_RECOMPILE chunk\(index):\(fnName) lastErr=\(String(describing: lastErr))")
+        try? AIModelCache.default.deleteEntries(for: url)
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        try Task.checkCancellation()
+        setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
+        let tRebuild = CFAbsoluteTimeGetCurrent()
+        let m = try await AIModel(contentsOf: url, options: opts)
         guard let fn = try m.loadFunction(named: fnName) else {
             throw Qwen4VisionError.missingFunction("chunk\(index):\(fnName)")
         }
         if keepLoaded {
+            cachedModels[index] = m
             cachedFunctions[index][fnName] = fn
         }
+        CoreAIDebugLog.log("Qwen4Vision", String(format: "loadChunkFunction POST_REBUILD_OK chunk%d:%@ elapsed=%.0fms", index, fnName, (CFAbsoluteTimeGetCurrent() - tRebuild) * 1000.0))
         return (m, fn)
     }
 
