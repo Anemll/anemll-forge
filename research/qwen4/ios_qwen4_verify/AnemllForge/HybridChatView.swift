@@ -3547,10 +3547,15 @@ struct HybridChatView: View {
                     labelSize: lblSz,
                     scrollable: isCompactPortrait
                 )
+                let isLpm = ProcessInfo.processInfo.isLowPowerModeEnabled
+                let thermText = isLpm ? "\(vm.thermal)·LPM" : vm.thermal
+                let thermColor: Color = vm.thermal == "nominal"
+                    ? (isLpm ? .yellow : .green)
+                    : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red))
                 let thermTile = metricPill(
                     "Temp",
-                    vm.thermal,
-                    vm.thermal == "nominal" ? .green : (vm.thermal == "fair" ? .yellow : (vm.thermal == "serious" ? .orange : .red)),
+                    thermText,
+                    thermColor,
                     valSize: thermValSz,
                     labelSize: lblSz,
                     scrollable: isCompactPortrait

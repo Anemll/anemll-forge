@@ -21,8 +21,8 @@
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`c11` code) | 97.2 tok/s (35.5 ms) | **129.0–142.6 tok/s** (24.0 ms) | **+33–47%** |
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`math`) | 119.6 tok/s (36.3 ms) | **156.6 tok/s** (27.0 ms) | **+31%** |
 | **M6** (12-core NAX, 32 GB Resident, Mode 2) | Decode (`tetris`) | — | **195.9 tok/s** | — |
-| **M5** (10-core NAX, 32 GB Resident, Mode 1) | 4K / 16K Prefill (`I8=3`, `PASSKEY PASS`) | 553 / 496 tok/s | **800 / 734 tok/s** | **+44.6% / +48.1%** |
-| **M5** (10-core NAX, 32 GB Resident, Mode 1) | Decode (`tetris` MTP7 / post-16K) | 73.6 / 33.3 tok/s | **91.9 / 46.0 tok/s** | **+24.7% / +38.4%** |
+| **M5** (10-core NAX, 32 GB Resident, Mode 1, `LPM=0`) | 4K / 16K Prefill (`I8=7`, `PASSKEY PASS`) | 553 / 496 (LPM) | **1,180 / 1,091 tok/s** | **Full power (`800 / 734` in LPM)** |
+| **M5** (10-core NAX, 32 GB Resident, Mode 1, `LPM=0`) | Decode (`tetris` / `c11` / `prose` / post-16K) | 73.6 / — / — / 33.3 (LPM) | **148.5 / 97.9–103.3 / 91.1 / 90.2 tok/s** | **Full power (`91.9 / 46.0` in LPM)** |
 | **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | `c11` Cold / Warm (`HEAD1B=1`, `SLRU 4416`) | 26.7 / 30.9 tok/s | **31.5 / 36.4 tok/s** | **+17.9% / +17.9%** |
 | **iPhone Duo** (`A20 Pro h19p`, 12 GB, Mode 2) | `tetris` (256 tok) / 4K Prefill | 39.7 / 806.1 tok/s | **46.4 / 817.3 tok/s** | **+16.7% / +1.4%** |
 

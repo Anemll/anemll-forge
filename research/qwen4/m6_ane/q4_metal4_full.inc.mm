@@ -7740,6 +7740,11 @@ static bool m4_bind_mmap_direct_experts(q4h_engine_t *eng, q4_m4_state *s) {
         const double res_pct = total_pages > 0 ? (100.0 * (double)res_pages / (double)total_pages) : 100.0;
         const double start_avail_mb = avail_mb_now();
         if (res_pct >= 85.0 || cold_layers == 0) {
+            if (res_pct < 99.5 && start_avail_mb >= 6000.0) {
+                for (int il = 0; il < Q4_N_LAYER; il++) {
+                    ::madvise(slices[il].ptr, slices[il].len, MADV_WILLNEED);
+                }
+            }
             printf("[q4h_m4] mmap MoE already warm in OS UBC (%.1f%% resident) — instant boot!\n", res_pct);
             fflush(stdout);
         } else if (start_avail_mb >= 5500.0) {
@@ -8397,9 +8402,9 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *layout = getenv("Q4H_M6_LAYOUT");
         s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && [gname containsString:@"M6"]);
         const char *i8 = getenv("Q4H_I8_PREFILL");
-        // Default 3 = MoE (1) + dense (2) at T >= 2048 (pure FP16/FP32 for <2K system prompts & short turns;
-        // FP32 MoE router stays exact at all T; bit 4 mHC and bit 8 FP16 router are opt-in via Q4H_I8_PREFILL=11/15)
-        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 3 : 0)) : 0;
+        // Default 7 = MoE (1) + dense (2) + mHC mix (4) at T >= 2048 (pure FP16/FP32 for <2K system prompts & short turns;
+        // FP32 MoE router stays exact at all T; bit 8 FP16 router remains opt-in via Q4H_I8_PREFILL=15)
+        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 7 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
         // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
         const char *amx_env = getenv("Q4H_A18_AMX");
