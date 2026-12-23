@@ -3115,6 +3115,8 @@ actor Qwen4HybridSession {
                 q4h_m4_hybrid_trunk_finish(eng, Int32(T), true, false, saveForMtp, ob.baseAddress!, nil, nil)
             }
             msAneHead += (CFAbsoluteTimeGetCurrent() - tH0) * 1e3
+            // Zero ANE layers can still run the shared expert on the ANE: report its failure as the normal path does.
+            try aneShExpRunner?.checkCompletion()
             return outIds
         }
         if T <= 6, let b6 = s6, let bCos = b6.cos, let bSin = b6.sin {
