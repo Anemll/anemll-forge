@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 #include "m6_ane/q4_dense_kernels_src.h"
@@ -389,11 +391,39 @@ static void run_nax_dense_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, uint64
     }
 }
 
-int main() {
+// --load <seconds>: keep every core busy, as the full-speed reference for the GPU clock sample.
+static int run_load(id<MTLDevice> dev, id<MTLCommandQueue> q, double seconds) {
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:@(kUtilMetalSrc) options:nil error:&err];
+    id<MTLComputePipelineState> p = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fma_work"] error:&err] : nil;
+    if (!p) { fprintf(stderr, "ERROR: %s\n", err.localizedDescription.UTF8String); return 1; }
+    id<MTLBuffer> b = [dev newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
+    const uint32_t iters = 20000;
+    const double end = CFAbsoluteTimeGetCurrent() + seconds;
+    while (CFAbsoluteTimeGetCurrent() < end) {
+        id<MTLCommandBuffer> last = nil;
+        for (int i = 0; i < 4; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+            [en setComputePipelineState:p];
+            [en setBuffer:b offset:0 atIndex:0];
+            [en setBytes:&iters length:4 atIndex:1];
+            [en dispatchThreads:MTLSizeMake(1 << 18, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [en endEncoding];
+            [cb commit];
+            last = cb;
+        }
+        [last waitUntilCompleted];
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "ERROR: no Metal device\n"); return 1; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (argc > 2 && !strcmp(argv[1], "--load")) return run_load(dev, q, atof(argv[2]));
         uint64_t ramGB = NSProcessInfo.processInfo.physicalMemory / (1024ull * 1024ull * 1024ull);
         printf("ANEMLL Forge Standalone GPU Microbenchmark\n");
         printf("  Device: %s | RAM: %llu GB | MaxWorkingSet: %.1f GB\n",

@@ -11588,7 +11588,7 @@ static void m4_profile_decode_gaps(int T) {
     std::sort(iv.begin(), iv.end()); double end = 0, big = 0;
     if (log_iv && iv_left > 0) {
         --iv_left;
-        printf("[q4h_m4] IV T=%d wall=%.0f", T, (now - t0) * 1e6);
+        printf("[q4h_m4] IV next_T=%d wall=%.0f", T, (now - t0) * 1e6);
         for (auto [a, b] : iv) if (a >= t0) printf(" %.0f-%.0f", (a - t0) * 1e6, (b - t0) * 1e6);
         printf("\n");
     }
