@@ -490,7 +490,10 @@ Want to benchmark your Apple Silicon Mac (M5 Ultra, M5 Max, M5, M6, M3 Ultra, M1
 
 ### 1. Run the Profiler
 ```bash
-# Full suite (builds cache-safe Release AnemllForgeMac, runs clean FP16/KV8 decode + 4K/16K/64K prefill + isolated GPU stage profiles):
+# Standardized Release Speed Card (clean uninstrumented decode c11/tetris/prose/math + 4K/16K/32K/64K FP16 & KV8, emits RELEASE_CARD.md):
+./research/qwen4/profile_mac_gpu.sh --build --release
+
+# Full kernel-profiling suite (builds cache-safe Release AnemllForgeMac, runs clean FP16/KV8 decode + 4K/16K/32K/64K prefill + isolated GPU stage profiles):
 ./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
 
 # Or reuse a verified cache-safe AnemllForgeMac build (no silent /Applications fallback):

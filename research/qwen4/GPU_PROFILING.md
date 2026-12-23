@@ -21,7 +21,13 @@ git checkout qwen4-35B && git pull
 ```
 *(No silent `/Applications` fallback: `--app` must include `-no_cache_mutations` protection and match either a sibling `build_meta.json`, embedded `Info.plist` `AnemllBuildCommit`+`AnemllBuildBinSHA256`, or explicit `--verified-commit` + `--verified-sha256`.)*
 
-### Option C — Fast ~2-minute smoke profile (skips 64K, prose/tetris, shorter cooldown)
+### Option C — Standardized Release Speed Card (no kernel profiling; `c11`/`tetris`/`prose`/`math` + `4K`/`16K`/`32K`/`64K` FP16 & KV8)
+```bash
+./research/qwen4/profile_mac_gpu.sh --build --release
+```
+*(Emits a copy-pasteable `RELEASE_CARD.md` table + `SUMMARY.md` + `profile_results.json` using exact default release settings and standardized `32K` / `64K` `-max_ctx 65536` runs. Add `--submit` to open a GitHub issue directly.)*
+
+### Option D — Fast ~2-minute smoke profile (skips 64K, prose/tetris, shorter cooldown)
 ```bash
 ./research/qwen4/profile_mac_gpu.sh --build --quick
 ```
@@ -35,6 +41,7 @@ git checkout qwen4-35B && git pull
 | `--out <dir>` | `./forge_profile_<chip>_<ts>` | Directory for raw logs, `SUMMARY.md`, and `profile_results.json` |
 | `--cool <sec>` | `45` | Cooldown rest between runs to avoid thermal throttling (use `60` on laptops, `0` for quick tests) |
 | `--quick` | off | Fast ~2 min run (`c11`, `prefill4k`, `prefill16k`, plus GPU stage profiles; sets `--cool 10 --no-64k`) |
+| `--release` | off | Standardized Release Speed Card mode: clean uninstrumented decode (`c11`, `tetris`, `prose`, `math`) + prefill (`4K`, `16K`, `32K`, `64K` w/ `-max_ctx 65536`) in FP16 & KV8 + `PASSKEY` + `RELEASE_CARD.md` (skips Phase 3 kernel profiling) |
 | `--no-64k` | off | Skips 64K prefill tests (auto-enabled on Macs with `< 48 GB` RAM) |
 | `--kv-only <fmt>` | both | Restrict Phase 1/2 to `fp16` or `kv8` |
 | `--mtp <n>` | `7` | Primary MTP speculative draft depth |
@@ -78,7 +85,7 @@ Clean speed measurements (Phases 1 & 2) are strictly separated from instrumented
 | Phase | Cases | Env / Settings | What It Captures |
 |---|---|---|---|
 | **Phase 1 — Clean Decode** | `c11`, `tetris`, `prose` (`n_gen=256`, `runs=2`) | Both `fp16` and `kv8`, plus `MTP=5` vs `MTP=7` on `c11` | Warm decode tok/s, `med_cyc`, `committed tok/cyc`, acceptance %, `pos_acc`, `MTP ms/cyc`, RAM/compressed/wired |
-| **Phase 2 — Clean Prefill** | `prefill4k`, `prefill16k`, `prefill64k` (`n_gen=64`, `runs=2`) | Default `Q4H_I8_PREFILL` (`3`) vs `Q4H_I8_PREFILL=15`; `fp16` & `kv8` at 64K | Warm prefill tok/s & ms, post-prefill decode tok/s, needle-in-a-haystack `PASSKEY PASS/MISSING` |
+| **Phase 2 — Clean Prefill** | `prefill4k`, `prefill16k`, `prefill32k`, `prefill64k` (`n_gen=64`, `runs=2`) | Default `Q4H_I8_PREFILL` (`7`) vs `Q4H_I8_PREFILL=15`; `fp16` & `kv8` at `32K` (`-max_ctx 40960`) & `64K` (`-max_ctx 65536`) | Warm prefill tok/s & ms, post-prefill decode tok/s, needle-in-a-haystack `PASSKEY PASS/MISSING`, output hash |
 | **Phase 3a — GPU Busy/Idle** | `c11` (`fp16`, `runs=1`) | `Q4H_PROFILE_SITES=1 Q4H_PROFILE_CYCLES=1` | Per-cycle wall vs GPU busy ms, inter-command-buffer idle gaps, `verify ms by rows` (`T=2..8`) |
 | **Phase 3b — 40L + MTP Stages** | `c11` (`fp16`, `runs=1`) | `Q4H_PROFILE_40L=1 Q4H_PROFILE_MTP=1` | Exact GPU ms per stage across all 40 layers grouped `by_T` (`prefix`, `gdn_mm`, `gdn_rec`, `qsa_mm`, `qsa_att`, `comb_hc`, `router`, `shexp`, `moe_gu`, `moe_dn`) + 1-step `blk.40` MTP drafter µs (`eh_proj`..`head+q40+am`) |
 | **Phase 3c — 4K Prefill Stages** | `prefill4k` (`fp16`, `n_gen=1`) | `Q4H_PROFILE_PF=1 Q4H_PROFILE_SITES=1` (default & `I8=15`) | All 15 Layer-0 (GDN) & Layer-3 (QSA) exact GPU stage ms, `GDN x30` vs `QSA x10` total ms, GPU idle gaps |

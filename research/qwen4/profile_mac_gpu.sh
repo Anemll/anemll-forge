@@ -31,6 +31,9 @@
 #   --out <dir>        Output directory (default: ./forge_profile_<chip>_<timestamp>)
 #   --cool <sec>       Cooldown seconds between benchmark runs (default: 45; use 0 for quick smoke)
 #   --quick            Fast ~2 min profile (c11 + prefill4k/16k + GPU stage profiles; skips 64K & prose/tetris)
+#   --release          Standardized Release Speed Card mode: clean, uninstrumented default-settings
+#                      decode (c11/tetris/prose/math) + prefill (4K/16K/32K/64K, FP16 & KV8) + PASSKEY
+#                      + copy-pasteable RELEASE_CARD.md table (skips Phase 3 kernel profiling)
 #   --no-64k           Skip 64K prefill tests (for 32 GB Macs or faster runs)
 #   --kv-only <fmt>    Only run "fp16" or "kv8" in Phase 1/2 (default: both)
 #   --mtp <n>          Primary MTP draft depth (default: 7)
@@ -62,6 +65,7 @@ DO_BUILD=0
 OUT_DIR=""
 COOL_SEC=45
 QUICK=0
+RELEASE_MODE=0
 SKIP_64K=0
 KV_ONLY=""
 MTP_DEPTH=7
@@ -89,6 +93,7 @@ while [[ $# -gt 0 ]]; do
         --out)           OUT_DIR="$2"; shift 2 ;;
         --cool)          COOL_SEC="$2"; shift 2 ;;
         --quick)         QUICK=1; COOL_SEC=10; SKIP_64K=1; shift ;;
+        --release)       RELEASE_MODE=1; shift ;;
         --no-64k)        SKIP_64K=1; shift ;;
         --kv-only)       KV_ONLY="$2"; shift 2 ;;
         --mtp)           MTP_DEPTH="$2"; shift 2 ;;
@@ -495,44 +500,70 @@ if (( QUICK == 0 )); then
             -prompt tetris -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
         run_case "p1_decode_prose_${kv}_mtp${MTP_DEPTH}" "" \
             -prompt prose -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
+        if (( RELEASE_MODE == 1 )); then
+            run_case "p1_decode_math_${kv}_mtp${MTP_DEPTH}" "" \
+                -prompt math -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
+        fi
     done
-    # MTP depth comparison on c11 (checks if serial T=1 drafter favors shallower MTP on Ultra)
-    if (( MTP_DEPTH != 5 )); then
+    # MTP depth comparison on c11 (checks if serial T=1 drafter favors shallower MTP on Ultra; skipped in --release)
+    if (( RELEASE_MODE == 0 && MTP_DEPTH != 5 )); then
         run_case "p1_decode_c11_fp16_mtp5" "" \
             -prompt c11 -kv_fmt fp16 -mtp 5 -max_ctx 16384 -n_gen 256 -runs 2
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 2: Clean Prefill Sweep (4K -> 16K -> 64K + post-prefill decode + PASSKEY)
+# Phase 2: Clean Prefill Sweep (4K -> 16K -> 32K -> 64K + post-prefill decode + PASSKEY)
 # ---------------------------------------------------------------------------
 echo ""
-echo "=== Phase 2: Clean Prefill Sweep ==="
-run_case "p2_prefill4k_fp16_i8def" "" \
-    -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-    -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-run_case "p2_prefill16k_fp16_i8def" "" \
-    -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-    -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-
-if (( SKIP_64K == 0 )); then
-    run_case "p2_prefill64k_fp16_i8def" "" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
-    run_case "p2_prefill64k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
+echo "=== Phase 2: Clean Prefill Sweep (4K / 16K / 32K / 64K) ==="
+if (( RELEASE_MODE == 1 )); then
+    for kv in "${KV_LIST[@]}"; do
+        run_case "p2_prefill4k_${kv}_i8def" "" \
+            -prompt prefill4k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+        run_case "p2_prefill16k_${kv}_i8def" "" \
+            -prompt prefill16k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+        run_case "p2_prefill32k_${kv}_i8def" "" \
+            -prompt prefill32k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        if (( SKIP_64K == 0 )); then
+            run_case "p2_prefill64k_${kv}_i8def" "" \
+                -prompt prefill64k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        fi
+    done
+else
+    run_case "p2_prefill4k_fp16_i8def" "" \
+        -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+        -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    run_case "p2_prefill16k_fp16_i8def" "" \
+        -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+    run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+        -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+    run_case "p2_prefill32k_fp16_i8def" "" \
+        -prompt prefill32k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
     if [[ "$KV_ONLY" != "fp16" ]]; then
-        run_case "p2_prefill64k_kv8_i8def" "" \
-            -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
-        run_case "p2_prefill64k_kv8_i8_15" "Q4H_I8_PREFILL=15" \
-            -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
+        run_case "p2_prefill32k_kv8_i8def" "" \
+            -prompt prefill32k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+    fi
+
+    if (( SKIP_64K == 0 )); then
+        run_case "p2_prefill64k_fp16_i8def" "" \
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        run_case "p2_prefill64k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        if [[ "$KV_ONLY" != "fp16" ]]; then
+            run_case "p2_prefill64k_kv8_i8def" "" \
+                -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+            run_case "p2_prefill64k_kv8_i8_15" "Q4H_I8_PREFILL=15" \
+                -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
+        fi
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3: Deep GPU Kernel-Stage Profiling (isolated runs)
+# Phase 3: Deep GPU Kernel-Stage Profiling (isolated runs; skipped in --release)
 # ---------------------------------------------------------------------------
+if (( RELEASE_MODE == 0 )); then
 echo ""
 echo "=== Phase 3: GPU Kernel-Stage Profiling ==="
 
@@ -554,16 +585,17 @@ run_case "p3_prof_pf4k_i8_15" "Q4H_I8_PREFILL=15 Q4H_PROFILE_PF=1 Q4H_PROFILE_SI
 # 3d. Prefill 64K GDN vs QSA split & idle gaps (plus optional QSA repeat micro-profile)
 if (( SKIP_64K == 0 )); then
     run_case "p3_prof_pf64k_sites_i8_15" "Q4H_I8_PREFILL=15 Q4H_PROFILE_SITES=1" \
-        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+        -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
     if (( DO_QSA_REP == 1 )); then
         run_case "p3_prof_pf64k_qsa_scores" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=1" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
         run_case "p3_prof_pf64k_qsa_select" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=2" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
         run_case "p3_prof_pf64k_qsa_attend" "Q4H_I8_PREFILL=15 Q4H_QSA_REP=4" \
-            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 1 -runs 1
+            -prompt prefill64k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 1 -runs 1
     fi
 fi
+fi # RELEASE_MODE == 0
 fi # ULTRA_AB_ONLY == 0
 
 # ---------------------------------------------------------------------------
@@ -750,12 +782,13 @@ fi
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/profile_results.json"
 SUMMARY_RC=0
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" "$BUILT_APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$RUN_COUNT" "$LAUNCH_FAILURES" "$LAUNCH_SUCCESSES" <<'PY' || SUMMARY_RC=$?
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" "$BUILT_APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$RUN_COUNT" "$LAUNCH_FAILURES" "$LAUNCH_SUCCESSES" "$RELEASE_MODE" <<'PY' || SUMMARY_RC=$?
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_gb_s, gpu_info, os_ver, os_build,
  power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s,
- bin_sha256, app_src_dirty_s, built_dirty_s, provenance, run_count_s, launch_failures_s, launch_successes_s) = sys.argv[1:22]
+ bin_sha256, app_src_dirty_s, built_dirty_s, provenance, run_count_s, launch_failures_s, launch_successes_s, release_mode_s) = sys.argv[1:23]
+release_mode = (release_mode_s == "1")
 
 ram_gb = int(ram_gb_s)
 git_dirty = int(git_dirty_s)
@@ -960,6 +993,7 @@ payload = {
         "failed": profile_failed,
         "moe_cache_mib": moe_cache_mib,
         "mtp_depth": mtp_depth,
+        "mode": "release" if release_mode else "profile",
         "nax_enabled": nax_enabled,
         "startup_banner": banner,
     },
@@ -1030,6 +1064,7 @@ if p1_logs:
             "footprint_mb": r.get("fp_mb"),
             "compressed_mb": r.get("comp_mb"),
             "wired_pct": r.get("wired_pct"),
+            "token_hash": r.get("token_hash"),
             "thermal": r.get("dec_thermal"),
         })
         lines.append(
@@ -1039,7 +1074,7 @@ if p1_logs:
         )
     lines.append("")
 
-# Phase 2: Prefill (sorted numerically by context length: 4k -> 16k -> 64k)
+# Phase 2: Prefill (sorted numerically by context length: 4k -> 16k -> 32k -> 64k)
 def pf_sort_key(path):
     base = os.path.basename(path)
     m = re.search(r"prefill(\d+)k", base)
@@ -1063,6 +1098,7 @@ if p2_logs:
             "prefill_tok_s": r.get("pf_tps"),
             "post_prefill_decode_tok_s": r.get("dec_tps"),
             "passkey": r.get("passkey"),
+            "token_hash": r.get("token_hash"),
             "split_ms": r.get("pf_split_ms"),
             "thermal": r.get("pf_thermal"),
         })
@@ -1073,8 +1109,45 @@ if p2_logs:
         )
     lines.append("")
 
+if release_mode:
+    dec_map = {(d["prompt"], d["kv_fmt"]): d for d in payload["decode"]}
+    pf_map = {}
+    for p in payload["prefill"]:
+        m_ctx = re.search(r"prefill(\d+k)", p["case"])
+        if m_ctx:
+            pf_map[(m_ctx.group(1), p["kv_fmt"])] = p
+    card = [
+        f"## Release Speed Card — {chip} ({gpu_cores or '?'}c, {ram_gb} GB) @ `{git_sha}`",
+        "",
+        "| KV | c11 (tok/s) | tetris (tok/s) | prose (tok/s) | math (tok/s) | 4K PF / Dec | 16K PF / Dec | 32K PF / Dec | 64K PF / Dec | PASSKEY |",
+        "|---|---:|---:|---:|---:|---|---|---|---|---|",
+    ]
+    for kv in ("fp16", "kv8"):
+        if not any(k[1] == kv for k in dec_map) and not any(k[1] == kv for k in pf_map):
+            continue
+        def fd(pr):
+            d = dec_map.get((pr, kv))
+            return f"{d['decode_tok_s']:.1f}" if d and d.get("decode_tok_s") else "-"
+        def fp(ctx):
+            p = pf_map.get((ctx, kv))
+            if not p or not p.get("prefill_tok_s"):
+                return "-"
+            dec_s = f"{p['post_prefill_decode_tok_s']:.1f}" if p.get("post_prefill_decode_tok_s") else "-"
+            return f"{p['prefill_tok_s']:.1f} / {dec_s}"
+        pks = [pf_map[(c, kv)].get("passkey") for c in ("4k", "16k", "32k", "64k") if (c, kv) in pf_map]
+        pk_str = f"{sum(1 for x in pks if x == 'PASS')}/{len(pks)} PASS" if pks else "-"
+        card.append(
+            f"| `{kv.upper()}` | {fd('c11')} | {fd('tetris')} | {fd('prose')} | {fd('math')} | "
+            f"{fp('4k')} | {fp('16k')} | {fp('32k')} | {fp('64k')} | {pk_str} |"
+        )
+    card.append("")
+    lines.extend(card)
+    with open(os.path.join(out_dir, "RELEASE_CARD.md"), "w") as cf:
+        cf.write("\n".join(card))
+
 # Phase 3: Deep GPU stage breakdowns (structured JSON + Markdown excerpts)
-lines.append("## Phase 3 — GPU Stage Breakdowns")
+if not release_mode:
+    lines.append("## Phase 3 — GPU Stage Breakdowns")
 
 # 3a. Decode sites
 txt_sites = read("p3_prof_decode_sites_fp16")
