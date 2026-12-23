@@ -10906,7 +10906,7 @@ kernel void q4_verify_accept_chain_kernel(
     //   bucket 0 [0..47]:   n_acc == 1 (exact 1-row catchup, fast T=1 matvec!)
     //   bucket 1 [48..95]:  n_acc == 2 (exact 2-row catchup, single NAX tile!)
     //   bucket 2 [96..143]: n_acc >= 3 (T-1 row catchup)
-    const bool do_cu = (n_acc > 0u && stop_draft == 0u);
+    const bool do_cu = (n_acc > 0u); // also at end of a reply so multi-turn chat keeps blk.40 KV & draft_index complete
     const uint32_t cu_bucket = (n_acc == 1u) ? 0u : (n_acc == 2u) ? 1u : 2u;
     for (uint32_t i = tid; i < a.cu_u32_count; i += 256u) {
         const bool active = do_cu && ((i / 48u) == cu_bucket);
@@ -10917,7 +10917,13 @@ kernel void q4_verify_accept_chain_kernel(
         d0_cond[i] = do_d0 ? d0_full[i] : 0u;
     }
 
-    if (!do_d0) return;
+    device const float *h_row = res_hc + (size_t)n_acc * 8192u;
+    if (!do_d0) {
+        // Save trunk res_hc[n_acc] into unused eh_in[0..8191] before catchup eh_proj overwrites res_hc,
+        // so host can restore eng->pending_h cleanly for multi-turn chat.
+        for (uint i = tid; i < 8192u; i += 256u) eh_in[i] = h_row[i];
+        return;
+    }
 
     // Build draft step 0 eh_in [4, 4096] from (bonus_tok, res_hc[n_acc]) matching mtp_step_prep_gpu_kernel.
     device const uint16_t *eb = tok_embd + (size_t)bonus_tok * 2048u;
@@ -10939,7 +10945,6 @@ kernel void q4_verify_accept_chain_kernel(
     const float ie = rsqrt(sh[0] / 2048.0f + 1e-6f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    device const float *h_row = res_hc + (size_t)n_acc * 8192u;
     float ssh = 0.0f;
     for (uint i = tid; i < 8192u; i += 256u) {
         float h = h_row[i];

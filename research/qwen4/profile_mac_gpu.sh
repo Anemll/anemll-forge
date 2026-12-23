@@ -479,13 +479,20 @@ if (( DO_ULTRA_AB == 1 )); then
     echo "--- Phase 4c: Decode Alternating A/B ($AB_ROUNDS rounds x ${#AB_PROMPTS[@]} prompts, cool=${AB_COOL_DEC}s) ---"
     for (( r = 1; r <= AB_ROUNDS; r++ )); do
         for prompt in "${AB_PROMPTS[@]}"; do
-            # Since 8b5ce0d NSG 8 and margins 1.4 / 2.8 are the Ultra defaults: compare with the old values there.
-            MARGIN_VAR="margin_14_28"; if [[ "$CHIP_BRAND" == *Ultra* || "$CHIP_BRAND" == *M6* ]]; then MARGIN_VAR="margin_06_14"; fi
-            NSG_VAR="nsg8"; if [[ "$CHIP_BRAND" == *Ultra* ]]; then NSG_VAR="nsg4"; fi
-            AB_VARS=("base" "chain0" "$NSG_VAR" "layout" "vrow0" "$MARGIN_VAR")
+            # Match actual per-chip defaults so no variant tests the default against itself:
+            # - NAX Ultras (M5/M6 Ultra): default NSG=8, margins 1.4/2.8, chain=1, layout=0
+            # - Non-NAX Ultras (M2/M3 Ultra): default NSG=4, margins 0.6/1.4, chain=0, layout=0
+            # - M5 Max / M6: default layout=1, chain=1 (M6 also defaults margins 1.4/2.8)
+            IS_NAX_CHIP=0; if [[ "$CHIP_BRAND" == *M5* || "$CHIP_BRAND" == *M6* ]]; then IS_NAX_CHIP=1; fi
+            IS_NAX_ULTRA=0; if (( IS_NAX_CHIP == 1 )) && [[ "$CHIP_BRAND" == *Ultra* ]]; then IS_NAX_ULTRA=1; fi
+            MARGIN_VAR="margin_14_28"; if (( IS_NAX_ULTRA == 1 )) || [[ "$CHIP_BRAND" == *M6* ]]; then MARGIN_VAR="margin_06_14"; fi
+            NSG_VAR="nsg8"; if (( IS_NAX_ULTRA == 1 )); then NSG_VAR="nsg4"; fi
+            CHAIN_VAR="chain1"; if (( IS_NAX_CHIP == 1 )); then CHAIN_VAR="chain0"; fi
+            LAYOUT_VAR="layout"; if [[ "$CHIP_BRAND" == *M6* || "$CHIP_BRAND" == *M5*Max* ]]; then LAYOUT_VAR="layout0"; fi
+            AB_VARS=("base" "$CHAIN_VAR" "$NSG_VAR" "$LAYOUT_VAR" "vrow0" "$MARGIN_VAR")
             if [[ "$prompt" != "c11" && "$prompt" != "prose" ]]; then
                 if (( r > 1 )); then continue; fi
-                AB_VARS=("base" "chain0" "$MARGIN_VAR")
+                AB_VARS=("base" "$CHAIN_VAR" "$MARGIN_VAR")
             fi
             n_vars=${#AB_VARS[@]}
             for (( i = 0; i < n_vars; i++ )); do
@@ -493,9 +500,11 @@ if (( DO_ULTRA_AB == 1 )); then
                 var_env="Q4H_PROFILE_SITES=1"; var_args=()
                 case "$var" in
                     chain0)       var_env="$var_env Q4H_GPU_CHAIN=0" ;;   # disable GPU-chained verify->accept->rollback||catchup->draft
+                    chain1)       var_env="$var_env Q4H_GPU_CHAIN=1" ;;   # enable GPU-chained decode (opt-in on M1-M4)
                     nsg8)         var_env="$var_env Q4H_DENSE_NSG=8" ;;
                     nsg4)         var_env="$var_env Q4H_DENSE_NSG=4" ;;
                     layout)       var_env="$var_env Q4H_M6_LAYOUT=1" ;;   # layout per weight format, tuned on the M6
+                    layout0)      var_env="$var_env Q4H_M6_LAYOUT=0" ;;   # disable per-format dense layout (default on M6/M5 Max)
                     vrow0)        var_env="$var_env Q4H_VROW=0" ;;        # only touches verifies of 2-4 rows: 5-8 rows must not move
                     margin_06_14) var_args=(-mtp_margin 0.6 -mtp_margin_hi 1.4) ;;
                     margin_14_28) var_args=(-mtp_margin 1.4 -mtp_margin_hi 2.8) ;;
@@ -506,15 +515,21 @@ if (( DO_ULTRA_AB == 1 )); then
         done
     done
 
-    # 4d. Per-Buffer GPU Gap / Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, and Q4H_GPU_CHAIN=1 vs 0)
+    # 4d. Per-Buffer GPU Gap / Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, and Q4H_GPU_CHAIN toggle)
     echo ""
-    echo "--- Phase 4d: Per-Buffer GPU Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, Q4H_GPU_CHAIN=1 vs 0) ---"
+    echo "--- Phase 4d: Per-Buffer GPU Interval Trace (Q4H_SPLIT_COMMIT=1 vs 0, Q4H_GPU_CHAIN toggle) ---"
     run_case_cool "$AB_COOL_DEC" "u4_iv_c11_split1" \
         "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1" \
         -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
-    run_case_cool "$AB_COOL_DEC" "u4_iv_c11_chain0" \
-        "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1 Q4H_GPU_CHAIN=0" \
-        -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    if [[ "$CHIP_BRAND" == *M5* || "$CHIP_BRAND" == *M6* ]]; then
+        run_case_cool "$AB_COOL_DEC" "u4_iv_c11_chain0" \
+            "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1 Q4H_GPU_CHAIN=0" \
+            -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    else
+        run_case_cool "$AB_COOL_DEC" "u4_iv_c11_chain1" \
+            "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=1 Q4H_GPU_CHAIN=1" \
+            -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+    fi
     run_case_cool "$AB_COOL_DEC" "u4_iv_c11_split0" \
         "Q4H_PROFILE_SITES=1 Q4H_PROFILE_IV=1 Q4H_SPLIT_COMMIT=0" \
         -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
@@ -1113,7 +1128,7 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
     if u4_dec_logs:
         # Group by (prompt, variant) across rounds
         grouped = {}
-        variant_order = ["base", "chain0", "nsg4", "nsg8", "nsg16", "layout", "vrow0", "hc_vrow0", "margin_06_14", "margin_14_28"]
+        variant_order = ["base", "chain0", "chain1", "nsg4", "nsg8", "nsg16", "layout", "layout0", "vrow0", "hc_vrow0", "margin_06_14", "margin_14_28"]
         for p in u4_dec_logs:
             base_name = os.path.basename(p)[:-4]
             m = re.match(r"u4_dec_([^_]+)_(.+)_r(\d+)$", base_name)
