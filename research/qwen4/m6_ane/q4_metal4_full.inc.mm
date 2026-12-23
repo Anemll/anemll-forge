@@ -293,8 +293,8 @@ struct M4TensorRef {
 struct M4DraftIndex {
     M4TensorRef key, query, kn, qn;
     id<MTLComputePipelineState> pool = nil, normalize = nil, score = nil, select = nil, attend = nil;
-    id<MTLBuffer> raw = nil, pooled = nil, query_f32 = nil, query_f16 = nil, scores = nil, blocks = nil;
-    uint32_t filled = 0, calls = 0;
+    id<MTLBuffer> raw = nil, pooled = nil, query_f32 = nil, query_f16 = nil, scores = nil, blocks = nil, scratch_row = nil;
+    uint32_t filled = 0, pooled_blocks = 0, calls = 0;
     uint64_t scanned = 0, selected = 0;
 };
 
@@ -7470,17 +7470,21 @@ static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLCompu
     }
     m4_conc_barrier(enc);
     idx.filled = qa.pos_start + qa.T;
-    const uint32_t n = idx.filled / 4 - qa.pos_start / 4;
-    if (n) {
-        q4h_ensure_mrope_buf(eng, (int)(qa.pos_start + qa.T + 16));
+    const uint32_t first_blk = std::min(idx.pooled_blocks, qa.pos_start / 4u);
+    const uint32_t end_blk = idx.filled / 4u;
+    if (end_blk > first_blk) {
+        const uint32_t n = end_blk - first_blk;
+        QsaFullArgsHost pa = { first_blk * 4u, n * 4u, qa.max_ctx };
+        q4h_ensure_mrope_buf(eng, (int)(end_blk * 4u + 16u));
         [enc setComputePipelineState:idx.pool];
         [enc setBuffer:idx.raw offset:0 atIndex:0];
         [enc setBuffer:s->dense_bufs[idx.kn.buf_idx] offset:idx.kn.off atIndex:1];
         [enc setBuffer:idx.pooled offset:0 atIndex:2];
-        [enc setBytes:&qa length:sizeof(qa) atIndex:3];
+        [enc setBytes:&pa length:sizeof(pa) atIndex:3];
         [enc setBuffer:eng->buf_mrope_pos offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (s->m3u_opt) m4_conc_barrier(enc);
+        idx.pooled_blocks = end_blk;
     }
     return true;
 }
@@ -8563,7 +8567,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
-        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->resident_decode_opt) && s->pso_mtp_gate) {
+        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->nax_resident_opt) && s->pso_mtp_gate) {
             auto fa = [lib newFunctionWithName:@"q4_verify_accept_chain_kernel"];
             auto fc = [lib newFunctionWithName:@"q4_mtp_catchup_eh_kernel"];
             if (fa && fc) {
@@ -9172,7 +9176,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 idx.query_f32 = alloc(512 * sizeof(float));
                 idx.query_f16 = alloc(512 * sizeof(uint16_t));
                 idx.blocks = alloc(513 * sizeof(uint32_t));
-                if (idx.raw && idx.pooled && idx.scores && idx.query_f32 && idx.query_f16 && idx.blocks) {
+                idx.scratch_row = alloc(128 * sizeof(float));
+                if (idx.raw && idx.pooled && idx.scores && idx.query_f32 && idx.query_f16 && idx.blocks && idx.scratch_row) {
                     add_tensor(p + "q_proj.weight", true, idx.query);
                     add_tensor(p + "k_proj.weight", true, idx.key);
                     add_tensor(p + "q_norm.weight", true, idx.qn);
@@ -9759,7 +9764,7 @@ void q4h_m4_reset(q4h_engine_t *eng) {
     q4h_reset(eng);
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    s->draft_index.filled = s->draft_index.calls = 0;
+    s->draft_index.filled = s->draft_index.pooled_blocks = s->draft_index.calls = 0;
     s->draft_index.scanned = s->draft_index.selected = 0;
     for (int qi = 0; qi < 10; ++qi) s->m3u_qsa_idx[qi].filled = 0;
     m4_end_decode_residency(s);
@@ -10109,7 +10114,7 @@ bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
     }
     if (sn.gdn_blob.size() != expected_gdn) return false;
 
-    s->draft_index.filled = s->draft_index.calls = 0;
+    s->draft_index.filled = s->draft_index.pooled_blocks = s->draft_index.calls = 0;
     s->draft_index.scanned = s->draft_index.selected = 0;
     for (int qi = 0; qi < 10; ++qi) s->m3u_qsa_idx[qi].filled = 0;
     m4_end_decode_residency(s);
@@ -14293,7 +14298,8 @@ int q4h_m4_hybrid_decode_step_chained(
     if (!verify_toks || !out_n_acc || !out_tgt_preds || !out_drafts || !out_margins) return -1;
     if (T < 1 || T > M4_MAX_VERIFY_T || max_drafts < 2 || max_drafts > M4_MAX_VERIFY_T || max_keep <= T) return -1;
     if (min_margin <= 0.0f) return -1;
-    if (!eng->all_experts_resident || s->ane_layer_mask != 0 || s->ane_shexp_launch) return -1;
+    if (!eng->all_experts_resident || !(eng->mmap_direct_experts || eng->buf_slru != nil) ||
+        s->ane_layer_mask != 0 || s->ane_shexp_launch) return -1;
     // Skip chaining when 40L stage profiling or non-resident graph is requested.
     static const bool chain_env_ok = [] {
         const char *p40 = getenv("Q4H_PROFILE_40L");
@@ -14350,12 +14356,34 @@ int q4h_m4_hybrid_decode_step_chained(
     m4_hybrid_run_gpu_layers_impl(eng, 0, 40, T, pos0, /*save_gdn_rb=*/true,
                                   /*use_seq_pf=*/false, /*seed_slru_from_pf=*/false, /*skip_last_moe=*/false);
 
+    // Safe post-verify fallback: if the resident graph or indirect dispatch gate cannot cover this cycle,
+    // NEVER return -1 (which would re-run verify on already-advanced state). Instead finish this cycle's
+    // accept/rollback/catchup cleanly on CPU, disable future chaining, and return 0 (no pre-computed drafts).
+    auto finish_cycle_cpu_fallback = [&]() -> int {
+        s->verify_nax_rows = 0;
+        int n_acc = 0;
+        while (n_acc + 1 < T && verify_toks[n_acc + 1] == out_tgt_preds[n_acc]) ++n_acc;
+        const int n_keep = n_acc + 1;
+        q4h_m4_hybrid_commit_gpu_gdn(eng, n_keep, n_acc == T - 1);
+        if (n_keep < T) q4h_commit_prefix_seq(eng, n_keep);
+        if (n_acc > 0) m4_mtp_kv_catchup(eng, s, verify_toks + 1, n_acc, pos0 + 1, false);
+        q4h_set_pending_h_from_trunk(eng, n_acc);
+        s_chain_ok = false;
+        *out_n_acc = (int32_t)n_acc;
+        return 0;
+    };
+
+    const bool track_draft_idx = s->draft_index.raw != nil && s->draft_index.scratch_row != nil &&
+                                 (uint32_t)(pos0 + 1) <= s->draft_index.filled &&
+                                 (uint32_t)(pos0 + T + 1) <= (uint32_t)s->max_ctx;
+
     int n_run = 0;
     @autoreleasepool {
         const bool from_resident_graph = (s->resident_graph_cb != nil && s->resident_graph_enc != nil && s->resident_graph_T == T);
         if (!from_resident_graph) {
-            // Resident graph was not used (e.g. Q4H_PROFILE_40L=1): finish normally and fall back.
-            return -1;
+            // Resident graph was not used: finish the already-started verify cleanly without re-running it.
+            q4h_m4_hybrid_trunk_finish(eng, T, true, false, true, out_tgt_preds, nullptr, nullptr);
+            return finish_cycle_cpu_fallback();
         }
         const bool from_res_moe8 = s->resident_graph_moe8;
         id<MTLCommandBuffer> cb_verify = s->resident_graph_cb;
@@ -14521,6 +14549,10 @@ int q4h_m4_hybrid_decode_step_chained(
 
                 m4_encode_dense_mm(ecu, s, eng->dev, L.attn_k, eng->buf_cur_f32, 0, s->buf_k_in, 0, cu_sub);
                 m4_encode_dense_mm(ecu, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in, 0, cu_sub);
+                if (track_draft_idx) {
+                    m4_encode_dense_mm(ecu, s, eng->dev, s->draft_index.key, eng->buf_cur_f32, 0,
+                                       s->draft_index.raw, (size_t)(pos0 + 1) * 128u * sizeof(float), cu_sub);
+                }
                 m4_conc_barrier(plain);
 
                 QsaFullArgsHost qa_cu_hint = { (uint32_t)(pos0 + 1), (uint32_t)cu_sub, (uint32_t)s->max_ctx };
@@ -14558,6 +14590,10 @@ int q4h_m4_hybrid_decode_step_chained(
             m4_encode_dense_mm(enc, s, eng->dev, L.attn_q, eng->buf_cur_f32, 0, s->buf_q_full, 0, 1);
             m4_encode_dense_mm(enc, s, eng->dev, L.attn_k, eng->buf_cur_f32, 0, s->buf_k_in,   0, 1);
             m4_encode_dense_mm(enc, s, eng->dev, L.attn_v, eng->buf_cur_f32, 0, s->buf_v_in,   0, 1);
+            if (k == 0 && track_draft_idx) {
+                m4_encode_dense_mm(enc, s, eng->dev, s->draft_index.key, eng->buf_cur_f32, 0,
+                                   s->draft_index.scratch_row, 0, 1);
+            }
             m4_conc_barrier(plain);
 
             [enc setComputePipelineState:s->pso_qsa_prep_q];
@@ -14680,10 +14716,12 @@ int q4h_m4_hybrid_decode_step_chained(
         [plain endEncoding];
         if (gate_bad > 0) {
             fprintf(stderr, "[q4h_m4] GPU chain disabled: %d dispatches not covered\n", gate_bad);
-            s_chain_ok = false;
             [cb_verify waitUntilCompleted];
             s->split_cbs.clear();
-            return -1;
+            const int32_t *am = (const int32_t *)s->buf_am_out.contents;
+            for (int i = 0; i < T; ++i) out_tgt_preds[i] = am[i];
+            q4h_save_trunk_h(eng, T);
+            return finish_cycle_cpu_fallback();
         }
 
         // Commit cb_accept -> cb_rb || cb_post while GPU is still busy with cb_verify; single wait at end of cb_post!
@@ -14723,6 +14761,18 @@ int q4h_m4_hybrid_decode_step_chained(
     *out_n_acc = (int32_t)out.n_acc;
     if ((int)out.n_keep < T) {
         q4h_commit_prefix_seq(eng, (int)out.n_keep);
+    }
+    if (track_draft_idx) {
+        auto &idx = s->draft_index;
+        const uint32_t bonus_pos = (uint32_t)pos0 + out.n_keep;
+        idx.pooled_blocks = std::min(idx.pooled_blocks, (uint32_t)(pos0 + 1) / 4u);
+        if (out.stop_draft == 0u) {
+            memcpy((float *)idx.raw.contents + (size_t)bonus_pos * 128u,
+                   idx.scratch_row.contents, 128u * sizeof(float));
+            idx.filled = bonus_pos + 1u;
+        } else {
+            idx.filled = bonus_pos;
+        }
     }
     const int32_t *am = (const int32_t *)s->buf_am_out.contents;
     for (int i = 0; i < T; ++i) out_tgt_preds[i] = am[i];
