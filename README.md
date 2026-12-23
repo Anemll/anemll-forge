@@ -1,8 +1,8 @@
-# Anemll Forge (`v0.2.4`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad, Vision Pro & Mac
+# Anemll Forge (`v0.2.5`) — Qwen4-35B-A3B Local Multimodal Chat, Agent & OpenAI Server for iPhone, iPad, Vision Pro & Mac
 
-![Anemll Forge v0.2.4: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
+![Anemll Forge v0.2.5: 56.4B Qwen4-35B-A3B on Apple Silicon — CoreAI ANE + Metal 4 NAX GPU + CPU Accelerate + NVMe SSD](docs/images/anemll_forge_v013_hero.jpg)
 
-> **Status: `v0.2.4` (branch `qwen4-35B`).**
+> **Status: `v0.2.5` (branch `qwen4-35B`).**
 > Run **Qwen4-35B-A3B** (56.4B total parameters: 35.9B sparse MoE + 20.5B Engram PLE + optional native CoreAI ANE INT8 Vision Adapter) **100% locally** on **iPhone (A17 Pro / A19 Pro / A20 Pro)**, **iPad Pro (M1 / M2 / M4 / M5)**, **Apple Vision Pro (M2)**, and **Apple Silicon Mac (`M1 / M1 Pro / M1 Max / M1 Ultra`, `M2 / M2 Pro / M2 Max / M2 Ultra`, `MacBook Neo / A18 Pro 8 GB`, `M3 Ultra`, `M4 Pro`, `M5`, `M5 Max`, `M6`)** across **Universal CoreAI ANE (`.aimodel`)**, **Metal 4 NAX / Metal GPU**, **CPU Accelerate (SME2)**, and **8-lane NVMe SSD streaming or 32+ GB Resident MoE** — with an on-device **Local Agent Mode** (including visual browser & HTML inspection) and built-in **OpenAI-Compatible Server Mode** for coding agents like **`pi`**.
 >
 > **Public TestFlight (iOS & macOS — Live Now):** https://testflight.apple.com/join/ThyEupev — install directly on supported iPhones/iPads (**iOS 27.0+**) or Apple Silicon Macs (**macOS 27.0+**) without Xcode, or build the iOS (`AnemllForge`) / macOS (`AnemllForgeMac`) apps from source below. *(For the earlier Qwen3.8-27B macOS / M6 dense work, see [`main`](https://github.com/Anemll/anemll-forge/tree/main).)*
@@ -13,7 +13,25 @@
 
 ---
 
-## What's New in `v0.2.4`
+## What's New in `v0.2.5`
+
+- **GPU-Chained Speculative Decode (`Q4H_GPU_CHAIN=1`), Fused GDN Decode (`Q4H_GDN_CONV_FUSE=1`) & Resident Wide-GPU Tuning:**
+  - **GPU-Chained Verify → Accept → Rollback/Catch-Up → Draft (`Q4H_GPU_CHAIN=1`):** Chains verify, token acceptance, rollback/catch-up, and MTP drafting on GPU for contexts `< 6,144` tokens (automatically falling back to unchained sparse draft attention at `>= 6,144`). Enabled by default on tested resident Macs (**M1, M3, M4, M5, M6**); **M2** stays off by default until validated (opt-in via `Q4H_GPU_CHAIN=1`).
+  - **Batch 2A Fused GDN Conv1D + SiLU + Decode Recurrence (`Q4H_GDN_CONV_FUSE=1`):** Eliminates 30 per-layer GPU barriers per decode verify cycle.
+  - **Apple M4 Sparse QSA + `m3u_opt` Prefill & `< 36 GB` Residency Guard:** Enabled top-512 block-4 sparse QSA (`Q4H_M3U_QSA_SPARSE`), dequant-once MPS FP16 dense prefill, pipelined-12 GDN, and fused split MoE prefill on **Apple M4** (`!has_nax`), and gated the `13.3 GiB` persistent `MTLResidencySet` (`Q4H_M3U_RESIDENCY`) to `>= 36 GB` Macs so `24–32 GB` Macs avoid wired-RAM decode thrashing.
+  - **Ultra/Max/M1 Profile-Driven Tuning:** `8K` resident prefill chunks (safe memory fallback), `512`-TG pipelined-12 GDN prefill and `256`-TG decode GDN, wide-GPU MTP gate, M6 per-format dense layout on M5 Max (`Q4H_M6_LAYOUT=1`), `Q4H_HC_VROW` capped at `T<=2` on wide NAX GPUs, `NSG=8` & `1.4/2.8` margins on NAX Ultra, `1.2/2.8` margins on resident M1 Max, and App Nap disabled during CLI runs.
+- **Measured Multi-Mac Verification (`thermal=nominal`, bit-exact unless noted):**
+  - **Apple M4 Pro (`h16s`, 16-core Apple9, 24 GB, Mode 1):** Enabling `m3u_opt` + sparse QSA + `< 36 GB` residency guard jumped `18K` FP16 prefill **`241.7 → 727.0 tok/s` (`3.01×`)**, `18K` KV8 prefill **`305.1 → 733.7 tok/s` (`2.40×`)**, post-18K Turn-1 decode **`23.3 → 89.1 tok/s` (FP16, `3.83×`) / `21.4 → 119.9 tok/s` (KV8, `5.60×`)**, and Turn-2 follow-up decode **`42.6 → 130.8 tok/s` (FP16, `3.07×`) / `76.1 → 137.5 tok/s` (KV8, `1.81×`)** with `4/4 PASSKEY PASS` and `draft_index` active.
+  - **Apple M5 (`h17g`, 10-core NAX, 32 GB, Mode 1, `LPM=0`):** Isolated `Q4H_RESIDENT_CONC=1` vs `0` **`+6.20%` (`c11`, `88.4 → 93.9 tok/s`) / `+9.33%` (`prose`, `83.9 → 91.7 tok/s`)**; isolated `Q4H_GPU_CHAIN=1` vs `0` **`+5.74%` (`c11`, `93.8 → 99.2 tok/s`) / `+9.07%` (`tetris`, `132.8 → 144.9 tok/s`)**; crossing-`6,144` FP16 & KV8 3/3 bit-exact match vs `chain0`.
+  - **Apple M5 Max (`h17c`, 40-core NAX, 128 GB, Mode 1, High Power):** Isolated `Q4H_RESIDENT_CONC` **`+5.68%` (`c11`, `255.0 → 269.5 tok/s`) / `+5.79%` (`prose`, `229.2 → 242.5 tok/s`)**; `Q4H_GDN_CONV_FUSE` **`+0.46%` (`c11`) / `+0.43%` (`prose`)**; `Q4H_MTP_EARLY` (`chain=0`) **`+6.94%` (`c11`) / `+7.87%` (`prose`)**; `Q4H_GPU_CHAIN` **`+2.12%` (`c11`, `263.4 → 269.0 tok/s`) / `+1.75%` (`tetris`, `394.7 → 401.6 tok/s`)** — all bit-exact; standalone `32K` prefill **`5,264–5,502 tok/s`** (`PASSKEY PASS`); `18K` two-turn `4/4 PASSKEY PASS` *(crossing-`6,144` `chain=1` repeats were 5/5 identical, while `chain=1` vs `chain=0` differed and remains labeled `REVIEW REQUIRED`)*.
+  - **Apple M6 (`h18g`, 12-core NAX, 32 GB, Mode 2):** Isolated `Q4H_RESIDENT_CONC` **`+2.34%` (`c11`, `122.6 → 125.5 tok/s`) / `+2.22%` (`prose`, `113.5 → 116.0 tok/s`)**; crossing-`6,144` FP16 & KV8 3/3 bit-exact match vs `chain0`; `18K` two-turn `4/4 PASSKEY PASS`.
+- **Correctness, Determinism & Cache-Safe CLI Benchmarking (`-no_cache_mutations`):**
+  - Fixed a NAX sparse `draft_index` barrier race during concurrent verify, unconditional chained `pending_h` save, end-of-reply `pending_h`/catch-up handling, and draining async decode command buffers before CPU reads (`6172d34`, `f8fe9e2`, `db1a4c7`).
+  - Added fail-closed **`-no_cache_mutations`** CLI mode (blocking app-level CoreAI/ANE/Vision cache audits/purges/compiles, `purgeMetalShaderCaches`, and ledger/debug-log/prefix-cache/weights-dir/saved-folder-pref writes) plus [`bench_m5u_session.sh`](research/qwen4/bench_m5u_session.sh) and provenance-hardened [`profile_mac_gpu.sh`](research/qwen4/profile_mac_gpu.sh).
+
+---
+
+## Previous Highlights (`v0.2.4`)
 
 - **Metal 4 NAX INT8 Prefill, 2-Stage 1-Bit Output Head & GPU-Gated MTP (`+15–57%` Prefill & `+12–44%` Decode on M5, M5 Max & M6 Resident; `+17–18%` Decode on iPhone Duo):**
   - **INT8 NAX Matrix-Unit Prefill (`Q4H_I8_PREFILL`, default `3` at `T >= 2048`, `15` opt-in, `q4_i8_prefill.metal`):** Quantizes prefill activations & weights per row/128-group to INT8 on NAX `matmul2d` (experts + dense by default; mHC mix bit `4` & FP16 NAX router bit `8` opt-in, with clean pre-checked FP16 MoE fallback under memory pressure), matching reference quality (`loss 0.9240 → 0.9131`, median `KL 0.0009`, `96.2–96.9%` top-1 match).
