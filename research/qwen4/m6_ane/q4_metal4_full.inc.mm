@@ -2520,8 +2520,9 @@ static inline void m4_encode_raw_mm(
         const char *eq = getenv("Q4H_Q8_NT");
         s_q8_nt = eq ? atoi(eq) : ((res_mac || a18_mac) ? 1 : 4);
         if (s_q8_nt != 1 && s_q8_nt != 2 && s_q8_nt != 4) s_q8_nt = 4;
+        const bool ultra_nax = s->is_ultra && s->has_nax;
         const char *edn = getenv("Q4H_DENSE_NSG");
-        s_dense_nsg = edn ? atoi(edn) : (a18_mac ? 8 : (res_mac ? 4 : 0));
+        s_dense_nsg = edn ? atoi(edn) : (a18_mac ? 8 : (ultra_nax ? 8 : (res_mac ? 4 : 0)));
         if (s_dense_nsg != 0 && s_dense_nsg != 1 && s_dense_nsg != 2 && s_dense_nsg != 4 && s_dense_nsg != 8 && s_dense_nsg != 16) s_dense_nsg = 0;
         const char *edt = getenv("Q4H_DENSE_NT");
         s_dense_nt = edt ? atoi(edt) : (a18_mac ? 2 : (res_mac ? 1 : 0));
@@ -8551,14 +8552,18 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
-        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : s->resident_decode_opt)) { int n = 0, total = 3;
-            for (int t = 2; t <= 4; ++t) if (auto f = [lib newFunctionWithName:[NSString stringWithFormat:@"hc_down_vrow_%d_2", t]]) n += (s->pso_hc_down_vrow[t] = [eng->dev newComputePipelineStateWithFunction:f error:nil]) != nil;
+        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : s->resident_decode_opt)) {
+            // On wide NAX GPUs (M5 Max 40c / M5 Ultra 64-80c), exact-row scalar HC down loses to MMA at T=3..4
+            // (+0.42 ms on M5 Max, +0.51..0.62 ms on M5 Ultra at T=4); keep T=2 only unless Q4H_HC_VROW=1 is explicit.
+            const int max_t = (hv && atoi(hv) == 1) ? 4 : ((s->is_wide_gpu && eng->has_nax) ? 2 : 4);
+            int n = 0, total = max_t - 1;
+            for (int t = 2; t <= max_t; ++t) if (auto f = [lib newFunctionWithName:[NSString stringWithFormat:@"hc_down_vrow_%d_2", t]]) n += (s->pso_hc_down_vrow[t] = [eng->dev newComputePipelineStateWithFunction:f error:nil]) != nil;
             const char *hv8 = getenv("Q4H_HC_VROW_T8");
             if (hv8 && atoi(hv8) != 0) {
-                total = 7;
+                total += 4;
                 for (int t = 5; t <= 8; ++t) if (auto f = [lib newFunctionWithName:[NSString stringWithFormat:@"hc_down_vrow_wide_%d_2", t]]) n += (s->pso_hc_down_vrow[t] = [eng->dev newComputePipelineStateWithFunction:f error:nil]) != nil;
             }
-            printf("[q4h_m4] exact-row hyper-connection kernels: %d of %d\n", n, total); }
+            printf("[q4h_m4] exact-row hyper-connection kernels: %d of %d (max_t=%d)\n", n, total, max_t); }
         if (const char *vr = getenv("Q4H_VROW"); (vr ? atoi(vr) != 0 : s->resident_decode_opt) && s->mma_lib) {
             static const struct { int tp, rows; NSString *tag; } k[] = {{Q4_TYPE_IQ4_XS, 2, @"iq4_xs"}, {Q4_TYPE_Q4_K, 2, @"q4_K"}, {Q4_TYPE_Q5_K, 2, @"q5_K"}, {Q4_TYPE_Q5_K, 3, @"q5_K"},
                                                                         {Q4_TYPE_Q8_0, 2, @"q8_0"}, {Q4_TYPE_Q8_0, 3, @"q8_0"}, {Q4_TYPE_Q8_0, 4, @"q8_0"}};
