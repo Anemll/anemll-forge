@@ -10,7 +10,7 @@ Release history for the **Qwen4-35B-A3B (56.4B total params w/ Engram)** iOS res
 
 ## v0.2.5 (Build 1) — 2026-12-23
 
-December 23, 2026 · [GPU Profiling Guide (`GPU_PROFILING.md`)](research/qwen4/GPU_PROFILING.md) · [Consolidated Session Harness (`bench_m5u_session.sh`)](research/qwen4/bench_m5u_session.sh)
+December 23, 2026 · [Release Notes (`RELEASE_NOTES_v0.2.5.md`)](docs/RELEASE_NOTES_v0.2.5.md) · [v0.2.5 Optimizations (`V025_OPTIMIZATIONS.md`)](research/qwen4/V025_OPTIMIZATIONS.md) · [Techniques (`TECHNIQUES.md`)](docs/TECHNIQUES.md) · [GPU Profiling Guide (`GPU_PROFILING.md`)](research/qwen4/GPU_PROFILING.md) · [Consolidated Session Harness (`bench_m5u_session.sh`)](research/qwen4/bench_m5u_session.sh)
 
 - **GPU-Chained Speculative Decode (`Q4H_GPU_CHAIN=1`) & Batch 2A Fused GDN Decode (`Q4H_GDN_CONV_FUSE=1`):** Chains verify → accept → rollback/catch-up → MTP draft on GPU below `6,144` tokens (automatic fallback at `>= 6,144`) on tested resident Macs (`M1/M3/M4/M5/M6`, `M2` opt-in via `Q4H_GPU_CHAIN=1`), and fuses GDN `conv1d+SiLU+recur` to eliminate 30 GPU barriers/cycle.
 - **Apple M4 Sparse QSA + `m3u_opt` Prefill & `< 36 GB` Residency Guard (`3×–5.6×` Long-Context Speedup on M4 Pro):** Enabled `is_m3_ultra` (`m3u_opt` + `Q4H_M3U_QSA_SPARSE` top-512 block-4 sparse attention + MPS dense prefill + fused split MoE) on Apple M4 (`!has_nax`) and gated the `13.3 GiB` persistent `MTLResidencySet` (`Q4H_M3U_RESIDENCY`) to `>= 36 GB` Macs. On `24 GB` M4 Pro (`h16s`), `18K` prefill jumped **`241.7 → 727.0 tok/s` (`3.01×` FP16) / `305.1 → 733.7 tok/s` (`2.40×` KV8)** and post-18K decode jumped **`23.3 → 89.1 tok/s` (Turn-1 FP16) / `42.6 → 130.8 tok/s` (Turn-2 FP16) / `21.4 → 119.9` & `76.1 → 137.5 tok/s` (KV8)** with `4/4 PASSKEY PASS`.
