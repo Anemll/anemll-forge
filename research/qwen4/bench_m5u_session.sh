@@ -182,6 +182,7 @@ fi
 
 BINARY_PROVENANCE=""
 ACTUAL_BIN_SHA256="dry_run"
+BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
 if (( DO_BUILD == 0 )); then
     APP_ORIG="$APP_BIN"
     RESOLVED="$(resolve_app_bin "$APP_BIN" || true)"
@@ -209,16 +210,22 @@ if (( DO_BUILD == 0 )); then
     META_SHA=""
     META_FULL_SHA=""
     META_BIN_SHA256=""
+    META_APP_SRC_DIRTY="unknown"
     if [[ -f "$META_CAND" ]]; then
         META_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_sha",""))' "$META_CAND" 2>/dev/null || true)"
         META_FULL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_full_sha",""))' "$META_CAND" 2>/dev/null || true)"
         META_BIN_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("bin_sha256",""))' "$META_CAND" 2>/dev/null || true)"
+        META_APP_SRC_DIRTY="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("app_src_dirty",None); print(v if isinstance(v,int) and not isinstance(v,bool) and v>=0 else "unknown")' "$META_CAND" 2>/dev/null || echo "unknown")"
     fi
     PLIST_COMMIT=""
     PLIST_BIN_SHA256=""
+    PLIST_APP_SRC_DIRTY="unknown"
     if [[ -n "$APP_BUNDLE_DIR" && -f "$APP_BUNDLE_DIR/Contents/Info.plist" ]]; then
         PLIST_COMMIT="$(plutil -extract AnemllBuildCommit raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
         PLIST_BIN_SHA256="$(plutil -extract AnemllBuildBinSHA256 raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        _raw_pd="$(plutil -extract AnemllBuildAppSrcDirty raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        if [[ "$_raw_pd" =~ ^[0-9]+$ ]]; then PLIST_APP_SRC_DIRTY="$_raw_pd"; fi
+        unset _raw_pd
     fi
 
     # If caller supplied --verified-commit, validate against checkout HEAD first
@@ -246,6 +253,7 @@ if (( DO_BUILD == 0 )); then
                 exit 2
             fi
         fi
+        BUILT_APP_SRC_DIRTY="$META_APP_SRC_DIRTY"
         BINARY_PROVENANCE="prebuilt_from_build_meta:${META_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
     elif [[ -n "$PLIST_COMMIT" ]]; then
         if [[ "$PLIST_COMMIT" != "$GIT_FULL_SHA" && "$PLIST_COMMIT" != "$GIT_SHA"* ]]; then
@@ -262,8 +270,10 @@ if (( DO_BUILD == 0 )); then
                 exit 2
             fi
         fi
+        BUILT_APP_SRC_DIRTY="$PLIST_APP_SRC_DIRTY"
         BINARY_PROVENANCE="prebuilt_from_info_plist:${PLIST_COMMIT:0:7}:sha256=${ACTUAL_BIN_SHA256:0:12}"
     elif [[ -n "$VERIFIED_COMMIT" && -n "$VERIFIED_SHA256" ]]; then
+        BUILT_APP_SRC_DIRTY="unknown"
         BINARY_PROVENANCE="external_app_verified:${VERIFIED_COMMIT}:sha256=${ACTUAL_BIN_SHA256:0:12}"
     elif [[ -n "$VERIFIED_COMMIT" ]]; then
         echo "ERROR: --verified-commit '$VERIFIED_COMMIT' alone only matches checkout HEAD and is not bound to binary '$APP_BIN'." >&2
@@ -272,6 +282,15 @@ if (( DO_BUILD == 0 )); then
     else
         echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json, Info.plist AnemllBuildCommit, or --verified-commit + --verified-sha256)." >&2
         exit 2
+    fi
+    if [[ "$BUILT_APP_SRC_DIRTY" =~ ^[0-9]+$ ]] && (( BUILT_APP_SRC_DIRTY > 0 )); then
+        if (( ALLOW_DIRTY_APP == 0 )); then
+            echo "ERROR: Prebuilt app was built from dirty app/engine sources (built_app_src_dirty=$BUILT_APP_SRC_DIRTY); refusing reuse without --allow-dirty-app." >&2
+            exit 2
+        fi
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${BUILT_APP_SRC_DIRTY}"
+    elif [[ "$BUILT_APP_SRC_DIRTY" == "unknown" ]]; then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_unknown"
     fi
     if (( APP_SRC_DIRTY > 0 )); then
         BINARY_PROVENANCE="${BINARY_PROVENANCE}:dirty_app_override"
@@ -345,8 +364,13 @@ if (( DO_BUILD == 1 )); then
         if [[ -f "$BUILT_APP/Contents/Info.plist" ]]; then
             plutil -replace AnemllBuildCommit -string "$GIT_FULL_SHA" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
             plutil -replace AnemllBuildBinSHA256 -string "$ACTUAL_BIN_SHA256" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildAppSrcDirty -string "$APP_SRC_DIRTY" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
         fi
+        BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
         BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+        if (( APP_SRC_DIRTY > 0 )); then
+            BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${APP_SRC_DIRTY}"
+        fi
         python3 - "$BUILD_DD/build_meta.json" "$GIT_SHA" "$GIT_FULL_SHA" "$GIT_BRANCH" "$APP_SRC_DIRTY" "$XCODE_VER" "$ANE_BONDED_MODE" "$ACTUAL_BIN_SHA256" <<'PY'
 import datetime, json, sys
 p, sha, fsha, br, dirty, xc, ane, bsha = sys.argv[1:9]
@@ -688,12 +712,24 @@ fi
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/session_results.json"
 SUMMARY_RC=0
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$XCODE_VER" "$POWER_INFO" "$ANE_BONDED_MODE" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$MOE_CACHE_MIB" "$SECTIONS" "$RUN_COUNT" "$TOTAL_COOL_SEC" "$ACTUAL_BIN_SHA256" <<'PY' || SUMMARY_RC=$?
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$XCODE_VER" "$POWER_INFO" "$ANE_BONDED_MODE" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$MOE_CACHE_MIB" "$SECTIONS" "$RUN_COUNT" "$TOTAL_COOL_SEC" "$ACTUAL_BIN_SHA256" "$BUILT_APP_SRC_DIRTY" <<'PY' || SUMMARY_RC=$?
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_s, gpu_info, os_ver, os_build,
  xcode_ver, power_info, ane_mode, git_sha, git_branch, git_dirty_s,
- app_dirty_s, provenance, cache_s, sections_s, run_count_s, cool_tot_s, bin_sha256) = sys.argv[1:22]
+ app_dirty_s, provenance, cache_s, sections_s, run_count_s, cool_tot_s, bin_sha256, built_dirty_s) = sys.argv[1:23]
+
+checkout_app_dirty = int(app_dirty_s)
+built_app_dirty = int(built_dirty_s) if built_dirty_s.isdigit() else "unknown"
+if (isinstance(built_app_dirty, int) and built_app_dirty > 0) or checkout_app_dirty > 0:
+    app_src_dirty_status = "dirty"
+    effective_app_dirty = built_app_dirty if (isinstance(built_app_dirty, int) and built_app_dirty > 0) else checkout_app_dirty
+elif built_app_dirty == "unknown":
+    app_src_dirty_status = "unknown"
+    effective_app_dirty = "unknown"
+else:
+    app_src_dirty_status = "clean"
+    effective_app_dirty = 0
 
 home = os.path.expanduser("~")
 def sanitize(s):
@@ -793,7 +829,9 @@ payload = {
     },
     "build": {
         "git_sha": git_sha, "git_branch": git_branch,
-        "git_dirty": int(git_dirty_s), "app_src_dirty": int(app_dirty_s),
+        "git_dirty": int(git_dirty_s), "app_src_dirty": effective_app_dirty,
+        "built_app_src_dirty": built_app_dirty, "checkout_app_src_dirty": checkout_app_dirty,
+        "app_src_dirty_status": app_src_dirty_status,
         "binary_provenance": provenance,
         "bin_sha256": bin_sha256,
         "cache_safety": "pending",
@@ -1158,7 +1196,7 @@ lines += [
     f"- **GPU:** {gpu_info}",
     f"- **macOS / Xcode:** {os_ver} ({os_build}) | {xcode_ver}",
     f"- **Power / ANE mode:** {power_info} | `MPSGRAPH_ANE_BONDED_COMPILE_MODE={ane_mode}`",
-    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={app_dirty_s}) | `{provenance}` | `bin_sha256={bin_sha256}` | cache-safe={cache_safe_label}",
+    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={effective_app_dirty} [built={built_app_dirty}, checkout={checkout_app_dirty}, status={app_src_dirty_status}]) | `{provenance}` | `bin_sha256={bin_sha256}` | cache-safe={cache_safe_label}",
     "- **Cache-safety scope:** Blocks app-level CoreAI/ANE/Vision cache audits/purges/compiles, `purgeMetalShaderCaches`, and ledger/debug-log/prefix-cache/weights-dir/saved-folder-pref writes. Opening the built `.app` normally (without `-no_cache_mutations`) has no guard and shares the real bundle ID (`com.anemll.forge`). Framework/OS-managed writes (e.g., `MTLCompilerService` Metal caches, AppKit/Foundation state, OS page cache) are outside app control.",
     f"- **Config:** MoE cache={cache_s} MiB | Sections=`{sections_s}` | Launches={run_count_s} | Cooldown={cool_tot_s}s",
     "",

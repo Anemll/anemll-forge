@@ -8,11 +8,12 @@ Script: [`research/qwen4/profile_mac_gpu.sh`](profile_mac_gpu.sh)
 
 ## 1. Quickstart (1 Command)
 
-### Option A — Build from current `qwen4-35B` tip and run full profile (~8–12 min with thermal rests)
+### Option A — Build from `qwen4-2025-benchmarks` (cache-safe `-no_cache_mutations` branch) and run full profile (~8–12 min with thermal rests)
 ```bash
-git checkout qwen4-35B && git pull
+git checkout qwen4-2025-benchmarks && git pull
 ./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
 ```
+*(Note: the `-no_cache_mutations` cache-safe benchmark guard and fail-closed provenance checks live on `qwen4-2025-benchmarks`; do not assume the unprotected `qwen4-35B` profiler carries this guard.)*
 
 ### Option B — Reuse a verified cache-safe `AnemllForgeMac.app` build
 ```bash
