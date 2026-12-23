@@ -389,6 +389,54 @@ static void run_nax_dense_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, uint64
         printf("\n");
         fflush(stdout);
     }
+
+    // 4c. The verify uses three weight formats for the GDN and attention products; the best layout can differ by format.
+    printf("  -- 4c. Layout per weight format, us per wave (T=5, with barrier; SIMD groups x output rows per threadgroup) --\n");
+    struct Fmt { const char *name, *fn; uint32_t b256; } fmts[] = {{"IQ4_XS", "iq4_xs", 136}, {"Q4_K", "q4_K", 144}, {"Q5_K", "q5_K", 176}};
+    struct Dim { const char *name; int K; uint32_t N; } dims[] = {{"out", 4096, 2048}, {"in ", 2048, 12288}};
+    for (const auto &d : dims) for (const auto &f : fmts) {
+        printf("  %s %-6s:", d.name, f.name);
+        const uint32_t rb = (uint32_t)d.K / 256 * f.b256;
+        const size_t bytes = (size_t)rb * d.N;
+        for (int nt : {1, 2}) for (int nsg : {4, 8, 16}) {
+            MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+            short g = (short)nsg;
+            int K = d.K;
+            [fc setConstantValue:&g type:MTLDataTypeShort atIndex:0];
+            [fc setConstantValue:&K type:MTLDataTypeInt atIndex:1];
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithFormat:@"q4_mma_%s_nt%d_rt1", f.fn, nt] constantValues:fc error:&err];
+            id<MTLComputePipelineState> pso = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (!pso) { printf("  %dx%d n/a", nsg, 8 * nt); continue; }
+            std::vector<double> v;
+            const int W = d.N > 4096 ? 24 : 60;
+            for (int r = 0; r < 9; ++r) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> en = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                [en setComputePipelineState:pso];
+                [en setBuffer:x offset:0 atIndex:1];
+                [en setBuffer:y offset:0 atIndex:2];
+                [en setThreadgroupMemoryLength:(size_t)nsg * nt * 256 atIndex:0];
+                for (int i = 0; i < W; ++i) {
+                    if (off + bytes > WB) off = 0;
+                    DenseArgs a{0, (uint32_t)d.K, d.N, 5, 1.0f, (uint32_t)nsg, rb};
+                    [en setBuffer:w offset:off atIndex:0];
+                    [en setBytes:&a length:sizeof(a) atIndex:3];
+                    [en dispatchThreadgroups:MTLSizeMake(d.N / (8 * nt), 1, 1) threadsPerThreadgroup:MTLSizeMake(32, (NSUInteger)nsg, 1)];
+                    [en memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    off += (bytes + 255) & ~255ull;
+                }
+                [en endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.error) { v.clear(); break; }
+                if (r >= 2) v.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e6 / W);
+            }
+            if (v.empty()) printf("  %dx%d ERR", nsg, 8 * nt);
+            else printf("  %dx%d %.1f", nsg, 8 * nt, percentile(v, 0.5));
+        }
+        printf("\n");
+        fflush(stdout);
+    }
 }
 
 // --load <seconds>: keep every core busy, as the full-speed reference for the GPU clock sample.
