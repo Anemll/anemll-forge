@@ -259,6 +259,8 @@ run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
     -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
 run_case "p2_prefill16k_fp16_i8def" "" \
     -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
+    -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
 
 if (( SKIP_64K == 0 )); then
     run_case "p2_prefill64k_fp16_i8def" "" \
@@ -271,9 +273,6 @@ if (( SKIP_64K == 0 )); then
         run_case "p2_prefill64k_kv8_i8_15" "Q4H_I8_PREFILL=15" \
             -prompt prefill64k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 70000 -n_gen 64 -runs 2
     fi
-else
-    run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-        -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
 fi
 
 # ---------------------------------------------------------------------------
@@ -435,6 +434,7 @@ if first_logs:
     for ln in t0.splitlines():
         if any(k in ln for k in [
             "Metal4 NAX=", "INT8 prefill:", "two-stage", "exact-row", "draft loop",
+            "Ultra ", "wide resident prefill",
             "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
         ]):
             banner.append(sanitize(ln))

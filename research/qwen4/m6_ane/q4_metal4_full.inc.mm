@@ -11516,7 +11516,7 @@ static void m4_profile_decode_gaps(int T) {
 void q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    if (!use_seq_pf) m4_profile_decode_gaps(T);
+    if (!use_seq_pf && s->pf_remaining <= 0) m4_profile_decode_gaps(T);
     if ((s->lock_slab & 16) && !use_seq_pf) m4_lock_filled(eng, s);
     if (s->decode_residency && m4_avail_memory_bytes() < (768ULL << 20)) {
         m4_end_decode_residency(s);
@@ -12964,6 +12964,15 @@ static void m4_hybrid_run_gpu_layers_impl(
 
                     [enc endEncoding];
                     if (!shared_cb) {
+                        if (g_q4h_cb_prof) {
+                            const int lt = L.is_qsa ? 1 : 0;
+                            [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                                if (c.GPUEndTime > c.GPUStartTime) {
+                                    std::lock_guard<std::mutex> hold(g_q4h_cb_mu);
+                                    s->pf_trunk_type_ms[lt] += (c.GPUEndTime - c.GPUStartTime) * 1000.0;
+                                }
+                            }];
+                        }
                         [cb commit];
                         last_cb = cb;
                     }
