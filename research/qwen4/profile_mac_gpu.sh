@@ -434,7 +434,7 @@ if first_logs:
     for ln in t0.splitlines():
         if any(k in ln for k in [
             "Metal4 NAX=", "INT8 prefill:", "two-stage", "exact-row", "draft loop",
-            "Ultra ", "wide resident prefill",
+            "Ultra ", "wide resident prefill", "fused GDN",
             "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
         ]):
             banner.append(sanitize(ln))
