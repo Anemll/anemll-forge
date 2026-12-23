@@ -35,8 +35,9 @@
 #                      decode (c11/tetris/prose/math) + prefill (4K/16K/32K/64K, FP16 & KV8) + PASSKEY
 #                      + copy-pasteable RELEASE_CARD.md table (skips Phase 3 kernel profiling)
 #   --no-64k           Skip 64K prefill tests (for 32 GB Macs or faster runs)
-#   --kv-only <fmt>    Only run "fp16" or "kv8" in Phase 1/2 (default: both)
-#   --mtp <n>          Primary MTP draft depth (default: 7)
+#   --kv-only <fmt>    Only run "fp16" or "kv8" in Phase 1/2 (default: both on >=24 GB; kv8 on <=16 GB)
+#   --moe-cache <MiB>  Override MoE expert cache budget in MiB (default: 24000 >=48GB, 16000 24-32GB, 6144 16GB, 1792 8GB)
+#   --mtp <n>          Primary MTP draft depth (default: 7 on >=24 GB; 5 on <=16 GB)
 #   --qsa-rep          Also run 64K QSA repeat micro-profile (Q4H_QSA_REP=1/2/4)
 #   --ultra-ab         Append Phase 4: M5 Ultra deep A/B & hardware microbench suite
 #                      (standalone barrier/handoff/BW microbench, Q4H_DENSE_NSG 4 or 8, Q4H_M6_LAYOUT=1,
@@ -67,8 +68,11 @@ COOL_SEC=45
 QUICK=0
 RELEASE_MODE=0
 SKIP_64K=0
+SKIP_32K=0
+SKIP_16K=0
 KV_ONLY=""
-MTP_DEPTH=7
+MOE_CACHE_OVERRIDE=""
+MTP_DEPTH=""
 DO_QSA_REP=0
 DO_ULTRA_AB=0
 ULTRA_AB_ONLY=0
@@ -96,6 +100,7 @@ while [[ $# -gt 0 ]]; do
         --release)       RELEASE_MODE=1; shift ;;
         --no-64k)        SKIP_64K=1; shift ;;
         --kv-only)       KV_ONLY="$2"; shift 2 ;;
+        --moe-cache)     MOE_CACHE_OVERRIDE="$2"; shift 2 ;;
         --mtp)           MTP_DEPTH="$2"; shift 2 ;;
         --qsa-rep)       DO_QSA_REP=1; shift ;;
         --ultra-ab)      DO_ULTRA_AB=1; shift ;;
@@ -136,12 +141,37 @@ elif [[ "$CHIP_BRAND" == *"M5"* ]] || [[ "$CHIP_BRAND" == *"M4"* ]]; then
     export MPSGRAPH_ANE_BONDED_COMPILE_MODE=1
 fi
 
-# Resident MoE cache budget: >=48 GB Macs hold all 40 layers (~20.5 GB) resident
+# Tiered RAM budget:
+#   >=48 GB : 24000 MiB resident mmap, FP16+KV8, MTP7, up to 64K
+#   24-32 GB: 16000 MiB resident mmap, FP16+KV8, MTP7, up to 32K (skip 64K)
+#   16 GB   :  6144 MiB ClassLRU streaming, KV8, MTP5, up to 16K (skip 32K/64K)
+#    8 GB   :  1792 MiB ClassLRU streaming, KV8, MTP5, 4K (skip 16K/32K/64K)
 if (( RAM_GB >= 48 )); then
     MOE_CACHE_MIB=24000
-else
+    DEFAULT_MTP=7
+elif (( RAM_GB >= 24 )); then
     MOE_CACHE_MIB=16000
     SKIP_64K=1
+    DEFAULT_MTP=7
+elif (( RAM_GB >= 12 )); then
+    MOE_CACHE_MIB=6144
+    SKIP_64K=1
+    SKIP_32K=1
+    DEFAULT_MTP=5
+    if [[ -z "$KV_ONLY" ]]; then KV_ONLY="kv8"; fi
+else
+    MOE_CACHE_MIB=1792
+    SKIP_64K=1
+    SKIP_32K=1
+    SKIP_16K=1
+    DEFAULT_MTP=5
+    if [[ -z "$KV_ONLY" ]]; then KV_ONLY="kv8"; fi
+fi
+if [[ -n "$MOE_CACHE_OVERRIDE" ]]; then
+    MOE_CACHE_MIB="$MOE_CACHE_OVERRIDE"
+fi
+if [[ -z "$MTP_DEPTH" ]]; then
+    MTP_DEPTH="$DEFAULT_MTP"
 fi
 
 CHIP_SLUG="$(echo "$CHIP_BRAND" | tr '[:upper:]' '[:lower:]' | sed 's/apple //; s/[^a-z0-9]/_/g; s/__*/_/g; s/^_//; s/_$//')"
@@ -521,29 +551,38 @@ if (( RELEASE_MODE == 1 )); then
     for kv in "${KV_LIST[@]}"; do
         run_case "p2_prefill4k_${kv}_i8def" "" \
             -prompt prefill4k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-        run_case "p2_prefill16k_${kv}_i8def" "" \
-            -prompt prefill16k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-        run_case "p2_prefill32k_${kv}_i8def" "" \
-            -prompt prefill32k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        if (( SKIP_16K == 0 )); then
+            run_case "p2_prefill16k_${kv}_i8def" "" \
+                -prompt prefill16k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+        fi
+        if (( SKIP_32K == 0 )); then
+            run_case "p2_prefill32k_${kv}_i8def" "" \
+                -prompt prefill32k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        fi
         if (( SKIP_64K == 0 )); then
             run_case "p2_prefill64k_${kv}_i8def" "" \
                 -prompt prefill64k -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 65536 -n_gen 64 -runs 2
         fi
     done
 else
-    run_case "p2_prefill4k_fp16_i8def" "" \
-        -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-    run_case "p2_prefill4k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-        -prompt prefill4k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
-    run_case "p2_prefill16k_fp16_i8def" "" \
-        -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-    run_case "p2_prefill16k_fp16_i8_15" "Q4H_I8_PREFILL=15" \
-        -prompt prefill16k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
-    run_case "p2_prefill32k_fp16_i8def" "" \
-        -prompt prefill32k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
-    if [[ "$KV_ONLY" != "fp16" ]]; then
-        run_case "p2_prefill32k_kv8_i8def" "" \
-            -prompt prefill32k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+    PF_KV="${KV_LIST[0]}"
+    run_case "p2_prefill4k_${PF_KV}_i8def" "" \
+        -prompt prefill4k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    run_case "p2_prefill4k_${PF_KV}_i8_15" "Q4H_I8_PREFILL=15" \
+        -prompt prefill4k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 64 -runs 2
+    if (( SKIP_16K == 0 )); then
+        run_case "p2_prefill16k_${PF_KV}_i8def" "" \
+            -prompt prefill16k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+        run_case "p2_prefill16k_${PF_KV}_i8_15" "Q4H_I8_PREFILL=15" \
+            -prompt prefill16k -kv_fmt "$PF_KV" -mtp "$MTP_DEPTH" -max_ctx 24576 -n_gen 64 -runs 2
+    fi
+    if (( SKIP_32K == 0 )); then
+        run_case "p2_prefill32k_fp16_i8def" "" \
+            -prompt prefill32k -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        if [[ "$KV_ONLY" != "fp16" ]]; then
+            run_case "p2_prefill32k_kv8_i8def" "" \
+                -prompt prefill32k -kv_fmt kv8 -mtp "$MTP_DEPTH" -max_ctx 40960 -n_gen 64 -runs 2
+        fi
     fi
 
     if (( SKIP_64K == 0 )); then

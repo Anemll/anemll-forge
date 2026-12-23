@@ -43,8 +43,9 @@ git checkout qwen4-35B && git pull
 | `--quick` | off | Fast ~2 min run (`c11`, `prefill4k`, `prefill16k`, plus GPU stage profiles; sets `--cool 10 --no-64k`) |
 | `--release` | off | Standardized Release Speed Card mode: clean uninstrumented decode (`c11`, `tetris`, `prose`, `math`) + prefill (`4K`, `16K`, `32K`, `64K` w/ `-max_ctx 65536`) in FP16 & KV8 + `PASSKEY` + `RELEASE_CARD.md` (skips Phase 3 kernel profiling) |
 | `--no-64k` | off | Skips 64K prefill tests (auto-enabled on Macs with `< 48 GB` RAM) |
-| `--kv-only <fmt>` | both | Restrict Phase 1/2 to `fp16` or `kv8` |
-| `--mtp <n>` | `7` | Primary MTP speculative draft depth |
+| `--kv-only <fmt>` | auto (`fp16`+`kv8` on `>= 24 GB`, `kv8` on `<= 16 GB`) | Restrict Phase 1/2 to `fp16` or `kv8` |
+| `--moe-cache <MiB>` | auto (`24000` `>= 48 GB`, `16000` `24–32 GB`, `6144` `16 GB`, `1792` `8 GB`) | Override MoE SLRU/resident cache budget (e.g., `--moe-cache 4096` on busy 16 GB Macs) |
+| `--mtp <n>` | auto (`7` on `>= 24 GB`, `5` on `<= 16 GB`) | Primary MTP speculative draft depth |
 | `--qsa-rep` | off | Adds 5× repeat micro-profiles at 64K (`Q4H_QSA_REP=1/2/4`: index scores, block select, sparse attend) |
 | `--ultra-ab` | off | Appends Phase 4: standalone GPU microbench, alternating decode A/B (`NSG`, `M6_LAYOUT`, `VROW`, margins), `SPLIT_COMMIT` interval trace, and prefill A/B |
 | `--ultra-ab-only` | off | Runs **only** Phase 4 (skips Phases 1–3 clean decode/prefill sweeps & 40L/MTP stage breakdown; use for targeted kernel A/B retests) |
