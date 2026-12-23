@@ -675,9 +675,10 @@ PY
 
     if (( SMOKE == 0 )); then
         # Long-context two-turn follow-up (pos ~17.5K > 6,144; NOT a chaining test because chaining ends at 6,144)
+        # Use -n_gen 128 so coherent safety/refusal preambles on Turn 2 do not truncate right before the passkey.
         for kv in fp16 kv8; do
             run_case "$TT_COOL" "s6_twoturn_18k_${kv}" "Q4H_MTP_SPARSE=1" \
-                -prompt prefill18k -followup -kv_fmt "$kv" -mtp 7 -max_ctx 24576 -n_gen 64 -runs 1
+                -prompt prefill18k -followup -kv_fmt "$kv" -mtp 7 -max_ctx 24576 -n_gen 128 -runs 1
         done
     fi
 fi
