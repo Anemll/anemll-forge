@@ -8800,7 +8800,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_gdn_recur          = mk("gdn_recur_norm_gate_kernel");
     {
         const char *gw8 = getenv("Q4H_GDN_REC_W8");
-        if (gw8 ? (atoi(gw8) != 0) : s->is_ultra) {
+        if (gw8 && atoi(gw8) != 0) {
             s->pso_gdn_recur_w8 = mk("gdn_recur_norm_gate_w8_kernel");
             if (s->pso_gdn_recur_w8) printf("[q4h_m4] Ultra 256-TG decode GDN recurrence on (Q4H_GDN_REC_W8=1)\n");
         }
@@ -8829,7 +8829,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             if (s->nax_gdn == 2) {
                 s->pso_m3u_gdn_pipe12 = mk("gdn_recur_pipe12_m3u");
                 const char *gp16 = getenv("Q4H_GDN_PIPE12_W16");
-                if (gp16 ? (atoi(gp16) != 0) : s->is_ultra) {
+                if (gp16 && atoi(gp16) != 0) {
                     s->pso_m3u_gdn_pipe12_w16 = mk("gdn_recur_pipe12_w16");
                     if (s->pso_m3u_gdn_pipe12_w16) printf("[q4h_m4] Ultra 512-TG prefill GDN pipe12 on (Q4H_GDN_PIPE12_W16=1)\n");
                 }
@@ -8872,7 +8872,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         if (!m3u_gp_env || atoi(m3u_gp_env) != 0) {
             s->pso_m3u_gdn_pipe12  = mk("gdn_recur_pipe12_m3u");
             const char *gp16 = getenv("Q4H_GDN_PIPE12_W16");
-            if (gp16 ? (atoi(gp16) != 0) : s->is_ultra) {
+            if (gp16 && atoi(gp16) != 0) {
                 s->pso_m3u_gdn_pipe12_w16 = mk("gdn_recur_pipe12_w16");
                 if (s->pso_m3u_gdn_pipe12_w16) printf("[q4h_m4] Ultra 512-TG prefill GDN pipe12 on (Q4H_GDN_PIPE12_W16=1)\n");
             }
@@ -11201,9 +11201,13 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
         const int cands[] = { M4_PREFILL_MAX_T, 2560, 2112, 1280, 512, 256 };
         if (eng->all_experts_resident) {
             const char *rc_env = getenv("Q4H_RESIDENT_PF_CAP");
+            const uint64_t phys_mem = [NSProcessInfo processInfo].physicalMemory;
+            // On macOS m4_avail_memory_bytes() returns a constant 4 GiB, so check physicalMemory.
+            // 8192-tok chunks measured +4.2..6.7% on 80-core M5 Ultra (halving 64K chunks 16->8),
+            // whereas 40-core M5 Max is faster at 4224 (better SLC fit and ~1 GB lower footprint).
             const int res_max = rc_env
                 ? std::clamp(atoi(rc_env), 256, kMaxWide)
-                : ((s->is_wide_gpu && eng->has_nax && avail >= (24ULL << 30)) ? 8192 : M4_PREFILL_MAX_T);
+                : ((s->is_ultra && eng->has_nax && phys_mem >= (64ULL << 30)) ? 8192 : M4_PREFILL_MAX_T);
             int res_want = std::min(res_max, ((n_tokens + 63) & ~63));
             const int res_cands[] = { res_max, M4_PREFILL_MAX_T, 2560, 2112, 1280, 512, 256 };
             for (int c : res_cands) {
@@ -11574,7 +11578,7 @@ static void m4_profile_decode_gaps(int T) {
 void q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    if (!use_seq_pf) m4_profile_decode_gaps(T);
+    if (!use_seq_pf && s->pf_remaining <= 0) m4_profile_decode_gaps(T);
     if ((s->lock_slab & 16) && !use_seq_pf) m4_lock_filled(eng, s);
     if (s->decode_residency && m4_avail_memory_bytes() < (768ULL << 20)) {
         m4_end_decode_residency(s);
