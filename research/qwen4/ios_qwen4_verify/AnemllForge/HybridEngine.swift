@@ -2076,6 +2076,10 @@ actor Qwen4HybridSession {
 
     func resetConversation() {
         pos = 0
+        chainedPendingPos = -1
+        chainedPendingForTok = -1
+        chainedPendingDrafts.removeAll(keepingCapacity: true)
+        chainedPendingMargins.removeAll(keepingCapacity: true)
         cachedServerTokens.removeAll(keepingCapacity: true)
         cachedServerPromptTokens.removeAll(keepingCapacity: true)
         cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
@@ -3663,6 +3667,10 @@ actor Qwen4HybridSession {
         shouldStop: (@Sendable () async -> Bool)? = nil,
         onProgress: (@Sendable (PrefillProgress) -> Void)? = nil
     ) async throws -> Int32 {
+        chainedPendingPos = -1
+        chainedPendingForTok = -1
+        chainedPendingDrafts.removeAll(keepingCapacity: true)
+        chainedPendingMargins.removeAll(keepingCapacity: true)
         useRetrievalDrafts = false
         let maxAvail = max(0, ctxLimit - pos - 32)
         guard maxAvail > 0 else { return -1 }
@@ -3805,6 +3813,10 @@ actor Qwen4HybridSession {
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
     private static let draftLog = ProcessInfo.processInfo.environment["Q4H_DRAFT_LOG"] != nil
+    private var chainedPendingForTok: Int32 = -1
+    private var chainedPendingPos: Int = -1
+    private var chainedPendingDrafts: [Int32] = []
+    private var chainedPendingMargins: [Float] = []
     private static let isResidentM6: Bool = {
         let hw = HardwareProfile.current()
         return hw.family == .m6 && hw.ramBudget.supportsHardwiredResident
@@ -3867,7 +3879,31 @@ actor Qwen4HybridSession {
         var prevMargin = Float.infinity
         var batchedDone = false
         var logMargins: [Float] = []   // Q4H_DRAFT_LOG: margins of every draft and the accepted count, for tuning the stop rule
-        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
+           chainedPendingPos == pos0 && chainedPendingForTok == lastTok {
+            // Consume drafts already computed on GPU at the end of the previous cycle's chained step!
+            let got = min(chainedPendingDrafts.count, capDrafts)
+            batchedDone = true
+            for k in 0..<got {
+                let mThresh = (k >= 3) ? hiMargin : minMargin
+                if mThresh > 0.0 && prevMargin < mThresh {
+                    guard allowFinish, budget.canFinish(step: k, drafted: mtpDraftedTotal,
+                                                        accepted: mtpAcceptedTotal) else { break }
+                    finishStep = k
+                }
+                ranDraft = true
+                let dk = chainedPendingDrafts[k]
+                if q4h_is_eog(eng, dk) { break }
+                verifyBatch.append(dk)
+                prevMargin = chainedPendingMargins[k]
+                if Self.draftLog { logMargins.append(prevMargin) }
+            }
+            chainedPendingPos = -1
+            chainedPendingForTok = -1
+            chainedPendingDrafts.removeAll(keepingCapacity: true)
+            chainedPendingMargins.removeAll(keepingCapacity: true)
+        } else if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+            chainedPendingPos = -1
             var bDrafts = [Int32](repeating: 0, count: capDrafts)
             var bMargins = [Float](repeating: 0, count: capDrafts)
             let got = Int(q4h_m4_hybrid_mtp_draft_batch(eng, lastTok, Int32(pos0), Int32(capDrafts),
@@ -3930,6 +3966,48 @@ actor Qwen4HybridSession {
         }
         msMtpTotal += (CFAbsoluteTimeGetCurrent() - tm0) * 1e3
         let nDrafts = verifyBatch.count - 1
+
+        // GPU-chained Verify -> Accept/Reject -> Rollback || Catchup -> Next Cycle's Draft (zero Handoff #1 CPU sync!)
+        if aneLayerMask == 0 && lookupMin == 0 && !allowFinish && ranDraft && !Self.draftLog && maxDrafts >= 2 {
+            let nextDraftCap = min(maxDrafts, 8)
+            var nAccOut: Int32 = 0
+            var tgtOut = [Int32](repeating: 0, count: verifyBatch.count)
+            var nextDrafts = [Int32](repeating: 0, count: nextDraftCap)
+            var nextMargins = [Float](repeating: 0, count: nextDraftCap)
+            let tc0 = CFAbsoluteTimeGetCurrent()
+            let gotNext = Int(verifyBatch.withUnsafeBufferPointer { vp in
+                q4h_m4_hybrid_decode_step_chained(
+                    eng, vp.baseAddress!, Int32(verifyBatch.count), Int32(pos0),
+                    Int32(remaining),
+                    Int32(nextDraftCap), minMargin, hiMargin,
+                    &nAccOut, &tgtOut, &nextDrafts, &nextMargins
+                )
+            })
+            if gotNext >= 0 {
+                let nAcc = Int(nAccOut)
+                for j in 0..<nAcc { mtpPosAcc[j] += 1 }
+                mtpCycles += 1
+                mtpDraftedTotal += nDrafts
+                mtpAcceptedTotal += nAcc
+                let nKeep = nAcc + 1
+                pos = pos0 + nKeep
+                msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
+
+                let bonusTok = tgtOut[nAcc]
+                if gotNext > 0 {
+                    chainedPendingForTok = bonusTok
+                    chainedPendingPos = pos
+                    chainedPendingDrafts = Array(nextDrafts[0..<gotNext])
+                    chainedPendingMargins = Array(nextMargins[0..<gotNext])
+                }
+                var emitted: [Int32] = []
+                emitted.reserveCapacity(nKeep)
+                for j in 0..<nAcc { emitted.append(verifyBatch[j + 1]) }
+                emitted.append(bonusTok)
+                return emitted
+            }
+        }
+
         let tgtPreds = try await forwardTrunkHybrid(
             tokens: verifyBatch,
             computeLogits: true,

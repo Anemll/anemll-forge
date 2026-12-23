@@ -10808,3 +10808,224 @@ kernel void h1_best(device const float2 *pv [[buffer(0)]], device const uint *pi
 kernel void h1_best_draft(device const float2 *pv [[buffer(0)]], device const uint *pi [[buffer(1)]], device int *idx [[buffer(2)]], device float *val [[buffer(3)]], uint t [[thread_position_in_grid]]) {
     float2 b = pv[0]; uint i = pi[0]; for (uint k = 1; k < 64; ++k) { float2 v = pv[k]; if (v.x > b.x) { b.y = max(b.x, v.y); b.x = v.x; i = pi[k]; } else b.y = max(b.y, v.x); }
     idx[0] = int(i); val[0] = b.x; val[2048] = b.y; }
+
+// ============================================================================
+// GPU-Chained Verify -> Accept/Reject -> Rollback || Catchup -> Draft (Zero Handoff #1!)
+// ============================================================================
+struct VerifyChainArgs {
+    int32_t  verify_toks[12];
+    int32_t  eog_ids[8];
+    uint32_t T;
+    uint32_t pos0;
+    uint32_t max_keep;
+    uint32_t max_ctx;
+    uint32_t max_drafts;
+    uint32_t total_vocab;
+    uint32_t n_eog;
+    uint32_t rb_u32_count;
+    uint32_t cu_u32_count;
+    uint32_t d0_u32_count;
+};
+
+struct VerifyChainOut {
+    uint32_t n_acc;
+    uint32_t n_keep;
+    int32_t  bonus_tok;
+    uint32_t stop_draft;
+};
+
+// Wave 0 of cb_post (1 TG x 256 threads):
+//   1. Exact speculative accept/reject: verify_toks[1..T-1] vs am_out[0..T-2].
+//   2. Populates dynamic PleArgs, 30x GdnArgs, catchup + draft QsaFullArgs, and indirect dispatch gates
+//      for rollback (skipped on full accept), catchup (skipped on n_acc == 0), and draft step 0.
+//   3. Builds draft step 0's eh_in [4, 4096] directly from (bonus_tok, res_hc[n_acc]) before catchup touches res_hc.
+kernel void q4_verify_accept_chain_kernel(
+        device const int32_t   *am_out    [[buffer(0)]],
+        device const float     *res_hc    [[buffer(1)]],
+        device const uint16_t  *tok_embd  [[buffer(2)]],
+        device const float     *w_enorm   [[buffer(3)]],
+        device const float     *w_hnorm   [[buffer(4)]],
+        device       float     *eh_in     [[buffer(5)]],
+        device VerifyChainOut  *chain_out [[buffer(6)]],
+        device PleArgs         *ple_args  [[buffer(7)]],
+        device GdnArgs         *gdn_args  [[buffer(8)]],
+        device QsaFullArgs     *qa_args   [[buffer(9)]],
+        device const uint      *rb_full   [[buffer(10)]],
+        device       uint      *rb_cond   [[buffer(11)]],
+        device const uint      *cu_full   [[buffer(12)]],
+        device       uint      *cu_cond   [[buffer(13)]],
+        device const uint      *d0_full   [[buffer(14)]],
+        device       uint      *d0_cond   [[buffer(15)]],
+        constant VerifyChainArgs &a       [[buffer(16)]],
+        uint tid                          [[thread_index_in_threadgroup]]) {
+    threadgroup uint32_t sh_meta[4]; // n_acc, n_keep, bonus_tok, stop_draft
+    threadgroup float    sh[256];
+
+    if (tid == 0) {
+        uint32_t n_acc = 0u;
+        while (n_acc + 1u < a.T && a.verify_toks[n_acc + 1u] == am_out[n_acc]) {
+            ++n_acc;
+        }
+        const uint32_t n_keep = n_acc + 1u;
+        const int32_t  bonus_tok = am_out[n_acc];
+        bool is_eog = false;
+        for (uint32_t e = 0u; e < a.n_eog; ++e) {
+            if (bonus_tok == a.eog_ids[e]) { is_eog = true; break; }
+        }
+        const uint32_t stop_draft = (n_keep >= a.max_keep || is_eog ||
+                                     a.pos0 + n_keep >= a.max_ctx ||
+                                     (uint32_t)bonus_tok >= a.total_vocab) ? 1u : 0u;
+        sh_meta[0] = n_acc;
+        sh_meta[1] = n_keep;
+        sh_meta[2] = (uint32_t)bonus_tok;
+        sh_meta[3] = stop_draft;
+
+        chain_out[0] = VerifyChainOut{ n_acc, n_keep, bonus_tok, stop_draft };
+        ple_args[0]  = PleArgs{ 0u, 0u, n_keep };
+        qa_args[0]   = QsaFullArgs{ a.pos0 + 1u, n_acc, a.max_ctx };
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t n_acc      = sh_meta[0];
+    const uint32_t n_keep     = sh_meta[1];
+    const uint32_t bonus_tok  = sh_meta[2];
+    const uint32_t stop_draft = sh_meta[3];
+
+    if (tid < 30u) {
+        gdn_args[tid] = GdnArgs{ 0u, tid, 0u, n_keep };
+    }
+    if (tid < a.max_drafts) {
+        qa_args[1u + tid] = QsaFullArgs{ a.pos0 + n_keep + tid, 1u, a.max_ctx };
+    }
+
+    const bool do_rb = (n_keep < a.T);
+    for (uint32_t i = tid; i < a.rb_u32_count; i += 256u) {
+        rb_cond[i] = do_rb ? rb_full[i] : 0u;
+    }
+    // Catchup has 3 mutually exclusive 16-slot buckets (48 u32s each) inside cu_full/cu_cond:
+    //   bucket 0 [0..47]:   n_acc == 1 (exact 1-row catchup, fast T=1 matvec!)
+    //   bucket 1 [48..95]:  n_acc == 2 (exact 2-row catchup, single NAX tile!)
+    //   bucket 2 [96..143]: n_acc >= 3 (T-1 row catchup)
+    const bool do_cu = (n_acc > 0u && stop_draft == 0u);
+    const uint32_t cu_bucket = (n_acc == 1u) ? 0u : (n_acc == 2u) ? 1u : 2u;
+    for (uint32_t i = tid; i < a.cu_u32_count; i += 256u) {
+        const bool active = do_cu && ((i / 48u) == cu_bucket);
+        cu_cond[i] = active ? cu_full[i] : 0u;
+    }
+    const bool do_d0 = (stop_draft == 0u);
+    for (uint32_t i = tid; i < a.d0_u32_count; i += 256u) {
+        d0_cond[i] = do_d0 ? d0_full[i] : 0u;
+    }
+
+    if (!do_d0) return;
+
+    // Build draft step 0 eh_in [4, 4096] from (bonus_tok, res_hc[n_acc]) matching mtp_step_prep_gpu_kernel.
+    device const uint16_t *eb = tok_embd + (size_t)bonus_tok * 2048u;
+    float ev[8];
+    float sse = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        uint d = tid + k * 256u;
+        float v = as_type<float>(uint(eb[d]) << 16);
+        ev[k] = v;
+        sse += v * v;
+    }
+    sh[tid] = sse;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ie = rsqrt(sh[0] / 2048.0f + 1e-6f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float *h_row = res_hc + (size_t)n_acc * 8192u;
+    float ssh = 0.0f;
+    for (uint i = tid; i < 8192u; i += 256u) {
+        float h = h_row[i];
+        ssh += h * h;
+    }
+    sh[tid] = ssh;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ih = rsqrt(sh[0] / 8192.0f + 1e-6f);
+
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        uint d = tid + k * 256u;
+        float e_out = ev[k] * ie * w_enorm[d];
+        for (uint c = 0; c < 4; ++c) {
+            uint idx = c * 2048u + d;
+            eh_in[c * 4096u + d]         = e_out;
+            eh_in[c * 4096u + 2048u + d] = h_row[idx] * ih * w_hnorm[idx];
+        }
+    }
+}
+
+// Wave 1a of cb_post (T-1 TGs x 256 threads, gated by cu_cond):
+// Builds catchup eh_in rows [0 .. n_acc-1] in buf_conv_out from (verify_toks[t+1], res_hc[t])
+// BEFORE catchup eh_proj overwrites res_hc.
+kernel void q4_mtp_catchup_eh_kernel(
+        device const VerifyChainOut *chain_out [[buffer(0)]],
+        device const float          *res_hc    [[buffer(1)]],
+        device const uint16_t       *tok_embd  [[buffer(2)]],
+        device const float          *w_enorm   [[buffer(3)]],
+        device const float          *w_hnorm   [[buffer(4)]],
+        device       float          *dst_eh    [[buffer(5)]],
+        constant VerifyChainArgs    &a         [[buffer(6)]],
+        uint tgid                              [[threadgroup_position_in_grid]],
+        uint tid                               [[thread_index_in_threadgroup]]) {
+    const uint32_t n_acc = chain_out[0].n_acc;
+    if (tgid >= n_acc) return;
+    const uint32_t tok = (uint32_t)a.verify_toks[tgid + 1u];
+    if (tok >= a.total_vocab) return;
+
+    threadgroup float sh[256];
+    device const uint16_t *eb = tok_embd + (size_t)tok * 2048u;
+    float ev[8];
+    float sse = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        uint d = tid + k * 256u;
+        float v = as_type<float>(uint(eb[d]) << 16);
+        ev[k] = v;
+        sse += v * v;
+    }
+    sh[tid] = sse;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ie = rsqrt(sh[0] / 2048.0f + 1e-6f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const float *h_row = res_hc + (size_t)tgid * 8192u;
+    float ssh = 0.0f;
+    for (uint i = tid; i < 8192u; i += 256u) {
+        float h = h_row[i];
+        ssh += h * h;
+    }
+    sh[tid] = ssh;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ih = rsqrt(sh[0] / 8192.0f + 1e-6f);
+
+    device float *out_row = dst_eh + (size_t)tgid * (4u * 4096u);
+    #pragma unroll
+    for (uint k = 0; k < 8; ++k) {
+        uint d = tid + k * 256u;
+        float e_out = ev[k] * ie * w_enorm[d];
+        for (uint c = 0; c < 4; ++c) {
+            uint idx = c * 2048u + d;
+            out_row[c * 4096u + d]         = e_out;
+            out_row[c * 4096u + 2048u + d] = h_row[idx] * ih * w_hnorm[idx];
+        }
+    }
+}
