@@ -2163,6 +2163,7 @@ struct q4_m4_state {
     // 4K prefill 1,228 -> 1,505 tok/s). The FP16 weight cache stays off on the M6: no gain there, 2.8 GB more footprint.
     bool                         nax_resident_opt    = false;
     bool                         resident_decode_opt = false; // NAX + non-NAX resident Macs (M1/M2/M3/M4/M5/M6): hardware-agnostic v0.2.4 decode wins
+    bool                         gpu_chain_default   = false; // Default GPU chaining ON only on tested resident Macs (M1/M3/M5/M6); M2/M4 opt-in via Q4H_GPU_CHAIN=1
     int                          i8_prefill          = 0;     // M6: INT8 prefill products (Q4H_I8_PREFILL bits: 1 experts, 2 dense, 4 mHC mix, 8 FP16 router)
     id<MTLComputePipelineState>  pso_i8_quant = nil, pso_i8_quant_f16 = nil, pso_i8_dense = nil, pso_i8_deq[32] = {}, pso_i8_pack = nil, pso_i8_gu[32] = {}, pso_i8_down[32] = {}, pso_i8_hc_comb[3] = {}, pso_i8_hc_down = nil, pso_i8_hc_up = nil, pso_pf_router = nil;
     id<MTLBuffer>                buf_i8_x = nil, buf_i8_w = nil, buf_i8_moe = nil, buf_i8_hc = nil;
@@ -8460,6 +8461,11 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
         s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || s->is_m1_mac || s->is_a18_mac);
         s->resident_decode_opt = s->nax_resident_opt || (!eng->has_nax && eng->all_experts_resident && !s->is_a18_mac);
+        // Enable GPU-chained decode by default only on tested resident Mac families (M1/M3/M5/M6);
+        // keep untested M2/M4 off by default until validated (opt-in via Q4H_GPU_CHAIN=1).
+        const bool chain_tested_mac = [gname containsString:@"M1"] || [gname containsString:@"M3"] ||
+                                      [gname containsString:@"M5"] || [gname containsString:@"M6"];
+        s->gpu_chain_default = s->resident_decode_opt && chain_tested_mac;
         { const char *sc = getenv("Q4H_SPLIT_COMMIT"); s->split_commit = sc ? atoi(sc) != 0 : s->resident_decode_opt;
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
           if (s->split_commit && !s->ple_group) s->ple_group = dispatch_group_create(); }
@@ -8586,7 +8592,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
-        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->resident_decode_opt) && s->pso_mtp_gate) {
+        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->gpu_chain_default) && s->pso_mtp_gate) {
             auto fa = [lib newFunctionWithName:@"q4_verify_accept_chain_kernel"];
             auto fc = [lib newFunctionWithName:@"q4_mtp_catchup_eh_kernel"];
             if (fa && fc) {
