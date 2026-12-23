@@ -30,18 +30,18 @@ To avoid conflating release-to-release gains with single-switch ablations, the t
 | **iPhone 17 Pro** (`h18p`, A19 Pro, 12 GB) | `4K` / `16K` prefill (`4416 MiB` SLRU, 0L ANE GDN) | `449.6 / 395.3 tok/s` (`a8925ae`) | **`544.8–550.4`** / **`517.7 tok/s`** | **`+21.2–22.4%` / `+31.0%`** (`-9.1 s`!) | Physical iPhone 17 Pro (`NAX_GDN=2 + QSA_SPARSE + I8=7 + M6_LAYOUT`, `comp=0–25 MB`, `PASSKEY PASS`, `c11` `18.62` GPU / `21.75` ANE ShExp) |
 | **iPhone Duo** (`h19p`, A20 Pro, 12 GB) | `c11` cold / `4K` prefill (`4416 MiB` SLRU) | `25.36 tok/s` (`med=103.6 ms`) | **`29.43 tok/s`** (`med=95.6 ms`) / **`745.83 tok/s`** (`nominal`) | **`+16.0%`** cold (`-22%` CPU) | Physical iPhone Duo (`a8925ae` pure defaults, bit-exact `bea860c0`, warm `med=85.5 ms`, `PASSKEY PASS`) |
 
-*Note on M3 Ultra (`h15d`, 60c Apple9, 96 GB):* Verified on `425a74e` with `16/16` `--release` launches `rc=0`, `8/8` + `4/4 PASSKEY PASS`, and bit-identical correctness hashes to M4 Pro; because the test host ran in `lowpowermode 1` (`~1,000 tok/s` flat `4K → 64K`), its LPM speed numbers are intentionally excluded from the public speed scorecard above.
+*Note on M3 Ultra (`h15d`, 60c Apple9, 96 GB) & M3 Base/Pro/Max:* M3 Ultra `Q4H_GPU_CHAIN=1` vs `0` measured **`+2.0% to +3.4%`** decode (`-12–18%` decode CPU, `~45–54%` fewer wakeups, bit-exact, `0ae7150`) — see Table 2 below. Its later `425a74e` `--release` + `correctness` check (`16/16` `rc=0`, `8/8` + `4/4 PASSKEY PASS`, bit-identical hashes to M4 Pro) ran in `lowpowermode 1` (`~1,000 tok/s` flat `4K → 64K`), so those LPM speed numbers are intentionally excluded from Table 1. **M3 Base / M3 Pro / M3 Max** newly receive the same Apple9 `m3u_opt` + sparse QSA + `< 36 GB` residency guard path as M4 Pro (`2.3–3.0×` 18K prefill / up to `5.6×` post-18K decode on M4 Pro; direct M3 Base/Pro/Max `--release` cards welcome).
 
 ### 2. Isolated Per-Switch A/Bs Inside `v0.2.5` (Alternating Uninstrumented Trials)
 
 Each row toggles **one** environment switch on the exact same `v0.2.5` binary and host (`0` disturbed launches):
 
-| Switch | M5 Ultra (80c, `#24`) | M5 Max (40c, High Power) | Base M5 (10c, `LPM=0`) | M6 (12c, Mode-2, `LPM=0`) | Hash Status |
-| --- | --- | --- | --- | --- | --- |
-| **`Q4H_MTP_EARLY=1` vs `0`** *(with `chain=0`; new on Ultra in `0.2.5`)* | **`+12.04%`** `c11` / **`+14.09%`** `prose` | **`+6.94%`** `c11` / **`+7.87%`** `prose` | — | — | Bit-exact |
-| **`Q4H_RESIDENT_CONC=1` vs `0`** *(concurrent verify from `0.2.4`)* | **`+9.06%`** `c11` / **`+9.34%`** `prose` (`-0.75..1.05 ms` at every `T=2..8`) | **`+5.68%`** `c11` (`255.0→269.5`) / **`+5.79%`** `prose` (`229.2→242.5`) | **`+6.20%`** `c11` (`88.4→93.9`) / **`+9.33%`** `prose` (`83.9→91.7`) | **`+2.34%`** `c11` (`122.6→125.5`) / **`+2.22%`** `prose` (`113.5→116.0`) | Bit-exact across all 4 chips |
-| **`Q4H_GDN_CONV_FUSE=1` vs `0`** *(new Batch 2A)* | **`+1.09%`** `c11` / **`+1.13%`** `prose` | **`+0.46%`** `c11` / **`+0.43%`** `prose` | — | — | Bit-exact |
-| **`Q4H_GPU_CHAIN=1` vs `0`** *(new GPU chain)* | **`+1.68%`** `tetris` (`491.2 tok/s`); `c11` deterministic hash diff | **`+2.12%`** `c11` (`263.4→269.0`) / **`+1.75%`** `tetris` (`394.7→401.6`) | **`+5.74%`** `c11` (`93.8→99.2`) / **`+9.07%`** `tetris` (`132.8→144.9`) | `+0.8–1.0%` (`9fa9ee4`, `-21%` CPU) | Bit-exact on M5/M5M/M6 & M5U `tetris` |
+| Switch | M5 Ultra (80c, `#24`) | M5 Max (40c, HP) | Base M5 (10c) | M6 (12c, Mode-2) | M3 Ultra (60c, `0ae7150`) | M1 Max (32c, `0ae7150`) | Hash Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **`Q4H_MTP_EARLY=1` vs `0`** *(with `chain=0`; new on Ultra in `0.2.5`)* | **`+12.04%`** `c11` / **`+14.09%`** `prose` | **`+6.94%`** `c11` / **`+7.87%`** `prose` | — | — | — | — *(tuned `1.2/2.8` margins in `e121203`)* | Bit-exact |
+| **`Q4H_RESIDENT_CONC=1` vs `0`** *(concurrent verify from `0.2.4`)* | **`+9.06%`** `c11` / **`+9.34%`** `prose` (`-0.75..1.05 ms` at `T=2..8`) | **`+5.68%`** `c11` (`255.0→269.5`) / **`+5.79%`** `prose` (`229.2→242.5`) | **`+6.20%`** `c11` (`88.4→93.9`) / **`+9.33%`** `prose` (`83.9→91.7`) | **`+2.34%`** `c11` (`122.6→125.5`) / **`+2.22%`** `prose` (`113.5→116.0`) | — | — | Bit-exact across all 4 chips |
+| **`Q4H_GDN_CONV_FUSE=1` vs `0`** *(new Batch 2A)* | **`+1.09%`** `c11` / **`+1.13%`** `prose` | **`+0.46%`** `c11` / **`+0.43%`** `prose` | — | — | — | — | Bit-exact |
+| **`Q4H_GPU_CHAIN=1` vs `0`** *(new GPU chain)* | **`+1.68%`** `tetris` (`491.2 tok/s`); `c11` deterministic hash diff | **`+2.12%`** `c11` (`263.4→269.0`) / **`+1.75%`** `tetris` (`394.7→401.6`) | **`+5.74%`** `c11` (`93.8→99.2`) / **`+9.07%`** `tetris` (`132.8→144.9`) | **`+0.8–1.0%`** (`9fa9ee4`, `-21%` CPU) | **`+2.0% to +3.4%`** (`-12–18%` CPU, `-45–54%` wakeups) | **`+0.6% to +1.7%`** (`-12–18%` CPU, `-45–54%` wakeups) | Bit-exact on M1/M3/M5/M5M/M6 & M5U `tetris` |
 
 ---
 

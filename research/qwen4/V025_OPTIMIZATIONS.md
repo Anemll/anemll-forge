@@ -32,6 +32,8 @@ Community profiles from `#23`–`#38` revealed three distinct hardware regimes t
   - Base M5 (10c): **`+5.74%` `c11` (`93.8 → 99.2`) / `+9.07%` `tetris` (`132.8 → 144.9`)**, bit-exact.
   - M5 Max (40c): **`+2.12%` `c11` (`263.4 → 269.0`) / `+1.75%` `tetris` (`394.7 → 401.6`)**, bit-exact (gaps `< 0.5 ms`: `0.33 → 0.00 ms`, CPU `0.480 → 0.408 ms/tok`).
   - M5 Ultra (80c, `#24`): **`+1.68%` `tetris` (`491.2 tok/s`)**, bit-exact (`c11` deterministic hash diff; see §5).
+  - M3 Ultra (60c, `0ae7150`): **`+2.0% to +3.4%`** decode, bit-exact, `12–18%` lower decode CPU, `~45–54%` fewer wakeups.
+  - M1 Max (32c, `0ae7150`): **`+0.6% to +1.7%`** decode, bit-exact, `12–18%` lower decode CPU, `~45–54%` fewer wakeups (paired with `1.2 / 2.8` resident stop margins in `e121203`).
   - M6 (12c, `9fa9ee4`): **`+1.0%` `c11` / `+0.8%` `tetris`**, bit-exact, `-21%` CPU.
 - **Default Guard:** `s->gpu_chain_default = s->resident_decode_opt && chain_tested_mac` (**M1, M3, M4, M5, M6 ON**; untested **M2** opt-in via `Q4H_GPU_CHAIN=1`).
 
