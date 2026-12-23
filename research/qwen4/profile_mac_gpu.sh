@@ -22,8 +22,8 @@
 #   --mtp <n>          Primary MTP draft depth (default: 7)
 #   --qsa-rep          Also run 64K QSA repeat micro-profile (Q4H_QSA_REP=1/2/4)
 #   --ultra-ab         Append Phase 4: M5 Ultra deep A/B & hardware microbench suite
-#                      (standalone barrier/handoff/BW microbench, Q4H_DENSE_NSG=4/8/16,
-#                       Q4H_HC_VROW=0, MTP margins 1.4/2.8, SPLIT_COMMIT=0/1 GPU gap trace,
+#                      (standalone barrier/handoff/BW microbench, Q4H_DENSE_NSG 4 or 8, Q4H_M6_LAYOUT=1,
+#                       Q4H_VROW=0, old or new MTP margins, SPLIT_COMMIT=0/1 GPU gap trace,
 #                       INT8 experts & 4224 vs 8192 chunk cap A/B)
 #   --ultra-ab-only    Run ONLY Phase 4 (skips Phases 1-3; fast targeted retest)
 #   --ab-rounds <n>    Alternating rounds for Phase 4 decode A/B (default: 3)
@@ -424,10 +424,13 @@ if (( DO_ULTRA_AB == 1 )); then
     echo "--- Phase 4c: Decode Alternating A/B ($AB_ROUNDS rounds x ${#AB_PROMPTS[@]} prompts, cool=${AB_COOL_DEC}s) ---"
     for (( r = 1; r <= AB_ROUNDS; r++ )); do
         for prompt in "${AB_PROMPTS[@]}"; do
-            AB_VARS=("base" "nsg8" "nsg16" "hc_vrow0" "margin_14_28")
+            # Since 8b5ce0d NSG 8 and margins 1.4 / 2.8 are the Ultra defaults: compare with the old values there.
+            MARGIN_VAR="margin_14_28"; if [[ "$CHIP_BRAND" == *Ultra* || "$CHIP_BRAND" == *M6* ]]; then MARGIN_VAR="margin_06_14"; fi
+            NSG_VAR="nsg8"; if [[ "$CHIP_BRAND" == *Ultra* ]]; then NSG_VAR="nsg4"; fi
+            AB_VARS=("base" "$NSG_VAR" "layout" "vrow0" "$MARGIN_VAR")
             if [[ "$prompt" != "c11" && "$prompt" != "prose" ]]; then
                 if (( r > 1 )); then continue; fi
-                AB_VARS=("base" "margin_14_28")
+                AB_VARS=("base" "$MARGIN_VAR")
             fi
             n_vars=${#AB_VARS[@]}
             for (( i = 0; i < n_vars; i++ )); do
@@ -435,8 +438,10 @@ if (( DO_ULTRA_AB == 1 )); then
                 var_env="Q4H_PROFILE_SITES=1"; var_args=()
                 case "$var" in
                     nsg8)         var_env="$var_env Q4H_DENSE_NSG=8" ;;
-                    nsg16)        var_env="$var_env Q4H_DENSE_NSG=16" ;;
-                    hc_vrow0)     var_env="$var_env Q4H_HC_VROW=0" ;;
+                    nsg4)         var_env="$var_env Q4H_DENSE_NSG=4" ;;
+                    layout)       var_env="$var_env Q4H_M6_LAYOUT=1" ;;   # layout per weight format, tuned on the M6
+                    vrow0)        var_env="$var_env Q4H_VROW=0" ;;        # only touches verifies of 2-4 rows: 5-8 rows must not move
+                    margin_06_14) var_args=(-mtp_margin 0.6 -mtp_margin_hi 1.4) ;;
                     margin_14_28) var_args=(-mtp_margin 1.4 -mtp_margin_hi 2.8) ;;
                 esac
                 run_case_cool "$AB_COOL_DEC" "u4_dec_${prompt}_${var}_r${r}" "$var_env" \
@@ -1049,7 +1054,7 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
     if u4_dec_logs:
         # Group by (prompt, variant) across rounds
         grouped = {}
-        variant_order = ["base", "nsg8", "nsg16", "hc_vrow0", "margin_14_28"]
+        variant_order = ["base", "nsg4", "nsg8", "nsg16", "layout", "vrow0", "hc_vrow0", "margin_06_14", "margin_14_28"]
         for p in u4_dec_logs:
             base_name = os.path.basename(p)[:-4]
             m = re.match(r"u4_dec_([^_]+)_(.+)_r(\d+)$", base_name)
@@ -1124,9 +1129,9 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
 
         lines.append("#### All prompts, against `base`")
         # Margins only change how many drafts are verified, not the kernels: at equal rows any change they show is noise.
-        noise = [abs(d) for g in grouped.values() for d in [verify_change(g.get("margin_14_28", []), g.get("base", []))] if d is not None]
+        noise = [abs(d) for g in grouped.values() for mk in ("margin_06_14", "margin_14_28") for d in [verify_change(g.get(mk, []), g.get("base", []))] if d is not None]
         if noise:
-            lines.append(f"> Noise check: `margin_14_28` runs the same kernels as `base`, yet its verify time differs by up to {max(noise):.2f} ms. "
+            lines.append(f"> Noise check: the margin setting runs the same kernels as `base`, yet its verify time differs by up to {max(noise):.2f} ms. "
                          "Do not read a kernel change smaller than that." + (" **Too noisy to judge the kernel settings: rerun on an idle Mac.**" if max(noise) > 0.15 else ""))
         for var_k in variant_order[1:]:
             rel, dvs = [], []

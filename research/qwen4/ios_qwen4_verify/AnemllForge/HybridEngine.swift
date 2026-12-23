@@ -3099,6 +3099,20 @@ actor Qwen4HybridSession {
         tokens.withUnsafeBufferPointer { tp in
             q4h_m4_hybrid_trunk_begin(eng, tp.baseAddress!, Int32(T), useSeqPf)
         }
+        // Fast path for pure-GPU resident decode (aneLayerMask == 0, T <= 128):
+        // avoids per-cycle ProcessInfo.arguments, HardwareProfile.current(), and mach host_statistics64 inside the GPU handoff!
+        if aneLayerMask == 0 && !useSeqPf && T <= 128 && shouldStop == nil && onLayerProgress == nil && computeLogits && allLogits {
+            let tg0 = CFAbsoluteTimeGetCurrent()
+            q4h_m4_hybrid_run_gpu_layers(eng, 0, 40, Int32(T), Int32(pos), saveGdnRb, false, false)
+            msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tg0) * 1e3
+            var outIds = [Int32](repeating: 0, count: T)
+            let tH0 = CFAbsoluteTimeGetCurrent()
+            outIds.withUnsafeMutableBufferPointer { ob in
+                q4h_m4_hybrid_trunk_finish(eng, Int32(T), true, false, saveForMtp, ob.baseAddress!, nil, nil)
+            }
+            msAneHead += (CFAbsoluteTimeGetCurrent() - tH0) * 1e3
+            return outIds
+        }
         if T <= 6, let b6 = s6, let bCos = b6.cos, let bSin = b6.sin {
             q4h_fill_mrope_fp16(eng, Int32(pos), Int32(T), bCos.baseAddress, bSin.baseAddress)
         }
@@ -3805,6 +3819,27 @@ actor Qwen4HybridSession {
         let gpuName = MTLCreateSystemDefaultDevice()?.name ?? ""
         return gpuName.localizedCaseInsensitiveContains("Ultra")
     }()
+    private static let cachedMinMargin: Float = {
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-mtp_margin"),
+           i + 1 < args.count,
+           let v = Float(args[i + 1]) { return v }
+        if isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
+        if isResidentUltraNAX { return 1.4 } // M5 Ultra resident: won 5/5 prompts (+1.3..1.9% c11/prose/story, +0.6% tetris, #24)
+        if isResidentM1 { return 1.2 } // M1 Max resident: steep +3.3 ms/row MoE verify favors tighter stop on c11/prose
+        return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
+    }()
+    private static let cachedHiMargin: Float = {
+        let args = ProcessInfo.processInfo.arguments
+        let lo = cachedMinMargin
+        if let i = args.firstIndex(of: "-mtp_margin_hi"),
+           i + 1 < args.count,
+           let v = Float(args[i + 1]) { return v }
+        if isResidentM6 { return max(lo, 3.0) }
+        if isResidentUltraNAX { return max(lo, 2.8) }
+        if isResidentM1 { return max(lo, 2.8) }
+        return max(lo, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
+    }()
     func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
@@ -3820,24 +3855,8 @@ actor Qwen4HybridSession {
         let capDrafts = budget.limit
 
         let pos0 = pos
-        let minMargin: Float = {
-            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin"),
-               i + 1 < ProcessInfo.processInfo.arguments.count,
-               let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
-            if Self.isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
-            if Self.isResidentUltraNAX { return 1.4 } // M5 Ultra resident: won 5/5 prompts (+1.3..1.9% c11/prose/story, +0.6% tetris, #24)
-            if Self.isResidentM1 { return 1.2 } // M1 Max resident: steep +3.3 ms/row MoE verify favors tighter stop on c11/prose
-            return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
-        }()
-        let hiMargin: Float = {
-            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "-mtp_margin_hi"),
-               i + 1 < ProcessInfo.processInfo.arguments.count,
-               let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
-            if Self.isResidentM6 { return max(minMargin, 3.0) }
-            if Self.isResidentUltraNAX { return max(minMargin, 2.8) }
-            if Self.isResidentM1 { return max(minMargin, 2.8) }
-            return max(minMargin, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
-        }()
+        let minMargin = Self.cachedMinMargin
+        let hiMargin = Self.cachedHiMargin
 
         let tm0 = CFAbsoluteTimeGetCurrent()
         var verifyBatch = [lastTok]

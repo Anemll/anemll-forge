@@ -8430,7 +8430,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
           if (s->split_commit && !s->ple_group) s->ple_group = dispatch_group_create(); }
         const char *layout = getenv("Q4H_M6_LAYOUT");
-        s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && [gname containsString:@"M6"]);
+        s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && ([gname containsString:@"M6"] || (s->is_wide_gpu && !s->is_ultra)));
         const char *i8 = getenv("Q4H_I8_PREFILL");
         // Default 7 = MoE (1) + dense (2) + mHC mix (4) at T >= 2048 (pure FP16/FP32 for <2K system prompts & short turns;
         // FP32 MoE router stays exact at all T; bit 8 FP16 router remains opt-in via Q4H_I8_PREFILL=15)
@@ -11588,8 +11588,14 @@ static void m4_profile_decode_gaps(int T) {
     static int iv_left = 120;
     g_verify_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
     static double t_last = 0, wall = 0, busy = 0, lead = 0, g_small = 0, g_big = 0, longest = 0; static int n = 0, ncb = 0, nT = 0, n_gap = 0;
-    std::vector<std::pair<double, double>> iv; { std::lock_guard<std::mutex> hold(g_q4h_cb_mu); iv.swap(g_q4h_cb_iv); }
-    const double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; const double t0 = t_last; t_last = now; if (!t0 || now - t0 > 0.2 || iv.empty()) return;
+    // The CPU sees a buffer's signal before its completion handler has run, so a buffer can be missing when its cycle ends.
+    // Report every cycle one call later, when its buffers are all there.
+    static std::vector<std::pair<double, double>> kept; static double t_prev = 0; static int T_prev = 0;
+    { std::lock_guard<std::mutex> hold(g_q4h_cb_mu); kept.insert(kept.end(), g_q4h_cb_iv.begin(), g_q4h_cb_iv.end()); g_q4h_cb_iv.clear(); }
+    const double real_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; const double t0 = t_prev, now = t_last; t_prev = t_last; t_last = real_now; std::swap(T, T_prev);
+    std::vector<std::pair<double, double>> iv; for (auto &x : kept) if (x.first >= t0 && x.first < now) iv.push_back(x);
+    kept.erase(std::remove_if(kept.begin(), kept.end(), [&](const std::pair<double, double> &x) { return x.first < now; }), kept.end());
+    if (!t0 || now - t0 > 0.2 || iv.empty()) return;
     std::sort(iv.begin(), iv.end()); double end = 0, big = 0;
     if (log_iv && iv_left > 0) {
         --iv_left;
