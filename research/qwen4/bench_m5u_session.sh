@@ -33,15 +33,15 @@
 #
 # Usage:
 #   ./research/qwen4/bench_m5u_session.sh --build [options]
-#   ./research/qwen4/bench_m5u_session.sh --app <path> --verified-commit <sha> [options]
+#   ./research/qwen4/bench_m5u_session.sh --app <path> --verified-commit <sha> --verified-sha256 <hex> [options]
 #
 # Options:
 #   --build                  Build official Release AnemllForgeMac via xcodebuild (fails closed if app sources are dirty)
 #   --app <path>             Path to prebuilt AnemllForgeMac.app or binary (REQUIRES matching build_meta.json bin_sha256,
-#                            embedded Info.plist AnemllBuildCommit, or --verified-commit <sha> + --verified-sha256 <sha256>)
+#                            embedded Info.plist AnemllBuildCommit+AnemllBuildBinSHA256, or --verified-commit + --verified-sha256)
 #   --verified-commit <sha>  Explicit commit SHA attestation (must match HEAD and bind to the actual binary)
 #   --verified-sha256 <hex>  Actual executable SHA-256 attestation binding --app to the exact binary bytes
-#   --allow-dirty-app        Allow --build even if app/engine source dirs have uncommitted changes
+#   --allow-dirty-app        Allow --build or --app even if app/engine source dirs have uncommitted changes
 #   --weights-dir <d>        Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed dir)
 #   --out <dir>              Output directory (default: ./m5u_session_<chip>_<timestamp>)
 #   --sections <csv>         Comma list of sections (default: overlap,fusion,early,chain,32k,correctness)
@@ -75,7 +75,7 @@ SMOKE=0
 DRY_RUN=0
 
 usage() {
-    sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
     exit 0
 }
 
@@ -100,6 +100,23 @@ while [[ $# -gt 0 ]]; do
         *)                 echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
+
+# Fail closed on empty or unknown --sections tokens so an invalid section cannot silently run 0 launches and PASS
+if [[ -z "$SECTIONS" ]]; then
+    echo "ERROR: --sections cannot be empty (allowed: overlap,fusion,early,chain,32k,correctness)." >&2
+    exit 2
+fi
+IFS=',' read -r -a _SEC_TOKENS <<< "$SECTIONS"
+for _sec in "${_SEC_TOKENS[@]}"; do
+    case "$_sec" in
+        overlap|fusion|early|chain|32k|correctness) ;;
+        *)
+            echo "ERROR: Unknown section '$_sec' in --sections '$SECTIONS' (allowed: overlap,fusion,early,chain,32k,correctness)." >&2
+            exit 2
+            ;;
+    esac
+done
+unset _SEC_TOKENS _sec
 
 has_section() {
     [[ ",$SECTIONS," == *",$1,"* ]]
@@ -157,10 +174,10 @@ if (( DO_BUILD == 1 )) && [[ -n "$APP_BIN" ]]; then
     echo "ERROR: Pass either --build OR --app <path>, not both." >&2
     exit 1
 fi
-if (( DO_BUILD == 1 && ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
+if (( ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
     echo "ERROR: App/engine sources (research/qwen4/ios_qwen4_verify or m6_ane) have $APP_SRC_DIRTY uncommitted changes." >&2
-    echo "       Use a clean worktree or pass --allow-dirty-app to override." >&2
-    exit 1
+    echo "       Use a clean worktree (so checkout provenance matches the binary) or pass --allow-dirty-app to override." >&2
+    exit 2
 fi
 
 BINARY_PROVENANCE=""
@@ -255,6 +272,9 @@ if (( DO_BUILD == 0 )); then
     else
         echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json, Info.plist AnemllBuildCommit, or --verified-commit + --verified-sha256)." >&2
         exit 2
+    fi
+    if (( APP_SRC_DIRTY > 0 )); then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:dirty_app_override"
     fi
 fi
 
@@ -776,7 +796,7 @@ payload = {
         "git_dirty": int(git_dirty_s), "app_src_dirty": int(app_dirty_s),
         "binary_provenance": provenance,
         "bin_sha256": bin_sha256,
-        "cache_safety": "no_cache_mutations",
+        "cache_safety": "pending",
         "moe_cache_mib": int(cache_s), "sections": sections_s,
         "planned_launches": int(run_count_s), "total_cooldown_sec": int(cool_tot_s),
         "startup_banner": banner[:16],
@@ -794,13 +814,18 @@ failures = payload["validation"]["failures"]
 review_required = payload["validation"]["review_required"]
 disturbed_runs = payload["validation"]["disturbed_runs"]
 warnings = payload["validation"]["warnings"]
+checked_logs = 0
+ncm_missing_logs = []
 
 def check_basic_run(label, r, require_dec=True, require_passkey=False, require_draft_index=False):
+    global checked_logs
+    checked_logs += 1
     if r.get("exit_code") not in (0, None):
         failures.append(f"{label}: non-zero exit_code={r.get('exit_code')}")
     if r.get("exit_code") is None:
         failures.append(f"{label}: missing [EXIT_CODE] marker (aborted/incomplete)")
     if not r.get("no_cache_mutations"):
+        ncm_missing_logs.append(label)
         failures.append(f"{label}: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
     if require_dec and "dec_tps" not in r:
         failures.append(f"{label}: missing DECODE metrics")
@@ -942,6 +967,7 @@ for p in sorted(glob.glob(os.path.join(out_dir, "s7_pf64k_*.log"))):
 
 xctrace_log = os.path.join(out_dir, "s1_xctrace.log")
 if os.path.exists(xctrace_log):
+    checked_logs += 1
     xtxt = open(xctrace_log, errors="replace").read()
     xrc_m = re.findall(r"\[EXIT_CODE\] rc=(-?\d+)", xtxt)
     xrc = int(xrc_m[-1]) if xrc_m else None
@@ -956,7 +982,15 @@ if os.path.exists(xctrace_log):
     if xrc != 0:
         failures.append(f"s1_xctrace: non-zero/missing exit_code={xrc}")
     if not xncm:
+        ncm_missing_logs.append("s1_xctrace")
         failures.append("s1_xctrace: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
+
+if checked_logs == 0:
+    failures.append("no launch logs executed/parsed (nothing ran)")
+
+cache_safety_verified = (checked_logs > 0 and len(ncm_missing_logs) == 0)
+payload["build"]["cache_safety"] = "verified_no_cache_mutations" if cache_safety_verified else "UNVERIFIED_MISSING_MARKER"
+cache_safe_label = "verified (`-no_cache_mutations`)" if cache_safety_verified else f"UNVERIFIED (missing `[NO_CACHE_MUTATIONS] enabled=1` in {len(ncm_missing_logs)} log(s); checked={checked_logs})"
 
 def fmt_spread(vals):
     if not vals: return "-"
@@ -1124,7 +1158,7 @@ lines += [
     f"- **GPU:** {gpu_info}",
     f"- **macOS / Xcode:** {os_ver} ({os_build}) | {xcode_ver}",
     f"- **Power / ANE mode:** {power_info} | `MPSGRAPH_ANE_BONDED_COMPILE_MODE={ane_mode}`",
-    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={app_dirty_s}) | `{provenance}` | `bin_sha256={bin_sha256}` | cache-safe=`-no_cache_mutations`",
+    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={app_dirty_s}) | `{provenance}` | `bin_sha256={bin_sha256}` | cache-safe={cache_safe_label}",
     "- **Cache-safety scope:** Blocks app-level CoreAI/ANE/Vision cache audits/purges/compiles, `purgeMetalShaderCaches`, and ledger/debug-log/prefix-cache/weights-dir/saved-folder-pref writes. Opening the built `.app` normally (without `-no_cache_mutations`) has no guard and shares the real bundle ID (`com.anemll.forge`). Framework/OS-managed writes (e.g., `MTLCompilerService` Metal caches, AppKit/Foundation state, OS page cache) are outside app control.",
     f"- **Config:** MoE cache={cache_s} MiB | Sections=`{sections_s}` | Launches={run_count_s} | Cooldown={cool_tot_s}s",
     "",

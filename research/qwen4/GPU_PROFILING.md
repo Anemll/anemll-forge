@@ -14,22 +14,22 @@ git checkout qwen4-35B && git pull
 ./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
 ```
 
-### Option B — Use an already-installed `AnemllForgeMac.app`
+### Option B — Reuse a verified cache-safe `AnemllForgeMac.app` build
 ```bash
-./research/qwen4/profile_mac_gpu.sh --app /Applications/AnemllForgeMac.app
+./research/qwen4/profile_mac_gpu.sh --app /path/to/AnemllForgeMac.app --verified-commit <sha> --verified-sha256 <hex>
 ```
-*(If `--app` is omitted, the script auto-detects `/Applications/AnemllForgeMac.app` or `~/Applications/AnemllForgeMac.app`.)*
+*(No silent `/Applications` fallback: `--app` must include `-no_cache_mutations` protection and match either a sibling `build_meta.json`, embedded `Info.plist` `AnemllBuildCommit`+`AnemllBuildBinSHA256`, or explicit `--verified-commit` + `--verified-sha256`.)*
 
 ### Option C — Fast ~2-minute smoke profile (skips 64K, prose/tetris, shorter cooldown)
 ```bash
-./research/qwen4/profile_mac_gpu.sh --quick
+./research/qwen4/profile_mac_gpu.sh --build --quick
 ```
 
 ### Key CLI Flags
 | Flag | Default | Purpose |
 |---|---|---|
 | `--build` | off | Builds Release `AnemllForgeMac.app` via `xcodebuild` (no signing needed) before profiling |
-| `--app <path>` | auto | Path to `AnemllForgeMac.app` or the `AnemllForgeMac` binary |
+| `--app <path>` | required unless `--build` | Path to verified cache-safe `AnemllForgeMac.app` or binary (requires `build_meta.json`, embedded `Info.plist` commit+sha256, or `--verified-commit` + `--verified-sha256`) |
 | `--weights-dir <dir>` | auto | Model weights directory (sets `ANEMLL_FORGE_DATA_DIR`; auto-detects sandboxed custom weights path if unset) |
 | `--out <dir>` | `./forge_profile_<chip>_<ts>` | Directory for raw logs, `SUMMARY.md`, and `profile_results.json` |
 | `--cool <sec>` | `45` | Cooldown rest between runs to avoid thermal throttling (use `60` on laptops, `0` for quick tests) |

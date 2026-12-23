@@ -8,7 +8,8 @@
 # copy-pasteable SUMMARY.md report.
 #
 # Usage:
-#   ./research/qwen4/profile_mac_gpu.sh [options]
+#   ./research/qwen4/profile_mac_gpu.sh --build [options]
+#   ./research/qwen4/profile_mac_gpu.sh --app <path> --verified-commit <sha> --verified-sha256 <hex> [options]
 #
 # Options:
 #   --app <path>            Path to verified AnemllForgeMac binary or .app bundle (NO /Applications fallback;
@@ -16,7 +17,7 @@
 #                           AnemllBuildCommit + AnemllBuildBinSHA256, or --verified-commit + --verified-sha256)
 #   --verified-commit <sha> Explicit commit SHA attestation (must match HEAD and bind to actual binary)
 #   --verified-sha256 <hex> Actual executable SHA-256 attestation binding --app to the exact binary bytes
-#   --allow-dirty-app       Allow --build even if app/engine sources have uncommitted changes
+#   --allow-dirty-app       Allow --build or --app even if app/engine sources have uncommitted changes
 #   --weights-dir <d>       Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed custom dir)
 #   --build                 Build Release AnemllForgeMac from this checkout before running
 #
@@ -73,7 +74,7 @@ DO_SUBMIT=0
 DRY_RUN=0
 
 usage() {
-    sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
     exit 0
 }
 
@@ -219,9 +220,9 @@ if (( DO_BUILD == 1 )) && [[ -n "$APP_BIN" ]]; then
     echo "ERROR: Pass either --build OR --app <path>, not both." >&2
     exit 2
 fi
-if (( DO_BUILD == 1 && ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
+if (( ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
     echo "ERROR: App/engine sources (research/qwen4/ios_qwen4_verify or m6_ane) have $APP_SRC_DIRTY uncommitted changes." >&2
-    echo "       Use a clean worktree or pass --allow-dirty-app to override." >&2
+    echo "       Use a clean worktree (so checkout provenance matches the binary) or pass --allow-dirty-app to override." >&2
     exit 2
 fi
 
@@ -345,8 +346,9 @@ echo "ANEMLL Forge Mac GPU Profiler"
 echo "  Chip:     $CHIP_BRAND (${RAM_GB} GB RAM)"
 echo "  GPU:      $GPU_INFO"
 echo "  macOS:    $OS_VER ($OS_BUILD)"
-echo "  Commit:   $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY)"
-echo "  Binary:   $APP_BIN"
+echo "  Commit:    $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY, app_src_dirty=$APP_SRC_DIRTY)"
+echo "  Binary:    $APP_BIN"
+echo "  BinSHA256: $ACTUAL_BIN_SHA256"
 if [[ -n "${ANEMLL_FORGE_DATA_DIR:-}" ]]; then
     echo "  Weights:  $ANEMLL_FORGE_DATA_DIR"
 fi
@@ -358,6 +360,8 @@ echo "========================================================================"
 # 3. Runner helper with cooldown
 # ---------------------------------------------------------------------------
 RUN_COUNT=0
+LAUNCH_FAILURES=0
+LAUNCH_SUCCESSES=0
 # Another Forge app on the GPU spoils a launch: look for one while ours runs and mark the log.
 other_app_running() {
     local p
@@ -397,17 +401,19 @@ run_case_cool() {
         return 0
     fi
 
-    local t0
+    local t0 rc=0
     t0="$(date +%s)"
     if [[ -n "$extra_env" ]]; then
         # shellcheck disable=SC2086
-        run_marked "$log" env $extra_env "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" env $extra_env "${cmd[@]}" || rc=$?
     else
-        run_marked "$log" "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" "${cmd[@]}" || rc=$?
+    fi
+    if (( rc != 0 )); then
+        LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+        echo "  WARN: $name exited non-zero (rc=$rc; see $log)"
+    else
+        LAUNCH_SUCCESSES=$(( LAUNCH_SUCCESSES + 1 ))
     fi
     local dt=$(( $(date +%s) - t0 ))
     if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$log" 2>/dev/null; then
@@ -560,9 +566,14 @@ if (( DO_ULTRA_AB == 1 )); then
                 sudo powermetrics --samplers gpu_power -i 200 -n 600 > "$OUT_DIR/u4_powermetrics_gpu.log" 2>&1 &
                 PM_PID=$!
                 sleep 1
+                PM_RC=0
                 "$APP_BIN" -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
                     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 1500 -runs 1 \
-                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || true
+                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || PM_RC=$?
+                if (( PM_RC != 0 )); then
+                    LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+                    echo "  WARN: u4_powermetrics_c11 exited non-zero (rc=$PM_RC)"
+                fi
                 if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$OUT_DIR/u4_powermetrics_c11.log" 2>/dev/null; then
                     sudo kill -TERM "$PM_PID" 2>/dev/null || true
                     wait "$PM_PID" 2>/dev/null || true
@@ -701,14 +712,20 @@ fi
 # ---------------------------------------------------------------------------
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/profile_results.json"
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" <<'PY'
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" "$RUN_COUNT" "$LAUNCH_FAILURES" "$LAUNCH_SUCCESSES" <<'PY'
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_gb_s, gpu_info, os_ver, os_build,
- power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s) = sys.argv[1:15]
+ power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s,
+ bin_sha256, app_src_dirty_s, run_count_s, launch_failures_s, launch_successes_s) = sys.argv[1:20]
 
 ram_gb = int(ram_gb_s)
 git_dirty = int(git_dirty_s)
+app_src_dirty = int(app_src_dirty_s)
+run_count = int(run_count_s)
+launch_failures = int(launch_failures_s)
+launch_successes = int(launch_successes_s)
+profile_failed = (launch_failures > 0 or run_count == 0)
 moe_cache_mib = int(moe_cache_s)
 mtp_depth = int(mtp_s)
 home_dir = os.path.expanduser("~")
@@ -850,6 +867,12 @@ payload = {
         "git_sha": git_sha,
         "git_branch": git_branch,
         "git_dirty": git_dirty,
+        "app_src_dirty": app_src_dirty,
+        "bin_sha256": bin_sha256,
+        "run_count": run_count,
+        "launch_failures": launch_failures,
+        "launch_successes": launch_successes,
+        "failed": profile_failed,
         "moe_cache_mib": moe_cache_mib,
         "mtp_depth": mtp_depth,
         "nax_enabled": nax_enabled,
@@ -863,14 +886,18 @@ payload = {
 lines = []
 lines.append(f"# ANEMLL Forge Mac GPU Profile — {chip} ({ram_gb} GB)")
 lines.append("")
-lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
+if profile_failed:
+    lines.append(f"> **PROFILE FAILED:** `launch_failures={launch_failures}`, `launch_successes={launch_successes}`, `runs={run_count}`. Do **NOT** share incomplete or `0.0 tok/s` results.")
+else:
+    lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
 lines.append("")
 lines.append("## System & Build")
 lines.append(f"- **Chip / RAM:** {chip} / {ram_gb} GB")
 lines.append(f"- **GPU:** {gpu_info}")
 lines.append(f"- **macOS:** {os_ver} ({os_build})")
 lines.append(f"- **Power:** {power_info}")
-lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty})")
+lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty}, app_src_dirty={app_src_dirty})")
+lines.append(f"- **App Binary SHA-256:** `{bin_sha256}`")
 lines.append(f"- **MoE Cache / MTP:** {moe_cache_mib} MiB / MTP{mtp_depth}")
 lines.append("")
 
@@ -1468,6 +1495,17 @@ ISSUE_URL="https://github.com/Anemll/anemll-forge/issues/new?title=$(python3 -c 
 
 echo ""
 echo "========================================================================"
+if (( LAUNCH_FAILURES > 0 || RUN_COUNT == 0 )); then
+    echo "PROFILE FAILED (launch_failures=$LAUNCH_FAILURES, launch_successes=$LAUNCH_SUCCESSES, runs=$RUN_COUNT)."
+    echo "Refusing to mark DONE or share incomplete/0.0 tok/s output; retained logs:"
+    echo "  JSON:     $JSON_OUT"
+    echo "  Markdown: $SUMMARY"
+    echo "========================================================================"
+    if (( DO_SUBMIT == 1 )); then
+        echo "ERROR: Refusing --submit because profile had launch failures." >&2
+    fi
+    exit 2
+fi
 echo "DONE! Share either file (both are privacy-sanitized, no personal paths):"
 echo "  JSON (email / upload): $JSON_OUT"
 echo "  Markdown + JSON:       $SUMMARY"
