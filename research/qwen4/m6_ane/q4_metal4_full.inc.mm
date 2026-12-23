@@ -2164,6 +2164,7 @@ struct q4_m4_state {
     bool                         nax_resident_opt    = false;
     bool                         resident_decode_opt = false; // NAX + non-NAX resident Macs (M1/M2/M3/M4/M5/M6): hardware-agnostic v0.2.4 decode wins
     bool                         ios_decode_opt      = false; // iOS A17/A18 (8 GB, 1920 MiB SLRU) & 12 GB+ iOS NAX (A19/A20): verified zero-RAM v0.2.5 decode kernels + compensated HEAD1B
+    bool                         ios_a19_nax_opt     = false; // iOS A19 Pro (12 GB NAX, 0L ANE GDN): verified M5/M6 NAX prefill (GDN pipe12 + Sparse QSA + I8=7) & M6 verify layout
     bool                         gpu_chain_default   = false; // Default GPU chaining ON only on tested resident Macs (M1/M3/M4/M5/M6); M2 opt-in via Q4H_GPU_CHAIN=1
     int                          i8_prefill          = 0;     // M6: INT8 prefill products (Q4H_I8_PREFILL bits: 1 experts, 2 dense, 4 mHC mix, 8 FP16 router)
     id<MTLComputePipelineState>  pso_i8_quant = nil, pso_i8_quant_f16 = nil, pso_i8_dense = nil, pso_i8_deq[32] = {}, pso_i8_pack = nil, pso_i8_gu[32] = {}, pso_i8_down[32] = {}, pso_i8_hc_comb[3] = {}, pso_i8_hc_down = nil, pso_i8_hc_up = nil, pso_pf_router = nil;
@@ -2950,7 +2951,8 @@ static inline void m4_encode_hc_mix_cb(
         }
     }
 #endif
-    static const int hc_i8_min_T = [] { const char *e = getenv("Q4H_I8_MIN_T"); return e ? std::max(256, atoi(e)) : 2048; }();
+    static const int hc_i8_min_T_env = [] { const char *e = getenv("Q4H_I8_MIN_T"); return e ? std::max(256, atoi(e)) : 0; }();
+    const int hc_i8_min_T = hc_i8_min_T_env ? hc_i8_min_T_env : (s->ios_a19_nax_opt ? 512 : 2048);
     if (s->pso_i8_hc_down && T >= hc_i8_min_T && !combine_moe8 && sd.dtype != 3 && su.dtype != 3) {   // NAX: INT8 products, gates stay in registers
         const size_t n = (size_t)T * Q4_HC_DIM, q_off = 2 * n, sc_off = q_off + n, lo_off = sc_off + n / 32, lq_off = lo_off + (size_t)T * 512, ls_off = lq_off + (size_t)T * 256;
         if (m4_i8_reserve(eng->dev, s->buf_i8_hc, ls_off + (size_t)T * 8)) {
@@ -8085,6 +8087,10 @@ static int32_t m4_mtp_draft_t1(q4h_engine_t *eng, q4_m4_state *s, int32_t tok, i
         s->buf_m3u_w_f16  = nil;
         s->buf_m3u_xh     = nil;
         s->buf_m3u_gu_tmp = nil;
+        s->buf_i8_x       = nil;
+        s->buf_i8_w       = nil;
+        s->buf_i8_moe     = nil;
+        s->buf_i8_hc      = nil;
         std::vector<float>().swap(s->amx_w_f32);
         std::vector<float>().swap(s->amx_sh_g);
         std::vector<float>().swap(s->amx_sh_u);
@@ -8465,6 +8471,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
 #if TARGET_OS_IPHONE
         const bool ios_nax_12g_init = eng->has_nax && [NSProcessInfo processInfo].physicalMemory >= (10ULL << 30);
         s->ios_decode_opt = s->is_a18_mac || ios_nax_12g_init;
+        s->ios_a19_nax_opt = ios_nax_12g_init && [gname containsString:@"A19"];
 #endif
         // Enable GPU-chained decode by default on tested resident Mac families (M1/M3/M4/M5/M6);
         // keep untested M2 off by default until validated (opt-in via Q4H_GPU_CHAIN=1).
@@ -8476,11 +8483,11 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
           if (s->split_commit && !s->ple_group) s->ple_group = dispatch_group_create(); }
         const char *layout = getenv("Q4H_M6_LAYOUT");
-        s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->nax_resident_opt && ([gname containsString:@"M6"] || (s->is_wide_gpu && !s->is_ultra)));
+        s->m6_dense_layout = layout ? atoi(layout) != 0 : (s->ios_a19_nax_opt || (s->nax_resident_opt && ([gname containsString:@"M6"] || (s->is_wide_gpu && !s->is_ultra))));
         const char *i8 = getenv("Q4H_I8_PREFILL");
-        // Default 7 = MoE (1) + dense (2) + mHC mix (4) at T >= 2048 (pure FP16/FP32 for <2K system prompts & short turns;
+        // Default 7 = MoE (1) + dense (2) + mHC mix (4) at T >= 2048 (T >= 512 on A19 Pro iOS NAX; pure FP16/FP32 for short turns;
         // FP32 MoE router stays exact at all T; bit 8 FP16 router remains opt-in via Q4H_I8_PREFILL=15)
-        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 7 : 0)) : 0;
+        s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : ((s->nax_resident_opt || s->ios_a19_nax_opt) ? 7 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
         // M3/M4 family (Apple9), M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A17 Pro / A18 (non-NAX)
         const char *amx_env = getenv("Q4H_A18_AMX");
@@ -8921,7 +8928,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_qsa_attend_pre     = mk_kv("qsa_attend_prefill_kernel", "qsa_attend_prefill");
     if (s->has_nax) {   // M5 Max port: try the M3U GDN recurrence kernels on NAX (Q4H_NAX_GDN=1 C=8, 2 pipelined-12)
         const char *ng = getenv("Q4H_NAX_GDN");
-        s->nax_gdn = ng ? atoi(ng) : (s->nax_resident_opt ? 2 : 0);   // M5 Max resident: pipelined-12 by default
+        s->nax_gdn = ng ? atoi(ng) : ((s->nax_resident_opt || s->ios_a19_nax_opt) ? 2 : 0);   // M5/M6 resident & A19 Pro iOS: pipelined-12 by default
         if (s->nax_gdn) {
             s->pso_m3u_gdn_prep = mk("gdn_prep_qk_m3u");
             if (s->nax_gdn == 2) {
@@ -9028,7 +9035,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     // M5 Max port (Dec 2026): the same top-512 block-4 sparse QSA on NAX GPUs, Q4H_NAX_QSA_SPARSE=1.
     {
         const char *nax_sp_env = getenv("Q4H_NAX_QSA_SPARSE");
-        const bool nax_sp_default = s->nax_resident_opt;   // M5 Max class, resident
+        const bool nax_sp_default = s->nax_resident_opt || s->ios_a19_nax_opt;   // M5/M6 resident & A19 Pro iOS
         s->nax_qsa_sparse = s->has_nax && (nax_sp_env ? atoi(nax_sp_env) != 0 : nax_sp_default);
         if (!nax_sp_env) nax_sp_env = "1";
         if (const char *ip = getenv("Q4H_NAX_QSA_SPARSE_PROMPT")) s->nax_qsa_idx_min_prompt = atoi(ip);
