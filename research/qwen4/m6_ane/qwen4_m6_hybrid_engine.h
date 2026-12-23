@@ -516,6 +516,17 @@ int32_t q4h_m4_get_mrope_delta(q4h_engine_t *eng);
 void    q4h_m4_set_mrope_delta(q4h_engine_t *eng, int32_t delta);
 void    q4h_fill_mrope_fp16(q4h_engine_t *eng, int pos_start, int T, void *cos_fp16, void *sin_fp16);
 
+// GPU-Chained single-wait decode step: Verify -> Accept/Reject -> Rollback || Catchup -> Gated Draft (zero Handoff #1!).
+// Returns >= 0 (number of raw drafts written to out_drafts/out_margins) on success, or -1 if caller should fall back.
+int     q4h_m4_hybrid_decode_step_chained(
+    q4h_engine_t *eng,
+    const int32_t *verify_toks, int T, int pos0, int max_keep,
+    int max_drafts, float min_margin, float hi_margin,
+    int32_t *out_n_acc,
+    int32_t *out_tgt_preds,
+    int32_t *out_drafts,
+    float   *out_margins);
+
 #ifdef __cplusplus
 }
 #endif
