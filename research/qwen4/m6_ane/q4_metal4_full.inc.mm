@@ -1998,6 +1998,7 @@ struct q4_m4_state {
     size_t         pf_borrow_start  = 0;
     size_t         pf_borrow_len    = 0;
     int            pf_remaining     = 0;
+    bool           pf_active        = false;
     int            pf_seed_limit    = 0;
     M4RouterSeed   pf_router_seed;
     M4TailSeed     pf_tail_seed[2];
@@ -4120,7 +4121,7 @@ static inline void m4_encode_moe_mm_slice(
         // gate/up finishes. Split hit/miss batches must keep previous outputs.
         const int mrep = T >= 2048 ? m4_moe_rep() : 0;
         const size_t i8x = (size_t)T * Q4_D, i8a = (size_t)T * Q4_TOP_K * Q4_FF, i8xs = i8x, i8q = i8xs + i8x / 32, i8qs = i8q + i8a;
-        const bool i8 = packed && m4_i8_moe(s, eng, il) && s->buf_i8_moe && s->buf_i8_moe.length >= i8qs + i8a / 32;   // planner pre-reserved buf_i8_moe for 128-route groups
+        const bool i8 = packed && m4_i8_moe(s, eng, il) && m4_i8_reserve(eng->dev, s->buf_i8_moe, i8qs + i8a / 32);   // reserve buf_i8_moe for both streaming & resident packed prefill
         if (i8) {
             m4_i8_quant(enc, s->pso_i8_quant, eng->buf_cur_f32, cur_off, s->buf_i8_moe, 0, i8xs, (uint32_t)T, Q4_D); m4_conc_barrier(enc);
             [enc setComputePipelineState:s->pso_i8_pack]; [enc setBuffer:s->buf_i8_moe offset:0 atIndex:0]; [enc setBuffer:eng->buf_moe_grp_tk offset:0 atIndex:1]; [enc setBuffer:down_buf offset:0 atIndex:2];
@@ -11172,6 +11173,7 @@ int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_s
     s->shared_schedule = {};
     s->chain_gpu_trunk = false;
     s->pf_remaining = n_tokens;
+    s->pf_active = true;
     s->expert_io = {};
     s->next_reads.reset();
     s->next_route = {};
@@ -11403,6 +11405,7 @@ void q4h_m4_hybrid_prefill_end(q4h_engine_t *eng, int n_tokens) {
     m4_join_mtp(eng, s);
     m4_log_mem("pf_end_entry");
     s->pf_saved_h = nil;
+    s->pf_active = false;
     s->pf_warm_decode = false;
     s->pf_duo_two_pass = false;
     if (s->pf_handoff_bytes)
@@ -11592,7 +11595,7 @@ static void m4_profile_decode_gaps(int T) {
 void q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
-    if (!use_seq_pf && s->pf_remaining <= 0) m4_profile_decode_gaps(T);
+    if (!use_seq_pf && !s->pf_active) m4_profile_decode_gaps(T);
     if ((s->lock_slab & 16) && !use_seq_pf) m4_lock_filled(eng, s);
     if (s->decode_residency && m4_avail_memory_bytes() < (768ULL << 20)) {
         m4_end_decode_residency(s);
@@ -13995,7 +13998,7 @@ int q4h_m4_hybrid_mtp_draft_batch(
     static int s_mtp_early = -1;
     if (s_mtp_early < 0) {
         const char *e = getenv("Q4H_MTP_EARLY");
-        s_mtp_early = e ? atoi(e) : ((s->has_nax || s->is_m1_mac) ? 1 : 0);
+        s_mtp_early = e ? atoi(e) : (s->resident_decode_opt ? 1 : 0);
     }
     // Gated: all steps in one command buffer, step k+1 switched off on the GPU by the margin of draft k. `bad` counts dispatches the
     // table cannot express; one of them disables the gate for the session and the step loop below runs instead.
