@@ -11579,11 +11579,19 @@ static void m4_profile_verify_done(int T) {   // start of the verify to its toke
 }
 static void m4_profile_decode_gaps(int T) {
     static const bool on = getenv("Q4H_PROFILE_SITES") != nullptr; if (!on) return;
+    static const bool log_iv = [] { const char *v = getenv("Q4H_PROFILE_IV"); return v && !strcmp(v, "1"); }();
+    static int iv_left = 120;
     g_verify_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
     static double t_last = 0, wall = 0, busy = 0, lead = 0, g_small = 0, g_big = 0, longest = 0; static int n = 0, ncb = 0, nT = 0, n_gap = 0;
     std::vector<std::pair<double, double>> iv; { std::lock_guard<std::mutex> hold(g_q4h_cb_mu); iv.swap(g_q4h_cb_iv); }
     const double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; const double t0 = t_last; t_last = now; if (!t0 || now - t0 > 0.2 || iv.empty()) return;
     std::sort(iv.begin(), iv.end()); double end = 0, big = 0;
+    if (log_iv && iv_left > 0) {
+        --iv_left;
+        printf("[q4h_m4] IV T=%d wall=%.0f", T, (now - t0) * 1e6);
+        for (auto [a, b] : iv) if (a >= t0) printf(" %.0f-%.0f", (a - t0) * 1e6, (b - t0) * 1e6);
+        printf("\n");
+    }
     for (auto [a, b] : iv) { if (a < t0) continue; if (!end) lead += a - t0; else if (a > end) { (a - end < 5e-4 ? g_small : g_big) += a - end; ++n_gap; }
         if (b > end) { busy += b - std::max(a, end); end = b; } big = std::max(big, b - a); ++ncb; }
     wall += now - t0; longest += big; nT += T;
