@@ -8459,12 +8459,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                               (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
         s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
         s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
-        s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || s->is_m1_mac || s->is_a18_mac);
+        s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || [gname containsString:@"M4"] || s->is_m1_mac || s->is_a18_mac);
         s->resident_decode_opt = s->nax_resident_opt || (!eng->has_nax && eng->all_experts_resident && !s->is_a18_mac);
-        // Enable GPU-chained decode by default only on tested resident Mac families (M1/M3/M5/M6);
-        // keep untested M2/M4 off by default until validated (opt-in via Q4H_GPU_CHAIN=1).
+        // Enable GPU-chained decode by default on tested resident Mac families (M1/M3/M4/M5/M6);
+        // keep untested M2 off by default until validated (opt-in via Q4H_GPU_CHAIN=1).
         const bool chain_tested_mac = [gname containsString:@"M1"] || [gname containsString:@"M3"] ||
-                                      [gname containsString:@"M5"] || [gname containsString:@"M6"];
+                                      [gname containsString:@"M4"] || [gname containsString:@"M5"] ||
+                                      [gname containsString:@"M6"];
         s->gpu_chain_default = s->resident_decode_opt && chain_tested_mac;
         { const char *sc = getenv("Q4H_SPLIT_COMMIT"); s->split_commit = sc ? atoi(sc) != 0 : s->resident_decode_opt;
           if (s->split_commit) s->buf_ple_async = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * Q4_D * sizeof(float) options:MTLResourceStorageModeShared];
@@ -9600,7 +9601,10 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
 #if !TARGET_OS_IPHONE
     if (s->m3u_opt && eng->all_experts_resident) {
         const char *res_env = getenv("Q4H_M3U_RESIDENCY");
-        if (!res_env || atoi(res_env) != 0) {
+        // Wiring 13.3 GiB into a persistent MTLResidencySet hits the GPU wired limit on 24-32 GB Macs
+        // (causing 20 tok/s decode thrashing on 24 GB M4 Pro vs 130-137 tok/s without it); default ON only at >= 36 GB.
+        const bool default_res = [NSProcessInfo processInfo].physicalMemory >= (36ULL << 30);
+        if (res_env ? (atoi(res_env) != 0) : default_res) {
             if (@available(macOS 15.0, *)) {
                 if ([eng->dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
                     double tr0 = CFAbsoluteTimeGetCurrent();
