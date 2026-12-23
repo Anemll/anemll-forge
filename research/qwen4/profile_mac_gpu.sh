@@ -8,13 +8,26 @@
 # copy-pasteable SUMMARY.md report.
 #
 # Usage:
-#   ./research/qwen4/profile_mac_gpu.sh [options]
+#   ./research/qwen4/profile_mac_gpu.sh --build [options]
+#   ./research/qwen4/profile_mac_gpu.sh --app <path> --verified-commit <sha> --verified-sha256 <hex> [options]
 #
 # Options:
-#   --app <path>       Path to AnemllForgeMac binary or .app bundle
-#                      (auto-detects /Applications/AnemllForgeMac.app and ~/Applications/AnemllForgeMac.app)
-#   --weights-dir <d>  Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed custom dir)
-#   --build            Build Release AnemllForgeMac from this checkout before running
+#   --app <path>            Path to verified AnemllForgeMac binary or .app bundle (NO /Applications fallback;
+#                           REQUIRES matching build_meta.json bin_sha256, embedded Info.plist
+#                           AnemllBuildCommit + AnemllBuildBinSHA256, or --verified-commit + --verified-sha256)
+#   --verified-commit <sha> Explicit commit SHA attestation (must match HEAD and bind to actual binary)
+#   --verified-sha256 <hex> Actual executable SHA-256 attestation binding --app to the exact binary bytes
+#   --allow-dirty-app       Allow --build or --app even if app/engine sources have uncommitted changes
+#   --weights-dir <d>       Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed custom dir)
+#   --build                 Build Release AnemllForgeMac from this checkout before running
+#
+# Cache safety: passes -no_cache_mutations and Q4H_SKIP_BOOT_CACHE_VERIFY=1 on every launch
+# (including --powermetrics), fails closed before launch if the binary lacks [NO_CACHE_MUTATIONS],
+# and requires [NO_CACHE_MUTATIONS] enabled=1 in every launch log.
+# IMPORTANT: Opening the built AnemllForgeMac.app normally (without -no_cache_mutations) runs
+# WITHOUT this guard and shares the real bundle ID (com.anemll.forge). Framework/OS-managed
+# writes (e.g., MTLCompilerService Metal shader caches, AppKit/Foundation state, OS page cache)
+# remain outside app control.
 #   --out <dir>        Output directory (default: ./forge_profile_<chip>_<timestamp>)
 #   --cool <sec>       Cooldown seconds between benchmark runs (default: 45; use 0 for quick smoke)
 #   --quick            Fast ~2 min profile (c11 + prefill4k/16k + GPU stage profiles; skips 64K & prose/tetris)
@@ -41,6 +54,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 APP_BIN=""
+VERIFIED_COMMIT=""
+VERIFIED_SHA256=""
+ALLOW_DIRTY_APP=0
 WEIGHTS_DIR="${ANEMLL_FORGE_DATA_DIR:-}"
 DO_BUILD=0
 OUT_DIR=""
@@ -58,14 +74,17 @@ DO_SUBMIT=0
 DRY_RUN=0
 
 usage() {
-    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+    awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"
     exit 0
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --app)           APP_BIN="$2"; shift 2 ;;
-        --weights-dir)   WEIGHTS_DIR="$2"; shift 2 ;;
+        --app)             APP_BIN="$2"; shift 2 ;;
+        --verified-commit) VERIFIED_COMMIT="$2"; shift 2 ;;
+        --verified-sha256) VERIFIED_SHA256="$2"; shift 2 ;;
+        --allow-dirty-app) ALLOW_DIRTY_APP=1; shift ;;
+        --weights-dir)     WEIGHTS_DIR="$2"; shift 2 ;;
         --build)         DO_BUILD=1; shift ;;
         --out)           OUT_DIR="$2"; shift 2 ;;
         --cool)          COOL_SEC="$2"; shift 2 ;;
@@ -100,8 +119,10 @@ OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo '?')"
 GPU_INFO="$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model:|Total Number of Cores:|Metal Support:/ {gsub(/^[ \t]+/, "", $1); printf "%s=%s | ", $1, $2}' | sed 's/ | $//')"
 POWER_INFO="$(pmset -g 2>/dev/null | awk '/lowpowermode|powermode|AC Power|Battery Power/ {gsub(/^[ \t]+/, ""); printf "%s; ", $0}' | sed 's/; $//')"
 GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
+GIT_FULL_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo 'unknown')"
 GIT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'unknown')"
 GIT_DIRTY="$( (git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true) | wc -l | tr -d ' ')"
+APP_SRC_DIRTY="$( (git -C "$REPO_ROOT" status --porcelain -- research/qwen4/ios_qwen4_verify research/qwen4/m6_ane 2>/dev/null || true) | wc -l | tr -d ' ')"
 
 # Global ANE compile mode hygiene (even though -ane_layers 0 runs GPU-only)
 if [[ "$CHIP_BRAND" == *"M6"* ]] || [[ "$CHIP_BRAND" == *"M7"* ]]; then
@@ -175,7 +196,7 @@ if ! who 2>/dev/null | awk '$2 == "console" { found=1 } END { exit !found }'; th
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Locate or build AnemllForgeMac binary
+# 2. Fail-closed binary provenance & cache-safety check (NO /Applications fallback!)
 # ---------------------------------------------------------------------------
 resolve_app_bin() {
     local cand="$1"
@@ -186,8 +207,31 @@ resolve_app_bin() {
     fi
 }
 
+bin_has_ncm_guard() {
+    python3 -c 'import sys; sys.exit(0 if b"[NO_CACHE_MUTATIONS]" in open(sys.argv[1], "rb").read() else 1)' "$1"
+}
+
+if (( DO_BUILD == 0 )) && [[ -z "$APP_BIN" ]]; then
+    echo "ERROR: Refusing to fall back to an unverified /Applications or cached binary." >&2
+    echo "       Pass --build (recommended) OR --app <path> with matching build_meta.json / Info.plist commit+sha256 / --verified-commit + --verified-sha256." >&2
+    exit 2
+fi
+if (( DO_BUILD == 1 )) && [[ -n "$APP_BIN" ]]; then
+    echo "ERROR: Pass either --build OR --app <path>, not both." >&2
+    exit 2
+fi
+if (( ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
+    echo "ERROR: App/engine sources (research/qwen4/ios_qwen4_verify or m6_ane) have $APP_SRC_DIRTY uncommitted changes." >&2
+    echo "       Use a clean worktree (so checkout provenance matches the binary) or pass --allow-dirty-app to override." >&2
+    exit 2
+fi
+
+ACTUAL_BIN_SHA256="dry_run"
+BINARY_PROVENANCE=""
+BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
 if (( DO_BUILD == 1 )); then
     BUILD_DD="$OUT_DIR/derived_data"
+    BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}"
     echo "[BUILD] Building Release AnemllForgeMac from $REPO_ROOT (commit $GIT_SHA)..."
     if (( DRY_RUN == 0 )); then
         xcodebuild \
@@ -201,32 +245,130 @@ if (( DO_BUILD == 1 )); then
                 tail -n 30 "$OUT_DIR/build.log" >&2
                 exit 1
             }
-        APP_BIN="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac"
+        BUILT_APP="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app"
+        APP_BIN="$BUILT_APP/Contents/MacOS/AnemllForgeMac"
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+        BUILT_APP_SRC_DIRTY="$APP_SRC_DIRTY"
+        BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+        if (( APP_SRC_DIRTY > 0 )); then
+            BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${APP_SRC_DIRTY}"
+        fi
+        if [[ -f "$BUILT_APP/Contents/Info.plist" ]]; then
+            plutil -replace AnemllBuildCommit -string "$GIT_FULL_SHA" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildBinSHA256 -string "$ACTUAL_BIN_SHA256" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildAppSrcDirty -string "$APP_SRC_DIRTY" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+        fi
+        python3 - "$BUILD_DD/build_meta.json" "$GIT_SHA" "$GIT_FULL_SHA" "$GIT_BRANCH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" <<'PY'
+import datetime, json, sys
+p, sha, fsha, br, bsha, dirty = sys.argv[1:7]
+json.dump({"git_sha": sha, "git_full_sha": fsha, "git_branch": br, "app_src_dirty": int(dirty), "bin_sha256": bsha,
+           "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open(p, "w"), indent=2)
+PY
     else
         APP_BIN="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac"
     fi
-fi
-
-if [[ -n "$APP_BIN" ]]; then
+else
+    APP_ORIG="$APP_BIN"
     RESOLVED="$(resolve_app_bin "$APP_BIN" || true)"
     if [[ -n "$RESOLVED" ]]; then APP_BIN="$RESOLVED"; fi
-else
-    for cand in \
-        "/Applications/AnemllForgeMac.app" \
-        "$HOME/Applications/AnemllForgeMac.app" \
-        "$REPO_ROOT/build/Build/Products/Release/AnemllForgeMac.app"; do
-        RESOLVED="$(resolve_app_bin "$cand" || true)"
-        if [[ -n "$RESOLVED" ]]; then
-            APP_BIN="$RESOLVED"
-            break
+    if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
+        echo "ERROR: AnemllForgeMac binary not found at: $APP_BIN" >&2
+        exit 2
+    fi
+    if (( DRY_RUN == 0 )); then
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+    fi
+    APP_BUNDLE_DIR=""
+    if [[ -d "$APP_ORIG" && "$APP_ORIG" == *.app ]]; then
+        APP_BUNDLE_DIR="$APP_ORIG"
+    elif [[ "$APP_BIN" == *.app/Contents/MacOS/* ]]; then
+        APP_BUNDLE_DIR="$(dirname "$(dirname "$(dirname "$APP_BIN")")")"
+    fi
+    META_CAND=""
+    if [[ -n "$APP_BUNDLE_DIR" ]]; then
+        META_CAND="$(dirname "$(dirname "$(dirname "$(dirname "$APP_BUNDLE_DIR")")")")/build_meta.json"
+    else
+        META_CAND="$(dirname "$APP_BIN")/build_meta.json"
+    fi
+    META_SHA=""; META_FULL_SHA=""; META_BIN_SHA256=""; META_APP_SRC_DIRTY="unknown"
+    if [[ -f "$META_CAND" ]]; then
+        META_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_FULL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_full_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_BIN_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("bin_sha256",""))' "$META_CAND" 2>/dev/null || true)"
+        META_APP_SRC_DIRTY="$(python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get("app_src_dirty",None); print(v if isinstance(v,int) and not isinstance(v,bool) and v>=0 else "unknown")' "$META_CAND" 2>/dev/null || echo "unknown")"
+    fi
+    PLIST_COMMIT=""; PLIST_BIN_SHA256=""; PLIST_APP_SRC_DIRTY="unknown"
+    if [[ -n "$APP_BUNDLE_DIR" && -f "$APP_BUNDLE_DIR/Contents/Info.plist" ]]; then
+        PLIST_COMMIT="$(plutil -extract AnemllBuildCommit raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        PLIST_BIN_SHA256="$(plutil -extract AnemllBuildBinSHA256 raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        _raw_pd="$(plutil -extract AnemllBuildAppSrcDirty raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        if [[ "$_raw_pd" =~ ^[0-9]+$ ]]; then PLIST_APP_SRC_DIRTY="$_raw_pd"; fi
+        unset _raw_pd
+    fi
+    if [[ -n "$VERIFIED_COMMIT" ]] && [[ "$GIT_SHA" != "$VERIFIED_COMMIT" && "$GIT_FULL_SHA" != "$VERIFIED_COMMIT"* ]]; then
+        echo "ERROR: --verified-commit '$VERIFIED_COMMIT' does not match repo HEAD '$GIT_SHA' ($GIT_FULL_SHA)." >&2
+        exit 2
+    fi
+    if (( DRY_RUN == 0 )) && [[ -n "$VERIFIED_SHA256" && "$ACTUAL_BIN_SHA256" != "$VERIFIED_SHA256" ]]; then
+        echo "ERROR: --verified-sha256 '$VERIFIED_SHA256' does not match actual binary SHA-256 '$ACTUAL_BIN_SHA256' ($APP_BIN)." >&2
+        exit 2
+    fi
+    if [[ -f "$META_CAND" ]]; then
+        if [[ "$META_SHA" != "$GIT_SHA" && "$META_FULL_SHA" != "$GIT_FULL_SHA" ]]; then
+            echo "ERROR: Prebuilt app build_meta.json commit '$META_SHA' does not match repo HEAD '$GIT_SHA'." >&2
+            exit 2
         fi
-    done
+        if (( DRY_RUN == 0 )) && [[ -z "$META_BIN_SHA256" || "$META_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+            echo "ERROR: Prebuilt app build_meta.json bin_sha256 '${META_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+            exit 2
+        fi
+        BUILT_APP_SRC_DIRTY="$META_APP_SRC_DIRTY"
+        BINARY_PROVENANCE="prebuilt_from_build_meta:${META_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$PLIST_COMMIT" ]]; then
+        if [[ "$PLIST_COMMIT" != "$GIT_FULL_SHA" && "$PLIST_COMMIT" != "$GIT_SHA"* ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildCommit '$PLIST_COMMIT' does not match repo HEAD '$GIT_FULL_SHA'." >&2
+            exit 2
+        fi
+        if (( DRY_RUN == 0 )) && [[ -z "$PLIST_BIN_SHA256" || "$PLIST_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildBinSHA256 '${PLIST_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+            exit 2
+        fi
+        BUILT_APP_SRC_DIRTY="$PLIST_APP_SRC_DIRTY"
+        BINARY_PROVENANCE="prebuilt_from_info_plist:${PLIST_COMMIT:0:7}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" && -n "$VERIFIED_SHA256" ]]; then
+        BUILT_APP_SRC_DIRTY="unknown"
+        BINARY_PROVENANCE="external_app_verified:${VERIFIED_COMMIT}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" ]]; then
+        echo "ERROR: --verified-commit '$VERIFIED_COMMIT' alone only matches checkout HEAD and is not bound to binary '$APP_BIN'." >&2
+        echo "       Pass --verified-sha256 <actual_sha256> alongside --verified-commit, use a --build app, or pass --build." >&2
+        exit 2
+    else
+        echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json, Info.plist commit+sha256, or --verified-commit + --verified-sha256)." >&2
+        exit 2
+    fi
+    if [[ "$BUILT_APP_SRC_DIRTY" =~ ^[0-9]+$ ]] && (( BUILT_APP_SRC_DIRTY > 0 )); then
+        if (( ALLOW_DIRTY_APP == 0 )); then
+            echo "ERROR: Prebuilt app was built from dirty app/engine sources (built_app_src_dirty=$BUILT_APP_SRC_DIRTY); refusing reuse without --allow-dirty-app." >&2
+            exit 2
+        fi
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_app=${BUILT_APP_SRC_DIRTY}"
+    elif [[ "$BUILT_APP_SRC_DIRTY" == "unknown" ]]; then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:built_dirty_unknown"
+    fi
+    if (( APP_SRC_DIRTY > 0 )); then
+        BINARY_PROVENANCE="${BINARY_PROVENANCE}:dirty_app_override"
+    fi
 fi
 
+export Q4H_SKIP_BOOT_CACHE_VERIFY=1
 if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
     echo "ERROR: AnemllForgeMac binary not found." >&2
-    echo "Pass --app /path/to/AnemllForgeMac.app or --build to compile from source." >&2
-    exit 1
+    exit 2
+fi
+if (( DRY_RUN == 0 )) && ! bin_has_ncm_guard "$APP_BIN"; then
+    echo "ERROR: Binary at $APP_BIN does not include -no_cache_mutations cache-safety protection; refusing to launch." >&2
+    echo "       Rebuild with --build from a cache-safe commit or pass a verified -no_cache_mutations binary." >&2
+    exit 2
 fi
 
 echo "========================================================================"
@@ -234,8 +376,10 @@ echo "ANEMLL Forge Mac GPU Profiler"
 echo "  Chip:     $CHIP_BRAND (${RAM_GB} GB RAM)"
 echo "  GPU:      $GPU_INFO"
 echo "  macOS:    $OS_VER ($OS_BUILD)"
-echo "  Commit:   $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY)"
-echo "  Binary:   $APP_BIN"
+echo "  Commit:    $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY, built_app_src_dirty=$BUILT_APP_SRC_DIRTY, checkout_app_src_dirty=$APP_SRC_DIRTY)"
+echo "  Provenance:$BINARY_PROVENANCE"
+echo "  Binary:    $APP_BIN"
+echo "  BinSHA256: $ACTUAL_BIN_SHA256"
 if [[ -n "${ANEMLL_FORGE_DATA_DIR:-}" ]]; then
     echo "  Weights:  $ANEMLL_FORGE_DATA_DIR"
 fi
@@ -247,6 +391,10 @@ echo "========================================================================"
 # 3. Runner helper with cooldown
 # ---------------------------------------------------------------------------
 RUN_COUNT=0
+LAUNCH_FAILURES=0
+LAUNCH_SUCCESSES=0
+LAUNCHED_MANIFEST="$OUT_DIR/.launched_cases"
+if (( DRY_RUN == 0 )); then : > "$LAUNCHED_MANIFEST"; fi
 # Another Forge app on the GPU spoils a launch: look for one while ours runs and mark the log.
 other_app_running() {
     local p
@@ -262,6 +410,7 @@ run_marked() {  # log, command...
     while kill -0 "$pid" 2>/dev/null; do if other_app_running "$pid"; then seen=1; fi; sleep 0.5; done
     wait "$pid" || rc=$?
     if (( seen )); then echo "[DISTURBED] another Forge app was running" >> "$log"; echo "  WARN: another Forge app was running during this launch"; fi
+    echo "[EXIT_CODE] rc=$rc" >> "$log"
     return $rc
 }
 run_case_cool() {
@@ -277,7 +426,7 @@ run_case_cool() {
     fi
     RUN_COUNT=$(( RUN_COUNT + 1 ))
 
-    local cmd=("$APP_BIN" -hybrid_full -autoexit -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
+    local cmd=("$APP_BIN" -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
     echo "[RUN $RUN_COUNT] $name"
     echo "  env: ${extra_env:-<default>}"
     echo "  cmd: ${cmd[*]}"
@@ -286,19 +435,26 @@ run_case_cool() {
         return 0
     fi
 
-    local t0
+    local t0 rc=0
     t0="$(date +%s)"
     if [[ -n "$extra_env" ]]; then
         # shellcheck disable=SC2086
-        run_marked "$log" env $extra_env "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" env $extra_env "${cmd[@]}" || rc=$?
     else
-        run_marked "$log" "${cmd[@]}" || {
-            echo "  WARN: $name exited non-zero (see $log)"
-        }
+        run_marked "$log" "${cmd[@]}" || rc=$?
     fi
+    if (( rc != 0 )); then
+        LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+        echo "  WARN: $name exited non-zero (rc=$rc; see $log)"
+    else
+        LAUNCH_SUCCESSES=$(( LAUNCH_SUCCESSES + 1 ))
+    fi
+    printf '%s\t%d\n' "$name" "$rc" >> "$LAUNCHED_MANIFEST"
     local dt=$(( $(date +%s) - t0 ))
+    if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$log" 2>/dev/null; then
+        echo "ERROR: $name log is missing [NO_CACHE_MUTATIONS] enabled=1 startup marker ($log); aborting fail-closed." >&2
+        exit 2
+    fi
 
     # Print quick one-line preview
     local pf_line dec_line pk_line vr_line
@@ -445,9 +601,22 @@ if (( DO_ULTRA_AB == 1 )); then
                 sudo powermetrics --samplers gpu_power -i 200 -n 600 > "$OUT_DIR/u4_powermetrics_gpu.log" 2>&1 &
                 PM_PID=$!
                 sleep 1
-                "$APP_BIN" -hybrid_full -autoexit -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
+                PM_RC=0
+                "$APP_BIN" -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
                     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 1500 -runs 1 \
-                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || true
+                    > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || PM_RC=$?
+                echo "[EXIT_CODE] rc=$PM_RC" >> "$OUT_DIR/u4_powermetrics_c11.log"
+                printf 'u4_powermetrics_c11\t%d\n' "$PM_RC" >> "$LAUNCHED_MANIFEST"
+                if (( PM_RC != 0 )); then
+                    LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+                    echo "  WARN: u4_powermetrics_c11 exited non-zero (rc=$PM_RC)"
+                fi
+                if ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$OUT_DIR/u4_powermetrics_c11.log" 2>/dev/null; then
+                    sudo kill -TERM "$PM_PID" 2>/dev/null || true
+                    wait "$PM_PID" 2>/dev/null || true
+                    echo "ERROR: u4_powermetrics_c11.log is missing [NO_CACHE_MUTATIONS] enabled=1 startup marker; aborting fail-closed." >&2
+                    exit 2
+                fi
                 sleep 1
                 sudo kill -TERM "$PM_PID" 2>/dev/null || true
                 wait "$PM_PID" 2>/dev/null || true
@@ -580,14 +749,30 @@ fi
 # ---------------------------------------------------------------------------
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/profile_results.json"
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" <<'PY'
+SUMMARY_RC=0
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$POWER_INFO" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$MOE_CACHE_MIB" "$MTP_DEPTH" "$ACTUAL_BIN_SHA256" "$APP_SRC_DIRTY" "$BUILT_APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$RUN_COUNT" "$LAUNCH_FAILURES" "$LAUNCH_SUCCESSES" <<'PY' || SUMMARY_RC=$?
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_gb_s, gpu_info, os_ver, os_build,
- power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s) = sys.argv[1:15]
+ power_info, git_sha, git_branch, git_dirty_s, moe_cache_s, mtp_s,
+ bin_sha256, app_src_dirty_s, built_dirty_s, provenance, run_count_s, launch_failures_s, launch_successes_s) = sys.argv[1:22]
 
 ram_gb = int(ram_gb_s)
 git_dirty = int(git_dirty_s)
+checkout_app_dirty = int(app_src_dirty_s)
+built_app_dirty = int(built_dirty_s) if built_dirty_s.isdigit() else "unknown"
+if (isinstance(built_app_dirty, int) and built_app_dirty > 0) or checkout_app_dirty > 0:
+    app_src_dirty_status = "dirty"
+    effective_app_dirty = built_app_dirty if (isinstance(built_app_dirty, int) and built_app_dirty > 0) else checkout_app_dirty
+elif built_app_dirty == "unknown":
+    app_src_dirty_status = "unknown"
+    effective_app_dirty = "unknown"
+else:
+    app_src_dirty_status = "clean"
+    effective_app_dirty = 0
+run_count = int(run_count_s)
+launch_failures = int(launch_failures_s)
+launch_successes = int(launch_successes_s)
 moe_cache_mib = int(moe_cache_s)
 mtp_depth = int(mtp_s)
 home_dir = os.path.expanduser("~")
@@ -711,6 +896,39 @@ if first_logs:
                 nax_enabled = (m_nax.group(1) == "1")
     banner = banner[:30]
 
+# Validate EVERY required launch for exit code, guard marker, fatal errors, and expected positive metrics
+metric_failures = []
+launched_cases = []
+manifest_path = os.path.join(out_dir, ".launched_cases")
+if os.path.exists(manifest_path):
+    for ln in open(manifest_path, errors="replace"):
+        parts = ln.strip().split("\t")
+        if len(parts) == 2:
+            launched_cases.append((parts[0], int(parts[1])))
+
+if run_count == 0 or not launched_cases:
+    metric_failures.append(f"no model launches executed (run_count={run_count}, manifest={len(launched_cases)})")
+
+for case_name, case_rc in launched_cases:
+    txt = read(case_name)
+    if case_rc != 0:
+        metric_failures.append(f"{case_name}: non-zero exit_code={case_rc}")
+        continue
+    if "[NO_CACHE_MUTATIONS] enabled=1" not in txt:
+        metric_failures.append(f"{case_name}: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
+    if "ERROR in full hybrid engine:" in txt or "[q4h] FATAL:" in txt:
+        metric_failures.append(f"{case_name}: engine error/fatal reported despite exit 0")
+    prefer_warm = not (case_name.startswith("p3_") or case_name.startswith("u4_iv_") or case_name == "u4_powermetrics_c11")
+    pr = parse_run(txt, prefer_warm=prefer_warm)
+    need_pf = case_name.startswith("p2_") or case_name.startswith("p3_prof_pf") or case_name.startswith("u4_pf")
+    need_dec = not case_name.startswith("p3_prof_pf")
+    if need_pf and not (pr.get("pf_tok", 0) > 0 and pr.get("pf_tps", 0) > 0):
+        metric_failures.append(f"{case_name}: missing/zero prefill metrics (exit 0 without expected prefill output)")
+    if need_dec and not (pr.get("dec_tok", 0) > 0 and pr.get("dec_tps", 0) > 0):
+        metric_failures.append(f"{case_name}: missing/zero decode metrics (exit 0 without expected decode output)")
+
+profile_failed = (launch_failures > 0 or run_count == 0 or len(metric_failures) > 0)
+
 # Structured JSON payload (sanitized, safe to email or upload publicly)
 payload = {
     "schema_version": 1,
@@ -729,10 +947,27 @@ payload = {
         "git_sha": git_sha,
         "git_branch": git_branch,
         "git_dirty": git_dirty,
+        "app_src_dirty": effective_app_dirty,
+        "built_app_src_dirty": built_app_dirty,
+        "checkout_app_src_dirty": checkout_app_dirty,
+        "app_src_dirty_status": app_src_dirty_status,
+        "binary_provenance": provenance,
+        "bin_sha256": bin_sha256,
+        "run_count": run_count,
+        "launch_failures": launch_failures,
+        "launch_successes": launch_successes,
+        "metric_failures": len(metric_failures),
+        "failed": profile_failed,
         "moe_cache_mib": moe_cache_mib,
         "mtp_depth": mtp_depth,
         "nax_enabled": nax_enabled,
         "startup_banner": banner,
+    },
+    "validation": {
+        "passed": (not profile_failed),
+        "launch_failures": launch_failures,
+        "metric_failures": len(metric_failures),
+        "failures": metric_failures,
     },
     "decode": [],
     "prefill": [],
@@ -742,14 +977,20 @@ payload = {
 lines = []
 lines.append(f"# ANEMLL Forge Mac GPU Profile — {chip} ({ram_gb} GB)")
 lines.append("")
-lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
+if profile_failed:
+    lines.append(f"> **PROFILE FAILED:** `launch_failures={launch_failures}`, `metric_failures={len(metric_failures)}`, `launch_successes={launch_successes}`, `runs={run_count}`. Do **NOT** share incomplete or `0.0 tok/s` results.")
+    for mf in metric_failures[:20]:
+        lines.append(f"> - `FAIL`: {mf}")
+else:
+    lines.append("> **To share results:** attach `profile_results.json` (privacy-sanitized, no personal paths or hostnames) or paste this `SUMMARY.md`.")
 lines.append("")
 lines.append("## System & Build")
 lines.append(f"- **Chip / RAM:** {chip} / {ram_gb} GB")
 lines.append(f"- **GPU:** {gpu_info}")
 lines.append(f"- **macOS:** {os_ver} ({os_build})")
 lines.append(f"- **Power:** {power_info}")
-lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty})")
+lines.append(f"- **Repo Commit:** `{git_sha}` (`{git_branch}`, dirty={git_dirty}, app_src_dirty={effective_app_dirty} [built={built_app_dirty}, checkout={checkout_app_dirty}, status={app_src_dirty_status}])")
+lines.append(f"- **Provenance / Binary SHA-256:** `{provenance}` | `{bin_sha256}`")
 lines.append(f"- **MoE Cache / MTP:** {moe_cache_mib} MiB / MTP{mtp_depth}")
 lines.append("")
 
@@ -1340,6 +1581,8 @@ if len(summary_text) > GH_LIMIT:
 
 with open(summary_path, "w") as f:
     f.write(summary_text)
+if profile_failed:
+    sys.exit(2)
 PY
 
 ISSUE_TITLE="GPU Profile: ${CHIP_BRAND} (${RAM_GB} GB) @ ${GIT_SHA}"
@@ -1347,6 +1590,17 @@ ISSUE_URL="https://github.com/Anemll/anemll-forge/issues/new?title=$(python3 -c 
 
 echo ""
 echo "========================================================================"
+if (( SUMMARY_RC != 0 || LAUNCH_FAILURES > 0 || RUN_COUNT == 0 )); then
+    echo "PROFILE FAILED (summary_rc=$SUMMARY_RC, launch_failures=$LAUNCH_FAILURES, launch_successes=$LAUNCH_SUCCESSES, runs=$RUN_COUNT)."
+    echo "Refusing to mark DONE or share incomplete/0.0 tok/s output; retained logs:"
+    echo "  JSON:     $JSON_OUT"
+    echo "  Markdown: $SUMMARY"
+    echo "========================================================================"
+    if (( DO_SUBMIT == 1 )); then
+        echo "ERROR: Refusing --submit because profile failed launch or metric validation." >&2
+    fi
+    exit 2
+fi
 echo "DONE! Share either file (both are privacy-sanitized, no personal paths):"
 echo "  JSON (email / upload): $JSON_OUT"
 echo "  Markdown + JSON:       $SUMMARY"

@@ -495,6 +495,13 @@ private final class AneShExpRunner: @unchecked Sendable {
     var waitMs: Double = 0
 
     init(url: URL, dev: MTLDevice, eng: OpaquePointer, prefillRows: Int? = nil) async throws {
+        if CoreAICacheGuard.noCacheMutations {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 92,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids AneShExpRunner CoreAI loading"]
+            )
+        }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let env = ProcessInfo.processInfo.environment
         let worker = env["Q4H_ANE_SH_WORKER"] == "1"
@@ -1503,6 +1510,7 @@ actor Qwen4HybridSession {
         onProgress: @escaping @Sendable (Int, Int, String) -> Void,
         onRecompileNotice: (@Sendable (String) -> Void)? = nil
     ) async throws -> Int {
+        if CoreAICacheGuard.noCacheMutations { return 0 }
         await streamCompileGate.acquire()
         defer { Task { await streamCompileGate.release() } }
         try Task.checkCancellation()
@@ -1564,6 +1572,13 @@ actor Qwen4HybridSession {
         eng: OpaquePointer,
         onProgress: @escaping @Sendable (String) -> Void
     ) async throws -> ([AIModel], [LayerSlot?]) {
+        if CoreAICacheGuard.noCacheMutations && (!chunkIndices.isEmpty || aneMask != 0) {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 91,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids loading/compiling CoreAI ANE chunks (mask=0x\(String(aneMask, radix: 16)))"]
+            )
+        }
         let t0 = CFAbsoluteTimeGetCurrent()
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let aneOpts = SpecializationOptions(preferredComputeUnitKind: .neuralEngine)
@@ -1645,11 +1660,14 @@ actor Qwen4HybridSession {
                 setenv("Q4H_I8_PREFILL", "0", 1)
             }
         }
+        let noCacheMutations = CoreAICacheGuard.noCacheMutations
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
-        for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
-            let oldDir = docs.appendingPathComponent(oldName)
-            if fm.fileExists(atPath: oldDir.path) { try? fm.removeItem(at: oldDir) }
+        if !noCacheMutations {
+            for oldName in ["ane_h19p_lut4", "ane_h19p_p128", "ane_h19p_t6_p128", "ane_h19p_m2", "ane_h19p_m2_p32", "ane_h19p_m2_p64_2d", "ane_h19p_m2_p64_lut6", "ane_h19p_m2_p64_lut4", "ane_h19p_m2_probe_int8", "ane_h19p_m2_probe_p128", "ane_h19p_m2_probe_p256", "ane_h19p_m2_t6_b6_probe", "ane_h19p_m2_t6_b8_probe", "ane_h19p_m2_p64_int8/small_weights_compact_v1.bin", "ane_h19p_m2_p64_int8/small_weights_compact_v1.json"] {
+                let oldDir = docs.appendingPathComponent(oldName)
+                if fm.fileExists(atPath: oldDir.path) { try? fm.removeItem(at: oldDir) }
+            }
         }
         let procArgs = ProcessInfo.processInfo.arguments
         let forceP64 = procArgs.contains("-ane_pf_p64")
@@ -1735,55 +1753,91 @@ actor Qwen4HybridSession {
         try Task.checkCancellation()
         let settings = ProcessInfo.processInfo.environment
 
-        // Hard pre-CoreAI safety guard (runs BEFORE q4h_init so incompatible bundles fail fast with ~0 RAM allocated):
-        // never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+) bundles into CoreAI on iOS 27.0 / 27.1.
-        if !ModelWeightsManager.isIOS27_2OrLater {
-            let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
-            if !incompatible.isEmpty {
-                let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
-                _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+        if noCacheMutations {
+            if mask != 0 || !chunkIndices.isEmpty {
                 throw NSError(
                     domain: "Qwen4Hybrid",
-                    code: 27,
-                    userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                    code: 91,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations requires -ane_layers 0 (got mask=0x\(String(mask, radix: 16)), chunks=\(chunkIndices.count))"]
                 )
             }
-        }
-
-        // Proactive versioned CoreAI cache audit + startup pre-verification/pre-compilation of ALL installed ANE
-        // bundles (decode + shared expert + all 10 long-context prefill chunks) BEFORE q4h_init allocates Metal/SLRU RAM.
-        // This guarantees any OS/app update or iOS cache eviction is detected and recompiled at launch ("on login"),
-        // never mid-inference on the first 2K/4K prefill!
-        let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
-            docs: docs,
-            deviceArch: AIModel.deviceArchitectureName
-        )
-        if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
-            let compileHint = ModelWeightsManager.usesShExpOnlyAne
-                ? "Compiling CoreAI ANE cache now (~10–25s). Future launches load from cache in <1s."
-                : "Compiling all decode, shared-expert, and prefill CoreAI ANE bundles now at startup so first prefill runs at full speed."
-            let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
-            print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
-            fflush(stdout)
-            onCacheRecompileNotice?(notice)
-            onProgress("CoreAI recompile required: \(reason)...")
-        }
-
-        // Zero-ANE machines (M3, M5 Max / Ultra) have no LLM bundles, but the optional Vision Adapter still runs on
-        // the ANE: verify / compile it at startup too, or its first image pays the compile.
-        if (!ModelWeightsManager.usesZeroAne || ModelWeightsManager.hasVisionAdapter()) && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
-            let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
-            if cacheAudit.requiresRecompile || !alreadyVerified {
-                _ = try await Self.precompileAllCoreAIBundles(
-                    isStartupCheck: !cacheAudit.requiresRecompile,
-                    onProgress: { done, total, detail in
-                        onCacheStageProgress?(done, total, detail)
-                        onProgress(detail)
-                    },
-                    onRecompileNotice: onCacheRecompileNotice
+            let explicitAneShExpOn: Bool = {
+                if let i = procArgs.firstIndex(of: "-ane_shexp"), i + 1 < procArgs.count, let v = Int(procArgs[i + 1]) { return v != 0 }
+                if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
+                return false
+            }()
+            if explicitAneShExpOn {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 92,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids explicit -ane_shexp / Q4H_ANE_SHEXP"]
                 )
-                onCacheStageProgress?(0, 0, "")
-                try Task.checkCancellation()
+            }
+            if settings["Q4H_ANE_PF_SH"] == "1" || settings["Q4H_ANE_PF_SH"] == "2" {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 93,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids Q4H_ANE_PF_SH=\(settings["Q4H_ANE_PF_SH"] ?? "")"]
+                )
+            }
+            if let i = procArgs.firstIndex(of: "-pf_stream_0l"), i + 1 < procArgs.count, let v = Int(procArgs[i + 1]), v != 0 {
+                throw NSError(
+                    domain: "Qwen4Hybrid",
+                    code: 94,
+                    userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids explicit -pf_stream_0l \(v)"]
+                )
+            }
+        } else {
+            // Hard pre-CoreAI safety guard (runs BEFORE q4h_init so incompatible bundles fail fast with ~0 RAM allocated):
+            // never feed iOS 27.2-compiled (MPSGraph 7.1+ / coreai-build-3605+) bundles into CoreAI on iOS 27.0 / 27.1.
+            if !ModelWeightsManager.isIOS27_2OrLater {
+                let incompatible = ModelWeightsManager.findIncompatible27_2Bundles()
+                if !incompatible.isEmpty {
+                    let sample = incompatible.first.map { "\($0.bundleName): \($0.detail)" } ?? "27.2+"
+                    _ = await CoreAICacheLedger.shared.purgeAllLoggedAndDefault()
+                    throw NSError(
+                        domain: "Qwen4Hybrid",
+                        code: 27,
+                        userInfo: [NSLocalizedDescriptionKey: "Incompatible iOS 27.2 CoreAI ANE bundle (\(sample)) on iOS \(ModelWeightsManager.detectedIOSVersion). CoreAI & Metal caches were purged — download the compatible '27.0' branch ANE bundles."]
+                    )
+                }
+            }
+
+            // Proactive versioned CoreAI cache audit + startup pre-verification/pre-compilation of ALL installed ANE
+            // bundles (decode + shared expert + all 10 long-context prefill chunks) BEFORE q4h_init allocates Metal/SLRU RAM.
+            // This guarantees any OS/app update or iOS cache eviction is detected and recompiled at launch ("on login"),
+            // never mid-inference on the first 2K/4K prefill!
+            let cacheAudit = await CoreAICacheLedger.shared.auditAndPurgeIfVersionChanged(
+                docs: docs,
+                deviceArch: AIModel.deviceArchitectureName
+            )
+            if cacheAudit.requiresRecompile, let reason = cacheAudit.reason {
+                let compileHint = ModelWeightsManager.usesShExpOnlyAne
+                    ? "Compiling CoreAI ANE cache now (~10–25s). Future launches load from cache in <1s."
+                    : "Compiling all decode, shared-expert, and prefill CoreAI ANE bundles now at startup so first prefill runs at full speed."
+                let notice = "\(reason). \(cacheAudit.purgedOldCache ? "Old ANE cache was automatically removed. " : "")\(compileHint)"
+                print("[CoreAICache] RECOMPILE REQUIRED: \(notice)")
+                fflush(stdout)
+                onCacheRecompileNotice?(notice)
+                onProgress("CoreAI recompile required: \(reason)...")
+            }
+
+            // Zero-ANE machines (M3, M5 Max / Ultra) have no LLM bundles, but the optional Vision Adapter still runs on
+            // the ANE: verify / compile it at startup too, or its first image pays the compile.
+            if (!ModelWeightsManager.usesZeroAne || ModelWeightsManager.hasVisionAdapter()) && settings["Q4H_SKIP_BOOT_CACHE_VERIFY"] != "1" {
+                let alreadyVerified = await CoreAICacheLedger.shared.isVerifiedInCurrentProcess()
+                if cacheAudit.requiresRecompile || !alreadyVerified {
+                    _ = try await Self.precompileAllCoreAIBundles(
+                        isStartupCheck: !cacheAudit.requiresRecompile,
+                        onProgress: { done, total, detail in
+                            onCacheStageProgress?(done, total, detail)
+                            onProgress(detail)
+                        },
+                        onRecompileNotice: onCacheRecompileNotice
+                    )
+                    onCacheStageProgress?(0, 0, "")
+                    try Task.checkCancellation()
+                }
             }
         }
 
@@ -1837,6 +1891,10 @@ actor Qwen4HybridSession {
 
         let chunks: [AIModel]
         let ls: [LayerSlot?]
+        if noCacheMutations {
+            chunks = []
+            ls = [LayerSlot?](repeating: nil, count: 40)
+        } else {
         do {
             (chunks, ls) = try await Self.loadBundlesAndVerify(aneDir: aneDir, chunkIndices: chunkIndices, aneMask: mask, dev: dev, eng: e, onProgress: onProgress)
         } catch let firstError {
@@ -1873,6 +1931,7 @@ actor Qwen4HybridSession {
             }
             (chunks, ls) = loaded!
         }
+        }
 
         if Task.isCancelled {
             q4h_free(e)
@@ -1892,6 +1951,7 @@ actor Qwen4HybridSession {
             return "off"
         }()
         let wantAneShExp: Bool = {
+            if noCacheMutations { return false }
             if let i = shArgs.firstIndex(of: "-ane_shexp"), i + 1 < shArgs.count, let v = Int(shArgs[i + 1]) { return v != 0 }
             if let e = getenv("Q4H_ANE_SHEXP"), let v = Int(String(cString: e)) { return v != 0 }
             if adaptiveModeRaw != "off" { return true }
@@ -1976,7 +2036,7 @@ actor Qwen4HybridSession {
         var pfRunner: AneShExpRunner?
         let longDuo = q4h_m4_duo_long_active(e)
         let sharedMode = settings["Q4H_ANE_PF_SH"] ?? (longDuo ? "1" : "0")
-        if (duo || settings["Q4H_ANE_PF_SH"] != nil) && (sharedMode == "1" || sharedMode == "2") {
+        if !noCacheMutations && (duo || settings["Q4H_ANE_PF_SH"] != nil) && (sharedMode == "1" || sharedMode == "2") {
             let block = settings["Q4H_ANE_PF_SH_BLOCK"] ?? (longDuo ? "3072" : "512")
             let rows = block == "3072" ? 3072 : 512
             let url = ModelWeightsManager.resolveBundleURL(in: shDir, stem: "shexp_all40_p\(rows)")
@@ -2199,6 +2259,7 @@ actor Qwen4HybridSession {
     }
 
     func savePrefixState(to path: String, prefixHash: UInt64) -> Bool {
+        if CoreAICacheGuard.noCacheMutations { return false }
         guard pos > 0 else { return false }
         let aneBlob = packAneGdnStateBlob()
         return aneBlob.withUnsafeBytes { raw in
@@ -2229,19 +2290,24 @@ actor Qwen4HybridSession {
     /// is loaded into live GDN+QSA+PLE state — restoring from NVMe `.q4state` in ~15 ms on cache hit,
     /// or prefilling once and atomically saving `.q4state` on cache miss.
     func prepareStaticPrefix(_ prefixText: String, cacheKey: String) async throws -> (cached: Bool, tokens: Int, ms: Double) {
+        let noCacheMut = CoreAICacheGuard.noCacheMutations
         let fm = FileManager.default
         let docs = ModelWeightsManager.documentsDir
         let dir = docs.appendingPathComponent("q4_prefix_cache")
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !noCacheMut {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
 
         let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
         let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
-        let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
-        if loaded.ok {
-            print(String(format: "[Q4PrefixCache] HIT %@ (pos=%d tok in %.1f ms)", fileURL.lastPathComponent, loaded.restoredPos, loaded.loadMs))
-            return (true, loaded.restoredPos, loaded.loadMs)
+        if !noCacheMut {
+            let loaded = loadPrefixState(from: fileURL.path, expectedHash: hash)
+            if loaded.ok {
+                print(String(format: "[Q4PrefixCache] HIT %@ (pos=%d tok in %.1f ms)", fileURL.lastPathComponent, loaded.restoredPos, loaded.loadMs))
+                return (true, loaded.restoredPos, loaded.loadMs)
+            }
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -2249,11 +2315,11 @@ actor Qwen4HybridSession {
         let ptoks = tokenize(prefixText)
         guard !ptoks.isEmpty else { return (false, 0, 0) }
         _ = try await prefillTokens(ptoks, enableMtp: true)
-        let saved = savePrefixState(to: fileURL.path, prefixHash: hash)
+        let saved = noCacheMut ? false : savePrefixState(to: fileURL.path, prefixHash: hash)
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         print(String(format: "[Q4PrefixCache] MISS %@ (prefilled %d tok in %.1f ms, saved=%d)", fileURL.lastPathComponent, pos, ms, saved ? 1 : 0))
 
-        if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+        if !noCacheMut, let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
             let states = files.filter { $0.pathExtension == "q4state" }
             if states.count > 4 {
                 let sorted = states.sorted {
@@ -2546,6 +2612,13 @@ actor Qwen4HybridSession {
     private static let streamCompileGate = StreamChunkCompileGate()
 
     private static func loadStreamPrefillChunk(aneDir: URL, chunkId: Int, needT6: Bool, pfStep: Int, onRecompileNotice: (@Sendable (String) -> Void)? = nil) async throws -> StreamPrefillChunk {
+        if CoreAICacheGuard.noCacheMutations {
+            throw NSError(
+                domain: "Qwen4Hybrid",
+                code: 94,
+                userInfo: [NSLocalizedDescriptionKey: "-no_cache_mutations forbids streamed CoreAI ANE chunk loading"]
+            )
+        }
         try Task.checkCancellation()
         await streamCompileGate.acquire()
         defer { Task { await streamCompileGate.release() } }
@@ -3141,6 +3214,7 @@ actor Qwen4HybridSession {
         let pfStreamOn = (pfArgInt("-pf_stream_gdn30", 1) != 0)
         let hwPfProfile = HardwareProfile.current()
         let allowZeroLayerStream: Bool = {
+            if CoreAICacheGuard.noCacheMutations { return false }
             if let i = pfArgs.firstIndex(of: "-pf_stream_0l"), i + 1 < pfArgs.count, let v = Int(pfArgs[i + 1]) {
                 return v != 0
             }
@@ -3157,7 +3231,7 @@ actor Qwen4HybridSession {
         let availMemMB = hybridAvailMemMBPublic()
         let hasT6OnlyResident = layers.contains(where: { $0 != nil && !$0!.isQSA && $0!.fnGdnP128 == nil })
         let allowResidentStream = !useSeqPf && (aneLayerCount > 0 || allowZeroLayerStream)
-        let useStreamGdn30 = (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
+        let useStreamGdn30 = !CoreAICacheGuard.noCacheMutations && (useSeqPf || allowResidentStream) && T >= 1024 && pfUseZC && pfUseCross &&
             hasAll10AneChunks && (aneLayerCount > 0 || allowZeroLayerStream) && (aneLayerCount < 30 || hasT6OnlyResident) && pfStreamOn &&
             (availMemMB >= (hwPfProfile.physicalRamGB < 10.0 ? 600.0 : 1550.0))
         let streamPreloadAhead = (availMemMB >= 2200.0)
@@ -5128,6 +5202,14 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
     let enableMtp   = (mtpMode > 0)
     let effAneL     = aneMaskOv?.nonzeroBitCount ?? aneLayers
 
+    if CoreAICacheGuard.noCacheMutations {
+        if args.contains("-purge_cache") || args.contains("-test_agent") {
+            emit("ERROR: -no_cache_mutations cannot be combined with -purge_cache or -test_agent")
+            fflush(stdout)
+            Darwin.exit(2)
+        }
+        emit("[NO_CACHE_MUTATIONS] enabled=1 legacy_rm=blocked cache_audit=blocked cache_purge=blocked ane_compile=blocked pf_stream_0l=blocked ledger_write=blocked debug_log_disk=blocked prefix_cache_write=blocked weights_dir_write=blocked vision_ane=blocked prefs_write=blocked")
+    }
     let hwBench = HardwareProfile.current()
     emit("=== Starting ANEMLL-FORGE Qwen4-35B-A3B Interleaved Hybrid Engine (\(effAneL)/40L CoreAI ANE \(aneQuant.uppercased()) Mode-\(hwBench.aneBondedMode) + \(40 - effAneL)/40L \(hwBench.gpuEngineLabel)) ===")
     emit(String(format: "OS: %@ | deviceArch=%@ | start fp=%.1f MB | avail=%.1f MB | thermal=%@ | ane_layers=%d(%@ mask=%@) pf_tile=%@ moe_cache=%d MiB max_ctx=%d think=%@ mtp=%d spin_us=%d poll_ns=%d head_nsg=%d head_nt=%d q8_nt=%d n_gen=%d runs=%d prompt=%@",
@@ -5592,9 +5674,13 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
         }
     } catch {
         emit("ERROR in full hybrid engine: \(error)")
+        if CoreAICacheGuard.noCacheMutations {
+            fflush(stdout)
+            Darwin.exit(2)
+        }
     }
 
-    if args.contains("-purge_cache") {
+    if args.contains("-purge_cache") && !CoreAICacheGuard.noCacheMutations {
         emit("\n--- [CLEANUP] Purging AIModelCache ---")
         try? AIModelCache.default.deleteAll()
     }

@@ -8,28 +8,29 @@ Script: [`research/qwen4/profile_mac_gpu.sh`](profile_mac_gpu.sh)
 
 ## 1. Quickstart (1 Command)
 
-### Option A — Build from current `qwen4-35B` tip and run full profile (~8–12 min with thermal rests)
+### Option A — Build from `qwen4-2025-benchmarks` (cache-safe `-no_cache_mutations` branch) and run full profile (~8–12 min with thermal rests)
 ```bash
-git checkout qwen4-35B && git pull
+git checkout qwen4-2025-benchmarks && git pull
 ./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
 ```
+*(Note: the `-no_cache_mutations` cache-safe benchmark guard and fail-closed provenance checks live on `qwen4-2025-benchmarks`; do not assume the unprotected `qwen4-35B` profiler carries this guard.)*
 
-### Option B — Use an already-installed `AnemllForgeMac.app`
+### Option B — Reuse a verified cache-safe `AnemllForgeMac.app` build
 ```bash
-./research/qwen4/profile_mac_gpu.sh --app /Applications/AnemllForgeMac.app
+./research/qwen4/profile_mac_gpu.sh --app /path/to/AnemllForgeMac.app --verified-commit <sha> --verified-sha256 <hex>
 ```
-*(If `--app` is omitted, the script auto-detects `/Applications/AnemllForgeMac.app` or `~/Applications/AnemllForgeMac.app`.)*
+*(No silent `/Applications` fallback: `--app` must include `-no_cache_mutations` protection and match either a sibling `build_meta.json`, embedded `Info.plist` `AnemllBuildCommit`+`AnemllBuildBinSHA256`, or explicit `--verified-commit` + `--verified-sha256`.)*
 
 ### Option C — Fast ~2-minute smoke profile (skips 64K, prose/tetris, shorter cooldown)
 ```bash
-./research/qwen4/profile_mac_gpu.sh --quick
+./research/qwen4/profile_mac_gpu.sh --build --quick
 ```
 
 ### Key CLI Flags
 | Flag | Default | Purpose |
 |---|---|---|
 | `--build` | off | Builds Release `AnemllForgeMac.app` via `xcodebuild` (no signing needed) before profiling |
-| `--app <path>` | auto | Path to `AnemllForgeMac.app` or the `AnemllForgeMac` binary |
+| `--app <path>` | required unless `--build` | Path to verified cache-safe `AnemllForgeMac.app` or binary (requires `build_meta.json`, embedded `Info.plist` commit+sha256, or `--verified-commit` + `--verified-sha256`) |
 | `--weights-dir <dir>` | auto | Model weights directory (sets `ANEMLL_FORGE_DATA_DIR`; auto-detects sandboxed custom weights path if unset) |
 | `--out <dir>` | `./forge_profile_<chip>_<ts>` | Directory for raw logs, `SUMMARY.md`, and `profile_results.json` |
 | `--cool <sec>` | `45` | Cooldown rest between runs to avoid thermal throttling (use `60` on laptops, `0` for quick tests) |
@@ -55,7 +56,7 @@ git checkout qwen4-35B && git pull
    - Verify Low Power Mode is off (`pmset -g | grep lowpowermode`).
    - Close heavy GPU apps (games, video renders, other local LLM servers).
    - Keep `--cool 45` (or `--cool 60` on MacBooks) for published numbers — back-to-back runs without cooldown can drop both Forge and Splash by up to 35% even while macOS reports `thermal=nominal`.
-3. **Commit provenance:** Prefer running on a clean checkout of `qwen4-35B` (`git rev-parse --short HEAD` is recorded automatically in the report).
+3. **Commit provenance:** Prefer running on a clean checkout of `qwen4-2025-benchmarks` (`git rev-parse --short HEAD` and binary SHA-256 are recorded automatically in the report).
 4. **Custom / external weights directories (important with `--build`):**
    - The signed macOS app stores custom weights folders (e.g. `/Volumes/Models/forge-weights`) inside the App Sandbox container plist (`~/Library/Containers/com.anemll.forge/Data/Library/Preferences/com.anemll.forge.plist`).
    - `--build` compiles an **unsandboxed** binary (`CODE_SIGNING_ALLOWED=NO`). `profile_mac_gpu.sh` automatically checks the sandbox container plist and exports `ANEMLL_FORGE_DATA_DIR`, or you can pass `--weights-dir /path/to/forge-weights` (or `ANEMLL_FORGE_DATA_DIR=...`) explicitly.
@@ -206,7 +207,7 @@ If you are an AI agent asked to profile ANEMLL Forge on a user's Mac and submit 
 
 1. **Verify checkout, desktop session, weights & hardware:**
    ```bash
-   git fetch origin qwen4-35B && git checkout qwen4-35B && git pull --ff-only
+   git fetch origin qwen4-2025-benchmarks && git checkout qwen4-2025-benchmarks && git pull --ff-only
    sysctl -n machdep.cpu.brand_string hw.memsize
    system_profiler SPDisplaysDataType | grep -E "Chipset Model|Total Number of Cores|Metal Support"
    pmset -g | grep -E "lowpowermode|powermode"

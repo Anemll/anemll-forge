@@ -472,14 +472,14 @@ Want to benchmark your Apple Silicon Mac (M5 Ultra, M5 Max, M5, M6, M3 Ultra, M1
 
 ### 1. Run the Profiler
 ```bash
-# Full suite (builds Release AnemllForgeMac, runs clean FP16/KV8 decode + 4K/16K/64K prefill + isolated GPU stage profiles):
+# Full suite (builds cache-safe Release AnemllForgeMac, runs clean FP16/KV8 decode + 4K/16K/64K prefill + isolated GPU stage profiles):
 ./research/qwen4/profile_mac_gpu.sh --build --qsa-rep
 
-# Or reuse an already-installed /Applications/AnemllForgeMac.app:
-./research/qwen4/profile_mac_gpu.sh
+# Or reuse a verified cache-safe AnemllForgeMac build (no silent /Applications fallback):
+./research/qwen4/profile_mac_gpu.sh --app /path/to/AnemllForgeMac.app --verified-commit <sha> --verified-sha256 <hex>
 
 # Fast ~2-minute smoke profile (skips 64K & prose/tetris):
-./research/qwen4/profile_mac_gpu.sh --quick
+./research/qwen4/profile_mac_gpu.sh --build --quick
 ```
 
 Every run writes a timestamped folder `forge_profile_<chip>_<timestamp>/` containing two **privacy-sanitized** files (automatically scrubbing `/Users/<name>` paths and omitting hostnames/usernames):

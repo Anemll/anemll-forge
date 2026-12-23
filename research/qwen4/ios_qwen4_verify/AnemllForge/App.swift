@@ -47,6 +47,27 @@ struct Qwen4PhoneVerifyApp: App {
     #endif
 
     init() {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-no_cache_mutations") {
+            let hasRequired = args.contains("-hybrid_full") && args.contains("-autoexit")
+            let forbiddenModes = [
+                "-ane_probe", "-hybrid_bench", "-real_blk0_ane", "-real_gdn_only_ane",
+                "-qsa_blk3_ane", "-vision_test", "-test_ane_bundle",
+                "-ple_io_bench", "-singlepass_prefill_bench",
+                "-purge_cache", "-purge_first", "-test_agent"
+            ]
+            let conflicting = forbiddenModes.filter { args.contains($0) }
+            if !hasRequired || !conflicting.isEmpty {
+                let detail = !hasRequired
+                    ? "-no_cache_mutations requires both -hybrid_full and -autoexit"
+                    : "-no_cache_mutations cannot be combined with \(conflicting.joined(separator: ", "))"
+                print("ERROR: \(detail)")
+                fflush(stdout)
+                Darwin.exit(2)
+            }
+            setenv("Q4H_NO_CACHE_MUTATIONS", "1", 1)
+            setenv("Q4H_SKIP_BOOT_CACHE_VERIFY", "1", 1)
+        }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
     }
 
