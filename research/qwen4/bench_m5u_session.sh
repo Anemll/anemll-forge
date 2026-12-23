@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # ANEMLL Forge — Consolidated M5 Ultra Decode-First Benchmark & Diagnostic Session
 #
-# Candidate: origin/qwen4-2025-benchmarks @ 33e340b (official Release xcodebuild).
+# Candidate: origin/qwen4-2025-benchmarks (official Release xcodebuild + -no_cache_mutations).
+# Cache safety: passes -no_cache_mutations and Q4H_SKIP_BOOT_CACHE_VERIFY=1 on every launch
+# (including --with-xctrace), fails closed before launch if the binary lacks [NO_CACHE_MUTATIONS],
+# and requires [NO_CACHE_MUTATIONS] enabled=1 in every launch log. Blocks app-level CoreAI/ANE/
+# Vision cache audits/purges/compiles, purgeMetalShaderCaches, ledger/debug-log/prefix-cache/
+# weights-dir/saved-folder-pref writes. IMPORTANT:
+#   - Opening the built AnemllForgeMac.app normally (without -no_cache_mutations) runs WITHOUT this
+#     guard and shares the real bundle ID (com.anemll.forge).
+#   - Framework/OS-managed writes (e.g., MTLCompilerService Metal shader caches, AppKit/Foundation
+#     framework state, OS UBC page cache) remain outside app control.
 # Aligned with #31's prior setup (--build, auto-detected weights, 24000 MiB cache, MTP7,
 # FP16, max_ctx=16384, n_gen=256, runs=2, no sudo/--powermetrics) while isolating all 3 rows
 # of Claude's decode table (existing switches only; NOT a claim of a new speedup):
@@ -28,8 +37,10 @@
 #
 # Options:
 #   --build                  Build official Release AnemllForgeMac via xcodebuild (fails closed if app sources are dirty)
-#   --app <path>             Path to prebuilt AnemllForgeMac.app or binary (REQUIRES --verified-commit <sha> or build_meta.json)
-#   --verified-commit <sha>  Explicit commit SHA attestation for --app (must match repo HEAD; fails closed if omitted/mismatched)
+#   --app <path>             Path to prebuilt AnemllForgeMac.app or binary (REQUIRES matching build_meta.json bin_sha256,
+#                            embedded Info.plist AnemllBuildCommit, or --verified-commit <sha> + --verified-sha256 <sha256>)
+#   --verified-commit <sha>  Explicit commit SHA attestation (must match HEAD and bind to the actual binary)
+#   --verified-sha256 <hex>  Actual executable SHA-256 attestation binding --app to the exact binary bytes
 #   --allow-dirty-app        Allow --build even if app/engine source dirs have uncommitted changes
 #   --weights-dir <d>        Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed dir)
 #   --out <dir>              Output directory (default: ./m5u_session_<chip>_<timestamp>)
@@ -49,6 +60,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 APP_BIN=""
 VERIFIED_COMMIT=""
+VERIFIED_SHA256=""
 ALLOW_DIRTY_APP=0
 WEIGHTS_DIR="${ANEMLL_FORGE_DATA_DIR:-}"
 DO_BUILD=0
@@ -72,6 +84,7 @@ while [[ $# -gt 0 ]]; do
         --build)           DO_BUILD=1; shift ;;
         --app)             APP_BIN="$2"; shift 2 ;;
         --verified-commit) VERIFIED_COMMIT="$2"; shift 2 ;;
+        --verified-sha256) VERIFIED_SHA256="$2"; shift 2 ;;
         --allow-dirty-app) ALLOW_DIRTY_APP=1; shift ;;
         --weights-dir)     WEIGHTS_DIR="$2"; shift 2 ;;
         --out)             OUT_DIR="$2"; shift 2 ;;
@@ -137,7 +150,7 @@ resolve_app_bin() {
 
 if (( DO_BUILD == 0 )) && [[ -z "$APP_BIN" ]]; then
     echo "ERROR: Refusing to fall back to an unverified /Applications or cached binary." >&2
-    echo "       Pass --build (recommended) OR --app <path> --verified-commit $GIT_SHA." >&2
+    echo "       Pass --build (recommended) OR --app <path> with matching build_meta.json / Info.plist commit / --verified-commit + --verified-sha256." >&2
     exit 1
 fi
 if (( DO_BUILD == 1 )) && [[ -n "$APP_BIN" ]]; then
@@ -151,32 +164,97 @@ if (( DO_BUILD == 1 && ALLOW_DIRTY_APP == 0 && APP_SRC_DIRTY > 0 )); then
 fi
 
 BINARY_PROVENANCE=""
+ACTUAL_BIN_SHA256="dry_run"
 if (( DO_BUILD == 0 )); then
-    # Check for sibling build_meta.json from a prior --build, or require --verified-commit matching HEAD
-    META_CAND="$(dirname "$(dirname "$(dirname "$(dirname "$(dirname "$APP_BIN")")")")")/build_meta.json"
-    if [[ -d "$APP_BIN" ]]; then
-        META_CAND="$(dirname "$(dirname "$(dirname "$(dirname "$APP_BIN")")")")/build_meta.json"
+    APP_ORIG="$APP_BIN"
+    RESOLVED="$(resolve_app_bin "$APP_BIN" || true)"
+    if [[ -n "$RESOLVED" ]]; then APP_BIN="$RESOLVED"; fi
+    if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
+        echo "ERROR: Verified AnemllForgeMac executable not found at: $APP_BIN" >&2
+        exit 1
+    fi
+    if (( DRY_RUN == 0 )); then
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+    fi
+    # Locate sibling build_meta.json and bundle Info.plist (if .app)
+    APP_BUNDLE_DIR=""
+    if [[ -d "$APP_ORIG" && "$APP_ORIG" == *.app ]]; then
+        APP_BUNDLE_DIR="$APP_ORIG"
+    elif [[ "$APP_BIN" == *.app/Contents/MacOS/* ]]; then
+        APP_BUNDLE_DIR="$(dirname "$(dirname "$(dirname "$APP_BIN")")")"
+    fi
+    META_CAND=""
+    if [[ -n "$APP_BUNDLE_DIR" ]]; then
+        META_CAND="$(dirname "$(dirname "$(dirname "$(dirname "$APP_BUNDLE_DIR")")")")/build_meta.json"
+    else
+        META_CAND="$(dirname "$APP_BIN")/build_meta.json"
     fi
     META_SHA=""
+    META_FULL_SHA=""
+    META_BIN_SHA256=""
     if [[ -f "$META_CAND" ]]; then
         META_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_FULL_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("git_full_sha",""))' "$META_CAND" 2>/dev/null || true)"
+        META_BIN_SHA256="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("bin_sha256",""))' "$META_CAND" 2>/dev/null || true)"
     fi
+    PLIST_COMMIT=""
+    PLIST_BIN_SHA256=""
+    if [[ -n "$APP_BUNDLE_DIR" && -f "$APP_BUNDLE_DIR/Contents/Info.plist" ]]; then
+        PLIST_COMMIT="$(plutil -extract AnemllBuildCommit raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+        PLIST_BIN_SHA256="$(plutil -extract AnemllBuildBinSHA256 raw -o - "$APP_BUNDLE_DIR/Contents/Info.plist" 2>/dev/null || true)"
+    fi
+
+    # If caller supplied --verified-commit, validate against checkout HEAD first
     if [[ -n "$VERIFIED_COMMIT" ]]; then
         if [[ "$GIT_SHA" != "$VERIFIED_COMMIT" && "$GIT_FULL_SHA" != "$VERIFIED_COMMIT"* ]]; then
             echo "ERROR: --verified-commit '$VERIFIED_COMMIT' does not match repo HEAD '$GIT_SHA' ($GIT_FULL_SHA)." >&2
-            exit 1
+            exit 2
         fi
-        BINARY_PROVENANCE="external_app_verified_commit:${VERIFIED_COMMIT}"
-    elif [[ -n "$META_SHA" ]]; then
-        if [[ "$META_SHA" != "$GIT_SHA" ]]; then
+    fi
+    # If caller supplied --verified-sha256, validate against actual binary bytes
+    if (( DRY_RUN == 0 )) && [[ -n "$VERIFIED_SHA256" && "$ACTUAL_BIN_SHA256" != "$VERIFIED_SHA256" ]]; then
+        echo "ERROR: --verified-sha256 '$VERIFIED_SHA256' does not match actual binary SHA-256 '$ACTUAL_BIN_SHA256' ($APP_BIN)." >&2
+        exit 2
+    fi
+
+    # Bind provenance to the ACTUAL binary (not checkout alone!):
+    if [[ -f "$META_CAND" ]]; then
+        if [[ "$META_SHA" != "$GIT_SHA" && "$META_FULL_SHA" != "$GIT_FULL_SHA" ]]; then
             echo "ERROR: Prebuilt app build_meta.json commit '$META_SHA' does not match repo HEAD '$GIT_SHA'." >&2
-            exit 1
+            exit 2
         fi
-        BINARY_PROVENANCE="prebuilt_from_build_meta:${META_SHA}"
+        if (( DRY_RUN == 0 )); then
+            if [[ -z "$META_BIN_SHA256" || "$META_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+                echo "ERROR: Prebuilt app build_meta.json bin_sha256 '${META_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+                exit 2
+            fi
+        fi
+        BINARY_PROVENANCE="prebuilt_from_build_meta:${META_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$PLIST_COMMIT" ]]; then
+        if [[ "$PLIST_COMMIT" != "$GIT_FULL_SHA" && "$PLIST_COMMIT" != "$GIT_SHA"* ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildCommit '$PLIST_COMMIT' does not match repo HEAD '$GIT_FULL_SHA'." >&2
+            exit 2
+        fi
+        if [[ -n "$VERIFIED_COMMIT" && "$PLIST_COMMIT" != "$VERIFIED_COMMIT"* ]]; then
+            echo "ERROR: Embedded Info.plist AnemllBuildCommit '$PLIST_COMMIT' does not match --verified-commit '$VERIFIED_COMMIT'." >&2
+            exit 2
+        fi
+        if (( DRY_RUN == 0 )); then
+            if [[ -z "$PLIST_BIN_SHA256" || "$PLIST_BIN_SHA256" != "$ACTUAL_BIN_SHA256" ]]; then
+                echo "ERROR: Embedded Info.plist AnemllBuildBinSHA256 '${PLIST_BIN_SHA256:-MISSING}' does not match actual binary '$ACTUAL_BIN_SHA256'." >&2
+                exit 2
+            fi
+        fi
+        BINARY_PROVENANCE="prebuilt_from_info_plist:${PLIST_COMMIT:0:7}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" && -n "$VERIFIED_SHA256" ]]; then
+        BINARY_PROVENANCE="external_app_verified:${VERIFIED_COMMIT}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+    elif [[ -n "$VERIFIED_COMMIT" ]]; then
+        echo "ERROR: --verified-commit '$VERIFIED_COMMIT' alone only matches checkout HEAD and is not bound to binary '$APP_BIN'." >&2
+        echo "       Pass --verified-sha256 <actual_sha256> alongside --verified-commit, use a --build app with build_meta.json / Info.plist AnemllBuildCommit, or pass --build." >&2
+        exit 2
     else
-        echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json and no --verified-commit <sha>)." >&2
-        echo "       Pass --build or explicitly attest with --verified-commit $GIT_SHA." >&2
-        exit 1
+        echo "ERROR: Unverified --app binary '$APP_BIN' (no matching build_meta.json, Info.plist AnemllBuildCommit, or --verified-commit + --verified-sha256)." >&2
+        exit 2
     fi
 fi
 
@@ -241,25 +319,41 @@ if (( DO_BUILD == 1 )); then
                 tail -n 30 "$OUT_DIR/build.log" >&2
                 exit 1
             }
-        python3 - "$BUILD_DD/build_meta.json" "$GIT_SHA" "$GIT_FULL_SHA" "$GIT_BRANCH" "$APP_SRC_DIRTY" "$XCODE_VER" "$ANE_BONDED_MODE" <<'PY'
+        BUILT_APP="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app"
+        APP_BIN="$BUILT_APP/Contents/MacOS/AnemllForgeMac"
+        ACTUAL_BIN_SHA256="$(shasum -a 256 "$APP_BIN" | awk '{print $1}')"
+        if [[ -f "$BUILT_APP/Contents/Info.plist" ]]; then
+            plutil -replace AnemllBuildCommit -string "$GIT_FULL_SHA" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+            plutil -replace AnemllBuildBinSHA256 -string "$ACTUAL_BIN_SHA256" "$BUILT_APP/Contents/Info.plist" 2>/dev/null || true
+        fi
+        BINARY_PROVENANCE="built_from_worktree:${GIT_SHA}:sha256=${ACTUAL_BIN_SHA256:0:12}"
+        python3 - "$BUILD_DD/build_meta.json" "$GIT_SHA" "$GIT_FULL_SHA" "$GIT_BRANCH" "$APP_SRC_DIRTY" "$XCODE_VER" "$ANE_BONDED_MODE" "$ACTUAL_BIN_SHA256" <<'PY'
 import datetime, json, sys
-p, sha, fsha, br, dirty, xc, ane = sys.argv[1:8]
+p, sha, fsha, br, dirty, xc, ane, bsha = sys.argv[1:9]
 json.dump({
     "git_sha": sha, "git_full_sha": fsha, "git_branch": br,
     "app_src_dirty": int(dirty), "xcode": xc, "ane_bonded_mode": ane,
+    "bin_sha256": bsha,
     "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }, open(p, "w"), indent=2)
 PY
     fi
     APP_BIN="$BUILD_DD/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac"
-else
-    RESOLVED="$(resolve_app_bin "$APP_BIN" || true)"
-    if [[ -n "$RESOLVED" ]]; then APP_BIN="$RESOLVED"; fi
 fi
 
+bin_has_ncm_guard() {
+    python3 -c 'import sys; sys.exit(0 if b"[NO_CACHE_MUTATIONS]" in open(sys.argv[1], "rb").read() else 1)' "$1"
+}
+
+export Q4H_SKIP_BOOT_CACHE_VERIFY=1
 if (( DRY_RUN == 0 )) && [[ ! -x "$APP_BIN" ]]; then
     echo "ERROR: Verified AnemllForgeMac executable not found at: $APP_BIN" >&2
     exit 1
+fi
+if (( DRY_RUN == 0 )) && ! bin_has_ncm_guard "$APP_BIN"; then
+    echo "ERROR: Binary at $APP_BIN does not include -no_cache_mutations cache-safety protection; refusing to launch." >&2
+    echo "       Rebuild with --build from a cache-safe commit or pass a verified -no_cache_mutations binary." >&2
+    exit 2
 fi
 
 echo "========================================================================"
@@ -317,7 +411,7 @@ run_case() {
         if (( DRY_RUN == 0 )); then sleep "$cool_s"; fi
     fi
     RUN_COUNT=$(( RUN_COUNT + 1 ))
-    local cmd=("$APP_BIN" -NSAppSleepDisabled YES -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
+    local cmd=("$APP_BIN" -NSAppSleepDisabled YES -hybrid_full -autoexit -no_cache_mutations -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
     echo "[RUN $RUN_COUNT] $name"
     echo "  env: ${extra_env:-<default>}"
     echo "  cmd: ${cmd[*]}"
@@ -414,13 +508,34 @@ if has_section "overlap"; then
     if (( WITH_XCTRACE == 1 )); then
         echo "--- Section 1a-trace: Optional 1-launch Metal System Trace (CONC=1, separate from timing) ---"
         TRACE_OUT="$OUT_DIR/s1_conc1_metal_trace.trace"
+        XCTRACE_CMD=(
+            xcrun xctrace record --template "Metal System Trace" --output "$TRACE_OUT"
+            --target-stdout -
+            --env "Q4H_NO_CACHE_MUTATIONS=1"
+            --env "Q4H_SKIP_BOOT_CACHE_VERIFY=1"
+            --env "MPSGRAPH_ANE_BONDED_COMPILE_MODE=$ANE_BONDED_MODE"
+        )
+        if [[ -n "${ANEMLL_FORGE_DATA_DIR:-}" ]]; then
+            XCTRACE_CMD+=(--env "ANEMLL_FORGE_DATA_DIR=$ANEMLL_FORGE_DATA_DIR")
+        fi
+        XCTRACE_CMD+=(
+            --launch --
+            "$APP_BIN" -NSAppSleepDisabled YES -hybrid_full -autoexit -no_cache_mutations -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB"
+            -prompt c11 -kv_fmt fp16 -mtp 7 -max_ctx 16384 -n_gen 32 -runs 1
+        )
         if (( DRY_RUN == 1 )); then
-            echo "  cmd: xcrun xctrace record --template 'Metal System Trace' --output '$TRACE_OUT' --launch -- '$APP_BIN' -NSAppSleepDisabled YES -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib $MOE_CACHE_MIB -prompt c11 -kv_fmt fp16 -mtp 7 -max_ctx 16384 -n_gen 32 -runs 1"
+            echo "  cmd: ${XCTRACE_CMD[*]}"
         else
-            xcrun xctrace record --template "Metal System Trace" --output "$TRACE_OUT" --launch -- \
-                "$APP_BIN" -NSAppSleepDisabled YES -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
-                -prompt c11 -kv_fmt fp16 -mtp 7 -max_ctx 16384 -n_gen 32 -runs 1 \
-                > "$OUT_DIR/s1_xctrace.log" 2>&1 || echo "  WARN: xctrace capture failed (see $OUT_DIR/s1_xctrace.log)"
+            XTRC=0
+            "${XCTRACE_CMD[@]}" > "$OUT_DIR/s1_xctrace.log" 2>&1 || XTRC=$?
+            echo "[EXIT_CODE] rc=$XTRC" >> "$OUT_DIR/s1_xctrace.log"
+            if (( XTRC != 0 )); then
+                LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+                echo "  ERROR: xctrace capture exited with rc=$XTRC (see $OUT_DIR/s1_xctrace.log)"
+            elif ! grep -Fq "[NO_CACHE_MUTATIONS] enabled=1" "$OUT_DIR/s1_xctrace.log" 2>/dev/null; then
+                LAUNCH_FAILURES=$(( LAUNCH_FAILURES + 1 ))
+                echo "  ERROR: s1_xctrace.log missing [NO_CACHE_MUTATIONS] enabled=1 startup marker"
+            fi
         fi
     fi
 fi
@@ -553,12 +668,12 @@ fi
 SUMMARY="$OUT_DIR/SUMMARY.md"
 JSON_OUT="$OUT_DIR/session_results.json"
 SUMMARY_RC=0
-python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$XCODE_VER" "$POWER_INFO" "$ANE_BONDED_MODE" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$MOE_CACHE_MIB" "$SECTIONS" "$RUN_COUNT" "$TOTAL_COOL_SEC" <<'PY' || SUMMARY_RC=$?
+python3 - "$OUT_DIR" "$SUMMARY" "$JSON_OUT" "$CHIP_BRAND" "$RAM_GB" "$GPU_INFO" "$OS_VER" "$OS_BUILD" "$XCODE_VER" "$POWER_INFO" "$ANE_BONDED_MODE" "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$APP_SRC_DIRTY" "$BINARY_PROVENANCE" "$MOE_CACHE_MIB" "$SECTIONS" "$RUN_COUNT" "$TOTAL_COOL_SEC" "$ACTUAL_BIN_SHA256" <<'PY' || SUMMARY_RC=$?
 import datetime, glob, json, os, re, sys
 
 (out_dir, summary_path, json_path, chip, ram_s, gpu_info, os_ver, os_build,
  xcode_ver, power_info, ane_mode, git_sha, git_branch, git_dirty_s,
- app_dirty_s, provenance, cache_s, sections_s, run_count_s, cool_tot_s) = sys.argv[1:21]
+ app_dirty_s, provenance, cache_s, sections_s, run_count_s, cool_tot_s, bin_sha256) = sys.argv[1:22]
 
 home = os.path.expanduser("~")
 def sanitize(s):
@@ -574,6 +689,7 @@ def parse_log(path, tag_order=("RUN2_WARM", "RUN1_COLD")):
         "file": os.path.basename(path),
         "exit_code": rc,
         "disturbed": "[DISTURBED]" in txt,
+        "no_cache_mutations": "[NO_CACHE_MUTATIONS] enabled=1" in txt,
     }
     for tag in tag_order:
         m_pf = re.search(rf"\[{tag}\] prefill:\s*(\d+) tok in ([\d.]+) ms \(([\d.]+) t/s\).*thermal=(\S+)", txt)
@@ -659,6 +775,8 @@ payload = {
         "git_sha": git_sha, "git_branch": git_branch,
         "git_dirty": int(git_dirty_s), "app_src_dirty": int(app_dirty_s),
         "binary_provenance": provenance,
+        "bin_sha256": bin_sha256,
+        "cache_safety": "no_cache_mutations",
         "moe_cache_mib": int(cache_s), "sections": sections_s,
         "planned_launches": int(run_count_s), "total_cooldown_sec": int(cool_tot_s),
         "startup_banner": banner[:16],
@@ -668,7 +786,7 @@ payload = {
     "early_ab": {},   "early_sites": {},   "early_summary": {},
     "chain_ab": {},   "chain_sites": {},   "chain_summary": {},
     "prefill_32k": [], "cross_6144": {}, "cross_6144_verdict": {},
-    "twoturn_18k": {}, "optional_64k": [],
+    "twoturn_18k": {}, "optional_64k": [], "optional_xctrace": None,
     "validation": {"status": "PASS", "passed": True, "execution_passed": True, "correctness_resolved": True, "timing_valid": True, "failures": [], "review_required": [], "disturbed_runs": [], "warnings": []},
 }
 
@@ -682,6 +800,8 @@ def check_basic_run(label, r, require_dec=True, require_passkey=False, require_d
         failures.append(f"{label}: non-zero exit_code={r.get('exit_code')}")
     if r.get("exit_code") is None:
         failures.append(f"{label}: missing [EXIT_CODE] marker (aborted/incomplete)")
+    if not r.get("no_cache_mutations"):
+        failures.append(f"{label}: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
     if require_dec and "dec_tps" not in r:
         failures.append(f"{label}: missing DECODE metrics")
     if not r.get("token_hash"):
@@ -819,6 +939,24 @@ for p in sorted(glob.glob(os.path.join(out_dir, "s7_pf64k_*.log"))):
     r["pf_tps_valid"] = r.get("pf_tps") if r["timing_valid"] else None
     r["dec_tps_valid"] = r.get("dec_tps") if r["timing_valid"] else None
     payload["optional_64k"].append(r)
+
+xctrace_log = os.path.join(out_dir, "s1_xctrace.log")
+if os.path.exists(xctrace_log):
+    xtxt = open(xctrace_log, errors="replace").read()
+    xrc_m = re.findall(r"\[EXIT_CODE\] rc=(-?\d+)", xtxt)
+    xrc = int(xrc_m[-1]) if xrc_m else None
+    xncm = "[NO_CACHE_MUTATIONS] enabled=1" in xtxt
+    xinfo = {
+        "file": "s1_xctrace.log",
+        "exit_code": xrc,
+        "no_cache_mutations": xncm,
+        "trace_exists": os.path.exists(os.path.join(out_dir, "s1_conc1_metal_trace.trace")),
+    }
+    payload["optional_xctrace"] = xinfo
+    if xrc != 0:
+        failures.append(f"s1_xctrace: non-zero/missing exit_code={xrc}")
+    if not xncm:
+        failures.append("s1_xctrace: missing [NO_CACHE_MUTATIONS] enabled=1 marker")
 
 def fmt_spread(vals):
     if not vals: return "-"
@@ -986,7 +1124,8 @@ lines += [
     f"- **GPU:** {gpu_info}",
     f"- **macOS / Xcode:** {os_ver} ({os_build}) | {xcode_ver}",
     f"- **Power / ANE mode:** {power_info} | `MPSGRAPH_ANE_BONDED_COMPILE_MODE={ane_mode}`",
-    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={app_dirty_s}) | `{provenance}`",
+    f"- **Commit / Provenance:** `{git_sha}` (`{git_branch}`, dirty={git_dirty_s}, app_src_dirty={app_dirty_s}) | `{provenance}` | `bin_sha256={bin_sha256}` | cache-safe=`-no_cache_mutations`",
+    "- **Cache-safety scope:** Blocks app-level CoreAI/ANE/Vision cache audits/purges/compiles, `purgeMetalShaderCaches`, and ledger/debug-log/prefix-cache/weights-dir/saved-folder-pref writes. Opening the built `.app` normally (without `-no_cache_mutations`) has no guard and shares the real bundle ID (`com.anemll.forge`). Framework/OS-managed writes (e.g., `MTLCompilerService` Metal caches, AppKit/Foundation state, OS page cache) are outside app control.",
     f"- **Config:** MoE cache={cache_s} MiB | Sections=`{sections_s}` | Launches={run_count_s} | Cooldown={cool_tot_s}s",
     "",
     "## Startup Banner",

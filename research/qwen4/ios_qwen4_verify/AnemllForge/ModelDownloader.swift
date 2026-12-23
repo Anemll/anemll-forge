@@ -6,6 +6,18 @@ import SwiftUI
 import UIKit
 #endif
 
+// MARK: - Explicit No-Cache-Mutations Mode Guard
+
+/// Explicit CLI opt-in (`-no_cache_mutations`) for validation/benchmark runs on shared Macs:
+/// blocks CoreAI cache audits/purges, Metal/shader cache deletion, legacy path removal,
+/// CoreAI ANE bundle compilation/recovery, zero-layer ANE prefill streaming, ledger disk writes/dir creation,
+/// and debug log disk writes.
+enum CoreAICacheGuard {
+    static var noCacheMutations: Bool {
+        ProcessInfo.processInfo.arguments.contains("-no_cache_mutations")
+    }
+}
+
 // MARK: - Persistent CoreAI Lifecycle & Cache Debug Logger
 
 /// Thread-safe, immediately flushed persistent log at
@@ -21,7 +33,9 @@ enum CoreAIDebugLog {
         #else
         let dir = ModelWeightsManager.documentsDir
         #endif
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !CoreAICacheGuard.noCacheMutations {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir.appendingPathComponent("coreai_debug.log")
     }
 
@@ -64,6 +78,7 @@ enum CoreAIDebugLog {
         let line = "\(timestampString()) [pid=\(pid)] [\(component)] \(message)\n"
         print("[\(component)] \(message)")
         fflush(stdout)
+        if CoreAICacheGuard.noCacheMutations { return }
         lock.withLock { _ in
             let url = logURL
             let path = url.path
@@ -142,7 +157,9 @@ actor CoreAICacheLedger {
     private static var ledgerDir: URL {
         #if os(macOS)
         let dir = ModelWeightsManager.defaultMacDocumentsDir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !CoreAICacheGuard.noCacheMutations {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
         #else
         return ModelWeightsManager.documentsDir
@@ -162,6 +179,11 @@ actor CoreAICacheLedger {
     private var verifiedInCurrentProcess: Bool = false
 
     init() {
+        if CoreAICacheGuard.noCacheMutations {
+            self.entries = []
+            self.stamp = nil
+            return
+        }
         let loaded = Self.loadFromDisk()
         let deduped = Self.deduplicateEntries(loaded)
         self.entries = deduped
@@ -240,6 +262,7 @@ actor CoreAICacheLedger {
     }
 
     private func saveToDisk() {
+        if CoreAICacheGuard.noCacheMutations { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? enc.encode(entries) {
@@ -248,6 +271,7 @@ actor CoreAICacheLedger {
     }
 
     private func saveStampToDisk() {
+        if CoreAICacheGuard.noCacheMutations { return }
         guard let stamp else { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -342,6 +366,23 @@ actor CoreAICacheLedger {
     /// Proactive version/OS/bundle audit before loading any CoreAI model.
     /// Automatically purges stale older AIModelCache entries whenever a version/OS/mode/bundle change requires recompilation.
     func auditAndPurgeIfVersionChanged(docs: URL, deviceArch: String) -> CoreAICacheAuditResult {
+        if CoreAICacheGuard.noCacheMutations {
+            let stub = CoreAICacheStamp(
+                schemaVersion: Self.currentSchemaVersion,
+                osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                bondedCompileMode: Self.currentBondedModeString(),
+                deviceArch: deviceArch,
+                bundleFingerprint: "blocked",
+                updatedAtISO: ""
+            )
+            return CoreAICacheAuditResult(
+                requiresRecompile: false,
+                reason: nil,
+                purgedOldCache: false,
+                purgedSummary: nil,
+                stamp: stub
+            )
+        }
         let nowISO = ISO8601DateFormatter().string(from: Date())
         let current = CoreAICacheStamp(
             schemaVersion: Self.currentSchemaVersion,
@@ -431,6 +472,7 @@ actor CoreAICacheLedger {
     }
 
     func record(bundleName: String, modelURL: URL, bookmarkData: Data, deviceArch: String) {
+        if CoreAICacheGuard.noCacheMutations { return }
         let bmB64 = bookmarkData.base64EncodedString()
         let bmCanon = Self.canonicalBookmarkKey(bookmarkData)
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
@@ -470,6 +512,7 @@ actor CoreAICacheLedger {
     /// Immediately purge any previously logged CoreAI cache entries whose source path is NOT inside `keepingSubdir`
     /// (e.g. old ane_h19p_lut4 or ane_h19p_p128 entries after upgrading to ane_h19p_t6_p128) without touching active entries!
     func purgeStaleEntries(keepingSubdir: String) -> Int {
+        if CoreAICacheGuard.noCacheMutations { return 0 }
         let marker = "/\(keepingSubdir)/"
         let stale = entries.filter { !$0.modelPath.contains(marker) }
         guard !stale.isEmpty else { return 0 }
@@ -489,6 +532,7 @@ actor CoreAICacheLedger {
 
     /// Removes logged CoreAI cache entries matching `subdir` (e.g., optional Vision adapter removal).
     func removeEntries(inSubdir subdir: String) -> Int {
+        if CoreAICacheGuard.noCacheMutations { return 0 }
         let marker = "/\(subdir)/"
         let matching = entries.filter { $0.modelPath.contains(marker) }
         guard !matching.isEmpty else { return 0 }
@@ -504,6 +548,9 @@ actor CoreAICacheLedger {
     }
 
     func purgeAllLoggedAndDefault() -> String {
+        if CoreAICacheGuard.noCacheMutations {
+            return "Blocked by -no_cache_mutations"
+        }
         var bookmarkDeleted = 0
         var urlDeleted = 0
         var errs: [String] = []
@@ -580,6 +627,7 @@ actor CoreAICacheLedger {
 
     /// Removes app-owned Metal / MPSGraph / CoreAI shader and binary caches from Library/Caches and tmp.
     static func purgeMetalShaderCaches() -> Int {
+        if CoreAICacheGuard.noCacheMutations { return 0 }
         let fm = FileManager.default
         var removed = 0
         var searchDirs: [URL] = []
@@ -1577,28 +1625,28 @@ final class ModelWeightsManager: ObservableObject {
 
     // Configurable Hugging Face repos (persisted in UserDefaults)
     @Published var coreAIRepo: String {
-        didSet { UserDefaults.standard.set(coreAIRepo, forKey: "q4_hf_coreai_repo") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(coreAIRepo, forKey: "q4_hf_coreai_repo") } }
     }
     @Published var aneHFBranch: String {
-        didSet { UserDefaults.standard.set(aneHFBranch, forKey: "q4_hf_ane_branch") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(aneHFBranch, forKey: "q4_hf_ane_branch") } }
     }
     @Published var useSingleRepo: Bool {
-        didSet { UserDefaults.standard.set(useSingleRepo, forKey: "q4_hf_single_repo") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(useSingleRepo, forKey: "q4_hf_single_repo") } }
     }
     @Published var ggufURLString: String {
-        didSet { UserDefaults.standard.set(ggufURLString, forKey: "q4_hf_gguf_url") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(ggufURLString, forKey: "q4_hf_gguf_url") } }
     }
     @Published var pleURLString: String {
-        didSet { UserDefaults.standard.set(pleURLString, forKey: "q4_hf_ple_url") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(pleURLString, forKey: "q4_hf_ple_url") } }
     }
     @Published var mtpURLString: String {
-        didSet { UserDefaults.standard.set(mtpURLString, forKey: "q4_hf_mtp_url") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(mtpURLString, forKey: "q4_hf_mtp_url") } }
     }
     @Published var includeMtpWeights: Bool {
-        didSet { UserDefaults.standard.set(includeMtpWeights, forKey: "q4_hf_include_mtp") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(includeMtpWeights, forKey: "q4_hf_include_mtp") } }
     }
     @Published var hfToken: String {
-        didSet { UserDefaults.standard.set(hfToken, forKey: "q4_hf_token") }
+        didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(hfToken, forKey: "q4_hf_token") } }
     }
 
     // Live download state
@@ -1644,10 +1692,12 @@ final class ModelWeightsManager: ObservableObject {
                     let ok = url.startAccessingSecurityScopedResource()
                     st.activeURL = url
                     st.isAccessing = ok
-                    if stale, let refreshed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                        ud.set(refreshed, forKey: customMacWeightsBookmarkKey)
+                    if !CoreAICacheGuard.noCacheMutations {
+                        if stale, let refreshed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                            ud.set(refreshed, forKey: customMacWeightsBookmarkKey)
+                        }
+                        ud.set(url.standardizedFileURL.path, forKey: customMacWeightsDirKey)
                     }
-                    ud.set(url.standardizedFileURL.path, forKey: customMacWeightsDirKey)
                     return url
                 }
             }
@@ -1737,17 +1787,18 @@ final class ModelWeightsManager: ObservableObject {
 
     nonisolated static var documentsDir: URL {
         #if os(macOS)
+        let allowCreate = !CoreAICacheGuard.noCacheMutations
         if let envDir = ProcessInfo.processInfo.environment["ANEMLL_FORGE_DATA_DIR"], !envDir.isEmpty {
             let u = URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath, isDirectory: true)
-            try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+            if allowCreate { try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true) }
             return u
         }
         if let customURL = resolveActiveMacCustomURL() {
-            try? FileManager.default.createDirectory(at: customURL, withIntermediateDirectories: true)
+            if allowCreate { try? FileManager.default.createDirectory(at: customURL, withIntermediateDirectories: true) }
             return customURL
         }
         let dir = defaultMacDocumentsDir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if allowCreate { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
         return dir
         #else
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -1766,6 +1817,7 @@ final class ModelWeightsManager: ObservableObject {
     /// refreshes local component status, and notifies caller to unload/reload if needed.
     func setCustomWeightsFolder(_ url: URL?, onChanged: (() -> Void)? = nil) {
         #if os(macOS)
+        if CoreAICacheGuard.noCacheMutations { return }
         let newPath = url?.standardizedFileURL.path ?? ""
         if newPath.isEmpty || newPath == Self.defaultMacDocumentsDir.standardizedFileURL.path {
             Self.updateActiveMacCustomURL(nil)

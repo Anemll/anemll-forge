@@ -229,6 +229,7 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
         at dir: URL,
         onProgress: ((Int, Int, String) -> Void)? = nil
     ) async throws {
+        if CoreAICacheGuard.noCacheMutations { return }
         guard isInstalled(at: dir) else { return }
         setenv("MPSGRAPH_ANE_BONDED_COMPILE_MODE", ModelWeightsManager.aneBondedMode, 1)
         let opts = specializationOptions
@@ -724,6 +725,9 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
     }
 
     private func loadChunkModel(_ index: Int, forceReload: Bool = false) async throws -> AIModel {
+        if CoreAICacheGuard.noCacheMutations {
+            throw Qwen4VisionError.executionFailed("-no_cache_mutations forbids CoreAI Vision model loading")
+        }
         if !forceReload, keepLoaded, let m = cachedModels[index] {
             return m
         }
@@ -738,6 +742,9 @@ public final class Qwen4VisionEncoder: @unchecked Sendable {
     }
 
     private func loadChunkFunction(_ index: Int, fnName: String) async throws -> (AIModel, InferenceFunction) {
+        if CoreAICacheGuard.noCacheMutations {
+            throw Qwen4VisionError.executionFailed("-no_cache_mutations forbids CoreAI Vision model loading/cache mutation")
+        }
         if keepLoaded, let m = cachedModels[index], let fn = cachedFunctions[index][fnName] {
             return (m, fn)
         }

@@ -2686,7 +2686,13 @@ q4h_engine_t *q4h_init(
         struct stat cst{}, cjst{};
         bool have_compact = (::stat(c_bin.c_str(), &cst) == 0 && cst.st_size > 200LL * 1024 * 1024 &&
                              ::stat(c_json.c_str(), &cjst) == 0 && cjst.st_size > 1000);
-        if (!have_compact) {
+        const char *ncm_env = getenv("Q4H_NO_CACHE_MUTATIONS");
+        const bool no_cache_mut = (ncm_env && atoi(ncm_env) != 0);
+        if (!have_compact && no_cache_mut) {
+            printf("[ANEMLL-FORGE Qwen4] Q4H_NO_CACHE_MUTATIONS=1: skipping on-disk %s build (using read-only small_weights.bin)\n",
+                   c_bin.c_str());
+            fflush(stdout);
+        } else if (!have_compact) {
             double tb0 = CFAbsoluteTimeGetCurrent();
             NSData *orig_jd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:manifest_json_path]];
             NSDictionary *orig_dict = orig_jd ? [NSJSONSerialization JSONObjectWithData:orig_jd options:0 error:nil] : nil;

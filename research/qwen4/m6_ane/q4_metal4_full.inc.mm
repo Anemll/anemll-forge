@@ -9459,10 +9459,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 need_build = true;
             }
         }
+        const char *ncm_env = getenv("Q4H_NO_CACHE_MUTATIONS");
+        const bool no_cache_mut = (ncm_env && atoi(ncm_env) != 0);
         if (need_build) {
             double tq0 = CFAbsoluteTimeGetCurrent();
             std::string tmp_path = cache_path + ".tmp";
-            uint8_t *out_base = (uint8_t *)::malloc(expected_sz);
+            const size_t map_len = (expected_sz + 16383ULL) & ~16383ULL;
+            uint8_t *out_base = (uint8_t *)::calloc(1, no_cache_mut ? map_len : expected_sz);
             if (out_base) {
                 const uint8_t *src_q5k = (const uint8_t *)s->dense_bufs[s->lm_head.buf_idx].contents + s->lm_head.off;
                 const size_t q5k_row_b = q4_row_size(Q4_TYPE_Q5_K, Q4_D); // 8 * 176 = 1408 B
@@ -9520,29 +9523,41 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                         }
                     }
                 });
-                int wfd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                bool ok = (wfd >= 0);
-                if (ok) {
-                    size_t off = 0;
-                    while (off < expected_sz) {
-                        size_t chunk = std::min<size_t>(4ULL * 1024ULL * 1024ULL, expected_sz - off);
-                        ssize_t nw = ::write(wfd, out_base + off, chunk);
-                        if (nw <= 0) { ok = false; break; }
-                        off += (size_t)nw;
+                if (no_cache_mut) {
+                    id<MTLBuffer> db = [eng->dev newBufferWithBytes:out_base length:map_len options:MTLResourceStorageModeShared];
+                    ::free(out_base);
+                    if (db) {
+                        s->buf_draft_q40   = db;
+                        s->draft_q40_vocab = Vd;
+                        printf("[q4h_m4] Built in-memory SoA Q4_0 73K draft head (%.1f MiB, Q4H_NO_CACHE_MUTATIONS=1; no disk write) in %.2fs\n",
+                               expected_sz / (1024.0 * 1024.0), CFAbsoluteTimeGetCurrent() - tq0);
+                        fflush(stdout);
                     }
-                    if (ok) ::fsync(wfd);
-                    ::close(wfd);
-                }
-                ::free(out_base);
-                if (ok) {
-                    ::rename(tmp_path.c_str(), cache_path.c_str());
-                    printf("[q4h_m4] Built 0-MB mmap SoA Q4_0 73K draft head (%.1f MiB) in %.2fs\n",
-                           expected_sz / (1024.0 * 1024.0), CFAbsoluteTimeGetCurrent() - tq0);
-                    fflush(stdout);
+                } else {
+                    int wfd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    bool ok = (wfd >= 0);
+                    if (ok) {
+                        size_t off = 0;
+                        while (off < expected_sz) {
+                            size_t chunk = std::min<size_t>(4ULL * 1024ULL * 1024ULL, expected_sz - off);
+                            ssize_t nw = ::write(wfd, out_base + off, chunk);
+                            if (nw <= 0) { ok = false; break; }
+                            off += (size_t)nw;
+                        }
+                        if (ok) ::fsync(wfd);
+                        ::close(wfd);
+                    }
+                    ::free(out_base);
+                    if (ok) {
+                        ::rename(tmp_path.c_str(), cache_path.c_str());
+                        printf("[q4h_m4] Built 0-MB mmap SoA Q4_0 73K draft head (%.1f MiB) in %.2fs\n",
+                               expected_sz / (1024.0 * 1024.0), CFAbsoluteTimeGetCurrent() - tq0);
+                        fflush(stdout);
+                    }
                 }
             }
         }
-        int rfd = ::open(cache_path.c_str(), O_RDONLY);
+        int rfd = s->buf_draft_q40 ? -1 : ::open(cache_path.c_str(), O_RDONLY);
         if (rfd >= 0) {
             size_t map_len = (expected_sz + 16383ULL) & ~16383ULL;
             void *rp = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, rfd, 0);
