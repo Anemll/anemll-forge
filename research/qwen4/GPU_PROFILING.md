@@ -30,6 +30,7 @@ git checkout qwen4-35B && git pull
 |---|---|---|
 | `--build` | off | Builds Release `AnemllForgeMac.app` via `xcodebuild` (no signing needed) before profiling |
 | `--app <path>` | auto | Path to `AnemllForgeMac.app` or the `AnemllForgeMac` binary |
+| `--weights-dir <dir>` | auto | Model weights directory (sets `ANEMLL_FORGE_DATA_DIR`; auto-detects sandboxed custom weights path if unset) |
 | `--out <dir>` | `./forge_profile_<chip>_<ts>` | Directory for raw logs, `SUMMARY.md`, and `profile_results.json` |
 | `--cool <sec>` | `45` | Cooldown rest between runs to avoid thermal throttling (use `60` on laptops, `0` for quick tests) |
 | `--quick` | off | Fast ~2 min run (`c11`, `prefill4k`, `prefill16k`, plus GPU stage profiles; sets `--cool 10 --no-64k`) |
@@ -37,6 +38,10 @@ git checkout qwen4-35B && git pull
 | `--kv-only <fmt>` | both | Restrict Phase 1/2 to `fp16` or `kv8` |
 | `--mtp <n>` | `7` | Primary MTP speculative draft depth |
 | `--qsa-rep` | off | Adds 5× repeat micro-profiles at 64K (`Q4H_QSA_REP=1/2/4`: index scores, block select, sparse attend) |
+| `--ultra-ab` | off | Appends Phase 4: standalone GPU microbench, alternating decode A/B (`NSG`, `M6_LAYOUT`, `VROW`, margins), `SPLIT_COMMIT` interval trace, and prefill A/B |
+| `--ultra-ab-only` | off | Runs **only** Phase 4 (skips Phases 1–3 clean decode/prefill sweeps & 40L/MTP stage breakdown; use for targeted kernel A/B retests) |
+| `--ab-rounds <n>` | `3` | Alternating rounds for Phase 4 decode A/B (`1` when `--quick` is set) |
+| `--powermetrics` | off | With `--ultra-ab*`: samples GPU clock MHz via `sudo powermetrics --samplers gpu_power` (requires interactive `sudo` or NOPASSWD) |
 | `--submit` | off | Submits `SUMMARY.md` as a GitHub issue via `gh` (or copies to clipboard + prints issue URL) |
 | `--dry-run` | off | Prints every command without executing |
 
@@ -51,6 +56,17 @@ git checkout qwen4-35B && git pull
    - Close heavy GPU apps (games, video renders, other local LLM servers).
    - Keep `--cool 45` (or `--cool 60` on MacBooks) for published numbers — back-to-back runs without cooldown can drop both Forge and Splash by up to 35% even while macOS reports `thermal=nominal`.
 3. **Commit provenance:** Prefer running on a clean checkout of `qwen4-35B` (`git rev-parse --short HEAD` is recorded automatically in the report).
+4. **Custom / external weights directories (important with `--build`):**
+   - The signed macOS app stores custom weights folders (e.g. `/Volumes/Models/forge-weights`) inside the App Sandbox container plist (`~/Library/Containers/com.anemll.forge/Data/Library/Preferences/com.anemll.forge.plist`).
+   - `--build` compiles an **unsandboxed** binary (`CODE_SIGNING_ALLOWED=NO`). `profile_mac_gpu.sh` automatically checks the sandbox container plist and exports `ANEMLL_FORGE_DATA_DIR`, or you can pass `--weights-dir /path/to/forge-weights` (or `ANEMLL_FORGE_DATA_DIR=...`) explicitly.
+   - If your weights live on an external SSD and the Mac just rebooted, mount the volume first (`diskutil list` / `diskutil mount <disk>`).
+5. **Running over remote SSH:**
+   - **Active GUI session required:** `AnemllForgeMac` is an AppKit GUI app (`NSApplicationMain`). Make sure a user is logged into the macOS desktop (`who | grep console`); launching over SSH before desktop login can hang silently on WindowServer (`ClientCallsAuxiliary: Connection interrupted`).
+   - **`--powermetrics` over SSH:** `sudo powermetrics` needs an interactive TTY (`ssh -t` or a local Terminal) or a `NOPASSWD` sudoers entry for `/usr/bin/powermetrics`. Over non-interactive SSH without passwordless `sudo`, `--powermetrics` logs a warning and skips GPU clock sampling while the rest of Phase 4 runs normally.
+6. **Choosing generic vs `--ultra-ab-only` vs `--ultra-ab`:**
+   - **Generic (default):** Phases 1–3 — full baseline decode (`fp16`/`kv8`, `MTP5`/`MTP7`), prefill (`4K`/`16K`/`64K`), and 40L/MTP stage profiles.
+   - **`--ultra-ab-only`:** Phase 4 only — skips Phases 1–3; runs standalone GPU microbench, alternating decode kernel/margin A/B, `SPLIT_COMMIT` interval trace, and prefill A/B. *(Note: Phase 4e `Q4H_I8_PREFILL` variants only affect NAX GPUs M5/M6+; on M1–M4 `NAX=0` they run the same FP16 prefill path.)*
+   - **`--ultra-ab`:** Runs all Phases 1–4 in one report.
 
 ---
 
@@ -188,14 +204,17 @@ Pick whichever channel is easiest — **`SUMMARY.md` already embeds `profile_res
 
 If you are an AI agent asked to profile ANEMLL Forge on a user's Mac and submit or analyze the results, follow these exact steps:
 
-1. **Verify checkout & hardware:**
+1. **Verify checkout, desktop session, weights & hardware:**
    ```bash
    git fetch origin qwen4-35B && git checkout qwen4-35B && git pull --ff-only
    sysctl -n machdep.cpu.brand_string hw.memsize
    system_profiler SPDisplaysDataType | grep -E "Chipset Model|Total Number of Cores|Metal Support"
    pmset -g | grep -E "lowpowermode|powermode"
+   who | grep console || echo "WARN: no GUI desktop session logged in"
    ```
    - Warn the user if `lowpowermode` is `1` or if running on battery power.
+   - If running over SSH and weights are on an external volume, verify the volume is mounted (`ls /Volumes`) and pass `--weights-dir <path>` (or rely on `profile_mac_gpu.sh`'s sandbox-plist auto-detection).
+   - Note that `SUMMARY.md` automatically compacts embedded JSON if it would exceed GitHub's 65,536-character issue limit, while `profile_results.json` on disk always stays full and untruncated.
 2. **Run the profiler (non-interactive):**
    - For a full profile on `>= 48 GB` Macs (e.g., M5 Max / M5 Ultra):
      ```bash

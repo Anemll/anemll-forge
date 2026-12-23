@@ -13,6 +13,7 @@
 # Options:
 #   --app <path>       Path to AnemllForgeMac binary or .app bundle
 #                      (auto-detects /Applications/AnemllForgeMac.app and ~/Applications/AnemllForgeMac.app)
+#   --weights-dir <d>  Model weights directory (sets ANEMLL_FORGE_DATA_DIR; auto-detects sandboxed custom dir)
 #   --build            Build Release AnemllForgeMac from this checkout before running
 #   --out <dir>        Output directory (default: ./forge_profile_<chip>_<timestamp>)
 #   --cool <sec>       Cooldown seconds between benchmark runs (default: 45; use 0 for quick smoke)
@@ -40,6 +41,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 APP_BIN=""
+WEIGHTS_DIR="${ANEMLL_FORGE_DATA_DIR:-}"
 DO_BUILD=0
 OUT_DIR=""
 COOL_SEC=45
@@ -56,13 +58,14 @@ DO_SUBMIT=0
 DRY_RUN=0
 
 usage() {
-    sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --app)           APP_BIN="$2"; shift 2 ;;
+        --weights-dir)   WEIGHTS_DIR="$2"; shift 2 ;;
         --build)         DO_BUILD=1; shift ;;
         --out)           OUT_DIR="$2"; shift 2 ;;
         --cool)          COOL_SEC="$2"; shift 2 ;;
@@ -121,6 +124,55 @@ if [[ -z "$OUT_DIR" ]]; then
     OUT_DIR="$(pwd)/forge_profile_${CHIP_SLUG}_${STAMP}"
 fi
 mkdir -p "$OUT_DIR"
+
+# ---------------------------------------------------------------------------
+# 1b. Weights directory auto-detection (unsandboxed --build vs sandboxed app)
+# ---------------------------------------------------------------------------
+has_qwen4_weights() {
+    local d="$1"
+    [[ -n "$d" && -d "$d" && -f "$d/small_weights.bin" ]]
+}
+
+if [[ -z "$WEIGHTS_DIR" ]]; then
+    # Check standard unsandboxed locations first, then fall back to the App Sandbox container plist/dir.
+    UNSANDBOXED_DEFAULT="$HOME/Library/Application Support/AnemllForge"
+    UNSANDBOXED_CUSTOM="$(defaults read com.anemll.forge q4_macos_custom_weights_dir 2>/dev/null || true)"
+    SANDBOX_PLIST="$HOME/Library/Containers/com.anemll.forge/Data/Library/Preferences/com.anemll.forge.plist"
+    SANDBOX_CUSTOM=""
+    if [[ -f "$SANDBOX_PLIST" ]]; then
+        SANDBOX_CUSTOM="$(defaults read "$SANDBOX_PLIST" q4_macos_custom_weights_dir 2>/dev/null || true)"
+    fi
+    SANDBOX_DEFAULT="$HOME/Library/Containers/com.anemll.forge/Data/Library/Application Support/AnemllForge"
+
+    if has_qwen4_weights "$UNSANDBOXED_CUSTOM"; then
+        WEIGHTS_DIR="$UNSANDBOXED_CUSTOM"
+    elif has_qwen4_weights "$UNSANDBOXED_DEFAULT"; then
+        WEIGHTS_DIR="$UNSANDBOXED_DEFAULT"
+    elif has_qwen4_weights "$SANDBOX_CUSTOM"; then
+        WEIGHTS_DIR="$SANDBOX_CUSTOM"
+        echo "[WEIGHTS] Auto-detected sandboxed custom weights dir: $WEIGHTS_DIR"
+    elif has_qwen4_weights "$SANDBOX_DEFAULT"; then
+        WEIGHTS_DIR="$SANDBOX_DEFAULT"
+        echo "[WEIGHTS] Auto-detected sandboxed default weights dir: $WEIGHTS_DIR"
+    elif [[ -n "$SANDBOX_CUSTOM" && ! -d "$SANDBOX_CUSTOM" ]]; then
+        echo "WARN: Sandboxed custom weights dir is configured as '$SANDBOX_CUSTOM' but does not exist (external volume unmounted?)." >&2
+    fi
+fi
+
+if [[ -n "$WEIGHTS_DIR" ]]; then
+    WEIGHTS_DIR="${WEIGHTS_DIR/#\~/$HOME}"
+    if (( DRY_RUN == 0 )) && [[ ! -d "$WEIGHTS_DIR" ]]; then
+        echo "ERROR: Weights directory not found: $WEIGHTS_DIR" >&2
+        echo "If weights live on an external SSD, mount the volume first (e.g. 'diskutil list' / 'diskutil mount <disk>')." >&2
+        exit 1
+    fi
+    export ANEMLL_FORGE_DATA_DIR="$WEIGHTS_DIR"
+fi
+
+# Warn early if running over headless SSH with no desktop GUI login (AppKit app requires a WindowServer session)
+if ! who 2>/dev/null | awk '$2 == "console" { found=1 } END { exit !found }'; then
+    echo "WARN: No active macOS desktop ('console') login detected. AnemllForgeMac is an AppKit app and may hang over SSH until a user logs into the GUI session." >&2
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Locate or build AnemllForgeMac binary
@@ -184,6 +236,9 @@ echo "  GPU:      $GPU_INFO"
 echo "  macOS:    $OS_VER ($OS_BUILD)"
 echo "  Commit:   $GIT_SHA ($GIT_BRANCH, dirty=$GIT_DIRTY)"
 echo "  Binary:   $APP_BIN"
+if [[ -n "${ANEMLL_FORGE_DATA_DIR:-}" ]]; then
+    echo "  Weights:  $ANEMLL_FORGE_DATA_DIR"
+fi
 echo "  Cache:    ${MOE_CACHE_MIB} MiB | MTP=${MTP_DEPTH} | Cool=${COOL_SEC}s | Quick=${QUICK} | Skip64K=${SKIP_64K} | UltraAB=${DO_ULTRA_AB}(only=${ULTRA_AB_ONLY},rounds=${AB_ROUNDS},pm=${DO_POWERMETRICS})"
 echo "  Output:   $OUT_DIR"
 echo "========================================================================"
@@ -1170,12 +1225,17 @@ if u4_micro or u4_pm or u4_dec_logs or u4_iv_logs or u4_pf_logs:
                              f"gaps {[med(lambda c, i=i: c[1][i + 1][0] - c[1][i][1]) for i in range(k - 1)]}, last buffer to end {med(lambda c: c[0] - c[1][-1][1])}")
                 lines.append("")
             lines.append("```text")
-            # Keep summary lines + first 20 IV lines in markdown to stay compact
+            # Keep summary lines + representative IV lines (cap lower for wide multi-buffer traces to stay within GitHub's 65 KB issue limit)
+            max_iv_md = 4 if (cycles and k > 16) else 20
             shown = 0
+            iv_total = sum(1 for ln in iv_lines if "[q4h_m4] IV " in ln)
             for ln in iv_lines:
                 if "[q4h_m4] IV " in ln:
-                    if shown < 20:
+                    if shown < max_iv_md:
                         lines.append(ln)
+                        shown += 1
+                    elif shown == max_iv_md:
+                        lines.append(f"... ({iv_total - max_iv_md} additional IV lines in profile_results.json) ...")
                         shown += 1
                 else:
                     lines.append(ln)
@@ -1232,17 +1292,39 @@ with open(json_path, "w") as f:
     json.dump(payload, f, indent=2)
     f.write("\n")
 
-lines.append("## Machine-Readable JSON (`profile_results.json`)")
-lines.append("<details>")
-lines.append("<summary>Click to expand profile_results.json</summary>")
-lines.append("")
-lines.append("```json")
-lines.append(json.dumps(payload, indent=2))
-lines.append("```")
-lines.append("</details>")
+# Keep SUMMARY.md within GitHub's 65,536-character issue body limit (profile_results.json on disk stays full/untruncated).
+GH_LIMIT = 63500
+def render_summary(embed_obj, compact=False):
+    jtxt = json.dumps(embed_obj, separators=(",", ":")) if compact else json.dumps(embed_obj, indent=2)
+    note = " (compact; full untruncated JSON in profile_results.json)" if compact else ""
+    tail = [
+        "## Machine-Readable JSON (`profile_results.json`)",
+        "<details>",
+        f"<summary>Click to expand profile_results.json{note}</summary>",
+        "",
+        "```json",
+        jtxt,
+        "```",
+        "</details>",
+    ]
+    return "\n".join(lines + tail) + "\n"
+
+summary_text = render_summary(payload, compact=False)
+if len(summary_text) > GH_LIMIT:
+    import copy
+    slim = copy.deepcopy(payload)
+    iv_map = slim.get("ultra_ab", {}).get("split_commit_iv", {})
+    for v in iv_map.values():
+        if isinstance(v, dict) and isinstance(v.get("iv_sample"), list):
+            total = len(v["iv_sample"])
+            non_iv = [ln for ln in v["iv_sample"] if "[q4h_m4] IV " not in ln]
+            iv_first = [ln for ln in v["iv_sample"] if "[q4h_m4] IV " in ln][:2]
+            v["iv_sample"] = iv_first + non_iv
+            v["iv_sample_truncated_from"] = total
+    summary_text = render_summary(slim, compact=True)
 
 with open(summary_path, "w") as f:
-    f.write("\n".join(lines) + "\n")
+    f.write(summary_text)
 PY
 
 ISSUE_TITLE="GPU Profile: ${CHIP_BRAND} (${RAM_GB} GB) @ ${GIT_SHA}"
