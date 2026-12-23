@@ -75,20 +75,12 @@ All four chips were 100% bit-exact between `CONC=1` and `CONC=0`.
   - `Q4H_M6_LAYOUT=1` promoted to M5 Max (`s->is_wide_gpu && !s->is_ultra`, `-0.15..-0.25 ms/cyc`).
   - Pure-GPU decode Swift fast-path (`037c0a9`, `-52 µs`) and macOS CLI App Nap suppression (`PlatformApp.setIdleTimerDisabled(true)` + `-NSAppSleepDisabled YES`, `0ae7150`).
 
-### 2.5 Apple M4 Sparse QSA + `m3u_opt` & The `< 36 GB` Persistent Residency Cliff (`58f93e5`)
-- **Problem:** Before `58f93e5`, `s->is_m3_ultra` checked only `M3 Ultra`, `M1/M2`, and `A18`, excluding **Apple M4**. As a result, M4 Pro ran dense `O(N²)` attention (`draft_index=0`, `241.7 tok/s` 18K FP16 / `305.1 tok/s` 18K KV8).
-- **Discovery During Live M4 Pro 24 GB Testing:** Simply adding `[gname containsString:@"M4"]` to `s->is_m3_ultra` boosted 18K prefill `2.5–3.0×`, **but** regressed decode from `~95 tok/s` down to **`~20 tok/s`**. Telemetry pinpointed the cause:
-  ```
-  [q4h_m4] M3U persistent residency set: ... 13.3 GiB wired
-  ```
-  Wiring `13.3 GiB` into a persistent `MTLResidencySet` on a `24 GB` unified-memory Mac saturated the macOS GPU wired-memory ceiling (`~70%` of RAM), forcing page-table / memory thrashing on every decode step.
-- **Fix (`58f93e5`):** Gated default `Q4H_M3U_RESIDENCY` to **`physicalMemory >= (36ULL << 30)`** (`36 GiB+`, keeping persistent residency ON for `48–512 GB` M3/M4 Max & Ultra systems while keeping `24–32 GB` Macs un-wired).
-- **Result on `24 GB` M4 Pro (`h16s`):**
-  - `18K` FP16 prefill: **`241.7 → 549.9–727.0 tok/s` (`2.3–3.0×`)**
-  - `18K` KV8 prefill: **`305.1 → 733.7–751.0 tok/s` (`2.4–2.5×`)**
-  - Post-18K Turn-1 decode: **`23.3 → 89.1 tok/s` (FP16) / `21.4 → 106.2–119.9 tok/s` (KV8, `5.0–5.6×`)**
-  - Post-18K Turn-2 decode: **`42.6 → 60.6–130.8 tok/s` (FP16) / `76.1 → 117.7–137.5 tok/s` (KV8)**
-  - `4/4 PASSKEY PASS`, `draft_index > 0`, and bit-for-bit identical correctness hashes to 60-core M3 Ultra (`96 GB`).
+### 2.5 Apple M3/M4 & A17 Pro Sparse QSA + `m3u_opt`, `< 36 GB` Residency Guard & iOS `v0.2.5` Decode Kernels
+- **M4 / M3 Base-Pro-Max Omission & `< 36 GB` Residency Cliff (`58f93e5` + follow-up):** Before `v0.2.5`, `s->is_m3_ultra` checked only `M3 Ultra`, `M1/M2`, and `A18`, excluding **Apple M4**, **M3 Base / M3 Pro / M3 Max**, and **Apple A17 Pro**. Adding `M4` initially boosted 18K prefill `2.5–3.0×` on 24 GB M4 Pro but regressed decode `95 → 20 tok/s` because the `13.3 GiB` persistent `MTLResidencySet` saturated the 24 GB GPU wired-memory ceiling. Gating default `Q4H_M3U_RESIDENCY` to **`physicalMemory >= (36ULL << 30)`** restored full decode (`106–138 tok/s`) while keeping `550–751 tok/s` 18K prefill (`2.3–3.0×` FP16 / `2.4–2.5×` KV8, `4/4 PASSKEY PASS`, bit-identical hashes to M3 Ultra) and made enabling `M3` safe on 16–32 GB M3/M3 Pro Macs as well.
+- **Apple A17 Pro (`iPhone 15 Pro / 15 Pro Max`, `h16p`, 6-core Apple9, 8 GB) & iOS `ios_decode_opt`:**
+  - Extending `s->is_a18_mac` to `A17` unlocked Apple9 `m3u_opt` (`m3u_banked_f16` SLRU MoE prefill, 4-tok/TG KV8 QSA prefill, top-512 sparse QSA, pipelined-12 GDN), `Q4H_A18_AMX=1` CPU AMX prefill offload (`+50%` alone: `120.59 → 180.94 tok/s`), `Q4_MMA_HALF_B=1`, and small-Apple9 dense geometry — jumping `prefill4k` **`106.29 → 180.94 tok/s` (`+70.2%`, bit-exact `PASSKEY PASS`, `10.08 GB` read)** even at `thermal=fair`.
+  - Enabling `HEAD1B` (`65.6 MB`) + zero-extra-RAM `v0.2.5` decode kernels (`GDN_CONV_FUSE`, `VROW`, `HC_VROW`, `MTP_GATE`, `MTP_EARLY`, `QSA_SORTED`) at uncompensated `2048 MiB` SLRU hit an 8 GB XNU compressor spike on Run 2 (`fp=2,831 MB`, `comp=1,102 MB`, `max_cyc=3.69 s`). Compensating SLRU by **`-128 MiB`** (`2048 → 1920 MiB` CLI / `2.75 GB` GUI, `EH_Q8=0`, `.kv8` default) eliminated every spike (`fp=2,690 MB`, `comp=533 MB`, `max_cyc=476.4 ms`), slashed `HeadWall` **`4.7×` (`30.2 → 6.4 ms`)**, and jumped warm `c11` **`6.25 → 11.21 tok/s` (`+79.4%`)** and `tetris` to **`13.29 tok/s`** (bit-exact).
+  - On **iPhone Duo (`A20 Pro h19p`, 12 GB)**, the same zero-RAM `v0.2.5` decode kernels (`s->ios_decode_opt`) boosted cold `c11` **`25.36 → 27.35 tok/s` (`+7.85%`, `-14%` CPU, bit-exact `bea860c0`)** and cut warm `med_cyc` **`89.1 → 85.0 ms` (`-4.1 ms/cyc`)**.
 
 ### 2.6 Fail-Closed Cache-Safe CLI Guard (`-no_cache_mutations`) & Standardized Harnesses
 - **Commits & Code:** `bdbf70e`, `970276e`, `425a74e` · [`App.swift`](ios_qwen4_verify/AnemllForge/App.swift), [`HybridEngine.swift`](ios_qwen4_verify/AnemllForge/HybridEngine.swift), [`ModelDownloader.swift`](ios_qwen4_verify/AnemllForge/ModelDownloader.swift), [`Qwen4VisionEncoder.swift`](ios_qwen4_verify/AnemllForge/Qwen4VisionEncoder.swift), [`profile_mac_gpu.sh`](profile_mac_gpu.sh), [`bench_m5u_session.sh`](bench_m5u_session.sh).
@@ -101,22 +93,23 @@ All four chips were 100% bit-exact between `CONC=1` and `CONC=0`.
 
 ## 3. Environment Variable & Hardware-Guard Default Matrix (`v0.2.5`)
 
-| Env Var | M1 (Res) | M2 (Res) | M3 Ultra | M4 / M4 Pro | Base M5 | M5 Max | M5 Ultra | M6 | Neo (`A18` 8 GB) | iOS Duo (`A20`) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Q4H_GPU_CHAIN` | **1** | 0 *(opt-in)* | **1** | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | 0 |
-| `Q4H_GDN_CONV_FUSE` | **1** | **1** | **1** | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | 0 |
-| `Q4H_MTP_EARLY` / `GATE` | **1** | **1** | **1** | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | 0 |
-| `Q4H_RESIDENT_CONC` | **1** | **1** | **1** | **1** | **1** | **1** | **1** | **1** | 1 | 1 |
-| `Q4H_M3U_OPT` / Sparse QSA | **1** | **1** | **1** | **1** | NAX | NAX | NAX | NAX | **1** | NAX |
-| `Q4H_M3U_RESIDENCY` | `>=36G` | `>=36G` | **1** (`>=36G`) | **`>=36G`** *(0 on 24G)* | n/a | n/a | n/a | n/a | 0 | n/a |
-| `Q4H_RESIDENT_PF_CAP` | `4224` | `4224` | `4224` | `4224` | `4224` | `4224` | **`8192`** (`>=64G`) | `4224` | `4224` | SLRU |
-| `Q4H_I8_PREFILL` (`T>=2K`) | 0 | 0 | 0 | 0 | **7** | **7** | **7** | **7** | 0 | 0 |
-| `Q4H_HC_VROW` max `T` | `<=4` | `<=4` | `<=4` | `<=4` *(Res)* | `<=4` | **`<=2`** | **`<=2`** | `<=4` | 0 | 0 |
-| `Q4H_DENSE_NSG` | `4` | `4` | `4` | `4` | `4` | `4` | **`8`** | `4` | `8` | `0` (auto) |
-| `Q4H_M6_LAYOUT` | 0 | 0 | 0 | 0 | 0 | **1** | 0 | **1** | 0 | 0 |
-| `Q4H_HEAD1B` | **1** | **1** | **1** | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | **1** (`>=12G`) |
-| MTP stop margins (`min/hi`) | **`1.2/2.8`** | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | **`1.4/2.8`** | **`1.4/3.0`** | `0.6/1.4` | `0.6/1.4` |
-| `Q4H_GDN_PIPE12_W16` / `REC_W8` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Env Var | M1 (Res) | M2 (Res) | M3 (All) | M4 / M4 Pro | Base M5 | M5 Max | M5 Ultra | M6 | Neo (`A18` 8 GB) | iOS `A17/A18` (8 GB) | iOS `A19/A20` (12 GB) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Q4H_GPU_CHAIN` | **1** | 0 *(opt-in)* | **1** *(Res)* | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | 0 | 0 |
+| `Q4H_GDN_CONV_FUSE` | **1** | **1** | **1** *(Res)* | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | **1** | **1** |
+| `Q4H_MTP_EARLY` / `GATE` | **1** | **1** | **1** *(Res)* | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | **1** | **1** |
+| `Q4H_VROW` / `HC_VROW` | **1** (`<=4`) | **1** (`<=4`) | **1** (`<=4`) | **1** (`<=4`) | **1** (`<=4`) | **1** (`HC<=2`) | **1** (`HC<=2`) | **1** (`<=4`) | 0 | **1** (`<=4`) | **1** (`<=4`) |
+| `Q4H_RESIDENT_CONC` | **1** | **1** | **1** | **1** | **1** | **1** | **1** | **1** | 1 | 1 | 1 |
+| `Q4H_M3U_OPT` / Sparse QSA | **1** | **1** | **1** | **1** | NAX | NAX | NAX | NAX | **1** | **1** | NAX |
+| `Q4H_A18_AMX` / `MMA_HALF_B` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | **1** | **1** | 0 |
+| `Q4H_M3U_RESIDENCY` | `>=36G` | `>=36G` | `>=36G` | `>=36G` *(0 on 24G)* | n/a | n/a | n/a | n/a | 0 | n/a | n/a |
+| `Q4H_RESIDENT_PF_CAP` | `4224` | `4224` | `4224` | `4224` | `4224` | `4224` | **`8192`** (`>=64G`) | `4224` | `4224` | SLRU | SLRU |
+| `Q4H_I8_PREFILL` (`T>=2K`) | 0 | 0 | 0 | 0 | **7** | **7** | **7** | **7** | 0 | 0 | 0 |
+| `Q4H_DENSE_NSG` | `4` | `4` | `4` | `4` | `4` | `4` | **`8`** | `4` | `8` | `8` | `0` (auto) |
+| `Q4H_M6_LAYOUT` | 0 | 0 | 0 | 0 | 0 | **1** | 0 | **1** | 0 | 0 | 0 |
+| `Q4H_HEAD1B` | **1** | **1** | **1** *(Res)* | **1** *(Res)* | **1** | **1** | **1** | **1** | 0 | **1** (`1920M`) | **1** (`4416M`) |
+| MTP stop margins (`min/hi`) | **`1.2/2.8`** | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` | **`1.4/2.8`** | **`1.4/3.0`** | `0.6/1.4` | `0.6/1.4` | `0.6/1.4` |
+| `Q4H_GDN_PIPE12_W16` / `REC_W8` | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 
 *(Note: `(Res)` means `all_experts_resident == true`, i.e., `>= 24 GB` resident mode. `Q4H_I8_PREFILL=15` adds the opt-in FP16 NAX router bit `8` on top of default `7` = MoE + dense + mHC mix.)*
 

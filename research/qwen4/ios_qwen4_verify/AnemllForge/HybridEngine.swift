@@ -56,8 +56,9 @@ let hybridTetrisShortcut = "Make a game of tetris in HTML"
 // with the expert cache. Leave extra headroom on the ~6.44 GB iOS budget.
 let hybridDefaultExpertCapMiB: Int = {
     let hw = HardwareProfile.current()
-    if hw.isMac && hw.physicalRamGB < 10.0 {
-        return 1792
+    if hw.physicalRamGB < 10.0 {
+        // 8 GB MacBook Neo (A18 Pro): 1792 MiB; 8 GB iOS (A17 Pro / A18): 1920 MiB (-128 MiB compensated for 65.6 MB HEAD1B)
+        return hw.isMac ? 1792 : 1920
     }
     let limitMB = hybridPhysFootprintMBPublic() + hybridAvailMemMBPublic()
     if limitMB > 0 && limitMB < 6700 {

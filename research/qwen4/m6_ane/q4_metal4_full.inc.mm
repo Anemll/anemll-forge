@@ -2163,7 +2163,8 @@ struct q4_m4_state {
     // 4K prefill 1,228 -> 1,505 tok/s). The FP16 weight cache stays off on the M6: no gain there, 2.8 GB more footprint.
     bool                         nax_resident_opt    = false;
     bool                         resident_decode_opt = false; // NAX + non-NAX resident Macs (M1/M2/M3/M4/M5/M6): hardware-agnostic v0.2.4 decode wins
-    bool                         gpu_chain_default   = false; // Default GPU chaining ON only on tested resident Macs (M1/M3/M5/M6); M2/M4 opt-in via Q4H_GPU_CHAIN=1
+    bool                         ios_decode_opt      = false; // iOS A17/A18 (8 GB, 1920 MiB SLRU) & 12 GB+ iOS NAX (A19/A20): verified zero-RAM v0.2.5 decode kernels + compensated HEAD1B
+    bool                         gpu_chain_default   = false; // Default GPU chaining ON only on tested resident Macs (M1/M3/M4/M5/M6); M2 opt-in via Q4H_GPU_CHAIN=1
     int                          i8_prefill          = 0;     // M6: INT8 prefill products (Q4H_I8_PREFILL bits: 1 experts, 2 dense, 4 mHC mix, 8 FP16 router)
     id<MTLComputePipelineState>  pso_i8_quant = nil, pso_i8_quant_f16 = nil, pso_i8_dense = nil, pso_i8_deq[32] = {}, pso_i8_pack = nil, pso_i8_gu[32] = {}, pso_i8_down[32] = {}, pso_i8_hc_comb[3] = {}, pso_i8_hc_down = nil, pso_i8_hc_up = nil, pso_pf_router = nil;
     id<MTLBuffer>                buf_i8_x = nil, buf_i8_w = nil, buf_i8_moe = nil, buf_i8_hc = nil;
@@ -8457,10 +8458,14 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->is_wide_gpu = !eng->has_nax || [gname containsString:@"Max"] || s->is_ultra;
         s->nax_resident_opt = eng->has_nax && eng->all_experts_resident &&
                               (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
-        s->is_a18_mac  = !eng->has_nax && [gname containsString:@"A18"];
+        s->is_a18_mac  = !eng->has_nax && ([gname containsString:@"A18"] || [gname containsString:@"A17"]);
         s->is_m1_mac   = !eng->has_nax && ([gname containsString:@"M1"] || [gname containsString:@"M2"]);
-        s->is_m3_ultra = !eng->has_nax && (([gname containsString:@"M3"] && [gname containsString:@"Ultra"]) || [gname containsString:@"M4"] || s->is_m1_mac || s->is_a18_mac);
+        s->is_m3_ultra = !eng->has_nax && ([gname containsString:@"M3"] || [gname containsString:@"M4"] || s->is_m1_mac || s->is_a18_mac);
         s->resident_decode_opt = s->nax_resident_opt || (!eng->has_nax && eng->all_experts_resident && !s->is_a18_mac);
+#if TARGET_OS_IPHONE
+        const bool ios_nax_12g_init = eng->has_nax && [NSProcessInfo processInfo].physicalMemory >= (10ULL << 30);
+        s->ios_decode_opt = s->is_a18_mac || ios_nax_12g_init;
+#endif
         // Enable GPU-chained decode by default on tested resident Mac families (M1/M3/M4/M5/M6);
         // keep untested M2 off by default until validated (opt-in via Q4H_GPU_CHAIN=1).
         const bool chain_tested_mac = [gname containsString:@"M1"] || [gname containsString:@"M3"] ||
@@ -8477,13 +8482,13 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         // FP32 MoE router stays exact at all T; bit 8 FP16 router remains opt-in via Q4H_I8_PREFILL=15)
         s->i8_prefill = eng->has_nax ? (i8 ? atoi(i8) : (s->nax_resident_opt ? 7 : 0)) : 0;
         if (s->i8_prefill) m4_build_i8_prefill(eng, s);
-        // M3 Ultra, M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A18 Pro (non-NAX)
+        // M3/M4 family (Apple9), M1/M2 family (Apple7/Apple8: Mac, iPad, Vision Pro M2), and Apple A17 Pro / A18 (non-NAX)
         const char *amx_env = getenv("Q4H_A18_AMX");
         s->a18_amx = amx_env ? (atoi(amx_env) != 0) : s->is_a18_mac;
         if (s->a18_amx) {
             s->amx_q   = dispatch_queue_create("com.anemll.qwen4.a18_amx", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
             s->amx_grp = dispatch_group_create();
-            printf("[q4h_m4] Apple A18 Pro heterogeneous CPU AMX (Accelerate) offload ON (Q4H_A18_AMX=1)\n");
+            printf("[q4h_m4] Apple A17/A18 heterogeneous CPU AMX (Accelerate) offload ON (Q4H_A18_AMX=1)\n");
         }
     }
     s->compact_drafts = s->duo_tail && compact;
@@ -8589,7 +8594,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                     for (int i = 0; i < 32; ++i) ((int8_t *)o)[2 + i] = (int8_t)std::clamp((int)lrintf((float)x[i] * inv), -127, 127);
                 } });
         }
-        if (const char *mg = getenv("Q4H_MTP_GATE"); (mg ? atoi(mg) != 0 : s->resident_decode_opt)) if (auto f = [lib newFunctionWithName:@"q4_mtp_gate"]) {
+        if (const char *mg = getenv("Q4H_MTP_GATE"); (mg ? atoi(mg) != 0 : (s->resident_decode_opt || s->ios_decode_opt))) if (auto f = [lib newFunctionWithName:@"q4_mtp_gate"]) {
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
@@ -8625,7 +8630,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 }
             }
         }
-        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : s->resident_decode_opt)) {
+        if (const char *hv = getenv("Q4H_HC_VROW"); (hv ? atoi(hv) != 0 : (s->resident_decode_opt || s->ios_decode_opt))) {
             // On wide NAX GPUs (M5 Max 40c / M5 Ultra 64-80c), exact-row scalar HC down loses to MMA at T=3..4
             // (+0.42 ms on M5 Max, +0.51..0.62 ms on M5 Ultra at T=4); keep T=2 only unless Q4H_HC_VROW=1 is explicit.
             const int max_t = (hv && atoi(hv) == 1) ? 4 : ((s->is_wide_gpu && eng->has_nax) ? 2 : 4);
@@ -8637,7 +8642,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                 for (int t = 5; t <= 8; ++t) if (auto f = [lib newFunctionWithName:[NSString stringWithFormat:@"hc_down_vrow_wide_%d_2", t]]) n += (s->pso_hc_down_vrow[t] = [eng->dev newComputePipelineStateWithFunction:f error:nil]) != nil;
             }
             printf("[q4h_m4] exact-row hyper-connection kernels: %d of %d (max_t=%d)\n", n, total, max_t); }
-        if (const char *vr = getenv("Q4H_VROW"); (vr ? atoi(vr) != 0 : s->resident_decode_opt) && s->mma_lib) {
+        if (const char *vr = getenv("Q4H_VROW"); (vr ? atoi(vr) != 0 : (s->resident_decode_opt || s->ios_decode_opt)) && s->mma_lib) {
             static const struct { int tp, rows; NSString *tag; } k[] = {{Q4_TYPE_IQ4_XS, 2, @"iq4_xs"}, {Q4_TYPE_Q4_K, 2, @"q4_K"}, {Q4_TYPE_Q5_K, 2, @"q5_K"}, {Q4_TYPE_Q5_K, 3, @"q5_K"},
                                                                         {Q4_TYPE_Q8_0, 2, @"q8_0"}, {Q4_TYPE_Q8_0, 3, @"q8_0"}, {Q4_TYPE_Q8_0, 4, @"q8_0"}};
             for (auto &v : k) if (auto f = [s->mma_lib newFunctionWithName:[NSString stringWithFormat:@"q4_vrow_%@_%d", v.tag, v.rows]]) s->pso_vrow[v.tp][v.rows] = [eng->dev newComputePipelineStateWithFunction:f error:nil];
@@ -8891,7 +8896,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             if (s->pso_gdn_recur_w8) printf("[q4h_m4] Ultra 256-TG decode GDN recurrence on (Q4H_GDN_REC_W8=1)\n");
         }
         const char *gcf = getenv("Q4H_GDN_CONV_FUSE");
-        if (!s->pso_gdn_recur_w8 && (gcf ? (atoi(gcf) != 0) : s->resident_decode_opt)) {
+        if (!s->pso_gdn_recur_w8 && (gcf ? (atoi(gcf) != 0) : (s->resident_decode_opt || s->ios_decode_opt))) {
             s->pso_gdn_conv_recur   = mk("gdn_conv_recur_fused_kernel");
             s->pso_gdn_conv_upd_bak = mk("gdn_conv_update_bak_kernel");
             if (s->pso_gdn_conv_recur && s->pso_gdn_conv_upd_bak)
@@ -9035,7 +9040,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         const char *m3u_sp_env = getenv("Q4H_M3U_QSA_SPARSE");
         if ((s->nax_qsa_sparse || !m3u_sp_env || atoi(m3u_sp_env) != 0) && s->pso_gate_split_reduce) {
             const char *so = getenv("Q4H_QSA_SORTED");   // block lists in a fixed order: repeatable output
-            const bool sel_sorted = (so ? atoi(so) != 0 : s->resident_decode_opt) && s->max_ctx <= 131072;
+            const bool sel_sorted = (so ? atoi(so) != 0 : (s->resident_decode_opt || s->ios_decode_opt)) && s->max_ctx <= 131072;
             printf("[q4h_m4] sparse attention block order: %s (max_ctx %d)\n", sel_sorted ? "sorted" : "as found", (int)s->max_ctx);
             s->pso_m3u_idx_pool       = mk("qsa_index_pool");
             s->pso_m3u_idx_qbatch     = mk("qsa_index_query_batch_m3u");
@@ -9060,14 +9065,9 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_argmax_s2          = mk("argmax_f32_s2");
     {
         const char *h1 = getenv("Q4H_HEAD1B");
-#if TARGET_OS_IPHONE
-        // 12 GB+ iOS NAX (A19 Pro / A20 Pro Duo / M5+ iPad): +17-18% decode (-35% CPU/tok) when paired
-        // with compensated SLRU (4,416 MiB CLI / 4,288 MiB GUI) so the 65.6 MB h1_bits fits without comp spike.
-        const bool ios_nax_12g = eng->has_nax && [NSProcessInfo processInfo].physicalMemory >= (10ULL << 30);
-#else
-        const bool ios_nax_12g = false;
-#endif
-        s->head1b_want = h1 ? atoi(h1) != 0 : (s->resident_decode_opt || ios_nax_12g);
+        // Enabled on resident Macs, 12 GB+ iOS NAX (A19/A20 Duo @ 4,416 MiB SLRU), and 8 GB iOS A17/A18 (@ 1,920 MiB SLRU):
+        // cuts HeadWall 4-5x (30 -> 6.4 ms on A17 Pro) when paired with -128 MiB compensated SLRU.
+        s->head1b_want = h1 ? atoi(h1) != 0 : (s->resident_decode_opt || s->ios_decode_opt);
         if (s->head1b_want) {
             s->pso_h1_rotate = mk("h1_rotate"); s->pso_h1_exact = mk("h1_exact");
             s->pso_h1_best = mk("h1_best"); s->pso_h1_best_draft = mk("h1_best_draft");
@@ -14117,7 +14117,7 @@ int q4h_m4_hybrid_mtp_draft_batch(
     static int s_mtp_early = -1;
     if (s_mtp_early < 0) {
         const char *e = getenv("Q4H_MTP_EARLY");
-        s_mtp_early = e ? atoi(e) : (s->resident_decode_opt ? 1 : 0);
+        s_mtp_early = e ? atoi(e) : ((s->resident_decode_opt || s->ios_decode_opt) ? 1 : 0);
     }
     // Gated: all steps in one command buffer, step k+1 switched off on the GPU by the margin of draft k. `bad` counts dispatches the
     // table cannot express; one of them disables the gate for the session and the step loop below runs instead.

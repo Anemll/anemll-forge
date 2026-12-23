@@ -318,8 +318,9 @@ struct HardwareProfile: Sendable {
             } else if physGB >= 15.0 {
                 maxGB = 7.25
             } else if physGB < 10.0 {
-                // Measured on 8 GB iPhone 15 Pro Max (A17 Pro): 3.25 GB (2048 MiB SLRU) peaks at 15.5 t/s
-                // with 53 MB comp; 3072 MiB SLRU (~4.25 GB) hits 3.5 GB compression thrashing (1.8 t/s).
+                // Measured on 8 GB iPhone 15 Pro Max (A17 Pro): 2.75 GB (1920 MiB SLRU, compensated -128 MiB for
+                // 65.6 MB HEAD1B) delivers 11.21 t/s warm c11 & 13.29 t/s tetris with zero XNU compressor spikes;
+                // 3072 MiB SLRU (~4.25 GB) hits 3.5 GB compression thrashing (1.8 t/s).
                 maxGB = 3.75
             } else {
                 maxGB = max(4.25, min(5.75, (physGB * 0.53 * 4.0).rounded(.down) / 4.0))
@@ -327,12 +328,12 @@ struct HardwareProfile: Sendable {
             if physGB >= 15.0 {
                 recGB = min(maxGB, 5.75)
             } else if physGB < 10.0 {
-                recGB = min(maxGB, 3.25)
+                recGB = min(maxGB, 2.75)
             } else {
                 recGB = min(maxGB, 5.25)
             }
             if maxGB < 4.0 {
-                rawPresets = [2.75, 3.25, 3.5, 3.75]
+                rawPresets = [2.75, 3.0, 3.25, 3.75]
             } else if maxGB >= 7.0 {
                 rawPresets = [5.0, 5.75, 6.5, 7.25]
             } else {
@@ -369,7 +370,7 @@ struct HardwareProfile: Sendable {
         //    - 16 GB+ iPads (98-99.5% warm SLRU): 1 (D1 Adaptive — fastest cold, shuts off warm for zero penalty!)
         //    - 8-12 GB iPhones/iPads: 2 (D1 Always 82%)
         let defaultPrefetch: Int = usesZeroCopyMmap ? 0 : (hasExpandedIpadMem ? 1 : 2)
-        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15d" || arch == "h14c" || arch == "h14d" || arch == "h13c" || arch == "h13d" || family == .m6 || family == .m5)) ? 7 : 5
+        let defaultMtp: Int = (isMac && ramBudget.supportsHardwiredResident && (arch == "h15c" || arch == "h15d" || arch == "h14c" || arch == "h14d" || arch == "h13c" || arch == "h13d" || family == .m4 || family == .m6 || family == .m5)) ? 7 : 5
 
         return HardwareProfile(
             archRaw: arch,

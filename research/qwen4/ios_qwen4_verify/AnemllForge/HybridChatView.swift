@@ -164,7 +164,7 @@ final class HybridChatViewModel: ObservableObject {
             return fmt
         }
         let hw = HardwareProfile.current()
-        return (hw.isMac && hw.physicalRamGB < 10.0) ? .kv8 : .fp16
+        return (hw.physicalRamGB < 10.0) ? .kv8 : .fp16
     }()
     @Published var naxInt8Prefill: Bool = {
         if UserDefaults.standard.object(forKey: "q4_nax_i8_prefill_v1") != nil {
