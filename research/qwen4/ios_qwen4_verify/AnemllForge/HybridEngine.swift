@@ -3799,6 +3799,12 @@ actor Qwen4HybridSession {
         let hw = HardwareProfile.current()
         return hw.family == .m1 && hw.ramBudget.supportsHardwiredResident
     }()
+    private static let isResidentUltraNAX: Bool = {
+        let hw = HardwareProfile.current()
+        guard hw.hasMetalNax && hw.ramBudget.supportsHardwiredResident else { return false }
+        let gpuName = MTLCreateSystemDefaultDevice()?.name ?? ""
+        return gpuName.localizedCaseInsensitiveContains("Ultra")
+    }()
     func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
@@ -3819,6 +3825,7 @@ actor Qwen4HybridSession {
                i + 1 < ProcessInfo.processInfo.arguments.count,
                let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
             if Self.isResidentM6 { return 1.4 } // M6 resident: -3% ms/token against 0.6 / 1.4 (m6_opt/draft_policy.py)
+            if Self.isResidentUltraNAX { return 1.4 } // M5 Ultra resident: won 5/5 prompts (+1.3..1.9% c11/prose/story, +0.6% tetris, #24)
             if Self.isResidentM1 { return 1.2 } // M1 Max resident: steep +3.3 ms/row MoE verify favors tighter stop on c11/prose
             return 0.6 // Lossless confidence-gated MTP early exit (beats llama.cpp Phase 16 C11 52.36 tok/s!)
         }()
@@ -3827,6 +3834,7 @@ actor Qwen4HybridSession {
                i + 1 < ProcessInfo.processInfo.arguments.count,
                let v = Float(ProcessInfo.processInfo.arguments[i + 1]) { return v }
             if Self.isResidentM6 { return max(minMargin, 3.0) }
+            if Self.isResidentUltraNAX { return max(minMargin, 2.8) }
             if Self.isResidentM1 { return max(minMargin, 2.8) }
             return max(minMargin, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
         }()
