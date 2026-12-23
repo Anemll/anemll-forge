@@ -10860,6 +10860,7 @@ kernel void q4_verify_accept_chain_kernel(
         device const uint      *d0_full   [[buffer(14)]],
         device       uint      *d0_cond   [[buffer(15)]],
         constant VerifyChainArgs &a       [[buffer(16)]],
+        device       float     *pend_h    [[buffer(17)]],
         uint tid                          [[thread_index_in_threadgroup]]) {
     threadgroup uint32_t sh_meta[4]; // n_acc, n_keep, bonus_tok, stop_draft
     threadgroup float    sh[256];
@@ -10921,12 +10922,10 @@ kernel void q4_verify_accept_chain_kernel(
     }
 
     device const float *h_row = res_hc + (size_t)n_acc * 8192u;
-    if (!do_d0) {
-        // Save trunk res_hc[n_acc] into unused eh_in[0..8191] before catchup eh_proj overwrites res_hc,
-        // so host can restore eng->pending_h cleanly for multi-turn chat.
-        for (uint i = tid; i < 8192u; i += 256u) eh_in[i] = h_row[i];
-        return;
-    }
+    // Always preserve trunk res_hc[n_acc] into pend_h before catchup eh_proj overwrites res_hc,
+    // so eng->pending_h stays exact even if the turn stops on a non-EOG cutoff or hits remaining==1.
+    for (uint i = tid; i < 8192u; i += 256u) pend_h[i] = h_row[i];
+    if (!do_d0) return;
 
     // Build draft step 0 eh_in [4, 4096] from (bonus_tok, res_hc[n_acc]) matching mtp_step_prep_gpu_kernel.
     device const uint16_t *eb = tok_embd + (size_t)bonus_tok * 2048u;
