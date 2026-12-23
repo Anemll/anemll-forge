@@ -7483,7 +7483,7 @@ static bool m4_append_draft_index(q4h_engine_t *eng, q4_m4_state *s, id<MTLCompu
         [enc setBytes:&pa length:sizeof(pa) atIndex:3];
         [enc setBuffer:eng->buf_mrope_pos offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        if (s->m3u_opt) m4_conc_barrier(enc);
+        m4_conc_barrier(enc);
         idx.pooled_blocks = end_blk;
     }
     return true;
@@ -7497,7 +7497,7 @@ static void m4_draft_attention(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeC
     }
     auto &idx = s->draft_index;
     m4_encode_dense_mm(enc, s, eng->dev, idx.query, eng->buf_cur_f32, 0, idx.query_f32, 0, 1);
-    if (s->m3u_opt) m4_conc_barrier(enc);
+    m4_conc_barrier(enc);
     q4h_ensure_mrope_buf(eng, (int)(qa.pos_start + qa.T + 16));
     [enc setComputePipelineState:idx.normalize];
     [enc setBuffer:idx.query_f32 offset:0 atIndex:0];
@@ -7506,7 +7506,7 @@ static void m4_draft_attention(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeC
     [enc setBytes:&qa length:sizeof(qa) atIndex:3];
     [enc setBuffer:eng->buf_mrope_pos offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    if (s->m3u_opt) m4_conc_barrier(enc);
+    m4_conc_barrier(enc);
     const uint32_t n = idx.filled / 4;
     if (s->m3u_opt && s->pso_m3u_idx_scores_dec && s->pso_m3u_idx_sel_dec) {
         const uint32_t n_al = (n + 3u) & ~3u;
@@ -7530,11 +7530,13 @@ static void m4_draft_attention(q4h_engine_t *eng, q4_m4_state *s, id<MTLComputeC
         [enc setBuffer:idx.pooled offset:0 atIndex:1];
         [enc setBuffer:idx.scores offset:0 atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        m4_conc_barrier(enc);
         [enc setComputePipelineState:idx.select];
         [enc setBuffer:idx.scores offset:0 atIndex:0];
         [enc setBuffer:idx.blocks offset:0 atIndex:1];
         [enc setBytes:&n length:sizeof(n) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        m4_conc_barrier(enc);
     }
     QsaFullArgsHost reduced = qa;
     reduced.pos_start = 2048 + idx.filled % 4 - 1;
@@ -14788,9 +14790,9 @@ int q4h_m4_hybrid_decode_step_chained(
             out_margins[k] = (row >= vocab_rows) ? 0.0f : gmarg[k];
         }
     } else if ((int)out.n_acc >= 0 && (int)out.n_acc < eng->scratch_cap_T) {
-        // Sync pending_h when drafting was gated off (e.g., EOS/limit/ctx) so any fallback step has valid hidden state.
+        // Wave 0 saved trunk res_hc[n_acc] into unused buf_mtp_eh_in[0..8191] before catchup eh_proj touched res_hc.
         memcpy(eng->pending_h.data(),
-               (const float *)eng->buf_res_hc.contents + (size_t)out.n_acc * Q4_HC_DIM,
+               (const float *)eng->buf_mtp_eh_in.contents,
                Q4_HC_DIM * sizeof(float));
     }
     (void)t_cyc0;
