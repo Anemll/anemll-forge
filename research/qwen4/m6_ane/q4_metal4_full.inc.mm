@@ -8586,7 +8586,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
             s->pso_mtp_gate = [eng->dev newComputePipelineStateWithFunction:f error:nil]; const size_t n = (size_t)M4_MAX_VERIFY_T * Q4_GATE_SLOTS * 12;
             s->buf_gate_full = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared]; s->buf_gate_cond = [eng->dev newBufferWithLength:n options:MTLResourceStorageModeShared];
         }
-        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->nax_resident_opt) && s->pso_mtp_gate) {
+        if (const char *gc = getenv("Q4H_GPU_CHAIN"); (gc ? atoi(gc) != 0 : s->resident_decode_opt) && s->pso_mtp_gate) {
             auto fa = [lib newFunctionWithName:@"q4_verify_accept_chain_kernel"];
             auto fc = [lib newFunctionWithName:@"q4_mtp_catchup_eh_kernel"];
             if (fa && fc) {

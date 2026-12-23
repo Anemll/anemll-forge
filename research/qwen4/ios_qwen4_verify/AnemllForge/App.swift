@@ -18,6 +18,7 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
             Self.cliBenchStarted = true
+            PlatformApp.setIdleTimerDisabled(true)
             Task.detached(priority: .userInitiated) {
                 await runFullHybridQwen4Engine { line in
                     print(line)

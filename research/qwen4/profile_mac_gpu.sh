@@ -277,7 +277,7 @@ run_case_cool() {
     fi
     RUN_COUNT=$(( RUN_COUNT + 1 ))
 
-    local cmd=("$APP_BIN" -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
+    local cmd=("$APP_BIN" -hybrid_full -autoexit -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" "$@")
     echo "[RUN $RUN_COUNT] $name"
     echo "  env: ${extra_env:-<default>}"
     echo "  cmd: ${cmd[*]}"
@@ -445,7 +445,7 @@ if (( DO_ULTRA_AB == 1 )); then
                 sudo powermetrics --samplers gpu_power -i 200 -n 600 > "$OUT_DIR/u4_powermetrics_gpu.log" 2>&1 &
                 PM_PID=$!
                 sleep 1
-                "$APP_BIN" -hybrid_full -autoexit -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
+                "$APP_BIN" -hybrid_full -autoexit -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib "$MOE_CACHE_MIB" \
                     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 1500 -runs 1 \
                     > "$OUT_DIR/u4_powermetrics_c11.log" 2>&1 || true
                 sleep 1
@@ -481,13 +481,13 @@ if (( DO_ULTRA_AB == 1 )); then
         for prompt in "${AB_PROMPTS[@]}"; do
             # Match actual per-chip defaults so no variant tests the default against itself:
             # - NAX Ultras (M5/M6 Ultra): default NSG=8, margins 1.4/2.8, chain=1, layout=0
-            # - Non-NAX Ultras (M2/M3 Ultra): default NSG=4, margins 0.6/1.4, chain=0, layout=0
+            # - Non-NAX Ultras (M2/M3 Ultra): default NSG=4, margins 0.6/1.4, chain=1, layout=0
             # - M5 Max / M6: default layout=1, chain=1 (M6 also defaults margins 1.4/2.8)
             IS_NAX_CHIP=0; if [[ "$CHIP_BRAND" == *M5* || "$CHIP_BRAND" == *M6* ]]; then IS_NAX_CHIP=1; fi
             IS_NAX_ULTRA=0; if (( IS_NAX_CHIP == 1 )) && [[ "$CHIP_BRAND" == *Ultra* ]]; then IS_NAX_ULTRA=1; fi
             MARGIN_VAR="margin_14_28"; if (( IS_NAX_ULTRA == 1 )) || [[ "$CHIP_BRAND" == *M6* ]]; then MARGIN_VAR="margin_06_14"; fi
             NSG_VAR="nsg8"; if (( IS_NAX_ULTRA == 1 )); then NSG_VAR="nsg4"; fi
-            CHAIN_VAR="chain1"; if (( IS_NAX_CHIP == 1 )); then CHAIN_VAR="chain0"; fi
+            CHAIN_VAR="chain0"
             LAYOUT_VAR="layout"; if [[ "$CHIP_BRAND" == *M6* || "$CHIP_BRAND" == *M5*Max* ]]; then LAYOUT_VAR="layout0"; fi
             AB_VARS=("base" "$CHAIN_VAR" "$NSG_VAR" "$LAYOUT_VAR" "vrow0" "$MARGIN_VAR")
             if [[ "$prompt" != "c11" && "$prompt" != "prose" ]]; then
