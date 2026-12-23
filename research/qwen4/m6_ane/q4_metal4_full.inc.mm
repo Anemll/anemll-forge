@@ -1983,6 +1983,10 @@ struct q4_m4_state {
     id<MTLBuffer> buf_ple_gated = nil; // [M4_MAX_T, 8192] f32
     id<MTLBuffer> buf_ple_normed= nil; // [M4_MAX_T, 8192] f32
     id<MTLBuffer> buf_ple_hist  = nil; // [9, 8192] f32
+    // Unwaited async decode CBs (rollback & KV catchup can overlap on GPU, so track both independently!):
+    // finish both before any CPU access to buf_res_hc, buf_conv_out, GDN, PLE, or KV state.
+    id<MTLCommandBuffer> unwaited_rb_cb = nil;
+    id<MTLCommandBuffer> unwaited_cu_cb = nil;
     id<MTLBuffer> buf_ple_snap  = nil; // [9 + M4_MAX_VERIFY_T, 8192] f32
     static constexpr int M4_MISS_BANK_EXPS = 32;
     id<MTLBuffer>    buf_miss_bank[2]     = { nil, nil }; // double-buffered 32-expert heavy-first read-ahead banks (~84 MiB total, purged after prefill!)
@@ -2123,7 +2127,7 @@ struct q4_m4_state {
     id<MTLBuffer> buf_gate_full = nil, buf_gate_cond = nil;
     // GPU-chained Verify -> Accept/Reject -> Rollback || Catchup -> Draft (eliminates Handoff #1 CPU sync!)
     id<MTLComputePipelineState> pso_verify_accept_chain = nil, pso_mtp_catchup_eh = nil;
-    id<MTLBuffer> buf_chain_out = nil, buf_chain_ple = nil, buf_chain_gdn = nil, buf_chain_qa = nil;
+    id<MTLBuffer> buf_chain_out = nil, buf_chain_ple = nil, buf_chain_gdn = nil, buf_chain_qa = nil, buf_chain_pend_h = nil;
     id<MTLBuffer> buf_rb_full = nil, buf_rb_cond = nil, buf_cu_full = nil, buf_cu_cond = nil;
     int32_t chain_eog_ids[8] = {};
     uint32_t chain_n_eog = 0;
@@ -4411,8 +4415,18 @@ static void m4_join_ple(q4_m4_state *s) {
     s->ple_pending = false;
 }
 
+static inline void m4_finish_unwaited_cu(q4_m4_state *s) {
+    if (s->unwaited_cu_cb) { [s->unwaited_cu_cb waitUntilCompleted]; s->unwaited_cu_cb = nil; }
+}
+
+static inline void m4_finish_unwaited(q4_m4_state *s) {
+    if (s->unwaited_rb_cb) { [s->unwaited_rb_cb waitUntilCompleted]; s->unwaited_rb_cb = nil; }
+    if (s->unwaited_cu_cb) { [s->unwaited_cu_cb waitUntilCompleted]; s->unwaited_cu_cb = nil; }
+}
+
 static void m4_set_scratch_cap(q4h_engine_t *eng, q4_m4_state *s, int cap_T, uint8_t *borrowed_arena = nullptr, size_t borrowed_cap = 0) {
     m4_join_ple(s);
+    m4_finish_unwaited(s);
     if (cap_T < M4_MAX_T) cap_T = M4_MAX_T;
     if (s->scratch_cap_T == cap_T && eng->scratch_cap_T == cap_T && !borrowed_arena) return;
     @autoreleasepool {
@@ -7629,6 +7643,7 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
                                  s->ane_layer_mask == 0 && !s->wf_active &&
                                  s->buf_conv_out.length >= (size_t)T * Q4_HC * 2 * Q4_D * sizeof(float);
     id<MTLCommandBuffer> previous = nil;
+    if (async_decode_cu || pipeline) m4_finish_unwaited_cu(s); // protect s->buf_conv_out if another catchup is still in flight
     int off = 0;
     while (off < T) {
         @autoreleasepool {
@@ -7660,6 +7675,7 @@ static void m4_mtp_kv_catchup(q4h_engine_t *eng, q4_m4_state *s, const int32_t *
         [enc endEncoding];
         if (async_decode_cu) {
             [cb commit];
+            s->unwaited_cu_cb = cb;
         } else if (pipeline) {
             [cb commit];
             [previous waitUntilCompleted]; // Release its input for the next iteration.
@@ -8324,6 +8340,7 @@ static void m4_rollback_gdn_gpu(q4h_engine_t *eng, q4_m4_state *s, int n_keep) {
     [enc endEncoding];
     if (async_rb) {
         [cb commit];
+        s->unwaited_rb_cb = cb;
     } else {
         q4h_commit_and_wait_fast(eng, cb);
     }
@@ -8580,6 +8597,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
                     s->buf_chain_ple = [eng->dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
                     s->buf_chain_gdn = [eng->dev newBufferWithLength:(size_t)M4_N_GDN * sizeof(GdnArgsHost) options:MTLResourceStorageModeShared];
                     s->buf_chain_qa  = [eng->dev newBufferWithLength:(size_t)(1 + M4_MAX_VERIFY_T) * sizeof(QsaFullArgsHost) options:MTLResourceStorageModeShared];
+                    s->buf_chain_pend_h = [eng->dev newBufferWithLength:(size_t)Q4_HC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
                     const size_t gate_bytes = (size_t)Q4_GATE_SLOTS * 12;
                     s->buf_rb_full   = [eng->dev newBufferWithLength:gate_bytes options:MTLResourceStorageModeShared];
                     s->buf_rb_cond   = [eng->dev newBufferWithLength:gate_bytes options:MTLResourceStorageModeShared];
@@ -9671,6 +9689,7 @@ void q4h_m4_free(q4h_engine_t *eng) {
     if (!eng || !eng->m4_state) return;
     eng->tok_embd_mmap = nullptr;
     auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
     m4_end_decode_residency(s);
 #if !TARGET_OS_IPHONE
     if (s->m3u_residency_set) {
@@ -9762,6 +9781,7 @@ static inline void m4_drain_queue(q4h_engine_t *eng) {
 
 void q4h_m4_reset(q4h_engine_t *eng) {
     if (!eng) return;
+    if (auto *s0 = (q4_m4_state *)eng->m4_state) m4_finish_unwaited(s0);
     m4_drain_queue(eng);
     q4h_reset(eng);
     auto *s = (q4_m4_state *)eng->m4_state;
@@ -9897,6 +9917,7 @@ bool q4h_m4_save_prefix_state(
     if (!eng || !eng->m4_state || !path || pos <= 0) return false;
     m4_drain_queue(eng);
     auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
     if (pos > s->max_ctx) return false;
 
     uint32_t n_gpu_gdn = 0, n_gpu_qsa = 0;
@@ -9981,6 +10002,7 @@ bool q4h_m4_load_prefix_state(
     if (!eng || !eng->m4_state || !path) return false;
     m4_drain_queue(eng);
     auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
 
     int fd = ::open(path, O_RDONLY);
     if (fd < 0) return false;
@@ -10066,6 +10088,7 @@ bool q4h_m4_load_prefix_state(
 bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
     if (!eng || !eng->m4_state || pos <= 0) return false;
     auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
     if (pos > s->max_ctx) return false;
 
     size_t gdn_total = 0;
@@ -10106,6 +10129,7 @@ bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
 bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
     if (!eng || !eng->m4_state || expected_pos <= 0) return false;
     auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
     const auto &sn = s->prompt_snap;
     if (sn.pos != expected_pos) return false;
 
@@ -11190,6 +11214,7 @@ void q4h_m4_hybrid_plan_passage(q4h_engine_t *eng, const int32_t *tokens, int n)
 int q4h_m4_hybrid_prefill_begin(q4h_engine_t *eng, int n_tokens, bool *out_use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s || n_tokens <= 0) { if (out_use_seq_pf) *out_use_seq_pf = false; return M4_MAX_T; }
+    m4_finish_unwaited(s);
     if (s->nax_qsa_sparse) {   // decide once per fresh context: index (and sparse QSA) only for long prompts
         bool fresh = true;
         for (int qi = 0; qi < 10; ++qi) fresh = fresh && s->m3u_qsa_idx[qi].filled == 0;
@@ -11663,6 +11688,7 @@ static void m4_profile_decode_gaps(int T) {
 void q4h_m4_hybrid_trunk_begin(q4h_engine_t *eng, const int32_t *tokens, int T, bool use_seq_pf) {
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
+    m4_finish_unwaited(s);
     if (!use_seq_pf && !s->pf_active) m4_profile_decode_gaps(T);
     if ((s->lock_slab & 16) && !use_seq_pf) m4_lock_filled(eng, s);
     if (s->decode_residency && m4_avail_memory_bytes() < (768ULL << 20)) {
@@ -14275,6 +14301,8 @@ int q4h_m4_hybrid_mtp_draft_batch(
             out_margins[k] = gmarg[k];
         }
     }
+    if (s->unwaited_cu_cb && s->unwaited_cu_cb.status >= MTLCommandBufferStatusCompleted) s->unwaited_cu_cb = nil;
+    if (s->unwaited_rb_cb && s->unwaited_rb_cb.status >= MTLCommandBufferStatusCompleted) s->unwaited_rb_cb = nil;
     s->stats.ms_mtp += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
     return n_run;
 }
@@ -14294,7 +14322,7 @@ int q4h_m4_hybrid_decode_step_chained(
         int32_t *out_drafts,
         float   *out_margins) {
     auto *s = (q4_m4_state *)eng->m4_state;
-    if (!s || !s->gpu_chain_enabled || !s->pso_verify_accept_chain || !s->pso_mtp_catchup_eh || !s->pso_mtp_gate) return -1;
+    if (!s || !s->gpu_chain_enabled || !s->pso_verify_accept_chain || !s->pso_mtp_catchup_eh || !s->pso_mtp_gate || !s->buf_chain_pend_h) return -1;
     static bool s_chain_ok = true;
     if (!s_chain_ok) return -1;
     if (!verify_toks || !out_n_acc || !out_tgt_preds || !out_drafts || !out_margins) return -1;
@@ -14476,6 +14504,7 @@ int q4h_m4_hybrid_decode_step_chained(
             [enc_a setBuffer:s->buf_gate_full      offset:0              atIndex:14];
             [enc_a setBuffer:s->buf_gate_cond      offset:0              atIndex:15];
             [enc_a setBytes:&ca length:sizeof(ca)                        atIndex:16];
+            [enc_a setBuffer:s->buf_chain_pend_h   offset:0              atIndex:17];
             [enc_a dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc_a endEncoding];
         }
@@ -14779,6 +14808,12 @@ int q4h_m4_hybrid_decode_step_chained(
     const int32_t *am = (const int32_t *)s->buf_am_out.contents;
     for (int i = 0; i < T; ++i) out_tgt_preds[i] = am[i];
 
+    // Unconditionally keep eng->pending_h exact on every chained cycle (handles EOG, non-EOG cutoffs, and remaining==1).
+    if ((int)out.n_acc >= 0 && (int)out.n_acc < eng->scratch_cap_T) {
+        memcpy(eng->pending_h.data(),
+               (const float *)s->buf_chain_pend_h.contents,
+               Q4_HC_DIM * sizeof(float));
+    }
     const int32_t *gtoks = (const int32_t *)s->buf_mtp_batch_toks.contents;
     const float   *gmarg = (const float   *)s->buf_mtp_batch_margins.contents;
     n_run = 0;
@@ -14789,11 +14824,6 @@ int q4h_m4_hybrid_decode_step_chained(
             out_drafts[k]  = (row >= vocab_rows) ? eng->tok.eos_id : (int32_t)row;
             out_margins[k] = (row >= vocab_rows) ? 0.0f : gmarg[k];
         }
-    } else if ((int)out.n_acc >= 0 && (int)out.n_acc < eng->scratch_cap_T) {
-        // Wave 0 saved trunk res_hc[n_acc] into unused buf_mtp_eh_in[0..8191] before catchup eh_proj touched res_hc.
-        memcpy(eng->pending_h.data(),
-               (const float *)eng->buf_mtp_eh_in.contents,
-               Q4_HC_DIM * sizeof(float));
     }
     (void)t_cyc0;
     return n_run;
