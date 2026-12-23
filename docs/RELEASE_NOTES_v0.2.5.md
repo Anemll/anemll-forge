@@ -84,7 +84,7 @@ Each row toggles **one** environment switch on the exact same `v0.2.5` binary an
 - **Hardware Coverage Notes:**
   - **Apple M2 (`h14*`):** `Q4H_GPU_CHAIN` remains opt-in until tested on M2 hardware.
   - **MacBook Neo (`A18 Pro`, 8 GB):** Verified stock `v0.2.5` (`PASSKEY PASS`, `166.3 tok/s` 4K prefill); resident-decode optimizations stay intentionally disabled (`resident_decode_opt=false`) after 8 GB testing confirmed `Combo B` regressed throughput and memory headroom.
-  - **iPhone Duo (`A20 Pro h19p`, iOS):** Clean `v0.2.5` iOS Release build verified (`0` warnings, Mode-2); on-device iOS rerun pending local Xcode signing (`v0.2.5` contains no iOS default regressions since new defaults are gated to resident Macs).
+  - **iPhone Duo (`A20 Pro h19p`, 12 GB, Mode-2):** Verified on physical `AlexDuo` (`Anemll Forge 0.2.5 (1)`, `16/16` CoreAI ANE bundles ready, `0` recompile on subsequent launches, `thermal=nominal`): warm `c11` **`35.52 tok/s`** (`med_cyc=87.9 ms`), warm `tetris` **`39.04 tok/s`** (`5.29 tok/cyc`, bit-exact `830a080928ee8937`), and `prefill4k` **`697.38 tok/s`** (`10.08 GB` read, **`PASSKEY PASS`**, `avail=1,694 MB`) — confirming zero iOS regressions.
 
 ---
 
