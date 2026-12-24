@@ -1694,7 +1694,8 @@ actor Qwen4HybridSession {
             }
             return docs
         }()
-        let ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
+        let ggufPath = ProcessInfo.processInfo.environment["Q4H_MODEL_GGUF"]
+            ?? docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
         let plePath  = docs.appendingPathComponent("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file").path
         let mtpPath  = docs.appendingPathComponent("mtp-Qwen4-35B-A3B-Q4_K.gguf").path
         let smallBin = smallDir.appendingPathComponent("small_weights.bin").path
@@ -2300,7 +2301,9 @@ actor Qwen4HybridSession {
         }
 
         let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
-        let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
+        // A KV state is only valid for the weights that produced it.
+        let modelKey = ProcessInfo.processInfo.environment["Q4H_MODEL_GGUF"].map { "|model=\($0)" } ?? ""
+        let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)\(modelKey)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
         if !noCacheMut {
