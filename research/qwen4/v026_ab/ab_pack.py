@@ -12,7 +12,7 @@
 
 Python 3.9 standard library only. Installs nothing, never uses sudo, never changes power settings.
 """
-import argparse, array, hashlib, json, math, os, platform, re, shutil, signal, statistics, subprocess, sys, threading, time
+import argparse, array, hashlib, itertools, json, math, os, platform, re, shutil, signal, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -563,6 +563,50 @@ def token_hash(tokens):
     return "%016x" % h
 
 
+def match_hash_with_near_ties(table, expected_hash, tol=0.02, max_pos=4, max_combos=64):
+    """Match row_scores top-1 tokens to the app's 64-bit hash, allowing bounded near-ties.
+
+    row_scores scores the quantized output head on CPU in FP32 while the app runs the Metal head
+    (up to ~0.012 score delta). Flipping top-5 alternatives within `tol` (<= 0.02) is accepted only
+    when it reproduces the exact 64-bit FNV-1a hash; fails closed on wider gaps or >max_pos ties.
+    """
+    best = [int(x[1]) for x in table]
+    if token_hash(best) == expected_hash:
+        return True, []
+    near = []
+    for pos, row in enumerate(table):
+        top_id = int(row[1])
+        pairs = []
+        for item in row[2].split(","):
+            k, v = item.split(":")
+            pairs.append((int(k), float(v)))
+        top_scores = [sc for tid, sc in pairs if tid == top_id]
+        if not top_scores:
+            return False, []
+        top_sc = top_scores[0]
+        alts = [(tid, round(top_sc - sc, 6)) for tid, sc in pairs if tid != top_id and 0.0 <= (top_sc - sc) <= tol]
+        if alts:
+            near.append((pos, top_id, alts))
+    if not near or len(near) > max_pos:
+        return False, []
+    combos = 1
+    for _, _, alts in near:
+        combos *= (1 + len(alts))
+        if combos > max_combos:
+            return False, []
+    choices = [[(top_id, 0.0)] + alts for _, top_id, alts in near]
+    for pick in itertools.product(*choices):
+        cand = list(best)
+        resolved = []
+        for (pos, top_id, _), (chosen, gap) in zip(near, pick):
+            cand[pos] = chosen
+            if chosen != top_id:
+                resolved.append(dict(pos=pos, score_top1=top_id, app_token=chosen, gap=gap))
+        if resolved and token_hash(cand) == expected_hash:
+            return True, resolved
+    return False, []
+
+
 def read_rows(dump, index):
     data = Path(dump).read_bytes()
     return [data[i * 4 * ROW:(i + 1) * 4 * ROW] for i in index]
@@ -920,6 +964,21 @@ def selftest(_=None):
             short(argparse.Namespace(work=None, arms=["release", "off", "decode_all"]))
         except SystemExit:
             short_arms_refused = True
+        tie_tbl = [
+            ["0", "10", "10:20.0000,11:18.0000,12:17.0000,13:16.0000,14:15.0000"],
+            ["1", "220", "220:24.6991,9:24.6964,715:23.2266,271:22.4237,397:21.5295"],
+            ["2", "30", "30:21.0000,31:19.0000,32:18.0000,33:17.0000,34:16.0000"],
+        ]
+        wide_tie_tbl = [
+            tie_tbl[0],
+            ["1", "220", "220:24.6991,9:24.6400,715:23.2266,271:22.4237,397:21.5295"],
+            tie_tbl[2],
+        ]
+        many_ties_tbl = [[str(i), str(100 + i), "%d:20.0000,%d:19.9950,%d:18.0000" % (100 + i, 200 + i, 300 + i)] for i in range(5)]
+        tie_ok, tie_list = match_hash_with_near_ties(tie_tbl, token_hash([10, 9, 30]))
+        wide_ok, _ = match_hash_with_near_ties(wide_tie_tbl, token_hash([10, 9, 30]))
+        wrong_ok, _ = match_hash_with_near_ties(tie_tbl, token_hash([10, 11, 30]))
+        many_ok, _ = match_hash_with_near_ties(many_ties_tbl, token_hash([200, 201, 202, 203, 204]))
         tests = {
             "token map drops rejected rows": idx == [0, 1, 2, 3, 4, 5, 6, 9, 10, 11],
             "equal rows are identical": compare_rows(a, a, 10)["identical"] == 10,
@@ -1003,6 +1062,10 @@ def selftest(_=None):
             "short refuses unverified custom --arms": short_arms_refused,
             "default prefill suite is 100% verified": all((w, a) in {(x[1], x[2]) for x in full_req} for w in SUITES["prefill"][1] for a in SUITES["prefill"][0] if a != "release"),
             "default decode suite is 100% verified": all((w, a) in {(x[1], x[2]) for x in full_req} for w in SUITES["decode"][1] for a in SUITES["decode"][0] if a != "release"),
+            "near-tie within 0.02 matches exact hash": tie_ok and len(tie_list) == 1 and tie_list[0]["pos"] == 1 and tie_list[0]["app_token"] == 9,
+            "near-tie wider than 0.02 is refused": not wide_ok,
+            "near-tie with wrong hash is refused": not wrong_ok,
+            "too many near-ties fail closed": not many_ok,
         }
     for k, v in tests.items():
         print("%-42s %s" % (k, "ok" if v else "FAILED"))
@@ -1051,8 +1114,16 @@ def verify(args):
             c["index"] = row_index(c["cycles"], c["tokens"])
             c["rows"] = read_rows(c["dump"], c["index"])
             table = scores(c)
-            if token_hash([int(x[1]) for x in table]) != run["hash"]:
+            ok_hash, near_ties = match_hash_with_near_ties(table, run["hash"])
+            if not ok_hash:
                 raise ValueError("the rows do not reproduce the app's token hash, so they cannot be matched to tokens")
+            if near_ties:
+                c["near_ties"] = near_ties
+                r["near_ties"] = near_ties
+                print("   note    %-10s %-9s hash matched via %d near-tie(s): %s" % (
+                    work, arm, len(near_ties),
+                    ", ".join("pos %d (%d->%d, gap=%.4f)" % (x["pos"], x["score_top1"], x["app_token"], x["gap"]) for x in near_ties)
+                ), flush=True)
             shown = [(int(i), float(v)) for i, v in re.findall(r"(\d+)\((-?[\d.]+),'", run.get("top5", ""))]
             mine = dict((int(i), float(v)) for i, v in (x.split(":") for x in table[0][2].split(",")))
             if len(shown) != 5 or any(abs(mine.get(i, 1e9) - v) > 0.002 for i, v in shown):

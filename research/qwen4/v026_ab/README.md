@@ -161,7 +161,7 @@ In `report`, each timing session is gated only by a compatible `verify` session 
 | Full-vocabulary logits at 192 prompt positions | Exact bytes, for `off`, `kernels` and `exact4` on `prefill4k`, `prefill16k` and `prefill32k` |
 | How far token scores move when the draft count changes | Measured for `copy`, `wide_spread` and `decode_opt`, next to v0.2.5 with 5 drafts instead of 7. No pass limit |
 | Passkey in long prompts | Checked |
-| Finite, nonzero, non-repeating data and correct row alignment | Checked, with planted errors in `selftest` |
+| Finite, nonzero, non-repeating data and correct row alignment | Checked, with planted errors in `selftest`. When CPU FP32 `row_scores` and the Metal head split on a top-1 near-tie (`<= 0.02` score gap, at most 4 positions / 64 combos), `capture` accepts and logs the tie only if flipping those near-tie positions reproduces the exact 64-bit app token hash; byte-exact head-input row comparison (`compare_rows`) is unchanged |
 | `copy` rows on a prompt where v0.2.5's two paths differ and `copy` changed draft cycles | **Gap** (`UNSUPPORTED`; same-width check skipped). Listed in `QUALIFIED WITH GAPS`, and that prompt's `copy` timing is not counted |
 | Unverified workloads (for example running `prefill32k` or `c11` after only a `--short` verify) | **Gap.** `report` fails closed and marks them `not counted: workload not verified` |
 | The released two-stage output head | **Gap.** It is an approximation in v0.2.5. The checks read its input, not its error |
