@@ -73,7 +73,7 @@ WORK = {   # name: (prompt argument, context, tokens to generate)
     "prefill4k": ("prefill4k", 16384, 128), "prefill16k": ("prefill16k", 24576, 128), "prefill32k": ("prefill32k", 40960, 128),
 }
 SUITES = {"decode": (["release", "off", "copy", "decode_opt", "wide_spread"], ["c11", "prose", "tetris", "code_edit", "echo"]),
-          "prefill": (["release", "off", "trim39", "kernels", "exact4", "all"], ["prefill4k", "prefill16k"])}
+          "prefill": (["release", "off", "trim39", "kernels", "exact4", "all"], ["prefill4k", "prefill16k", "prefill32k"])}
 MARGINS = ["default", "0.6/1.4", "1.0/2.2", "1.2/2.6", "1.2/2.8", "1.4/2.8", "1.4/3.0", "1.6/3.2"]
 
 
@@ -591,8 +591,10 @@ def path_verdict(chained, unchained):
 def verify_plan(short=False):
     """Canonical verification matrix and required comparison list for full vs narrowed short scope."""
     decode = ["code_edit"] if short else ["code_edit", "echo", "c11", "prose", "tetris"]
-    prefill = {"prefill16k": ["trim39", "all"]} if short else {"prefill4k": ["trim39", "all"], "prefill16k": ["trim39", "all"]}
-    evals = ["prefill4k"] if short else ["prefill4k", "prefill16k"]
+    prefill = {"prefill16k": ["trim39", "all"]} if short else {
+        "prefill4k": ["trim39", "all"], "prefill16k": ["trim39", "all"], "prefill32k": ["trim39", "all"],
+    }
+    evals = ["prefill4k"] if short else ["prefill4k", "prefill16k", "prefill32k"]
     decode_arms = ["copy", "wide_spread", "decode_opt"]
     works = {**{w: decode_arms for w in decode}, **prefill}
     required = [(c, w, "off") for w in works for c in ("rows", "tokens")] + [("tokens", w, a) for w in works for a in works[w]]
@@ -872,7 +874,7 @@ def selftest(_=None):
             (e2e8 / nm).mkdir()
             (e2e8 / nm / "session.json").write_text(json.dumps(obj))
         e2e8_died, e2e8_md = run_report_quiet(e2e8)
-        # End-to-end report() smoke 9: prefill bench with realistic config metadata (prefill4k/16k verified, prefill32k unverified)
+        # End-to-end report() smoke 9: prefill bench with realistic config metadata (prefill4k/16k/32k verified in full; 32k unverified in short)
         e2e9 = t / "e2e_prefill_meta"
         e2e9.mkdir()
         (e2e9 / "provenance.json").write_text(json.dumps(prov_stub))
@@ -889,6 +891,14 @@ def selftest(_=None):
         e2e9_died, e2e9_md = run_report_quiet(e2e9)
         pf4_row = [l for l in e2e9_md.splitlines() if l.startswith("| prefill4k | all |")]
         pf32_row = [l for l in e2e9_md.splitlines() if l.startswith("| prefill32k | all |")]
+        e2e9s = t / "e2e_prefill_short_gate"
+        e2e9s.mkdir()
+        (e2e9s / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_short_ok), ("bench_prefill_20261224_020000", b_pf_meta)):
+            (e2e9s / nm).mkdir()
+            (e2e9s / nm / "session.json").write_text(json.dumps(obj))
+        e2e9s_died, e2e9s_md = run_report_quiet(e2e9s)
+        pf32_short_row = [l for l in e2e9s_md.splitlines() if l.startswith("| prefill32k | all |")]
         # Malformed launch missing `tag` (both in verify and in bench) must fail closed without crashing
         v_missing_tag = ses(launches=[dict(name="m", arm="off", work="code_edit", bad=[], config=cfg_stub)])
         b_missing_tag = bench_ses([dict(l, config=cfg_stub) for l in full])   # `shot()` omits `tag`
@@ -986,7 +996,7 @@ def selftest(_=None):
             "e2e report: interrupted retry blocks pass": e2e7_died and "NOT QUALIFIED" in e2e7_md and "| faster |" not in e2e7_md,
             "early-stop saves scope and retry qualifies": verify_scope(early_saved) == "full" and not early_saved["finished"] and not e2e8_died and "QUALIFIED (`verify_20261224_020000`)" in e2e8_md and "| faster |" in e2e8_md,
             "verify --chunk 8192 uses scoped label": "chunk=8192 only" in status_label(v_8192_ok, "v") and "not default-chunk qualification" in status_label(v_8192_ok, "v").lower(),
-            "e2e report: prefill meta + 4k vs 32k gate": not e2e9_died and "| 24000 | 100.0% | 0.0 | 18000 | chained 96 | 0.4 to 0.4 |" in e2e9_md and bool(pf4_row) and "| faster |" in pf4_row[0] and bool(pf32_row) and "workload not verified" in pf32_row[0] and "| faster |" not in pf32_row[0],
+            "e2e report: prefill meta + 4k/32k gate": not e2e9_died and not e2e9s_died and "| 24000 | 100.0% | 0.0 | 18000 | chained 96 | 0.4 to 0.4 |" in e2e9_md and bool(pf4_row) and "| faster |" in pf4_row[0] and bool(pf32_row) and "| faster |" in pf32_row[0] and bool(pf32_short_row) and "workload not verified" in pf32_short_row[0] and "| faster |" not in pf32_short_row[0],
             "malformed verify lacking tag fails closed": bool(problems(v_missing_tag)) and correctness(v_missing_tag) == {},
             "malformed bench lacking tag not counted": not e2e10_died and "| faster |" not in e2e10_md and "incomplete: not counted" in e2e10_md,
             "short refuses unverified custom --work": short_refused,

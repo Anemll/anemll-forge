@@ -1,6 +1,6 @@
 # v0.2.6 candidates against released v0.2.5: M5 Ultra A/B pack
 
-> **Status: correctness-qualified on M6 and M5 Max (ready for M5 Ultra A/B testing once pushed; not a release).** Commit `d5179ab` (same engine/pack code and opt-in arms as HEAD) passed strict `ab_pack.py verify` (**75/75** checks, 64 launches, 0 gaps) and `verify --chunk 8192` (**75/75** checks, 64 launches, 0 gaps) on both Apple M6 (`602/602` protected files unchanged, `100.0%` experts resident, `copy` active on `code_edit` `53/69` and `echo` `59/65`) and Apple M5 Max (`1,329/1,329` protected files unchanged, `100.0%` experts resident, `copy` active on `code_edit` `53/68` and `echo` `59/65`, AC Low Power untimed). Prior history preserved: earlier commit `76ac395` passed 31/31 checks on M6 (33 launches); commit `543897b` (which used `Q4H_DEC_SHEXP_FOLD=1` and `Q4H_CONTEXT_COPY_SHORT_MATCH=8 Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD=1`) failed strict 46-launch `verify` on M6 (`50/51`, `copy` `code_edit`) and M5 Max (`48/51`, `copy` `code_edit` and `decode_opt` `code_edit`/`c11`), and failed standalone M6 `decode_opt` on `tetris`/`prose`. This pack stages `Q4H_DEC_SHEXP_FOLD=2` and `Q4H_CONTEXT_COPY_SHORT_MATCH=0` as explicit opt-in pack arms while leaving engine defaults unchanged (**note: running the M5 Max candidate binary outside this pack still defaults to `Q4H_DEC_SHEXP_FOLD=1` and `Q4H_CONTEXT_COPY_SHORT_MATCH=8`; all switches default to OFF on M5 Ultra**). Counterbalanced `ab_pack.py bench` timings on these updated pack arms have not yet run on M6 or M5 Max, and the pack has never run on an M5 Ultra.
+> **Status: `prefill32k` added to `verify` and default `prefill` bench — re-verifying on M6 and M5 Max.** Prior commit `d5179ab` (same engine code and opt-in arms, covering `prefill4k`/`prefill16k` + all 5 decode prompts) passed strict `ab_pack.py verify` (**75/75** checks, 64 launches, 0 gaps) and `verify --chunk 8192` (**75/75** checks, 64 launches, 0 gaps) on both Apple M6 (`602/602` protected files unchanged, `100.0%` experts resident, `copy` active on `code_edit` `53/69` and `echo` `59/65`) and Apple M5 Max (`1,329/1,329` protected files unchanged, `100.0%` experts resident, `copy` active on `code_edit` `53/68` and `echo` `59/65`, AC Low Power untimed). Prior history preserved: earlier commit `76ac395` passed 31/31 checks on M6 (33 launches); commit `543897b` (which used `Q4H_DEC_SHEXP_FOLD=1` and `Q4H_CONTEXT_COPY_SHORT_MATCH=8 Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD=1`) failed strict 46-launch `verify` on M6 (`50/51`, `copy` `code_edit`) and M5 Max (`48/51`, `copy` `code_edit` and `decode_opt` `code_edit`/`c11`), and failed standalone M6 `decode_opt` on `tetris`/`prose`. This pack stages `Q4H_DEC_SHEXP_FOLD=2` and `Q4H_CONTEXT_COPY_SHORT_MATCH=0` as explicit opt-in pack arms while leaving engine defaults unchanged (**note: running the M5 Max candidate binary outside this pack still defaults to `Q4H_DEC_SHEXP_FOLD=1` and `Q4H_CONTEXT_COPY_SHORT_MATCH=8`; all switches default to OFF on M5 Ultra**). Full 76-launch `verify` (with `prefill32k`), counterbalanced `ab_pack.py bench` timings, and M5 Ultra runs are pending.
 
 This pack answers one question first: **does M5 Ultra decode faster with these changes, with the same output?**
 Prefill comes second. No Ultra result exists yet. The candidates were chosen from M5 Max runs, which prove nothing about Ultra.
@@ -87,7 +87,7 @@ All five lines must say `OK`. This reads 27 GB, so do it before benchmarking, no
 
 ## Run it
 
-Run step 1 first (`OUT` must be a new folder; `selftest` checks that the comparer catches planted errors; `preflight` is read-only; `verify` runs 64 to 66 launches, source-derived, covering all 5 decode prompts plus `prefill4k` and `prefill16k` including `all` at 4K, with up to 66 if v0.2.5 paths split on both prefill prompts):
+Run step 1 first (`OUT` must be a new folder; `selftest` checks that the comparer catches planted errors; `preflight` is read-only; `verify` runs 76 to 79 launches, source-derived, covering all 5 decode prompts plus `prefill4k`, `prefill16k`, and `prefill32k` including `all` at all three lengths, with up to 79 if v0.2.5 paths split on all three prefill prompts):
 
 ```sh
 cd research/qwen4/v026_ab
@@ -107,7 +107,7 @@ python3 ab_pack.py verify --out "$OUT"
 python3 ab_pack.py bench --out "$OUT"
 ```
 
-Optional prefill timing (only after `QUALIFIED` or `QUALIFIED WITH GAPS`, in the same shell; 72 launches across verified `prefill4k` and `prefill16k` at default 6 rounds, or pass `--rounds 4` for 48 launches; source-derived; `prefill32k` is excluded from default prefill bench because it is not verified—passing `--work prefill32k` warns and `report` marks it `not counted: workload not verified`):
+Optional prefill timing (only after `QUALIFIED` or `QUALIFIED WITH GAPS`, in the same shell; 108 launches across verified `prefill4k`, `prefill16k`, and `prefill32k` at default 6 rounds, or pass `--rounds 4` for 72 launches; source-derived):
 
 ```sh
 python3 ab_pack.py bench --out "$OUT" --suite prefill
@@ -125,7 +125,7 @@ Generate the report (in the same shell):
 python3 ab_pack.py report --out "$OUT"
 ```
 
-On `d5179ab`, the two builds took 43 seconds each on M6 (64 seconds each on M5 Max in Low Power), and the full 64-launch `verify` took about 13 minutes on M6 and 13.5 minutes on M5 Max (Low Power); both native and `--chunk 8192` runs passed `75/75` checks. Earlier on `543897b`, the 46-launch `verify` (3 decode prompts) plus builds took about 12 minutes on M6 and 8 minutes on M5 Max (both failed strict verification). The `bench`, `short`, `margins`, and 66-launch split-path counts above are derived from `ab_pack.py` and have not yet been observed in a full run; nothing has been measured on an M5 Ultra.
+On `d5179ab` (before `prefill32k` was added), the two builds took 43 seconds each on M6 (64 seconds each on M5 Max in Low Power), and the 64-launch `verify` took about 13 minutes on M6 and 13.5 minutes on M5 Max (Low Power); both native and `--chunk 8192` runs passed `75/75` checks. Earlier on `543897b`, the 46-launch `verify` (3 decode prompts) plus builds took about 12 minutes on M6 and 8 minutes on M5 Max (both failed strict verification). The updated 76–79-launch `verify` (85 checks, adding `prefill32k`), `bench`, `short`, `margins`, and split-path counts above are derived from `ab_pack.py` and have not yet been observed in a full run; nothing has been measured on an M5 Ultra.
 
 `python3 ab_pack.py short --out "$OUT"` runs the builds, a reduced correctness pass (`code_edit`, `prefill4k` full-score eval only—**skipping the `prefill16k` full-score eval check**—and `prefill16k` `trim39`/`all`), 4 decode rounds on `code_edit` only, and the report (40 or 41 launches, source-derived; refuses custom `--work` outside `code_edit` and unverified custom `--arms`). A `short` run prints `SHORT QUALIFIED` and is **not** full pack qualification (it omits `c11`, `echo`, `prose`, `tetris`, `prefill4k` `trim39`/`all`, and `prefill16k` full-score eval). You can add `--minutes N` as a hard wall-clock cap, **but hitting `--minutes N` marks the session unfinished (`finished=False`) and discards all candidate timings in that session (`incomplete: not counted`)**, not only the unrun rounds; there is no measured evidence that 25 minutes completes `short`.
 
@@ -157,13 +157,13 @@ In `report`, each timing session is gated only by a compatible `verify` session 
 | Check | Status |
 |---|---|
 | Generated token IDs (64-bit hash), token count, draft counts | `off` must match a normal v0.2.5 run. Every other arm must give the same tokens; its draft counts may differ |
-| Values fed to the output head, for every generated token | Exact bytes for all 5 decode prompts (`code_edit`, `echo`, `c11`, `prose`, `tetris`). `off`, `wide_spread` and `decode_opt` against v0.2.5 when v0.2.5 paths match (`off` unchained vs `release`, and `wide_spread`/`decode_opt` vs `off` requiring matching draft cycles if v0.2.5 paths differ). `copy` against the same drafts sent through v0.2.5's own verify step when paths match. `trim39` and `all` with one token at a time on `prefill4k`/`prefill16k` |
-| Full-vocabulary logits at 192 prompt positions | Exact bytes, for `off`, `kernels` and `exact4` on `prefill4k` and `prefill16k` |
+| Values fed to the output head, for every generated token | Exact bytes for all 5 decode prompts (`code_edit`, `echo`, `c11`, `prose`, `tetris`). `off`, `wide_spread` and `decode_opt` against v0.2.5 when v0.2.5 paths match (`off` unchained vs `release`, and `wide_spread`/`decode_opt` vs `off` requiring matching draft cycles if v0.2.5 paths differ). `copy` against the same drafts sent through v0.2.5's own verify step when paths match. `trim39` and `all` with one token at a time on `prefill4k`/`prefill16k`/`prefill32k` |
+| Full-vocabulary logits at 192 prompt positions | Exact bytes, for `off`, `kernels` and `exact4` on `prefill4k`, `prefill16k` and `prefill32k` |
 | How far token scores move when the draft count changes | Measured for `copy`, `wide_spread` and `decode_opt`, next to v0.2.5 with 5 drafts instead of 7. No pass limit |
 | Passkey in long prompts | Checked |
 | Finite, nonzero, non-repeating data and correct row alignment | Checked, with planted errors in `selftest` |
 | `copy` rows on a prompt where v0.2.5's two paths differ and `copy` changed draft cycles | **Gap** (`UNSUPPORTED`; same-width check skipped). Listed in `QUALIFIED WITH GAPS`, and that prompt's `copy` timing is not counted |
-| Unverified workloads (for example `prefill32k` in `bench --suite prefill`) | **Gap.** `report` fails closed and marks them `not counted: workload not verified` |
+| Unverified workloads (for example running `prefill32k` or `c11` after only a `--short` verify) | **Gap.** `report` fails closed and marks them `not counted: workload not verified` |
 | The released two-stage output head | **Gap.** It is an approximation in v0.2.5. The checks read its input, not its error |
 | Full-vocabulary logits for `trim39` at prompt positions | **Gap.** The hook reads rows the trim skips, and turns the trim off |
 | Quality on public test sets, sampling, follow-up turns, images, the KV8 format, contexts over 32K | **Gap.** Not tested |
