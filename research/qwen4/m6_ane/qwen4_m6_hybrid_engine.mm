@@ -2681,6 +2681,34 @@ q4h_engine_t *q4h_init(
     eng->mtp_path  = (use_sep_mtp && mtp_env) ? mtp_env : "";
     eng->gguf_tensors = std::move(gmap);
     eng->mtp_tensors  = std::move(mmap_mtp);
+    // The file may be one the user chose (Q4H_MODEL_GGUF). Refuse what the engine cannot read: a missing tensor
+    // would throw below, and token embeddings are read as BF16 rows whatever the file says.
+    {
+        auto has = [](const auto &tensors, const std::string &name, std::vector<int64_t> dims) {
+            auto it = tensors.find(name);
+            if (it != tensors.end() && it->second.dims.size() >= dims.size() &&
+                std::equal(dims.begin(), dims.end(), it->second.dims.begin())) return true;
+            fprintf(stderr, "[q4h] FATAL: not a Qwen4-35B-A3B target GGUF: %s is missing or has another shape\n", name.c_str());
+            return false;
+        };
+        bool ok = has(eng->gguf_tensors, "token_embd.weight", {Q4_D});
+        for (int il = 0; ok && il < Q4_N_LAYER; il++) {
+            const auto &tensors = (il == 40 && use_sep_mtp) ? eng->mtp_tensors : eng->gguf_tensors;
+            const std::string p = "blk." + std::to_string(il) + ".ffn_";
+            ok = has(tensors, p + "gate_exps.weight", {Q4_D, Q4_FF, Q4_N_EXP}) &&
+                 has(tensors, p + "up_exps.weight",   {Q4_D, Q4_FF, Q4_N_EXP}) &&
+                 has(tensors, p + "down_exps.weight", {Q4_FF, Q4_D, Q4_N_EXP});
+        }
+        if (ok && eng->gguf_tensors.at("token_embd.weight").type != Q4_TYPE_BF16) {
+            fprintf(stderr, "[q4h] FATAL: token_embd.weight has GGUF type %u; this engine reads only BF16 (type 30)\n",
+                    eng->gguf_tensors.at("token_embd.weight").type);
+            ok = false;
+        }
+        if (!ok) {
+            q4h_free(eng);
+            return nullptr;
+        }
+    }
     eng->tok_embd_info = eng->gguf_tensors.at("token_embd.weight");
     eng->ple_embd_info = pmap.at("per_layer_token_embd.weight");
     for (int il = 0; il < Q4_N_LAYER; il++) {
@@ -3293,6 +3321,16 @@ q4h_engine_t *q4h_init(
     int slots_per_layer = (moe_cache_mib <= 0)
         ? Q4_N_EXP
         : std::max(32, std::min(Q4_N_EXP, (int)((size_t)moe_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+#if !TARGET_OS_IPHONE
+    // 10240 MiB is the app's "all experts resident" request on macOS. It covers the 2.75 bpw
+    // experts but not larger ones (all-Q4_K: ~17.3 GiB), which must still be mapped in full.
+    {
+        uint64_t memsize = 0; size_t msz = sizeof(memsize);
+        if (moe_cache_mib >= 10240 && sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 &&
+            memsize >= 4ULL * Q4_N_EXP * sum_1slot_all40)
+            slots_per_layer = Q4_N_EXP;
+    }
+#endif
     eng->slru_slots_per_layer = slots_per_layer;
 
     // Empirical Zipf water-filling per-layer slot weights (from 9-bucket 1024-tok iPhone-A20-Pro sweep; mean=1.000).
@@ -3371,6 +3409,17 @@ q4h_engine_t *q4h_init(
             const auto &L = eng->layers[il];
             if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
                 L.gate_type != L.up_type || !L.down_exp_bytes) {
+                use_mmap_direct = false;
+                break;
+            }
+            // One Metal view spans the three arrays of a layer. If the file stores them far apart, the views
+            // overlap and add up to many times the file, which the GPU cannot hold: copy the experts instead.
+            const uint64_t first = std::min({L.gate_off, L.up_off, L.down_off});
+            const uint64_t last  = std::max({L.gate_off + (uint64_t)Q4_N_EXP * L.gate_exp_bytes,
+                                             L.up_off   + (uint64_t)Q4_N_EXP * L.up_exp_bytes,
+                                             L.down_off + (uint64_t)Q4_N_EXP * L.down_exp_bytes});
+            if (last - first > 2ULL * Q4_N_EXP * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes)) {
+                printf("[ANEMLL-FORGE Qwen4 M6] experts of layer %d are spread over the file: copying all experts to RAM\n", il);
                 use_mmap_direct = false;
                 break;
             }

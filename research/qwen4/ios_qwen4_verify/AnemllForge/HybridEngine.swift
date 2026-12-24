@@ -928,6 +928,24 @@ actor Qwen4HybridSession {
     }
     static let draftVocabSize = 73728
 
+    /// Part of the prefix-state hash when `Q4H_MODEL_GGUF` is in use: a KV state is only valid for the
+    /// weights that produced it. Empty for the default file, whose existing states stay valid.
+    private var modelKey = ""
+
+    /// `Q4H_MODEL_GGUF` as an absolute path; nil when unset or blank. `~` is expanded.
+    static func modelOverride(_ raw: String?) -> String? {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : URL(fileURLWithPath: (s as NSString).expandingTildeInPath).path
+    }
+
+    /// Path, size and modification time, so that replacing the file under the same name also counts as
+    /// other weights. nil if there is no readable regular file.
+    static func modelFileKey(_ path: String) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, access(path, R_OK) == 0 else { return nil }
+        return "|model=\(path)|\(st.st_size)|\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+    }
+
     static func interleavedChunkIndices(aneLayers: Int) -> [Int] {
         if aneLayers <= 0 { return [] }
         let clamped = max(4, min(40, (aneLayers / 4) * 4))
@@ -1717,7 +1735,18 @@ actor Qwen4HybridSession {
             }
             return docs
         }()
-        let ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
+        var ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
+        modelKey = ""
+        if let other = Self.modelOverride(ProcessInfo.processInfo.environment["Q4H_MODEL_GGUF"]) {
+            guard let key = Self.modelFileKey(other) else {
+                let msg = "Q4H_MODEL_GGUF: no readable file at \(other)"
+                print("[q4h] FATAL: \(msg)")
+                throw NSError(domain: "Qwen4Hybrid", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            ggufPath = other
+            modelKey = key
+            print("[q4h] target GGUF from Q4H_MODEL_GGUF: \(other)")
+        }
         let plePath  = docs.appendingPathComponent("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file").path
         let mtpPath  = docs.appendingPathComponent("mtp-Qwen4-35B-A3B-Q4_K.gguf").path
         let smallBin = smallDir.appendingPathComponent("small_weights.bin").path
@@ -2323,7 +2352,7 @@ actor Qwen4HybridSession {
         }
 
         let i8Key = ProcessInfo.processInfo.environment["Q4H_I8_PREFILL"] ?? "def"
-        let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)|\(cacheKey)|\(prefixText)")
+        let hash = Self.fnv1a64("v4|\(aneLayerMask)|\(kvCacheFormat.rawValue)|i8=\(i8Key)\(modelKey)|\(cacheKey)|\(prefixText)")
         let fileURL = dir.appendingPathComponent(String(format: "prefix_%016llx.q4state", hash))
 
         if !noCacheMut {
