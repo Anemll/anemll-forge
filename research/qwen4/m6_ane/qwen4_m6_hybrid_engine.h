@@ -527,6 +527,18 @@ int     q4h_m4_hybrid_decode_step_chained(
     int32_t *out_drafts,
     float   *out_margins);
 
+// Drafts copied from repeated text (Q4H_CONTEXT_COPY=1).
+bool    q4h_m4_copy_enabled(void);
+int     q4h_m4_copy_propose(q4h_engine_t *eng, int32_t last_tok, int32_t head_tok, int max_drafts,
+                            int pos0, int32_t *out_drafts, bool *out_was_short);
+void    q4h_m4_copy_outcome(q4h_engine_t *eng, bool used_copy, bool was_short, int n_drafted, int n_accepted);
+void    q4h_m4_copy_print_stats(q4h_engine_t *eng);
+int     q4h_m4_hybrid_decode_step_copied(
+    q4h_engine_t *eng,
+    const int32_t *verify_toks, int T, int pos0, int max_keep, bool kv_has_pos0,
+    int32_t *out_n_acc,
+    int32_t *out_tgt_preds);
+
 #ifdef __cplusplus
 }
 #endif

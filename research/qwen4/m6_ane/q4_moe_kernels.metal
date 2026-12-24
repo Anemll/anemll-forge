@@ -4167,3 +4167,632 @@ INST_MOE_M1_GRP2(iq3_s,   block_iq3_s,   dequantize_iq3_s_fp,   dequantize_iq3_s
 INST_MOE_M1_GRP2(iq1_s,   block_iq1_s,   dequantize_iq1_s,      dequantize_iq1_s)
 INST_MOE_M1_GRP2(iq1_m,   block_iq1_m,   dequantize_iq1_m,      dequantize_iq1_m)
 #endif // !Q4_HAS_TENSOR
+
+// ============================================================================
+// v0.2.6 Decode Optimization Kernels — MoE Decode (100% Bit-Exact)
+//
+// Designed to be appended/included at the end of q4_moe_kernels.metal
+// (and expanded into q4_moe_kernels_src.h by build.sh).
+// NO #pragma once. Zero duplicate symbols with q4_moe_kernels.metal.
+//
+// Includes ONLY verified bit-exact MoE decode kernels (vs 2cddd10):
+//   1. moe_gate_up_swiglu_t1_lowreg_t -> moe_gu_t1_lowreg_<TAG>
+//      (Q4H_DEC_MTP_MOE_FAST=1; s-outer T=1 MTP draft, 4 half4 X regs vs 32)
+//   2. moe_router_topk_group_gpu4_bm_t<bool DO_F16> (CHUNK8=false ONLY)
+//      -> moe_router_topk_group_gpu4_bm_{nof16,f16} (Q4H_DEC_RTG_FAST=1)
+//   3. <bool LOWREG> templated chunk-4 grouped MoE Gate+Up & Down kernels
+//      -> moe_gu_grp[_f16|_nr4]_lowreg_<TAG> &
+//         moe_down_grp[_w64|_w64_fp]_lowreg_<TAG> (Q4H_DEC_MOE_REG=1)
+//      When Q4H_DEC_MOE_REG=0, host dispatches the 100% untouched v0.2.5
+//      kernels already defined in q4_moe_kernels.metal (LOWREG=false).
+//
+// Excludes: disabled grp8 variants (moe_gu_grp8reg_f16_*, moe_down_grp8_w64_fp_*,
+//           moe_router_topk_group_gpu8_bm_*).
+// ============================================================================
+
+// ============================================================================
+// 1. Low-Register s-Outer T=1 MoE Gate+Up+SwiGLU for blk.40 MTP Draft
+//    (Q4H_DEC_MTP_MOE_FAST=1; 4 half4 X regs instead of 32; 100% bit-exact!)
+//    Grid: (64, 8, 1), TG: (32, 4, 1)
+// ============================================================================
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &)>
+kernel void moe_gate_up_swiglu_t1_lowreg_t(
+        device const uint8_t *slab     [[buffer(0)]],
+        device const float   *X        [[buffer(1)]],
+        device const int32_t *slot_ids [[buffer(2)]],
+        device       half    *act_out  [[buffer(3)]],
+        constant     MoeArgs &a        [[buffer(4)]],
+        uint3 tgid                     [[threadgroup_position_in_grid]],
+        uint3 lid                      [[thread_position_in_threadgroup]]) {
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = tgid.x * 8 + sg * 2;
+    const uint k    = tgid.y;
+    if (row0 >= 512) return;
+
+    const uint ib0 = lane >> 4;
+    const uint il  = lane & 15u;
+    const int32_t slot = slot_ids[k];
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
+    device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
+    device const float4 *x4 = (device const float4 *)X;
+
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    #pragma unroll
+    for (uint s = 0; s < 4u; ++s) {
+        const uint base4 = ((s * 2u + ib0) * 256u + il * 16u) >> 2;
+        const half4 x0 = half4(x4[base4 + 0u]);
+        const half4 x1 = half4(x4[base4 + 1u]);
+        const half4 x2 = half4(x4[base4 + 2u]);
+        const half4 x3 = half4(x4[base4 + 3u]);
+        const uint ib = s * 2u + ib0;
+        half4x4 w;
+        float dl;
+        dl = deq_fn(Wg + ib, (short)il, w);      g0 = fma(dl, dot4_h4(w, x0, x1, x2, x3), g0);
+        dl = deq_fn(Wu + ib, (short)il, w);      u0 = fma(dl, dot4_h4(w, x0, x1, x2, x3), u0);
+        dl = deq_fn(Wg + 8u + ib, (short)il, w); g1 = fma(dl, dot4_h4(w, x0, x1, x2, x3), g1);
+        dl = deq_fn(Wu + 8u + ib, (short)il, w); u1 = fma(dl, dot4_h4(w, x0, x1, x2, x3), u1);
+    }
+    const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
+    const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
+    if (lane == 0u) {
+        act_out[(size_t)k * 512u + row0 + 0u] = half((sg0 / (1.0f + exp(-sg0))) * su0);
+        act_out[(size_t)k * 512u + row0 + 1u] = half((sg1 / (1.0f + exp(-sg1))) * su1);
+    }
+}
+
+// ============================================================================
+// 2. 64-Bit Bitmask Router Top-8 Softmax + Chunk-4 Route Dedup (T <= 8)
+//    (Q4H_DEC_RTG_FAST=1; CHUNK8=false ONLY — excludes disabled grp8!)
+//    Replaces two 64-iteration sh_ids scans/thread with O(1) atomic_fetch_or +
+//    popcount + ctz in exact ascending pair_idx order (100% bit-exact!).
+//    DO_F16=false skips the 64 KiB cur_f32->cur_f16 loop when
+//    m4_hc_up_mix_q8_mma_f16_rt1 already wrote cur_f16.
+//    Grid: (1, 1, 1), TG: (256, 1, 1)
+// ============================================================================
+template <bool DO_F16>
+kernel void moe_router_topk_group_gpu4_bm_t(
+        device const float    *logits    [[buffer(0)]],
+        device       int32_t  *out_ids   [[buffer(1)]],
+        device       float    *out_wts   [[buffer(2)]],
+        device       int32_t  *grp_slots [[buffer(3)]],
+        device       uint32_t *grp_offs  [[buffer(4)]],
+        device       uint32_t *grp_tk    [[buffer(5)]],
+        device       uint32_t *ind_gu    [[buffer(6)]],
+        device       uint32_t *ind_dn    [[buffer(7)]],
+        device const float4   *cur_f32   [[buffer(8)]],
+        device       half4    *cur_f16   [[buffer(9)]],
+        constant     uint32_t &T         [[buffer(10)]],
+        uint                   tid       [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint sh_m0[256];
+    threadgroup atomic_uint sh_m1[256];
+    threadgroup uint32_t    sh_g_sg[8];
+    threadgroup uint32_t    sh_t_sg[8];
+
+    atomic_store_explicit(&sh_m0[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&sh_m1[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint32_t sg   = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    // 1. Exact deterministic SIMD Top-8 Softmax per token
+    if (sg < T) {
+        device const float *lg = logits + (size_t)sg * 256u;
+        float vals[8];
+        float lmax = -1e30f;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            float v = lg[j * 32u + lane];
+            vals[j] = v;
+            lmax = max(lmax, v);
+        }
+        float mx = simd_max(lmax);
+
+        float lsum = 0.0f;
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) {
+            float p = exp(vals[j] - mx);
+            vals[j] = p;
+            lsum += p;
+        }
+        float inv_s = 1.0f / simd_sum(lsum);
+        #pragma unroll
+        for (uint j = 0; j < 8u; ++j) vals[j] *= inv_s;
+
+        int   best_i[8];
+        float best_v[8];
+        float top_sum = 0.0f;
+        #pragma unroll
+        for (uint r = 0; r < 8u; ++r) {
+            float lv = -1.0f;
+            uint  li = 999u;
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                if (vals[j] > lv) {
+                    lv = vals[j];
+                    li = j * 32u + lane;
+                }
+            }
+            float gv = simd_max(lv);
+            uint  gi = simd_min((lv == gv) ? li : 999u);
+            if ((gi & 31u) == lane) vals[gi >> 5] = -2.0f;
+            best_i[r] = (int)gi;
+            best_v[r] = gv;
+            top_sum += gv;
+        }
+        if (lane < 8u) {
+            float inv_top = 1.0f / max(top_sum, 1e-12f);
+            const uint32_t pair_idx = sg * 8u + lane;
+            const uint32_t exp_id   = (uint32_t)best_i[lane];
+            out_ids[pair_idx] = (int32_t)exp_id;
+            out_wts[pair_idx] = best_v[lane] * inv_top;
+            if (pair_idx < 32u) {
+                atomic_fetch_or_explicit(&sh_m0[exp_id], 1u << pair_idx, memory_order_relaxed);
+            } else {
+                atomic_fetch_or_explicit(&sh_m1[exp_id], 1u << (pair_idx - 32u), memory_order_relaxed);
+            }
+        }
+    }
+
+    // 2. Optional cur_f32 -> cur_f16 fallback
+    if (DO_F16) {
+        const uint32_t n_vec4 = T * 512u;
+        for (uint32_t i = tid; i < n_vec4; i += 256u) {
+            cur_f16[i] = half4(cur_f32[i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. O(1) 256-bucket chunk-4 route dedup via popcount + ctz (exact ascending pair_idx order)
+    uint32_t m0 = atomic_load_explicit(&sh_m0[tid], memory_order_relaxed);
+    uint32_t m1 = atomic_load_explicit(&sh_m1[tid], memory_order_relaxed);
+    const uint32_t cnt = popcount(m0) + popcount(m1);
+    const uint32_t chunks = (cnt + 3u) >> 2;
+    const uint32_t g_in = simd_prefix_exclusive_sum(chunks);
+    const uint32_t t_in = simd_prefix_exclusive_sum(cnt);
+    if (lane == 31u) {
+        sh_g_sg[sg] = g_in + chunks;
+        sh_t_sg[sg] = t_in + cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint32_t g_base = 0u, t_base = 0u;
+    for (uint32_t s = 0; s < sg; ++s) { g_base += sh_g_sg[s]; t_base += sh_t_sg[s]; }
+    const uint32_t g_idx = g_base + g_in;
+    const uint32_t t_off = t_base + t_in;
+
+    if (chunks > 0u) {
+        for (uint32_t c = 0; c < chunks; ++c) {
+            grp_slots[g_idx + c] = (int32_t)tid;
+            grp_offs[g_idx + c]  = t_off + c * 4u;
+        }
+        uint32_t cur = t_off;
+        while (m0 != 0u) {
+            uint32_t b = ctz(m0);
+            grp_tk[cur++] = b;
+            m0 &= (m0 - 1u);
+        }
+        while (m1 != 0u) {
+            uint32_t b = ctz(m1);
+            grp_tk[cur++] = 32u + b;
+            m1 &= (m1 - 1u);
+        }
+    }
+    if (tid == 255u) {
+        const uint32_t n_pairs  = T * 8u;
+        const uint32_t n_chunks = g_idx + chunks;
+        grp_offs[n_chunks] = n_pairs;
+        ind_gu[0] = 64u; ind_gu[1] = n_chunks; ind_gu[2] = 1u;
+        ind_dn[0] = 64u; ind_dn[1] = n_chunks; ind_dn[2] = 1u;
+    }
+}
+
+template [[host_name("moe_router_topk_group_gpu4_bm_nof16")]]
+kernel void moe_router_topk_group_gpu4_bm_t<false>(
+        device const float *, device int32_t *, device float *, device int32_t *,
+        device uint32_t *, device uint32_t *, device uint32_t *, device uint32_t *,
+        device const float4 *, device half4 *, constant uint32_t &, uint);
+
+template [[host_name("moe_router_topk_group_gpu4_bm_f16")]]
+kernel void moe_router_topk_group_gpu4_bm_t<true>(
+        device const float *, device int32_t *, device float *, device int32_t *,
+        device uint32_t *, device uint32_t *, device uint32_t *, device uint32_t *,
+        device const float4 *, device half4 *, constant uint32_t &, uint);
+
+// ============================================================================
+// 3. <bool LOWREG> Templated Grouped MoE Gate+Up & Down Decode Kernels
+//    (Q4H_DEC_MOE_REG=1 dispatches *_lowreg_*; Q4H_DEC_MOE_REG=0 dispatches
+//    the 100% untouched v0.2.5 kernels in q4_moe_kernels.metal!)
+//
+//    100% bit-exact: identical dequant, dot4_h4, fma, and simd_sum order.
+//    LOWREG=true halves live half4x4 weight registers:
+//      - moe_gu_simd[_f16]_opt: sequential gate-then-up reusing one half4x4 w
+//        (instead of simultaneous half4x4 wg, wu).
+//      - moe_down_simd_opt: on-demand dequant inside k=0..3 loop (instead of
+//        software-pipelined w_nxt double-buffering).
+// ============================================================================
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), int N, int NR_SG = 2, bool LOWREG = true>
+inline void moe_gu_simd_opt(device const block_t *gate, device const block_t *up,
+                            device const float *x, device const uint *tk, device half *out,
+                            uint lane, uint row0) {
+    float g[NR_SG][N] = {}, u[NR_SG][N] = {};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        half4x4 v[N];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            device const float4 *a = (device const float4 *)(x + (tk[j] >> 3) * 2048 + s * 512 + lane * 16);
+            v[j] = half4x4(half4(a[0]), half4(a[1]), half4(a[2]), half4(a[3]));
+        }
+        #pragma unroll
+        for (int r = 0; r < NR_SG; ++r) {
+            const uint ib = r * 8 + s * 2 + (lane >> 4);
+            const short il = short(lane & 15);
+            if (LOWREG) {
+                half4x4 w;
+                float dg = deq_fn(gate + ib, il, w);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    g[r][j] = fma(dg, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                }
+                float du = deq_fn(up + ib, il, w);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    u[r][j] = fma(du, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                }
+            } else {
+                half4x4 wg, wu;
+                float dg = deq_fn(gate + ib, il, wg);
+                float du = deq_fn(up   + ib, il, wu);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    g[r][j] = fma(dg, dot4_h4(wg, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                    u[r][j] = fma(du, dot4_h4(wu, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR_SG; ++r) {
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float a = simd_sum(g[r][j]);
+            float b = simd_sum(u[r][j]);
+            if (!lane) out[tk[j] * 512 + row0 + r] = half((a / (1.0f + exp(-a))) * b);
+        }
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), int N, int NR_SG = 2, bool LOWREG = true>
+inline void moe_gu_simd_f16_opt(device const block_t *gate, device const block_t *up,
+                                device const half *x, device const uint *tk, device half *out,
+                                uint lane, uint row0) {
+    float g[NR_SG][N] = {}, u[NR_SG][N] = {};
+    device const half4x4 *xh = (device const half4x4 *)x;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        half4x4 v[N];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            v[j] = xh[(tk[j] >> 3) * 128 + s * 32 + lane];
+        }
+        #pragma unroll
+        for (int r = 0; r < NR_SG; ++r) {
+            const uint ib = r * 8 + s * 2 + (lane >> 4);
+            const short il = short(lane & 15);
+            if (LOWREG) {
+                half4x4 w;
+                float dg = deq_fn(gate + ib, il, w);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    g[r][j] = fma(dg, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                }
+                float du = deq_fn(up + ib, il, w);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    u[r][j] = fma(du, dot4_h4(w, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                }
+            } else {
+                half4x4 wg, wu;
+                float dg = deq_fn(gate + ib, il, wg);
+                float du = deq_fn(up   + ib, il, wu);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    g[r][j] = fma(dg, dot4_h4(wg, v[j][0], v[j][1], v[j][2], v[j][3]), g[r][j]);
+                    u[r][j] = fma(du, dot4_h4(wu, v[j][0], v[j][1], v[j][2], v[j][3]), u[r][j]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR_SG; ++r) {
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float a = simd_sum(g[r][j]);
+            float b = simd_sum(u[r][j]);
+            if (!lane) out[tk[j] * 512 + row0 + r] = half((a / (1.0f + exp(-a))) * b);
+        }
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), int N, int NR_SG = 16, bool LOWREG = true>
+inline void moe_down_simd_opt(device const block_t *wd, device const half *act, device const float *wts,
+                              device const uint *tk, device float *out, uint lane, uint row0) {
+    half4x4 v[N];
+    float weight[N];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        v[j] = ((device const half4x4 *)act)[tk[j] * 32 + lane];
+        weight[j] = wts[tk[j]];
+    }
+    const uint ib_off = lane >> 4;
+    const short il = short(lane & 15);
+    if (LOWREG) {
+        for (int r4 = 0; r4 < NR_SG; r4 += 4) {
+            float4 acc4[N];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r = r4 + k;
+                half4x4 wc;
+                const float sc = deq_fn(wd + (row0 + r) * 2 + ib_off, il, wc);
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    acc4[j][k] = simd_sum(sc * dot4_h4(wc, v[j][0], v[j][1], v[j][2], v[j][3]));
+                }
+            }
+            if (!lane) {
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    *(device float4 *)(out + (size_t)tk[j] * 2048 + row0 + r4) = acc4[j] * weight[j];
+                }
+            }
+        }
+    } else {
+        half4x4 w_nxt;
+        float sc_nxt = deq_fn(wd + row0 * 2 + ib_off, il, w_nxt);
+        for (int r4 = 0; r4 < NR_SG; r4 += 4) {
+            float4 acc4[N];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int r = r4 + k;
+                const half4x4 wc = w_nxt;
+                const float   sc = sc_nxt;
+                if (r + 1 < NR_SG) {
+                    sc_nxt = deq_fn(wd + (row0 + r + 1) * 2 + ib_off, il, w_nxt);
+                }
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    acc4[j][k] = simd_sum(sc * dot4_h4(wc, v[j][0], v[j][1], v[j][2], v[j][3]));
+                }
+            }
+            if (!lane) {
+                #pragma unroll
+                for (int j = 0; j < N; ++j) {
+                    *(device float4 *)(out + (size_t)tk[j] * 2048 + row0 + r4) = acc4[j] * weight[j];
+                }
+            }
+        }
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), bool LOWREG>
+kernel void moe_gate_up_swiglu_grouped_opt_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const float    *X           [[buffer(1)]],
+        device const int32_t  *act_slots   [[buffer(2)]],
+        device const uint32_t *pair_offs   [[buffer(3)]],
+        device const uint32_t *pair_tk     [[buffer(4)]],
+        device       half     *act_out     [[buffer(5)]],
+        constant     MoeArgs  &a           [[buffer(6)]],
+        uint2 tgid                         [[threadgroup_position_in_grid]],
+        uint2 lid                          [[thread_position_in_threadgroup]]) {
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = tgid.x * 8 + sg * 2;
+    const uint ai   = tgid.y;
+    if (row0 >= 512 || ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > 4) return;
+
+    const int32_t slot = act_slots[ai];
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
+    device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
+
+    switch (cnt) {
+        case 1: moe_gu_simd_opt<block_t, deq_fn, 1, 2, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 2: moe_gu_simd_opt<block_t, deq_fn, 2, 2, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 3: moe_gu_simd_opt<block_t, deq_fn, 3, 2, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 4: moe_gu_simd_opt<block_t, deq_fn, 4, 2, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), bool LOWREG>
+kernel void moe_gate_up_swiglu_grouped_f16_opt_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const half     *X_f16       [[buffer(1)]],
+        device const int32_t  *act_slots   [[buffer(2)]],
+        device const uint32_t *pair_offs   [[buffer(3)]],
+        device const uint32_t *pair_tk     [[buffer(4)]],
+        device       half     *act_out     [[buffer(5)]],
+        constant     MoeArgs  &a           [[buffer(6)]],
+        uint2 tgid                         [[threadgroup_position_in_grid]],
+        uint2 lid                          [[thread_position_in_threadgroup]]) {
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = tgid.x * 8 + sg * 2;
+    const uint ai   = tgid.y;
+    if (row0 >= 512 || ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > 4) return;
+
+    const int32_t slot = act_slots[ai];
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
+    device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
+
+    switch (cnt) {
+        case 1: moe_gu_simd_f16_opt<block_t, deq_fn, 1, 2, LOWREG>(Wg, Wu, X_f16, pair_tk + p0, act_out, lane, row0); break;
+        case 2: moe_gu_simd_f16_opt<block_t, deq_fn, 2, 2, LOWREG>(Wg, Wu, X_f16, pair_tk + p0, act_out, lane, row0); break;
+        case 3: moe_gu_simd_f16_opt<block_t, deq_fn, 3, 2, LOWREG>(Wg, Wu, X_f16, pair_tk + p0, act_out, lane, row0); break;
+        case 4: moe_gu_simd_f16_opt<block_t, deq_fn, 4, 2, LOWREG>(Wg, Wu, X_f16, pair_tk + p0, act_out, lane, row0); break;
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), bool LOWREG>
+kernel void moe_gate_up_swiglu_grouped_nr4_opt_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const float    *X           [[buffer(1)]],
+        device const int32_t  *act_slots   [[buffer(2)]],
+        device const uint32_t *pair_offs   [[buffer(3)]],
+        device const uint32_t *pair_tk     [[buffer(4)]],
+        device       half     *act_out     [[buffer(5)]],
+        constant     MoeArgs  &a           [[buffer(6)]],
+        uint2 tgid                         [[threadgroup_position_in_grid]],
+        uint2 lid                          [[thread_position_in_threadgroup]]) {
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = tgid.x * 16 + sg * 4;
+    const uint ai   = tgid.y;
+    if (row0 >= 512 || ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > 4) return;
+
+    const int32_t slot = act_slots[ai];
+    device const uint8_t *exp_base = moe_slot_base(slab, a, slot);
+    device const block_t *Wg = (device const block_t *)(exp_base + a.off_gate) + (size_t)row0 * 8;
+    device const block_t *Wu = (device const block_t *)moe_up_base(slab, a, slot, exp_base) + (size_t)row0 * 8;
+
+    switch (cnt) {
+        case 1: moe_gu_simd_opt<block_t, deq_fn, 1, 4, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 2: moe_gu_simd_opt<block_t, deq_fn, 2, 4, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 3: moe_gu_simd_opt<block_t, deq_fn, 3, 4, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+        case 4: moe_gu_simd_opt<block_t, deq_fn, 4, 4, LOWREG>(Wg, Wu, X, pair_tk + p0, act_out, lane, row0); break;
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), bool LOWREG>
+kernel void moe_down_grouped_opt_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const half     *act         [[buffer(1)]],
+        device const float    *wts         [[buffer(2)]],
+        device const int32_t  *act_slots   [[buffer(3)]],
+        device const uint32_t *pair_offs   [[buffer(4)]],
+        device const uint32_t *pair_tk     [[buffer(5)]],
+        device       float    *down_tmp    [[buffer(6)]],
+        constant     MoeArgs  &a           [[buffer(7)]],
+        uint2 tgid                         [[threadgroup_position_in_grid]],
+        uint2 lid                          [[thread_position_in_threadgroup]]) {
+    constexpr uint NR_SG = 16;
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = (tgid.x * 4 + sg) * NR_SG;
+    const uint ai   = tgid.y;
+    if (row0 >= 2048 || ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > 4) return;
+
+    const int32_t slot = act_slots[ai];
+    device const block_t *Wd = (device const block_t *)moe_down_base(slab, a, slot);
+
+    switch (cnt) {
+        case 1: moe_down_simd_opt<block_t, deq_fn, 1, 16, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 2: moe_down_simd_opt<block_t, deq_fn, 2, 16, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 3: moe_down_simd_opt<block_t, deq_fn, 3, 16, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 4: moe_down_simd_opt<block_t, deq_fn, 4, 16, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+    }
+}
+
+template <typename block_t, float (*deq_fn)(device const block_t *, short, thread half4x4 &), bool LOWREG>
+kernel void moe_down_grouped_w64_opt_t(
+        device const uint8_t  *slab        [[buffer(0)]],
+        device const half     *act         [[buffer(1)]],
+        device const float    *wts         [[buffer(2)]],
+        device const int32_t  *act_slots   [[buffer(3)]],
+        device const uint32_t *pair_offs   [[buffer(4)]],
+        device const uint32_t *pair_tk     [[buffer(5)]],
+        device       float    *down_tmp    [[buffer(6)]],
+        constant     MoeArgs  &a           [[buffer(7)]],
+        uint2 tgid                         [[threadgroup_position_in_grid]],
+        uint2 lid                          [[thread_position_in_threadgroup]]) {
+    constexpr uint NR_SG = 8;
+    const uint lane = lid.x;
+    const uint sg   = lid.y;
+    const uint row0 = (tgid.x * 4 + sg) * NR_SG;
+    const uint ai   = tgid.y;
+    if (row0 >= 2048 || ai >= a.n_active) return;
+
+    const uint p0  = pair_offs[ai];
+    const uint p1  = pair_offs[ai + 1];
+    const uint cnt = p1 - p0;
+    if (cnt == 0 || cnt > 4) return;
+
+    const int32_t slot = act_slots[ai];
+    device const block_t *Wd = (device const block_t *)moe_down_base(slab, a, slot);
+
+    switch (cnt) {
+        case 1: moe_down_simd_opt<block_t, deq_fn, 1, 8, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 2: moe_down_simd_opt<block_t, deq_fn, 2, 8, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 3: moe_down_simd_opt<block_t, deq_fn, 3, 8, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+        case 4: moe_down_simd_opt<block_t, deq_fn, 4, 8, LOWREG>(Wd, act, wts, pair_tk + p0, down_tmp, lane, row0); break;
+    }
+}
+
+// ============================================================================
+// 4. Explicit Template Instantiations (LOWREG=true ONLY; v0.2.5 kernels in
+//    q4_moe_kernels.metal remain 100% untouched for Q4H_DEC_MOE_REG=0!)
+// ============================================================================
+#define INSTANTIATE_MOE_DEC_OPT(TAG, BLOCK_T, DEQ_FN) \
+template [[host_name("moe_gu_t1_lowreg_" #TAG)]] \
+kernel void moe_gate_up_swiglu_t1_lowreg_t<BLOCK_T, DEQ_FN>( \
+    device const uint8_t *, device const float *, device const int32_t *, device half *, constant MoeArgs &, uint3, uint3); \
+template [[host_name("moe_gu_grp_lowreg_" #TAG)]] \
+kernel void moe_gate_up_swiglu_grouped_opt_t<BLOCK_T, DEQ_FN, true>( \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeArgs &, uint2, uint2); \
+template [[host_name("moe_gu_grp_f16_lowreg_" #TAG)]] \
+kernel void moe_gate_up_swiglu_grouped_f16_opt_t<BLOCK_T, DEQ_FN, true>( \
+    device const uint8_t *, device const half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeArgs &, uint2, uint2); \
+template [[host_name("moe_gu_grp_nr4_lowreg_" #TAG)]] \
+kernel void moe_gate_up_swiglu_grouped_nr4_opt_t<BLOCK_T, DEQ_FN, true>( \
+    device const uint8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeArgs &, uint2, uint2); \
+template [[host_name("moe_down_grp_lowreg_" #TAG)]] \
+kernel void moe_down_grouped_opt_t<BLOCK_T, DEQ_FN, true>( \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2); \
+template [[host_name("moe_down_grp_w64_lowreg_" #TAG)]] \
+kernel void moe_down_grouped_w64_opt_t<BLOCK_T, DEQ_FN, true>( \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2);
+
+#define INSTANTIATE_MOE_DEC_OPT_DN_FP(TAG, BLOCK_T, DEQ_DN_FP) \
+template [[host_name("moe_down_grp_w64_fp_lowreg_" #TAG)]] \
+kernel void moe_down_grouped_w64_opt_t<BLOCK_T, DEQ_DN_FP, true>( \
+    device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2);
+
+INSTANTIATE_MOE_DEC_OPT(q4_K,    block_q4_K,    dequantize_q4_K)
+INSTANTIATE_MOE_DEC_OPT(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs)
+INSTANTIATE_MOE_DEC_OPT(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs)
+INSTANTIATE_MOE_DEC_OPT(iq2_s,   block_iq2_s,   dequantize_iq2_s)
+INSTANTIATE_MOE_DEC_OPT(iq3_xxs, block_iq3_xxs, dequantize_iq3_xxs)
+INSTANTIATE_MOE_DEC_OPT(iq3_s,   block_iq3_s,   dequantize_iq3_s)
+INSTANTIATE_MOE_DEC_OPT(iq1_s,   block_iq1_s,   dequantize_iq1_s)
+INSTANTIATE_MOE_DEC_OPT(iq1_m,   block_iq1_m,   dequantize_iq1_m)
+
+INSTANTIATE_MOE_DEC_OPT_DN_FP(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs_fp)
+INSTANTIATE_MOE_DEC_OPT_DN_FP(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs_fp)
+INSTANTIATE_MOE_DEC_OPT_DN_FP(iq2_s,   block_iq2_s,   dequantize_iq2_s_fp)
+INSTANTIATE_MOE_DEC_OPT_DN_FP(iq3_xxs, block_iq3_xxs, dequantize_iq3_xxs_fp)
+INSTANTIATE_MOE_DEC_OPT_DN_FP(iq3_s,   block_iq3_s,   dequantize_iq3_s_fp)

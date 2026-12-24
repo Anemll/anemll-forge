@@ -3890,6 +3890,8 @@ actor Qwen4HybridSession {
     //   3. Zero-rollback exact GDN commit for BOTH ANE GDN layers AND GPU GDN + GPU PLE!
     //   4. 1-CB GPU blk.40 KV catchup!
     private static let draftLog = ProcessInfo.processInfo.environment["Q4H_DRAFT_LOG"] != nil
+    private static let cycleLog = ProcessInfo.processInfo.environment["Q4H_CYCLE_LOG"] != nil   // position, verified rows and accepted drafts per cycle
+    private static let copyDrafts = q4h_m4_copy_enabled()
     private var chainedPendingForTok: Int32 = -1
     private var chainedPendingPos: Int = -1
     private var chainedPendingDrafts: [Int32] = []
@@ -3929,6 +3931,7 @@ actor Qwen4HybridSession {
         if isResidentM1 { return max(lo, 2.8) }
         return max(lo, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
     }()
+    func printCopyStats() { q4h_m4_copy_print_stats(eng) }
     func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
@@ -3956,7 +3959,27 @@ actor Qwen4HybridSession {
         var prevMargin = Float.infinity
         var batchedDone = false
         var logMargins: [Float] = []   // Q4H_DRAFT_LOG: margins of every draft and the accepted count, for tuning the stop rule
-        if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
+        // Q4H_CONTEXT_COPY: take the drafts from an earlier occurrence of the same text, if there is one.
+        let copyOn = Self.copyDrafts && aneLayerMask == 0 && lookupMin == 0
+        var usedCopy = false, copyWasShort = false, kvHasPos0 = false
+        if copyOn && capDrafts >= 2 {
+            let haveChained = chainedPendingPos == pos0 && chainedPendingForTok == lastTok
+            var copied = [Int32](repeating: 0, count: 7)
+            let cap = min(copied.count, remaining - 1, ctxLimit - pos - 1)
+            let got = Int(q4h_m4_copy_propose(eng, lastTok, haveChained ? (chainedPendingDrafts.first ?? -1) : -1,
+                                              Int32(cap), Int32(pos0), &copied, &copyWasShort))
+            if got >= 2 {
+                usedCopy = true
+                batchedDone = true
+                kvHasPos0 = haveChained
+                chainedPendingPos = -1
+                chainedPendingForTok = -1
+                chainedPendingDrafts.removeAll(keepingCapacity: true)
+                chainedPendingMargins.removeAll(keepingCapacity: true)
+                verifyBatch += copied[0..<got]
+            }
+        }
+        if !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
            chainedPendingPos == pos0 && chainedPendingForTok == lastTok {
             // Consume drafts already computed on GPU at the end of the previous cycle's chained step!
             let got = min(chainedPendingDrafts.count, capDrafts)
@@ -3979,7 +4002,7 @@ actor Qwen4HybridSession {
             chainedPendingForTok = -1
             chainedPendingDrafts.removeAll(keepingCapacity: true)
             chainedPendingMargins.removeAll(keepingCapacity: true)
-        } else if aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+        } else if !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
             chainedPendingPos = -1
             var bDrafts = [Int32](repeating: 0, count: capDrafts)
             var bMargins = [Float](repeating: 0, count: capDrafts)
@@ -4043,6 +4066,26 @@ actor Qwen4HybridSession {
         }
         msMtpTotal += (CFAbsoluteTimeGetCurrent() - tm0) * 1e3
         let nDrafts = verifyBatch.count - 1
+        if !usedCopy { kvHasPos0 = ranDraft }
+
+        if usedCopy && !allowFinish && !Self.draftLog {
+            var nAccOut: Int32 = 0
+            var tgtOut = [Int32](repeating: 0, count: verifyBatch.count)
+            let tc0 = CFAbsoluteTimeGetCurrent()
+            if q4h_m4_hybrid_decode_step_copied(eng, verifyBatch, Int32(verifyBatch.count), Int32(pos0),
+                                                Int32(remaining), kvHasPos0, &nAccOut, &tgtOut) >= 0 {
+                let nAcc = Int(nAccOut)
+                for j in 0..<nAcc { mtpPosAcc[j] += 1 }
+                mtpCycles += 1
+                mtpDraftedTotal += nDrafts
+                mtpAcceptedTotal += nAcc
+                pos = pos0 + nAcc + 1
+                msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
+                q4h_m4_copy_outcome(eng, true, copyWasShort, Int32(nDrafts), nAccOut)
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) copied") }
+                return Array(verifyBatch[1..<(nAcc + 1)]) + [tgtOut[nAcc]]
+            }
+        }
 
         // GPU-chained Verify -> Accept/Reject -> Rollback || Catchup -> Next Cycle's Draft (zero Handoff #1 CPU sync!)
         if aneLayerMask == 0 && lookupMin == 0 && !allowFinish && ranDraft && !Self.draftLog && maxDrafts >= 2 {
@@ -4069,6 +4112,8 @@ actor Qwen4HybridSession {
                 let nKeep = nAcc + 1
                 pos = pos0 + nKeep
                 msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
+                if copyOn { q4h_m4_copy_outcome(eng, false, false, 0, 0) }
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) chained") }
 
                 let bonusTok = tgtOut[nAcc]
                 if gotNext > 0 {
@@ -4101,6 +4146,8 @@ actor Qwen4HybridSession {
             nAcc += 1
         }
         if Self.draftLog { print("DLOG \(nAcc) " + logMargins.map { String(format: "%.3f", $0) }.joined(separator: " ")) }
+        if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(usedCopy ? "copied-unchained" : "unchained")") }
+        if copyOn { q4h_m4_copy_outcome(eng, usedCopy, copyWasShort, usedCopy ? Int32(nDrafts) : 0, usedCopy ? Int32(nAcc) : 0) }
         mtpCycles += 1
         mtpDraftedTotal += nDrafts
         mtpAcceptedTotal += nAcc
@@ -4139,7 +4186,7 @@ actor Qwen4HybridSession {
 
         // A history-only proposal and a one-token tail both skip the
         // first draft model call, so KV needs the pending input as well.
-        let includeLast = !ranDraft
+        let includeLast = !kvHasPos0
         if includeLast || nAcc > 0 {
             let tcu0 = CFAbsoluteTimeGetCurrent()
             let skip = includeLast ? 0 : 1
@@ -5609,6 +5656,7 @@ func runFullHybridQwen4Engine(_ emit: @escaping @Sendable (String) -> Void) asyn
                             Double(accT + cycs) / c,
                             Double(pAcc[0]) / c, Double(pAcc[1]) / c, Double(pAcc[2]) / c, Double(pAcc[3]) / c, Double(pAcc[4]) / c,
                             mtpMs / c, mCuMs / c, mtpHitRate, rbMs / c))
+                await sess.printCopyStats()
                 // The aggregate read count also includes the PLE gather, timed separately.
                 let expertBytes = Double(m4.trunk_read_bytes + m4.mtp_read_bytes)
                 emit(String(format: "[%@] PROFILE/CYC (%.1f ms) | ANE(GDN=%.1f QSA=%.1f QSA_M=%.1f Pre=%.1f Post=%.1f) | GpuL=%.1f HeadWall=%.1f | SSD=%.1f (%.1f MB, %.2f GB/s) | PLE=%.1f | MTP=%.1f RB=%.2f | SLRU=%.1f%%",

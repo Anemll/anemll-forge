@@ -556,6 +556,16 @@ struct q4h_engine {
     id<MTLComputePipelineState> pso_moe_group_gpu4    = nil;
     id<MTLComputePipelineState> pso_moe_group_gpu4_f16 = nil;
     id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_f16 = nil;
+    // v0.2.6 decode opt MoE PSOs (Q4H_DEC_MOE_REG=0 uses untouched v0.2.5 PSOs above)
+    id<MTLComputePipelineState> pso_moe_gu_t1_lowreg[32]           = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_lowreg[32]          = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_f16_lowreg[32]      = {};
+    id<MTLComputePipelineState> pso_moe_gu_grp_nr4_lowreg[32]      = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_lowreg[32]        = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64_lowreg[32]    = {};
+    id<MTLComputePipelineState> pso_moe_down_grp_w64_fp_lowreg[32] = {};
+    id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_bm_nof16 = nil;
+    id<MTLComputePipelineState> pso_moe_router_topk_group_gpu4_bm_f16   = nil;
     int                   scratch_cap_T               = Q4_MAX_T;
     void                 *slru_mem = nullptr;
     size_t                slru_bytes = 0;
@@ -1613,6 +1623,23 @@ kernel void router_logits_vec_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(w4[k], x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
+    } else if (T <= 4) {
+        device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
+        device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
+        device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
+        device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        for (uint k = lane; k < 512; k += 32) {
+            float4 wv = w4[k];
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            logits[0 * 256 + e] = a0;
+            if (T > 1) logits[1 * 256 + e] = a1;
+            if (T > 2) logits[2 * 256 + e] = a2;
+            if (T > 3) logits[3 * 256 + e] = a3;
+        }
     } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
@@ -1732,6 +1759,23 @@ kernel void router_logits_vec_f16_kernel(
         for (uint k = lane; k < 512; k += 32) a0 += dot(float4(w4[k]), x0[k]);
         a0 = simd_sum(a0);
         if (lane == 0) logits[e] = a0;
+    } else if (T <= 4) {
+        device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
+        device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
+        device const float4 *x2 = (device const float4 *)(cur_f32 + min(2u, T - 1) * 2048);
+        device const float4 *x3 = (device const float4 *)(cur_f32 + min(3u, T - 1) * 2048);
+        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        for (uint k = lane; k < 512; k += 32) {
+            float4 wv = float4(w4[k]);
+            a0 += dot(wv, x0[k]); a1 += dot(wv, x1[k]); a2 += dot(wv, x2[k]); a3 += dot(wv, x3[k]);
+        }
+        a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+        if (lane == 0) {
+            logits[0 * 256 + e] = a0;
+            if (T > 1) logits[1 * 256 + e] = a1;
+            if (T > 2) logits[2 * 256 + e] = a2;
+            if (T > 3) logits[3 * 256 + e] = a3;
+        }
     } else if (T <= 8) {
         device const float4 *x0 = (device const float4 *)(cur_f32 + 0 * 2048);
         device const float4 *x1 = (device const float4 *)(cur_f32 + min(1u, T - 1) * 2048);
@@ -3133,6 +3177,12 @@ q4h_engine_t *q4h_init(
         if (id<MTLFunction> fn_rtg4f = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_f16"]) {
             eng->pso_moe_router_topk_group_gpu4_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtg4f error:nil];
         }
+        if (id<MTLFunction> fn_rtgbm0 = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_bm_nof16"]) {
+            eng->pso_moe_router_topk_group_gpu4_bm_nof16 = [eng->dev newComputePipelineStateWithFunction:fn_rtgbm0 error:nil];
+        }
+        if (id<MTLFunction> fn_rtgbm1 = [moe_lib newFunctionWithName:@"moe_router_topk_group_gpu4_bm_f16"]) {
+            eng->pso_moe_router_topk_group_gpu4_bm_f16 = [eng->dev newComputePipelineStateWithFunction:fn_rtgbm1 error:nil];
+        }
         const char *pack = getenv("Q4H_MOE_PACKED");
         if (eng->has_nax && (pack ? atoi(pack) != 0 : true)) {   // macOS NAX too: 4K resident prefill MoE 360 -> 264 ms on the M5 Max
             auto build = [&](NSString *name) -> id<MTLComputePipelineState> {
@@ -3178,6 +3228,18 @@ q4h_engine_t *q4h_init(
                 eng->pso_moe_down_grp_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64 error:nil];
             if (id<MTLFunction> fn_w64fp = [moe_lib newFunctionWithName:n_down_grp_w64_fp])
                 eng->pso_moe_down_grp_w64_fp[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_w64fp error:nil];
+            auto mk_moe_lr = [&](const char *fmt) -> id<MTLComputePipelineState> {
+                NSString *nm = [NSString stringWithFormat:[NSString stringWithUTF8String:fmt], e.tag];
+                id<MTLFunction> fn = [moe_lib newFunctionWithName:nm];
+                return fn ? [eng->dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+            };
+            eng->pso_moe_gu_t1_lowreg[e.tp]           = mk_moe_lr("moe_gu_t1_lowreg_%s");
+            eng->pso_moe_gu_grp_lowreg[e.tp]          = mk_moe_lr("moe_gu_grp_lowreg_%s");
+            eng->pso_moe_gu_grp_f16_lowreg[e.tp]      = mk_moe_lr("moe_gu_grp_f16_lowreg_%s");
+            eng->pso_moe_gu_grp_nr4_lowreg[e.tp]      = mk_moe_lr("moe_gu_grp_nr4_lowreg_%s");
+            eng->pso_moe_down_grp_lowreg[e.tp]        = mk_moe_lr("moe_down_grp_lowreg_%s");
+            eng->pso_moe_down_grp_w64_lowreg[e.tp]    = mk_moe_lr("moe_down_grp_w64_lowreg_%s");
+            eng->pso_moe_down_grp_w64_fp_lowreg[e.tp] = mk_moe_lr("moe_down_grp_w64_fp_lowreg_%s");
             eng->pso_moe_down_grp8[e.tp] = [eng->dev newComputePipelineStateWithFunction:[moe_lib newFunctionWithName:n_down_grp8] error:&err];
             if (id<MTLFunction> fn_d8w64 = [moe_lib newFunctionWithName:n_down_grp8_w64])
                 eng->pso_moe_down_grp8_w64[e.tp] = [eng->dev newComputePipelineStateWithFunction:fn_d8w64 error:nil];
@@ -7505,6 +7567,7 @@ void q4h_qsa_append_kv_only_stream(
 
 } // extern "C"
 
+#include "v026_context_copy.inc.mm"
 #include "q4_metal4_full.inc.mm"
 #include "q4_ane_prefill.inc.mm"
 
