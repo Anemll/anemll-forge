@@ -1005,6 +1005,8 @@ actor Qwen4HybridSession {
     }
     private var cachedServerTokens: [Int32] = []
     private var cachedServerPromptTokens: [Int32] = []
+    private var cachedServerHasImages = false
+    private var conversationStore = ConversationStateStore.fromSettings()
     private var cachedServerPromptAneBlob: Data = Data()
     var contextTokens: Int { pos }
     var msAneGdn: Double = 0
@@ -2285,6 +2287,69 @@ actor Qwen4HybridSession {
         resetTimersAndStats()
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         return (true, pos, ms)
+    }
+
+    // MARK: - Server conversation cache (off unless -kv_conv_dir and -kv_conv_gib are set)
+
+    /// Writes the live server conversation to disk before another one replaces it. Parks the prompt-end
+    /// state when there is one: it stays a prefix of the next request even if the client drops or
+    /// re-renders the generated reasoning, at the cost of re-prefilling the last reply.
+    private func parkServerConversation() {
+        guard let store = conversationStore, !cachedServerHasImages else { return }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var indexFilled = [UInt32](repeating: 0, count: Int(Q4H_M4_QSA_INDEX_LAYERS))
+        q4h_m4_qsa_index_filled(eng, &indexFilled)
+        let livePos = pos
+        var tokens = cachedServerPromptTokens
+        if tokens.count >= ConversationStateStore.minTokens
+            && q4h_m4_restore_prompt_state(eng, Int32(tokens.count)) {
+            if !cachedServerPromptAneBlob.isEmpty { unpackAneGdnStateBlob(cachedServerPromptAneBlob) }
+            pos = tokens.count
+        } else {
+            tokens = cachedServerTokens
+            guard tokens.count >= ConversationStateStore.minTokens, livePos == tokens.count else { return }
+        }
+        let entry = store.newEntry(tokens: tokens)
+        guard savePrefixState(to: entry.statePath, prefixHash: entry.hash),
+              q4h_m4_save_qsa_index(eng, entry.indexPath, &indexFilled, Int32(pos)) else {
+            store.discard(entry)
+            print("[kv_conv] save failed (\(tokens.count) tok)")
+            fflush(stdout)
+            return
+        }
+        let bytes = store.add(entry)
+        print(String(format: "[kv_conv] saved %d tok %.0f ms %.3f GiB (%d stored, %.2f GiB total)",
+                     tokens.count, (CFAbsoluteTimeGetCurrent() - t0) * 1e3, Double(bytes) / 1_073_741_824.0,
+                     store.count, Double(store.totalBytes) / 1_073_741_824.0))
+        fflush(stdout)
+    }
+
+    /// Loads the longest parked conversation that is a strict prefix of `tokens`. Call on a reset session.
+    private func resumeServerConversation(for tokens: [Int32]) -> Bool {
+        guard let store = conversationStore else { return false }
+        guard let entry = store.longestPrefix(of: tokens) else {
+            print("[kv_conv] miss (\(tokens.count) tok)")
+            fflush(stdout)
+            return false
+        }
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard loadPrefixState(from: entry.statePath, expectedHash: entry.hash).ok, pos == entry.tokens.count,
+              q4h_m4_load_qsa_index(eng, entry.indexPath) else {
+            store.discard(entry)
+            resetConversation()
+            print("[kv_conv] miss (restore of \(entry.tokens.count) tok failed)")
+            fflush(stdout)
+            return false
+        }
+        cachedServerTokens = entry.tokens
+        if q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
+            cachedServerPromptTokens = entry.tokens
+            cachedServerPromptAneBlob = packAneGdnStateBlob()
+        }
+        print(String(format: "[kv_conv] restored %d tok %.0f ms %.3f GiB",
+                     entry.tokens.count, (CFAbsoluteTimeGetCurrent() - t0) * 1e3, Double(entry.bytes) / 1_073_741_824.0))
+        fflush(stdout)
+        return true
     }
 
     /// Ensures an invariant prefix string (e.g. Qwen4 Agent system prompt + 4 core tools + skill index)
@@ -4650,6 +4715,7 @@ actor Qwen4HybridSession {
         if images.isEmpty {
             rawToks = tokenize(promptText)
         } else {
+            parkServerConversation()
             resetConversation()
             let mm = try await encodeAndTokenizeMultimodal(promptText: promptText, images: images)
             rawToks = mm.tokens
@@ -4683,6 +4749,7 @@ actor Qwen4HybridSession {
 
         let deltaToks: [Int32]
         let reusedToks: Int
+        var restoredFromStore = false
         if canContinueExact {
             reusedToks = cachedServerTokens.count
             deltaToks = Array(rawToks.dropFirst(cachedServerTokens.count))
@@ -4694,10 +4761,17 @@ actor Qwen4HybridSession {
             reusedToks = cachedServerPromptTokens.count
             deltaToks = Array(rawToks.dropFirst(cachedServerPromptTokens.count))
         } else {
-            if images.isEmpty { resetConversation() }
-            reusedToks = 0
-            deltaToks = rawToks
+            if images.isEmpty {
+                parkServerConversation()
+                resetConversation()
+                restoredFromStore = resumeServerConversation(for: rawToks)
+            }
+            reusedToks = restoredFromStore ? pos : 0
+            deltaToks = Array(rawToks.dropFirst(reusedToks))
         }
+        cachedServerHasImages = !images.isEmpty
+        // The live state now has a valid prompt snapshot, whether rewound to or restored from disk.
+        let hasPromptSnap = canRewindPromptSnap || restoredFromStore
 
         // If the prompt ends with a transient suffix (e.g. `<|im_start|>assistant\n<think>\n` that `pi` omits
         // or replaces with `<|im_start|>user\n...` when a turn is ESC-aborted), snapshot the GDN+PLE state
@@ -4709,7 +4783,7 @@ actor Qwen4HybridSession {
             return t
         }()
         let trimSuffixToks: [Int32] = (deltaToks.count > matchedSuffixToks.count) ? matchedSuffixToks : []
-        let keepExistingPreSuffixSnap = canRewindPromptSnap && !matchedSuffixToks.isEmpty && (deltaToks.count == matchedSuffixToks.count)
+        let keepExistingPreSuffixSnap = hasPromptSnap && !matchedSuffixToks.isEmpty && (deltaToks.count == matchedSuffixToks.count)
 
         let basePos = pos
         let tPre0 = CFAbsoluteTimeGetCurrent()
@@ -4728,7 +4802,7 @@ actor Qwen4HybridSession {
             )
             if midTok < 0 {
                 cachedServerTokens.removeAll(keepingCapacity: true)
-                if !canRewindPromptSnap {
+                if !hasPromptSnap {
                     cachedServerPromptTokens.removeAll(keepingCapacity: true)
                     cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                     q4h_m4_clear_prompt_snapshot(eng)
@@ -4770,7 +4844,7 @@ actor Qwen4HybridSession {
         if nextTok < 0 {
             // Cancelled or truncated during prefill — keep any valid pre-suffix snapshot intact!
             cachedServerTokens.removeAll(keepingCapacity: true)
-            if !canRewindPromptSnap && trimSuffixToks.isEmpty {
+            if !hasPromptSnap && trimSuffixToks.isEmpty {
                 cachedServerPromptTokens.removeAll(keepingCapacity: true)
                 cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
                 q4h_m4_clear_prompt_snapshot(eng)
@@ -5705,3 +5779,91 @@ let hybridContentPrompts: [String: String] = [
     "python": "Write a Python module that parses a large CSV file in streaming fashion, validates each row against a schema, and reports per-column statistics. Include type hints, docstrings and unit tests.",
     "json": "Produce a JSON document describing a fictional company's organization: 4 departments, each with a manager, 5 employees with ids, roles, start dates and skills, and a list of 3 projects with budgets and milestones."
 ]
+
+/// Disk-backed LRU of parked server conversations. The index lives in memory, so files left over from an
+/// earlier run are removed at startup; one directory must not be shared by two running servers.
+final class ConversationStateStore {
+    struct Entry {
+        let tokens: [Int32]
+        let statePath: String
+        let hash: UInt64
+        var bytes = 0
+        var indexPath: String { statePath + ".idx" }
+    }
+
+    /// Shorter conversations are cheaper to prefill again than to write.
+    static let minTokens = 2048
+
+    private let directory: URL
+    private let limitBytes: Int
+    private var entries: [Entry] = []  // least recently used first
+    private var serial: UInt64 = 0
+
+    var count: Int { entries.count }
+    var totalBytes: Int { entries.reduce(0) { $0 + $1.bytes } }
+
+    /// `-kv_conv_dir PATH -kv_conv_gib N` (or Q4H_KV_CONV_DIR / Q4H_KV_CONV_GIB); nil when either is unset.
+    static func fromSettings() -> ConversationStateStore? {
+        let env = ProcessInfo.processInfo.environment
+        let dir = UserDefaults.standard.string(forKey: "kv_conv_dir") ?? env["Q4H_KV_CONV_DIR"] ?? ""
+        let gib = Double(UserDefaults.standard.string(forKey: "kv_conv_gib") ?? env["Q4H_KV_CONV_GIB"] ?? "") ?? 0
+        guard !dir.isEmpty, gib > 0 else { return nil }
+        return ConversationStateStore(path: (dir as NSString).expandingTildeInPath, limitGiB: gib)
+    }
+
+    private init?(path: String, limitGiB: Double) {
+        directory = URL(fileURLWithPath: path, isDirectory: true)
+        limitBytes = Int(min(limitGiB, 1_000_000) * 1_073_741_824.0)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            for name in try fm.contentsOfDirectory(atPath: path) where name.hasPrefix("conv-") && name.contains(".q4state") {
+                try fm.removeItem(at: directory.appendingPathComponent(name))
+            }
+        } catch {
+            print("[kv_conv] disabled: \(error.localizedDescription)")
+            return nil
+        }
+        print("[kv_conv] enabled, limit \(limitGiB) GiB")
+        fflush(stdout)
+    }
+
+    func newEntry(tokens: [Int32]) -> Entry {
+        serial += 1
+        let name = "conv-\(ProcessInfo.processInfo.processIdentifier)-\(serial).q4state"
+        return Entry(tokens: tokens, statePath: directory.appendingPathComponent(name).path, hash: serial)
+    }
+
+    /// Stores a written entry, replaces older states of the same conversation and evicts down to the limit.
+    /// Returns the entry's size on disk.
+    func add(_ entry: Entry) -> Int {
+        var entry = entry
+        entry.bytes = [entry.statePath, entry.indexPath].reduce(0) {
+            $0 + (((try? FileManager.default.attributesOfItem(atPath: $1))?[.size] as? Int) ?? 0)
+        }
+        for old in entries where entry.tokens.starts(with: old.tokens) { discard(old) }
+        entries.append(entry)
+        while totalBytes > limitBytes, let oldest = entries.first {
+            print("[kv_conv] evicted \(oldest.tokens.count) tok")
+            discard(oldest)
+        }
+        return entry.bytes
+    }
+
+    func longestPrefix(of tokens: [Int32]) -> Entry? {
+        let hit = entries
+            .filter { $0.tokens.count < tokens.count && tokens.starts(with: $0.tokens) }
+            .max { $0.tokens.count < $1.tokens.count }
+        if let hit, let i = entries.firstIndex(where: { $0.statePath == hit.statePath }) {
+            entries.append(entries.remove(at: i))
+        }
+        return hit
+    }
+
+    func discard(_ entry: Entry) {
+        entries.removeAll { $0.statePath == entry.statePath }
+        for p in [entry.statePath, entry.statePath + ".tmp", entry.indexPath] {
+            try? FileManager.default.removeItem(atPath: p)
+        }
+    }
+}

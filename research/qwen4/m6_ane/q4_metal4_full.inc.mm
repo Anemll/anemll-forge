@@ -10117,6 +10117,51 @@ bool q4h_m4_load_prefix_state(
     return true;
 }
 
+void q4h_m4_qsa_index_filled(const q4h_engine_t *eng, uint32_t *out_filled) {
+    if (!out_filled) return;
+    auto *s = eng ? (const q4_m4_state *)eng->m4_state : nullptr;
+    for (int qi = 0; qi < Q4H_M4_QSA_INDEX_LAYERS; ++qi) out_filled[qi] = s ? s->m3u_qsa_idx[qi].filled : 0;
+}
+
+bool q4h_m4_save_qsa_index(q4h_engine_t *eng, const char *path, const uint32_t *filled, int pos) {
+    if (!eng || !eng->m4_state || !path || !filled || pos <= 0) return false;
+    m4_drain_queue(eng);
+    auto *s = (q4_m4_state *)eng->m4_state;
+    m4_finish_unwaited(s);
+    int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (int qi = 0; ok && qi < Q4H_M4_QSA_INDEX_LAYERS; ++qi) {
+        const auto &idx = s->m3u_qsa_idx[qi];
+        uint32_t n = (idx.raw && idx.pooled) ? std::min(filled[qi], (uint32_t)pos) : 0U;
+        ok = q4_write_all(fd, &n, sizeof(n));
+        if (ok && n) ok = q4_write_all(fd, idx.raw.contents, (size_t)n * 128u * sizeof(float))
+                       && q4_write_all(fd, idx.pooled.contents, (size_t)(n / 4u) * 128u * sizeof(uint16_t));
+    }
+    ::close(fd);
+    if (!ok) ::unlink(path);
+    return ok;
+}
+
+bool q4h_m4_load_qsa_index(q4h_engine_t *eng, const char *path) {
+    if (!eng || !eng->m4_state || !path) return false;
+    auto *s = (q4_m4_state *)eng->m4_state;
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (int qi = 0; ok && qi < Q4H_M4_QSA_INDEX_LAYERS; ++qi) {
+        auto &idx = s->m3u_qsa_idx[qi];
+        uint32_t n = 0;
+        ok = q4_read_all(fd, &n, sizeof(n)) && n <= (uint32_t)s->max_ctx && (!n || (idx.raw && idx.pooled));
+        if (ok && n) ok = q4_read_all(fd, idx.raw.contents, (size_t)n * 128u * sizeof(float))
+                       && q4_read_all(fd, idx.pooled.contents, (size_t)(n / 4u) * 128u * sizeof(uint16_t));
+        idx.filled = ok ? n : 0;
+    }
+    ::close(fd);
+    if (!ok) for (int qi = 0; qi < Q4H_M4_QSA_INDEX_LAYERS; ++qi) s->m3u_qsa_idx[qi].filled = 0;
+    return ok;
+}
+
 bool q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos) {
     if (!eng || !eng->m4_state || pos <= 0) return false;
     auto *s = (q4_m4_state *)eng->m4_state;
