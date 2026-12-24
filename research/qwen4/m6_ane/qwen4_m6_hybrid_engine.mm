@@ -3230,6 +3230,16 @@ q4h_engine_t *q4h_init(
     int slots_per_layer = (moe_cache_mib <= 0)
         ? Q4_N_EXP
         : std::max(32, std::min(Q4_N_EXP, (int)((size_t)moe_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+#if !TARGET_OS_IPHONE
+    // 10240 MiB is the app's "all experts resident" request on macOS. It covers the 2.75 bpw
+    // experts but not larger ones (all-Q4_K: ~17.3 GiB), which must still be mapped in full.
+    {
+        uint64_t memsize = 0; size_t msz = sizeof(memsize);
+        if (moe_cache_mib >= 10240 && sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 &&
+            memsize >= 4ULL * Q4_N_EXP * sum_1slot_all40)
+            slots_per_layer = Q4_N_EXP;
+    }
+#endif
     eng->slru_slots_per_layer = slots_per_layer;
 
     // Empirical Zipf water-filling per-layer slot weights (from 9-bucket 1024-tok iPhone-A20-Pro sweep; mean=1.000).
