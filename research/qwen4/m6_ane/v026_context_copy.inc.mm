@@ -4,7 +4,7 @@
 // followed them there and skip the drafter for that cycle. The verifier checks every proposed
 // token as usual, so this changes speed and verify width, not which tokens may be accepted.
 //
-//   Q4H_CONTEXT_COPY_SHORT_MATCH=3..11   shortest match that may propose (default 8; matches of 12+ always may).
+//   Q4H_CONTEXT_COPY_SHORT_MATCH=0|3..11 shortest match that may propose (default 8; 0 disables <12-token matches, restricting copy to >=12-token matches only).
 //   Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD  1 (default): require known MTP head_tok agreement for short (<12) matches,
 //                                        preventing unvetted short matches on unchained pos>=6144 contexts.
 //   Q4H_CONTEXT_COPY_MAX_POS             optional position cap (0 = unlimited; e.g. 6144 restricts copy to chained fast path).
