@@ -19,6 +19,7 @@
 		A100009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
 		A100009C0000000000000001 /* HardwareProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001060000000000000001 /* HardwareProfile.swift */; };
 		A100009D0000000000000001 /* OpenAIServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001070000000000000001 /* OpenAIServer.swift */; };
+		A10000F10000000000000001 /* Qwen4Template.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001F10000000000000001 /* Qwen4Template.swift */; };
 		A100009E0000000000000001 /* GmailConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001080000000000000001 /* GmailConnector.swift */; };
 		A100009F0000000000000001 /* AgentTaskScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001090000000000000001 /* AgentTaskScheduler.swift */; };
 		A10000A00000000000000001 /* Qwen4VisionEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100010B0000000000000001 /* Qwen4VisionEncoder.swift */; };
@@ -34,6 +35,7 @@
 		A200009B0000000000000001 /* PlatformSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001020000000000000001 /* PlatformSupport.swift */; };
 		A200009C0000000000000001 /* HardwareProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001060000000000000001 /* HardwareProfile.swift */; };
 		A200009D0000000000000001 /* OpenAIServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001070000000000000001 /* OpenAIServer.swift */; };
+		A20000F10000000000000001 /* Qwen4Template.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001F10000000000000001 /* Qwen4Template.swift */; };
 		A200009E0000000000000001 /* GmailConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001080000000000000001 /* GmailConnector.swift */; };
 		A200009F0000000000000001 /* AgentTaskScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10001090000000000000001 /* AgentTaskScheduler.swift */; };
 		A20000A00000000000000001 /* Qwen4VisionEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100010B0000000000000001 /* Qwen4VisionEncoder.swift */; };
@@ -59,6 +61,7 @@
 		B10001050000000000000001 /* AnemllForgeMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AnemllForgeMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10001060000000000000001 /* HardwareProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HardwareProfile.swift; sourceTree = "<group>"; };
 		B10001070000000000000001 /* OpenAIServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAIServer.swift; sourceTree = "<group>"; };
+		B10001F10000000000000001 /* Qwen4Template.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4Template.swift; sourceTree = "<group>"; };
 		B10001080000000000000001 /* GmailConnector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GmailConnector.swift; sourceTree = "<group>"; };
 		B10001090000000000000001 /* AgentTaskScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentTaskScheduler.swift; sourceTree = "<group>"; };
 		B100010A0000000000000001 /* AnemllForge.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AnemllForge.xcconfig; sourceTree = "<group>"; };
@@ -107,6 +110,7 @@
 				B10001020000000000000001 /* PlatformSupport.swift */,
 				B10001060000000000000001 /* HardwareProfile.swift */,
 				B10001070000000000000001 /* OpenAIServer.swift */,
+				B10001F10000000000000001 /* Qwen4Template.swift */,
 				B10001080000000000000001 /* GmailConnector.swift */,
 				B10001090000000000000001 /* AgentTaskScheduler.swift */,
 				B100010B0000000000000001 /* Qwen4VisionEncoder.swift */,
@@ -227,6 +231,7 @@
 				A100009B0000000000000001 /* PlatformSupport.swift in Sources */,
 				A100009C0000000000000001 /* HardwareProfile.swift in Sources */,
 				A100009D0000000000000001 /* OpenAIServer.swift in Sources */,
+				A10000F10000000000000001 /* Qwen4Template.swift in Sources */,
 				A100009E0000000000000001 /* GmailConnector.swift in Sources */,
 				A100009F0000000000000001 /* AgentTaskScheduler.swift in Sources */,
 				A10000A00000000000000001 /* Qwen4VisionEncoder.swift in Sources */,
@@ -248,6 +253,7 @@
 				A200009B0000000000000001 /* PlatformSupport.swift in Sources */,
 				A200009C0000000000000001 /* HardwareProfile.swift in Sources */,
 				A200009D0000000000000001 /* OpenAIServer.swift in Sources */,
+				A20000F10000000000000001 /* Qwen4Template.swift in Sources */,
 				A200009E0000000000000001 /* GmailConnector.swift in Sources */,
 				A200009F0000000000000001 /* AgentTaskScheduler.swift in Sources */,
 				A20000A00000000000000001 /* Qwen4VisionEncoder.swift in Sources */,
