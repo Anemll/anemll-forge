@@ -388,6 +388,8 @@ void    q4h_m4_hybrid_sync_gdn_state(
     q4h_engine_t *eng, int il, bool ane_to_gpu, bool to_rd_ping,
     void *ane_conv_fp16, int conv_s1,
     void *ane_rec_fp16, int rec_s0, int rec_s1);
+// Sampling for every trunk token pick; temperature <= 0 restores greedy. Returns false if unavailable.
+bool    q4h_m4_set_sampling(q4h_engine_t *eng, float temperature, float top_p, int top_k, uint64_t seed);
 void    q4h_m4_hybrid_trunk_finish(
     q4h_engine_t *eng, int T,
     bool need_logits, bool last_only, bool save_trunk_h,

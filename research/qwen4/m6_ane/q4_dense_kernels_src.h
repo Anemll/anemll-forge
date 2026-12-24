@@ -10781,6 +10781,88 @@ inline void h1_scan(device const uint2 *bits, device const half2 *rs, device con
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { h1_scan<N>(bits, rs, planes, meta, cand, a.rows, tg * 4 + sg, lane); }
 SCAN(1) SCAN(2) SCAN(3) SCAN(4) SCAN(5) SCAN(6) SCAN(7) SCAN(8)
 
+#define Q4_CAND_PTR device const Q4Cand *
+// Q4_SAMPLE_BEGIN  (compiled for the GPU here and for the CPU by the distribution test)
+#define Q4_SAMPLE_MAX_K 256u
+#define Q4_SAMPLE_CANDS 1024u          // two-stage head: 2 candidates x 512 blocks
+#define Q4_SAMPLE_FULL_CANDS 4096u     // full head: 4 candidates x 1024 strided blocks
+struct Q4Cand { float v; uint id; };
+struct Q4Sample { float inv_temp; float top_p; uint top_k; uint seed_lo; uint seed_hi; uint pos; uint n; };
+
+static inline uint q4_mix(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+// Counter-based Gumbel(0,1) keyed by (seed, absolute position, token id): no state, no batch dependence.
+static inline float q4_gumbel(uint seed_lo, uint seed_hi, uint pos, uint id) {
+    const uint h = q4_mix(q4_mix(q4_mix(q4_mix(seed_lo) ^ seed_hi) ^ pos) ^ id);
+    const float u = (float(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
+    return -log(-log(u));
+}
+// temperature -> top_k -> top_p (the Hugging Face order), then argmax(logit/T + Gumbel) over the survivors.
+static inline uint q4_sample_pick(Q4_CAND_PTR c, const Q4Sample s, uint pos) {
+    float tv[Q4_SAMPLE_MAX_K]; uint ti[Q4_SAMPLE_MAX_K];
+    const uint K = s.top_k == 0u || s.top_k > Q4_SAMPLE_MAX_K ? Q4_SAMPLE_MAX_K : s.top_k;
+    uint n = 0;
+    for (uint r = 0; r < s.n; ++r) {
+        const float v = c[r].v; const uint id = c[r].id;
+        if (n == K && !(v > tv[K - 1u])) continue;
+        bool dup = false;
+        for (uint j = 0; j < n; ++j) if (ti[j] == id) { dup = true; break; }
+        if (dup) continue;
+        uint j = n < K ? n++ : K - 1u;
+        for (; j > 0u && v > tv[j - 1u]; --j) { tv[j] = tv[j - 1u]; ti[j] = ti[j - 1u]; }
+        tv[j] = v; ti[j] = id;
+    }
+    float z = 0.0f;
+    for (uint j = 0; j < n; ++j) z += exp((tv[j] - tv[0]) * s.inv_temp);
+    float cum = 0.0f, best = -1e30f; uint out = ti[0];
+    for (uint j = 0; j < n; ++j) {
+        const float lp = (tv[j] - tv[0]) * s.inv_temp;
+        const float g = lp + q4_gumbel(s.seed_lo, s.seed_hi, pos, ti[j]);
+        if (g > best) { best = g; out = ti[j]; }
+        cum += exp(lp) / z;
+        if (cum >= s.top_p) break;   // smallest prefix whose mass reaches top_p
+    }
+    return out;
+}
+// Q4_SAMPLE_END
+kernel void h1_exact_all(device const uchar *w0 [[buffer(0)]], device const uint *ids [[buffer(1)]], device const uint *cand [[buffer(2)]], device const float *x [[buffer(3)]],
+                     device Q4Cand *all [[buffer(4)]], constant H1Args &a [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *w = w0 + (((size_t)a.w_off_hi << 32) | a.w_off_lo); device const float4 *x4 = (device const float4 *)(x + tg.y * 2048 + lane * 64);
+    half4 xl[8], xh[8]; for (int k = 0; k < 8; ++k) { xl[k] = half4(x4[k]); xh[k] = half4(x4[8 + k]); }
+    const uint blk = lane >> 2, j = lane & 3;
+    for (uint c = 0; c < 4; ++c) {
+        const uint id = ids[cand[tg.y * 1024 + tg.x * 16 + sg * 4 + c]]; device const uchar *p = w + (size_t)id * 1408 + blk * 176;
+        const half2 d = *(device const half2 *)p; device const uchar *sc = p + 4; const uint k0 = 2 * j, k1 = k0 + 1;   // two 32-weight sub-blocks; 6-bit scales and minimums, packed in 12 bytes
+        const uchar s0 = k0 < 4 ? sc[k0] & 63 : (sc[4 + k0] & 15) | ((sc[k0 - 4] >> 2) & 48), m0 = k0 < 4 ? sc[4 + k0] & 63 : (sc[4 + k0] >> 4) | ((sc[k0] >> 2) & 48);
+        const uchar s1 = k1 < 4 ? sc[k1] & 63 : (sc[4 + k1] & 15) | ((sc[k1 - 4] >> 2) & 48), m1 = k1 < 4 ? sc[4 + k1] & 63 : (sc[4 + k1] >> 4) | ((sc[k1] >> 2) & 48);
+        device const uchar4 *qh = (device const uchar4 *)(p + 16), *qs = (device const uchar4 *)(p + 48 + j * 32); const uchar b0 = uchar(1u << (2 * j)), bb1 = uchar(2u << (2 * j));
+        float d0 = 0, d1 = 0; half t0 = 0, t1 = 0;
+        for (int k = 0; k < 8; ++k) { const uchar4 q = qs[k], h = qh[k]; d0 += float(dot(half4(q & 15) + select(half4(0), half4(16), (h & b0) != 0), xl[k])); d1 += float(dot(half4(q >> 4) + select(half4(0), half4(16), (h & bb1) != 0), xh[k]));
+            t0 += dot(xl[k], half4(1)); t1 += dot(xh[k], half4(1)); }
+        const float v = simd_sum(float(d.x) * (float(s0) * d0 + float(s1) * d1) - float(d.y) * (float(m0) * float(t0) + float(m1) * float(t1)));
+        if (!lane) all[tg.y * 1024 + tg.x * 16 + sg * 4 + c] = Q4Cand{v, id};
+    }
+}
+
+kernel void q4_sample_kernel(device const Q4Cand *c [[buffer(0)]], device int *out [[buffer(1)]], constant Q4Sample &s [[buffer(2)]],
+                             uint t [[thread_position_in_grid]]) {
+    out[t] = int(q4_sample_pick(c + (size_t)t * s.n, s, s.pos + t));
+}
+// Full head: the best 4 of each of 1024 strided blocks of one row of logits
+kernel void q4_sample_cands(device const float *logits [[buffer(0)]], device Q4Cand *c [[buffer(1)]], constant uint &V [[buffer(2)]],
+                            uint2 g [[thread_position_in_grid]]) {
+    device const float *row = logits + (size_t)g.y * V;
+    float v[4] = {-1e30f, -1e30f, -1e30f, -1e30f}; uint id[4] = {g.x, g.x, g.x, g.x};
+    for (uint i = g.x; i < V; i += 1024u) {
+        const float x = row[i];
+        if (!(x > v[3])) continue;
+        uint j = 3u;
+        for (; j > 0u && x > v[j - 1u]; --j) { v[j] = v[j - 1u]; id[j] = id[j - 1u]; }
+        v[j] = x; id[j] = i;
+    }
+    for (uint j = 0; j < 4u; ++j) c[(size_t)g.y * 4096u + g.x * 4u + j] = Q4Cand{v[j], id[j]};
+}
+
 // 16 candidates per threadgroup (4 simdgroups x 4), 64 threadgroups per position; the best two of each go to stage 3
 kernel void h1_exact(device const uchar *w0 [[buffer(0)]], device const uint *ids [[buffer(1)]], device const uint *cand [[buffer(2)]], device const float *x [[buffer(3)]],
                      device float2 *pv [[buffer(4)]], device uint *pi [[buffer(5)]], constant H1Args &a [[buffer(6)]],
@@ -11036,4 +11118,5 @@ kernel void q4_mtp_catchup_eh_kernel(
         }
     }
 }
+
 )Q4DENSE";

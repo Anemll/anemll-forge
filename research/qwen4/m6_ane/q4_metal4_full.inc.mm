@@ -1725,6 +1725,8 @@ static constexpr int Q4_GATE_SLOTS = 64;
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)o threadsPerThreadgroup:(MTLSize)t { ++bad; }
 @end
 
+struct Q4SampleHost { float inv_temp; float top_p; uint32_t top_k, seed_lo, seed_hi, pos, n; };
+
 struct q4_m4_state {
 #if Q4H_ROUTE_TRACE
     M4RouteTrace route_trace;
@@ -1846,6 +1848,12 @@ struct q4_m4_state {
     // Two-stage output head: a 1-bit copy of the Hadamard-rotated head (64 MB) picks 1,024 rows per position, the Q5_K rows
     // decide. Stored rows are scattered token ids, the 73,728 draft rows first, so one copy serves verifier and drafter.
     bool head1b = false, head1b_want = false, head1b_logits_stale = false;
+    // Sampling (temperature > 0); off = the greedy argmax path, nothing extra encoded.
+    bool smp_on = false;
+    Q4SampleHost smp = {};
+    uint32_t smp_end = 0;   // absolute position after the last trunk input row
+    id<MTLComputePipelineState> pso_smp = nil, pso_smp_cands = nil, pso_h1_exact_all = nil;
+    id<MTLBuffer> buf_smp = nil;
     int  head1b_T = 0;
     id<MTLBuffer> h1_bits = nil, h1_rs = nil, h1_ids = nil, h1_sgn = nil, h1_planes = nil, h1_meta = nil, h1_cand = nil,
                   h1_pv = nil, h1_pi = nil, h1_dval = nil, h1_didx = nil;
@@ -6472,8 +6480,20 @@ static void m4_build_head1b(q4h_engine_t *eng, q4_m4_state *s, bool want) {
            (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
 }
 
+// Pick each trunk row's token from the candidates in buf_smp into buf_am_out (where argmax would put it).
+static void m4_encode_sample_pick(q4_m4_state *s, id<MTLComputeCommandEncoder> enc, int T, bool last_only, uint32_t n) {
+    Q4SampleHost a = s->smp;
+    a.pos = s->smp_end - (last_only ? 1u : (uint32_t)T);   // row 0's input position
+    a.n = n;
+    [enc setComputePipelineState:s->pso_smp];
+    [enc setBuffer:s->buf_smp offset:0 atIndex:0]; [enc setBuffer:s->buf_am_out offset:0 atIndex:1];
+    [enc setBytes:&a length:sizeof(a) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(last_only ? 1 : T, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
 // Exact argmax of the Q5_K head over the shortlist. draft: one row over the draft vocabulary, result in h1_didx / h1_dval.
 static void m4_encode_head1b(q4_m4_state *s, id<MTLComputeCommandEncoder> enc, int T, bool draft) {
+    const bool sample = !draft && s->smp_on;   // drafts stay greedy
     struct { uint32_t rows, T, lo, hi; } a = {draft ? (uint32_t)M4_DRAFT_VOCAB : (uint32_t)M4_FULL_VOCAB, (uint32_t)T,
                                               (uint32_t)s->lm_head.off, (uint32_t)(s->lm_head.off >> 32)};
     [enc setComputePipelineState:s->pso_h1_rotate];
@@ -6487,13 +6507,14 @@ static void m4_encode_head1b(q4_m4_state *s, id<MTLComputeCommandEncoder> enc, i
     [enc setBuffer:s->h1_cand offset:0 atIndex:4];   [enc setBytes:&a length:sizeof(a) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     m4_conc_barrier(enc);
-    [enc setComputePipelineState:s->pso_h1_exact];
+    [enc setComputePipelineState:sample ? s->pso_h1_exact_all : s->pso_h1_exact];
     [enc setBuffer:s->dense_bufs[s->lm_head.buf_idx] offset:0 atIndex:0];
     [enc setBuffer:s->h1_ids offset:0 atIndex:1];       [enc setBuffer:s->h1_cand offset:0 atIndex:2];
-    [enc setBuffer:s->buf_head_f32 offset:0 atIndex:3]; [enc setBuffer:s->h1_pv offset:0 atIndex:4];
+    [enc setBuffer:s->buf_head_f32 offset:0 atIndex:3]; [enc setBuffer:sample ? s->buf_smp : s->h1_pv offset:0 atIndex:4];
     [enc setBuffer:s->h1_pi offset:0 atIndex:5];        [enc setBytes:&a length:sizeof(a) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     m4_conc_barrier(enc);
+    if (sample) { m4_encode_sample_pick(s, enc, T, false, 1024u); return; }
     [enc setComputePipelineState:draft ? s->pso_h1_best_draft : s->pso_h1_best];
     [enc setBuffer:s->h1_pv offset:0 atIndex:0]; [enc setBuffer:s->h1_pi offset:0 atIndex:1];
     [enc setBuffer:draft ? s->h1_didx : s->buf_am_out offset:0 atIndex:2];
@@ -6682,7 +6703,15 @@ static void m4_encode_head_and_argmax(
         [enc setBytes:&uTOut       length:4 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(256, uTOut, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
-    if (!skip_argmax_s2) {
+    if (!skip_argmax_s2 && !is_mtp && s->smp_on) {
+        m4_conc_barrier(enc);
+        [enc setComputePipelineState:s->pso_smp_cands];
+        [enc setBuffer:s->buf_logits offset:0 atIndex:0]; [enc setBuffer:s->buf_smp offset:0 atIndex:1];
+        [enc setBytes:&vocab_limit length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(1024, uTOut, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        m4_conc_barrier(enc);
+        m4_encode_sample_pick(s, enc, T, last_only, 4096u);
+    } else if (!skip_argmax_s2) {
         m4_conc_barrier(enc);
         [enc setComputePipelineState:s->pso_argmax_s2];
         [enc setBuffer:s->buf_am_val offset:0 atIndex:0];
@@ -9070,6 +9099,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     }
     s->pso_argmax_s1          = mk("argmax_f32_s1");
     s->pso_argmax_s2          = mk("argmax_f32_s2");
+    s->pso_smp = mk("q4_sample_kernel"); s->pso_smp_cands = mk("q4_sample_cands"); s->pso_h1_exact_all = mk("h1_exact_all");
     {
         const char *h1 = getenv("Q4H_HEAD1B");
         // Enabled on resident Macs, 12 GB+ iOS NAX (A19/A20 Duo @ 4,416 MiB SLRU), and 8 GB iOS A17/A18 (@ 1,920 MiB SLRU):
@@ -9405,6 +9435,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->buf_logits    = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * M4_FULL_VOCAB * sizeof(float) options:MTLResourceStorageModeShared];
     s->buf_am_val     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 4096) * sizeof(float) options:MTLResourceStorageModeShared];
     s->buf_am_idx     = [eng->dev newBufferWithLength:std::max<size_t>((size_t)M4_MAX_VERIFY_T * 256, 2048) * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    s->buf_smp        = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * 4096 * 8 options:MTLResourceStorageModeShared];
     s->buf_am_out     = [eng->dev newBufferWithLength:(size_t)M4_MAX_VERIFY_T * sizeof(int32_t) options:MTLResourceStorageModeShared];
     s->buf_ple_gated  = s->buf_qkvz;
     s->buf_ple_normed = s->buf_conv_out;
@@ -11972,6 +12003,7 @@ static void m4_hybrid_run_gpu_layers_impl(
         q4h_engine_t *eng, int il_start, int il_end,
         int T, int pos0, bool save_gdn_rb,
         bool use_seq_pf, bool seed_slru_from_pf, bool skip_last_moe) {
+    if (il_start == 0 && eng->m4_state) ((q4_m4_state *)eng->m4_state)->smp_end = (uint32_t)(pos0 + T);
     auto *s = (q4_m4_state *)eng->m4_state;
     if (!s) return;
     uint32_t uT = (uint32_t)T;
@@ -13858,6 +13890,15 @@ static void m4_prefill_eval(q4h_engine_t *eng, q4_m4_state *s, int T) {
         fwrite(&p, 4, 1, f); fwrite(h.data(), 2, h.size(), f);
     }
     fclose(f); printf("[q4h_m4] prefill eval: 192 positions written\n");
+}
+
+bool q4h_m4_set_sampling(q4h_engine_t *eng, float temperature, float top_p, int top_k, uint64_t seed) {
+    auto *s = eng ? (q4_m4_state *)eng->m4_state : nullptr;
+    if (!s) return false;
+    s->smp_on = temperature > 0.0f && s->pso_smp && s->pso_smp_cands && s->pso_h1_exact_all && s->buf_smp;
+    if (s->smp_on) s->smp = {1.0f / std::max(temperature, 1e-4f), top_p > 0.0f ? std::min(top_p, 1.0f) : 1.0f,
+                             top_k > 0 ? (uint32_t)top_k : 0u, (uint32_t)seed, (uint32_t)(seed >> 32), 0u, 0u};
+    return s->smp_on == (temperature > 0.0f);
 }
 
 void q4h_m4_hybrid_trunk_finish(
