@@ -460,6 +460,14 @@ bool    q4h_m4_load_prefix_state(
 // so follow-up turns that re-render the previous assistant message still reuse 100% of the prompt KV cache!
 bool    q4h_m4_snapshot_prompt_state(q4h_engine_t *eng, int pos);
 bool    q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos);
+
+// Sparse-QSA block index of the live context (one entry per 10 indexed layers). A prompt-snapshot
+// restore marks it empty although rows below the snapshot position stay valid, so read `filled`
+// first; save writes rows up to min(filled, pos), load (after q4h_m4_load_prefix_state) restores them.
+#define Q4H_M4_QSA_INDEX_LAYERS 10
+void    q4h_m4_qsa_index_filled(const q4h_engine_t *eng, uint32_t *out_filled);
+bool    q4h_m4_save_qsa_index(q4h_engine_t *eng, const char *path, const uint32_t *filled, int pos);
+bool    q4h_m4_load_qsa_index(q4h_engine_t *eng, const char *path);
 void    q4h_m4_clear_prompt_snapshot(q4h_engine_t *eng);
 
 // Reactive emergency cold-tail SLRU trim (keeps full SLRU capacity untouched; MADV_FREE_REUSABLE only on coldest CRF tail).
