@@ -3200,6 +3200,7 @@ actor Qwen4HybridSession {
         tokens.withUnsafeBufferPointer { tp in
             q4h_m4_hybrid_trunk_begin(eng, tp.baseAddress!, Int32(T), useSeqPf)
         }
+        q4h_m4_sampling_position(eng, Int32(pos + T))
         // Fast path for pure-GPU resident decode (aneLayerMask == 0, T <= 128):
         // avoids per-cycle ProcessInfo.arguments, HardwareProfile.current(), and mach host_statistics64 inside the GPU handoff!
         if aneLayerMask == 0 && !useSeqPf && T <= 128 && shouldStop == nil && onLayerProgress == nil && computeLogits && allLogits {
@@ -4712,6 +4713,7 @@ actor Qwen4HybridSession {
         thinkingBudget: Int = 0,
         loopGuardReps: Int = 6,
         snapshotTrimSuffix: String? = nil,
+        sampling: SamplingParams = SamplingParams(),
         shouldStop: @escaping @Sendable () async -> Bool,
         onPrefillProgress: (@Sendable (PrefillProgress, Int) -> Void)? = nil,
         onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
@@ -4784,6 +4786,12 @@ actor Qwen4HybridSession {
         }()
         let trimSuffixToks: [Int32] = (deltaToks.count > matchedSuffixToks.count) ? matchedSuffixToks : []
         let keepExistingPreSuffixSnap = canRewindPromptSnap && !matchedSuffixToks.isEmpty && (deltaToks.count == matchedSuffixToks.count)
+
+        // Holds for this turn only: the app's own chat and the next request start greedy again.
+        if !q4h_m4_set_sampling(eng, sampling.temperature, sampling.topP, sampling.topK, sampling.seed) {
+            print("[sampling] unavailable on this engine path: greedy")
+        }
+        defer { _ = q4h_m4_set_sampling(eng, 0, 1, 0, 0) }
 
         let basePos = pos
         let tPre0 = CFAbsoluteTimeGetCurrent()

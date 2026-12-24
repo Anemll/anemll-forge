@@ -6751,6 +6751,25 @@ private struct ServerModeDashboardView: View {
                         }
                         .tint(.orange)
 
+                        #if os(macOS)   // not tested on iPhone yet
+                        Toggle(isOn: Binding(
+                            get: { server.samplingEnabled },
+                            set: { newVal in server.setSampling(newVal) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Follow Client Temperature")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text(server.samplingEnabled
+                                     ? "Requests that send a temperature get varied answers; others stay deterministic"
+                                     : "Off: always the most likely token, whatever temperature the client sends")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .tint(.blue)
+                        #endif
+
                         HStack(spacing: 8) {
                             Text("Port:")
                                 .font(.system(size: 12.5, weight: .semibold))

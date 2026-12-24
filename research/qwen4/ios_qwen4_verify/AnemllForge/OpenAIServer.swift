@@ -1301,6 +1301,8 @@ final class AnemllServerController: ObservableObject {
         }
         return true // Default ON in Server Mode; retained across relaunches
     }()
+    @Published var samplingEnabled: Bool = SamplingParams.isEnabled   // default OFF: every request is greedy
+    private var ignoredTemperature: Double?
     @Published var statusLine: String = "Server stopped"
     @Published var lastError: String? = nil
     @Published var lanIPv4: String? = OpenAIServerHelpers.primaryLanIPv4()
@@ -1407,6 +1409,20 @@ final class AnemllServerController: ObservableObject {
         stop()
         isServerMode = false
         UserDefaults.standard.set(false, forKey: "q4_server_mode_enabled")
+    }
+
+    func setSampling(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: SamplingParams.enabledKey)
+        samplingEnabled = SamplingParams.isEnabled   // a launch argument or environment variable still wins: show what applies
+        ignoredTemperature = nil
+    }
+
+    /// Agents send the same temperature with every request: log it when it changes, not every time.
+    private func noteIgnoredTemperature(_ t: Double) {
+        guard ignoredTemperature != t else { return }
+        ignoredTemperature = t
+        appendLog(method: "INFO", path: "/v1/chat/completions", status: 200,
+                  summary: "Client asked for temperature \(t): ignored, sampling is off (Server Mode > Follow Client Temperature)")
     }
 
     func setPreventSleep(_ enabled: Bool) {
@@ -2036,6 +2052,13 @@ final class AnemllServerController: ObservableObject {
             let maxTokens = (json["max_completion_tokens"] as? Int)
                 ?? (json["max_tokens"] as? Int)
                 ?? 4096
+            let samplingOn = SamplingParams.isEnabled
+            let sampling = SamplingParams.from(request: json, enabled: samplingOn)
+            if sampling.temperature > 0 {
+                print("[sampling] temperature=\(sampling.temperature) top_p=\(sampling.topP) top_k=\(sampling.topK) seed=\(sampling.seed)")
+            } else if !samplingOn, let t = SamplingParams.requestedTemperature(json) {
+                await MainActor.run { self.noteIgnoredTemperature(t) }
+            }
             let stream = (json["stream"] as? Bool) ?? false
             let includeUsage = ((json["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? false
             let stopSeqs: [String] = {
@@ -2236,6 +2259,7 @@ final class AnemllServerController: ObservableObject {
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
                         snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                        sampling: sampling,
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
                             Task { @MainActor in
@@ -2381,6 +2405,7 @@ final class AnemllServerController: ObservableObject {
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
                     snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                    sampling: sampling,
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
                         Task { @MainActor in
@@ -2518,5 +2543,38 @@ final class AnemllServerController: ObservableObject {
         sendJSON(conn: conn, status: 404, statusText: "Not Found", obj: [
             "error": ["message": "Endpoint \(req.method) \(req.path) not found", "type": "invalid_request_error"],
         ])
+    }
+}
+
+/// Per-request sampling, off by default. temperature 0 = greedy.
+struct SamplingParams: Sendable {
+    static let enabledKey = "q4_server_sampling"
+
+    var temperature: Float = 0
+    var topP: Float = 1
+    var topK: Int32 = 0
+    var seed: UInt64 = 0
+
+    /// The Server Mode switch, `-q4_server_sampling 1` (UserDefaults reads launch arguments), or Q4H_SERVER_SAMPLING=1.
+    static var isEnabled: Bool {
+        if let env = ProcessInfo.processInfo.environment["Q4H_SERVER_SAMPLING"] { return (env as NSString).boolValue }
+        return UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    /// The temperature a client asked for; nil when absent, 0 or not a number.
+    static func requestedTemperature(_ json: [String: Any]) -> Double? {
+        (json["temperature"] as? NSNumber).map(\.doubleValue).flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    /// Greedy unless the switch is on and the request itself carries a temperature above 0.
+    static func from(request json: [String: Any], enabled: Bool) -> SamplingParams {
+        var p = SamplingParams()
+        guard enabled, let t = requestedTemperature(json) else { return p }
+        func number(_ name: String) -> Double? { (json[name] as? NSNumber)?.doubleValue }
+        p.temperature = Float(min(t, 2))
+        p.topP = Float(min(max(number("top_p") ?? 0.95, 0), 1))
+        p.topK = Int32(min(max(number("top_k") ?? 20, 0), 256))
+        p.seed = (json["seed"] as? NSNumber).map { UInt64(bitPattern: $0.int64Value) } ?? UInt64.random(in: .min ... .max)
+        return p
     }
 }
