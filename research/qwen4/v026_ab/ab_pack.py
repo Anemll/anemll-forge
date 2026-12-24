@@ -73,7 +73,7 @@ WORK = {   # name: (prompt argument, context, tokens to generate)
     "prefill4k": ("prefill4k", 16384, 128), "prefill16k": ("prefill16k", 24576, 128), "prefill32k": ("prefill32k", 40960, 128),
 }
 SUITES = {"decode": (["release", "off", "copy", "decode_opt", "wide_spread"], ["c11", "prose", "tetris", "code_edit", "echo"]),
-          "prefill": (["release", "off", "trim39", "kernels", "exact4", "all"], ["prefill4k", "prefill16k", "prefill32k"])}
+          "prefill": (["release", "off", "trim39", "kernels", "exact4", "all"], ["prefill4k", "prefill16k"])}
 MARGINS = ["default", "0.6/1.4", "1.0/2.2", "1.2/2.6", "1.2/2.8", "1.4/2.8", "1.4/3.0", "1.6/3.2"]
 
 
@@ -344,7 +344,7 @@ def parse(log):
 
 
 class Session:
-    def __init__(self, args, phase):
+    def __init__(self, args, phase, extra=None):
         self.args, self.out, self.phase, self.n = args, args.out, phase, 0
         for a in ("release", "candidate"):
             if not app_path(self.out, a).is_file():
@@ -353,10 +353,15 @@ class Session:
         for a in ("release", "candidate"):
             if sha(app_path(self.out, a)) != prov[a]["app_sha256"]:
                 die("%s app changed since it was built" % a)
+        self.app_hashes = {a: prov[a]["app_sha256"] for a in ("release", "candidate")}
+        self.arms_env = {k: ARMS[k]["env"] for k in sorted(ARMS)}
+        self.chunk = args.chunk
         self.info, self.weights = preflight(args, quiet=True), weights_dir()
         self.dir = self.out / ("%s_%s" % (phase, time.strftime("%Y%m%d_%H%M%S")))
         self.dir.mkdir()
         self.before, self.swap0, self.rows = snapshot(self.weights), swap_mb(), []
+        self.extra = dict(extra or {})
+        self.save()
         subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])   # ends with this script
 
     def launch(self, arm, work, tag="", runs=1, env=None, extra=(), check_active=True, **label):
@@ -480,7 +485,8 @@ class Session:
     def save(self, **more):
         self.extra = {**getattr(self, "extra", {}), **more}
         (self.dir / "session.json").write_text(json.dumps(dict(
-            phase=self.phase, script_sha256=sha(__file__), info=self.info, launches=self.rows, protected_files=len(self.before),
+            phase=self.phase, script_sha256=sha(__file__), app_hashes=self.app_hashes, arms_env=self.arms_env,
+            chunk=self.chunk, info=self.info, launches=self.rows, protected_files=len(self.before),
             protected_changes=getattr(self, "changed", None), swap_start_mb=self.swap0, **self.extra), indent=1))
 
     def finish(self, **more):
@@ -582,20 +588,54 @@ def path_verdict(chained, unchained):
     return "SAME" if key(chained) == key(unchained) else "DIFFERENT"
 
 
+def verify_plan(short=False):
+    """Canonical verification matrix and required comparison list for full vs narrowed short scope."""
+    decode = ["code_edit"] if short else ["code_edit", "echo", "c11", "prose", "tetris"]
+    prefill = {"prefill16k": ["trim39", "all"]} if short else {"prefill4k": ["trim39", "all"], "prefill16k": ["trim39", "all"]}
+    evals = ["prefill4k"] if short else ["prefill4k", "prefill16k"]
+    decode_arms = ["copy", "wide_spread", "decode_opt"]
+    works = {**{w: decode_arms for w in decode}, **prefill}
+    required = [(c, w, "off") for w in works for c in ("rows", "tokens")] + [("tokens", w, a) for w in works for a in works[w]]
+    required += [("scores", w, a) for w in decode for a in decode_arms] + [("rows", w, a) for w in decode for a in decode_arms]
+    required += [("rows", w, a) for w in prefill for a in prefill[w]] + [("logits", w, a) for w in evals for a in ("off", "kernels", "exact4")] + [("tool", w, "off") for w in evals]
+    return decode, prefill, evals, decode_arms, works, required
+
+
+def verify_scope(session):
+    """Return 'full', 'short', or 'unknown'. Fails closed on legacy sessions lacking explicit scope/provenance."""
+    if not isinstance(session, dict):
+        return "unknown"
+    sc = session.get("scope")
+    if sc not in ("full", "short"):
+        return "unknown"
+    if not isinstance(session.get("app_hashes"), dict) or not isinstance(session.get("arms_env"), dict):
+        return "unknown"
+    return sc
+
+
 def gaps(session):
-    """Row checks that have no reference because v0.2.5 disagrees with itself: (workload, arm). Never counted as a pass."""
+    """Row checks that have no reference because v0.2.5 disagrees with itself: (workload, arm).
+    Only `copy` (which intentionally changes draft cycles) can be an UNSUPPORTED split-path gap; never counted as a pass."""
     split = {r["work"] for r in session.get("results", []) if (r["check"], r["arm"], r["verdict"]) == ("paths", "release", "DIFFERENT")}
     return {(r["work"], r["arm"]) for r in session.get("results", [])
-            if (r["check"], r["verdict"]) == ("rows", "UNSUPPORTED") and r.get("paths_differ") and r["work"] in split and r["arm"] != "off"}
+            if (r["check"], r["verdict"]) == ("rows", "UNSUPPORTED") and r.get("paths_differ") and r["work"] in split and r["arm"] == "copy"}
 
 
 def problems(session):
-    """Why a correctness session does not qualify. Empty only if every planned comparison passed, apart from `gaps`."""
+    """Why a correctness session does not qualify. Fails closed on unknown/incomplete scope or missing provenance."""
     need = [tuple(x) for x in session.get("required", [])]
     got = {}
     for r in session.get("results", []):
         got.setdefault((r["check"], r["work"], r["arm"]), []).append(r["verdict"])
     out = [] if need else ["no list of planned comparisons"]
+    sc = verify_scope(session)
+    if sc == "unknown":
+        out.append("unknown or legacy verify scope/provenance (cannot qualify)")
+    else:
+        canonical = set(verify_plan(sc == "short")[5])
+        missing_plan = sorted(canonical - set(need))
+        if missing_plan:
+            out.append("incomplete %s verify plan (%d canonical checks missing)" % (sc, len(missing_plan)))
     for k in need:
         v = got.get(k, [])
         if k[0] == "rows" and k[1:] in gaps(session) and v == ["UNSUPPORTED"]:
@@ -616,15 +656,22 @@ def gap_note(left):
 
 
 def settings_differ(session):
-    """Every arm of a workload must run with the same flags and expert cache. Width-5 noise runs are the one planned exception."""
+    """Every arm of a workload must run with the same flags and expert cache. Width-5 noise runs are the one planned exception.
+    Fails closed if a launch with config is missing required metadata (tag, work, flags, or expert_cache_mib)."""
     seen, out = {}, []
     for l in session.get("launches", []):
-        if "config" not in l or l["tag"] in ("w5", "one") or session.get("phase") == "margins":
+        if "config" not in l or session.get("phase") == "margins":
+            continue
+        c = l.get("config")
+        if "tag" not in l or "work" not in l or not isinstance(c, dict) or "flags" not in c or "expert_cache_mib" not in c:
+            out.append("%s: missing launch config metadata" % l.get("name", "unknown"))
+            continue
+        if l["tag"] in ("w5", "one"):
             continue
         key = (l["work"], l["tag"] == "eval")
-        now = (l["config"]["flags"], l["config"]["expert_cache_mib"])
+        now = (c["flags"], c["expert_cache_mib"])
         if seen.setdefault(key, now) != now:
-            out.append("%s: settings differ from the first %s launch" % (l["name"], l["work"]))
+            out.append("%s: settings differ from the first %s launch" % (l.get("name", "unknown"), l["work"]))
     return out
 
 
@@ -690,16 +737,179 @@ def selftest(_=None):
             return False
         last = "DLOG 3 1.0 2.0 3.0\nDLOG 1 \n"
         full_cache = "ClassLRU=256..256/layer (10240 total) "
-        need = [("rows", "x", "off"), ("rows", "x", "copy")]
-        res = lambda *v: [dict(check="rows", work="x", arm=arm, verdict=verdict) for arm, verdict in zip(("off", "copy"), v)]
-        ses = lambda results, bad=(), **k: {**dict(required=need, results=results, launches=[dict(name="n", bad=list(bad))], finished=True, protected_changes=[]), **k}
-        shot = lambda arm, i, bad=(): dict(name=arm, work="x", cell=arm, round=i, arm=arm, bad=list(bad),
+        full_req = verify_plan(False)[5]
+        short_req = verify_plan(True)[5]
+        app_h = {"release": "rel_sha", "candidate": "can_sha"}
+        arms_e = {k: ARMS[k]["env"] for k in sorted(ARMS)}
+        make_res = lambda req, ov=None: [dict(check=c, work=w, arm=a, verdict=(ov or {}).get((c, w, a), PASSING[c])) for c, w, a in req]
+        ses = lambda results=None, bad=(), req=None, scope="full", **k: {**dict(
+            phase="verify", scope=scope, short=(scope == "short"), chunk=None, app_hashes=app_h, arms_env=arms_e,
+            required=req if req is not None else full_req, results=make_res(full_req) if results is None else results,
+            launches=[dict(name="n", arm="off", bad=list(bad))], finished=True, protected_changes=[],
+            info=dict(host=dict(chip="M5 Ultra", model="Mac", gpu_cores=80, memory_gib=256, macos="27", build="24", xcode="27"),
+                      power=dict(mode=["powermode 2"]), allowed_pids=[]), protected_files=10), **k}
+        shot = lambda arm, i, bad=(), work="code_edit": dict(name=arm, work=work, cell=arm, round=i, arm=arm, bad=list(bad),
                                            runs={"RUN2_WARM": dict(decode_tps=100.0 + 50 * (arm == "copy"), hash="h", cycles=1, accepted=1, drafted=1, cycle_ms=1)})
-        plan = [("x", arm, i) for arm in ("release", "off", "copy") for i in range(4)]
+        plan = [("code_edit", arm, i) for arm in ("release", "off", "copy") for i in range(4)]
         full = [shot(arm, i) for _, arm, i in plan]
-        table = lambda launches, checked, **k: "\n".join(timing_table({**dict(launches=launches, plan=plan, finished=True, protected_changes=[]), **k}, "release", "decode_tps", "tok/s", checked))
-        ok_arms, other = {"off": "PASS", "copy": "PASS"}, [dict(l, runs={"RUN2_WARM": dict(l["runs"]["RUN2_WARM"], hash="z")}) if l["arm"] == "copy" else l for l in full]
-        split = res("EXACT") + [dict(check="paths", work="x", arm="release", verdict="DIFFERENT"), dict(check="rows", work="x", arm="copy", verdict="UNSUPPORTED", paths_differ=True)]
+        bench_ses = lambda launches, **k: {**dict(phase="bench_decode", chunk=None, app_hashes=app_h, arms_env=arms_e,
+                                                  launches=launches, plan=plan, finished=True, protected_changes=[],
+                                                  info=dict(host=dict(chip="M5 Ultra", model="Mac", gpu_cores=80, memory_gib=256, macos="27", build="24", xcode="27"),
+                                                            power=dict(mode=["powermode 2"]), allowed_pids=[]), protected_files=10), **k}
+        table = lambda launches, checked, **k: "\n".join(timing_table(bench_ses(launches, **k), "release", "decode_tps", "tok/s", checked))
+        ok_arms = {"off": "PASS", "copy": "PASS", ("code_edit", "off"): "PASS", ("code_edit", "copy"): "PASS"}
+        other = [dict(l, runs={"RUN2_WARM": dict(l["runs"]["RUN2_WARM"], hash="z")}) if l["arm"] == "copy" else l for l in full]
+        # Real check order has ("tokens", "code_edit", "copy") BEFORE ("rows", "code_edit", "copy")
+        split_copy_res = [dict(r, verdict="UNSUPPORTED", paths_differ=True) if (r["check"], r["work"], r["arm"]) == ("rows", "code_edit", "copy") else r for r in make_res(full_req)] + [dict(check="paths", work="code_edit", arm="release", verdict="DIFFERENT")]
+        split_copy_no_paths = [dict(r, verdict="UNSUPPORTED", paths_differ=True) if (r["check"], r["work"], r["arm"]) == ("rows", "code_edit", "copy") else r for r in make_res(full_req)]
+        split_copy_tok_fail = [dict(r, verdict="DIFFERENT") if (r["check"], r["work"], r["arm"]) == ("tokens", "code_edit", "copy") else r for r in split_copy_res]
+        split_copy_cap_fail = [dict(r, verdict="FAIL") if (r["check"], r["work"], r["arm"]) == ("tokens", "code_edit", "copy") else r for r in split_copy_res]
+        split_off_res = [dict(r, verdict="UNSUPPORTED", paths_differ=True) if (r["check"], r["work"], r["arm"]) == ("rows", "code_edit", "off") else r for r in make_res(full_req)] + [dict(check="paths", work="code_edit", arm="release", verdict="DIFFERENT")]
+        split_dec_res = [dict(r, verdict="UNSUPPORTED", paths_differ=True) if (r["check"], r["work"], r["arm"]) == ("rows", "code_edit", "decode_opt") else r for r in make_res(full_req)] + [dict(check="paths", work="code_edit", arm="release", verdict="DIFFERENT")]
+        split_ws_res = [dict(r, verdict="UNSUPPORTED", paths_differ=True) if (r["check"], r["work"], r["arm"]) == ("rows", "code_edit", "wide_spread") else r for r in make_res(full_req)] + [dict(check="paths", work="code_edit", arm="release", verdict="DIFFERENT")]
+        full_unver = [shot(arm, i, work="prefill32k") for _, arm, i in plan]
+        plan_unver = [("prefill32k", arm, i) for arm in ("release", "off", "copy") for i in range(4)]
+        # Legacy sessions: missing scope, or old 3-prompt full session missing prose/tetris
+        legacy_no_scope = {k: v for k, v in ses().items() if k not in ("scope", "short")}
+        old_3prompt_req = [k for k in full_req if k[1] not in ("prose", "tetris")]
+        legacy_3prompt = ses(results=make_res(old_3prompt_req), req=old_3prompt_req, scope="full")
+        # Multi-verify folder checks
+        prov_stub = {"release": {"commit": "base", "app_sha256": "rel_sha", "shaders": {}}, "candidate": {"commit": "cand", "app_sha256": "can_sha", "shaders": {}}}
+        v_full_ok = ses()
+        v_full_fail = ses(results=make_res(full_req, {("rows", "code_edit", "copy"): "FAIL"}))
+        v_short_ok = ses(results=make_res(short_req), req=short_req, scope="short")
+        v_8192_ok = ses(chunk=8192)
+        v_8192_fail = ses(results=make_res(full_req, {("rows", "code_edit", "copy"): "FAIL"}), chunk=8192)
+        v_stale_ok = ses(app_hashes={"release": "rel_sha", "candidate": "OLD_SHA"})
+        b_def = bench_ses(full)
+        import contextlib, io
+        def run_report_quiet(d):
+            buf = io.StringIO()
+            died = False
+            with contextlib.redirect_stdout(buf):
+                try:
+                    report(argparse.Namespace(out=d))
+                except SystemExit:
+                    died = True
+            md = (d / "report.md").read_text() if (d / "report.md").is_file() else ""
+            return died, md
+        # End-to-end report() smoke 1: failed full + passing short must stay NOT QUALIFIED and count 0 timings
+        e2e_dir = t / "e2e_out"
+        e2e_dir.mkdir()
+        (e2e_dir / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_fail), ("verify_20261224_020000", v_short_ok), ("bench_decode_20261224_030000", b_def)):
+            (e2e_dir / nm).mkdir()
+            (e2e_dir / nm / "session.json").write_text(json.dumps(obj))
+        e2e_died, e2e_md = run_report_quiet(e2e_dir)
+        # End-to-end report() smoke 2: failed full + matching retry full pass -> QUALIFIED and counts timings
+        e2e2 = t / "e2e_retry"
+        e2e2.mkdir()
+        (e2e2 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_fail), ("verify_20261224_020000", v_full_ok), ("bench_decode_20261224_030000", b_def)):
+            (e2e2 / nm).mkdir()
+            (e2e2 / nm / "session.json").write_text(json.dumps(obj))
+        e2e2_died, e2e2_md = run_report_quiet(e2e2)
+        # End-to-end report() smoke 3: passing short only + code_edit bench -> SHORT QUALIFIED (not full), counts code_edit
+        e2e3 = t / "e2e_short"
+        e2e3.mkdir()
+        (e2e3 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_short_ok), ("bench_decode_20261224_020000", b_def)):
+            (e2e3 / nm).mkdir()
+            (e2e3 / nm / "session.json").write_text(json.dumps(obj))
+        e2e3_died, e2e3_md = run_report_quiet(e2e3)
+        # End-to-end report() smoke 4: passing 8192 verify only + default-chunk bench -> 0 timings counted
+        e2e4 = t / "e2e_8192"
+        e2e4.mkdir()
+        (e2e4 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_8192_ok), ("bench_decode_20261224_020000", b_def)):
+            (e2e4 / nm).mkdir()
+            (e2e4 / nm / "session.json").write_text(json.dumps(obj))
+        e2e4_died, e2e4_md = run_report_quiet(e2e4)
+        # End-to-end report() smoke 5: passing full + failed 8192 -> NOT QUALIFIED, 0 timings counted
+        e2e5 = t / "e2e_8192_fail"
+        e2e5.mkdir()
+        (e2e5 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_ok), ("verify_20261224_020000", v_8192_fail), ("bench_decode_20261224_030000", b_def)):
+            (e2e5 / nm).mkdir()
+            (e2e5 / nm / "session.json").write_text(json.dumps(obj))
+        e2e5_died, e2e5_md = run_report_quiet(e2e5)
+        # End-to-end report() smoke 6: full pass then short fail -> NOT QUALIFIED, 0 timings counted
+        v_short_fail = ses(results=make_res(short_req, {("rows", "code_edit", "copy"): "FAIL"}), req=short_req, scope="short")
+        e2e6 = t / "e2e_full_then_short_fail"
+        e2e6.mkdir()
+        (e2e6 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_ok), ("verify_20261224_020000", v_short_fail), ("bench_decode_20261224_030000", b_def)):
+            (e2e6 / nm).mkdir()
+            (e2e6 / nm / "session.json").write_text(json.dumps(obj))
+        e2e6_died, e2e6_md = run_report_quiet(e2e6)
+        # End-to-end report() smoke 7: passing full then interrupted matching retry -> replaces pass, NOT QUALIFIED
+        v_full_interrupted = ses(results=[], finished=False)
+        e2e7 = t / "e2e_interrupted_retry"
+        e2e7.mkdir()
+        (e2e7 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_ok), ("verify_20261224_020000", v_full_interrupted), ("bench_decode_20261224_030000", b_def)):
+            (e2e7 / nm).mkdir()
+            (e2e7 / nm / "session.json").write_text(json.dumps(obj))
+        e2e7_died, e2e7_md = run_report_quiet(e2e7)
+        # End-to-end report() smoke 8: production Session.save()/finish(stopped=...) early stop BEFORE launch 0 -> matching retry qualifies
+        e2e8 = t / "e2e_early_stop_retry"
+        e2e8.mkdir()
+        (e2e8 / "provenance.json").write_text(json.dumps(prov_stub))
+        early_s = Session.__new__(Session)
+        early_s.phase, early_s.app_hashes, early_s.arms_env, early_s.chunk = "verify", app_h, arms_e, None
+        early_s.info, early_s.rows, early_s.before, early_s.swap0 = v_full_ok["info"], [], {}, 0.0
+        early_s.dir = e2e8 / "verify_20261224_010000"
+        early_s.dir.mkdir()
+        early_s.extra = dict(scope="full", short=False, required=full_req, results=[])
+        early_s.save()
+        # Simulate production early busy-guard stop via finish(stopped=...) with stubbed cache_check/power_mode
+        early_s.changed = []
+        early_s.cache_check = lambda: None
+        with contextlib.redirect_stdout(io.StringIO()):
+            early_s.finish(stopped="other work")
+        early_saved = json.loads((early_s.dir / "session.json").read_text())
+        for nm, obj in (("verify_20261224_020000", v_full_ok), ("bench_decode_20261224_030000", b_def)):
+            (e2e8 / nm).mkdir()
+            (e2e8 / nm / "session.json").write_text(json.dumps(obj))
+        e2e8_died, e2e8_md = run_report_quiet(e2e8)
+        # End-to-end report() smoke 9: prefill bench with realistic config metadata (prefill4k/16k verified, prefill32k unverified)
+        e2e9 = t / "e2e_prefill_meta"
+        e2e9.mkdir()
+        (e2e9 / "provenance.json").write_text(json.dumps(prov_stub))
+        cfg_stub = dict(expert_cache_mib=24000, wide_prefill_chunk=[], experts_per_layer=["256..256"], experts_in_memory=["100.0"],
+                        ssd_mb_per_cycle=["0.0"], cycles_by_path={"chained": 12}, draft_wait_ms_per_cycle=["0.4"],
+                        free_memory_mb=["18000"], memory_pressure=1, flags=["-hybrid_full"])
+        plan_pf = [(w, arm, i) for w in ("prefill4k", "prefill32k") for arm in ("release", "off", "all") for i in range(4)]
+        b_pf_meta = bench_ses([dict(name=arm, work=w, tag="r%d" % i, cell=arm, round=i, arm=arm, bad=[], config=cfg_stub,
+                                    runs={"RUN2_WARM": dict(prefill_tps=5000.0 + 400.0 * (arm == "all"), hash="h", cycles=1, accepted=1, drafted=1, cycle_ms=1)})
+                               for w, arm, i in plan_pf], phase="bench_prefill", plan=plan_pf)
+        for nm, obj in (("verify_20261224_010000", v_full_ok), ("bench_prefill_20261224_020000", b_pf_meta)):
+            (e2e9 / nm).mkdir()
+            (e2e9 / nm / "session.json").write_text(json.dumps(obj))
+        e2e9_died, e2e9_md = run_report_quiet(e2e9)
+        pf4_row = [l for l in e2e9_md.splitlines() if l.startswith("| prefill4k | all |")]
+        pf32_row = [l for l in e2e9_md.splitlines() if l.startswith("| prefill32k | all |")]
+        # Malformed launch missing `tag` (both in verify and in bench) must fail closed without crashing
+        v_missing_tag = ses(launches=[dict(name="m", arm="off", work="code_edit", bad=[], config=cfg_stub)])
+        b_missing_tag = bench_ses([dict(l, config=cfg_stub) for l in full])   # `shot()` omits `tag`
+        e2e10 = t / "e2e_missing_tag"
+        e2e10.mkdir()
+        (e2e10 / "provenance.json").write_text(json.dumps(prov_stub))
+        for nm, obj in (("verify_20261224_010000", v_full_ok), ("bench_decode_20261224_020000", b_missing_tag)):
+            (e2e10 / nm).mkdir()
+            (e2e10 / nm / "session.json").write_text(json.dumps(obj))
+        e2e10_died, e2e10_md = run_report_quiet(e2e10)
+        # Custom worklist guard on short()
+        short_refused = False
+        try:
+            short(argparse.Namespace(work=["c11"], arms=None))
+        except SystemExit:
+            short_refused = True
+        short_arms_refused = False
+        try:
+            short(argparse.Namespace(work=None, arms=["release", "off", "decode_all"]))
+        except SystemExit:
+            short_arms_refused = True
         tests = {
             "token map drops rejected rows": idx == [0, 1, 2, 3, 4, 5, 6, 9, 10, 11],
             "equal rows are identical": compare_rows(a, a, 10)["identical"] == 10,
@@ -730,27 +940,59 @@ def selftest(_=None):
             "score tool: one score off fails": not tool_agrees([["0", "9", "5", "16.5", "16.5", "0.4", "1"]] + [["0", "9", "5", "16.5", "16.5", "0.004", "0"]] * 191),
             "score tool: a missing position fails": not tool_agrees([["0", "9", "5", "16.5", "16.5", "0.004", "0"]] * 191),
             "missing logits file fails": compare_eval(t / "none", t / "none")["verdict"] == "FAIL",
-            "complete session qualifies": problems(ses(res("EXACT", "EXACT"))) == [],
-            "skipped comparison blocks": problems(ses(res("EXACT"))) == ["rows, x, copy: missing"],
-            "failed comparison blocks": len(problems(ses(res("EXACT", "FAIL")))) == 1,
-            "inexact rows block": len(problems(ses(res("EXACT", "DIFFERENT")))) == 1,
-            "a comparison recorded twice blocks": len(problems(ses(res("EXACT", "EXACT") + res("EXACT")))) == 1,
+            "complete session qualifies": problems(v_full_ok) == [],
+            "legacy session without scope blocks": len(problems(legacy_no_scope)) >= 1 and correctness(legacy_no_scope) == {},
+            "legacy 3-prompt full session blocks": len(problems(legacy_3prompt)) >= 1 and correctness(legacy_3prompt) == {},
+            "skipped comparison blocks": any("missing" in x for x in problems(ses(results=make_res(full_req)[:-1]))),
+            "failed comparison blocks": len(problems(v_full_fail)) == 1,
+            "inexact rows block": len(problems(ses(results=make_res(full_req, {("rows", "code_edit", "copy"): "DIFFERENT"})))) == 1,
+            "a comparison recorded twice blocks": len(problems(ses(results=make_res(full_req) + make_res(full_req)[:1]))) == 1,
             "empty session blocks": len(problems({})) >= 2,
-            "failed launch blocks": len(problems(ses(res("EXACT", "EXACT"), ["exit code 1"]))) == 1,
-            "interrupted session blocks": len(problems(ses(res("EXACT", "EXACT"), finished=False))) == 1,
-            "unchecked caches block": len(problems(ses(res("EXACT", "EXACT"), protected_changes=None))) == 1,
-            "different cache size blocks": len(problems(ses(res("EXACT", "EXACT"), launches=[dict(name=str(c), bad=[], work="x", tag="used", config=dict(flags=[], expert_cache_mib=c)) for c in (16000, 8000)]))) == 1,
-            "a gap without split v0.2.5 paths blocks": len(problems(ses(split[:1] + split[2:]))) == 1,
-            "a gap with split v0.2.5 paths is listed": problems(ses(split)) == [] and gaps(ses(split)) == {("x", "copy")},
-            "a gap is never counted as faster": "| faster |" not in table(full, correctness(ses(split))) and "not counted" in table(full, correctness(ses(split))),
-            "a gap cannot excuse `off`": len(problems(ses([dict(split[2], arm="off"), split[1], dict(split[0], arm="copy")]))) == 1,
+            "failed launch blocks": len(problems(ses(bad=["exit code 1"]))) == 1,
+            "interrupted session blocks": len(problems(ses(finished=False))) == 1,
+            "unchecked caches block": len(problems(ses(protected_changes=None))) == 1,
+            "different cache size blocks": len(problems(ses(launches=[dict(name=str(c), bad=[], work="code_edit", tag="used", config=dict(flags=[], expert_cache_mib=c)) for c in (16000, 8000)]))) == 1,
+            "a gap without split v0.2.5 paths blocks": len(problems(ses(results=split_copy_no_paths))) == 1,
+            "a gap with split v0.2.5 paths is listed": problems(ses(results=split_copy_res)) == [] and gaps(ses(results=split_copy_res)) == {("code_edit", "copy")},
+            "split-path gap uses WITH GAPS label": "WITH GAPS" in status_label(ses(results=split_copy_res), "v") and "every planned comparison" not in status_label(ses(results=split_copy_res), "v").lower(),
+            "short verify is labeled narrowed scope": status_label(v_short_ok, "v").startswith("SHORT QUALIFIED") and "not full pack qualification" in status_label(v_short_ok, "v").lower(),
+            "a gap is never counted as faster": "| faster |" not in table(full, correctness(ses(results=split_copy_res))) and "not counted" in table(full, correctness(ses(results=split_copy_res))),
+            "a gap cannot excuse `off`": len(problems(ses(results=split_off_res))) == 1,
+            "a gap cannot excuse `decode_opt`": len(problems(ses(results=split_dec_res))) == 1,
+            "a gap cannot excuse `wide_spread`": len(problems(ses(results=split_ws_res))) == 1,
+            "real order: token diff beats copy gap": correctness(ses(results=split_copy_tok_fail)).get(("code_edit", "copy")) == "FAIL" and len(problems(ses(results=split_copy_tok_fail))) == 1,
+            "real order: broken capture beats copy gap": correctness(ses(results=split_copy_cap_fail)).get(("code_edit", "copy")) == "FAIL" and len(problems(ses(results=split_copy_cap_fail))) == 1,
             "complete timing can count": "| faster |" in table(full, ok_arms),
+            "unverified workload is not counted": "| faster |" not in "\n".join(timing_table(bench_ses(full_unver, plan=plan_unver), "release", "decode_tps", "tok/s", ok_arms)) and "workload not verified" in "\n".join(timing_table(bench_ses(full_unver, plan=plan_unver), "release", "decode_tps", "tok/s", ok_arms)),
+            "stopped session discards all timings": "| faster |" not in table(full, ok_arms, finished=False) and "incomplete: not counted" in table(full, ok_arms, finished=False),
             "missing round is not counted": "| faster |" not in table(full[:-1], ok_arms) and "incomplete" in table(full[:-1], ok_arms),
             "failed launch is not counted": "| faster |" not in table(full[:-1] + [shot("copy", 3, ["exit code 1"])], ok_arms),
             "failed baseline blocks its workload": "| faster |" not in table([shot("release", 0, ["x"])] + full[1:], ok_arms),
             "different tokens are not counted": "| faster |" not in table(other, ok_arms),
             "unchecked arm is not counted": "| faster |" not in table(full, {"off": "PASS"}),
             "failed noise arm blocks": "| faster |" not in table(full, {"off": "FAIL", "copy": "PASS"}),
+            "short pass cannot override failed full": overall_status([("v1", v_full_fail), ("v2", v_short_ok)], prov_stub)[1] and verify_for_bench(b_def, select_verifies([("v1", v_full_fail), ("v2", v_short_ok)], prov_stub))[0] == "v1",
+            "8192 pass cannot override failed full": overall_status([("v1", v_full_fail), ("v2", v_8192_ok)], prov_stub)[1] and verify_for_bench(b_def, select_verifies([("v1", v_full_fail), ("v2", v_8192_ok)], prov_stub))[0] == "v1",
+            "failed 8192 blocks overall qualification": bool(overall_status([("v1", v_full_ok), ("v2", v_8192_fail)], prov_stub)[1]),
+            "8192 verify cannot gate default bench": verify_for_bench(b_def, select_verifies([("v1", v_8192_ok)], prov_stub)) == (None, None),
+            "stale build verify cannot gate bench": verify_for_bench(b_def, select_verifies([("v1", v_stale_ok)], prov_stub)) == (None, None),
+            "matching retry supersedes failed full": not overall_status([("v1", v_full_fail), ("v2", v_full_ok)], prov_stub)[1] and verify_for_bench(b_def, select_verifies([("v1", v_full_fail), ("v2", v_full_ok)], prov_stub))[0] == "v2",
+            "e2e report: failed full + short blocks": e2e_died and "NOT QUALIFIED" in e2e_md and "| faster |" not in e2e_md,
+            "e2e report: matching retry qualifies": not e2e2_died and "QUALIFIED (`verify_20261224_020000`)" in e2e2_md and "| faster |" in e2e2_md,
+            "e2e report: short only is SHORT QUALIFIED": not e2e3_died and "SHORT QUALIFIED (`verify_20261224_010000`)" in e2e3_md and "not full pack qualification" in e2e3_md.lower() and "| faster |" in e2e3_md,
+            "e2e report: 8192 verify omits def bench": not e2e4_died and "chunk=8192 only" in e2e4_md and "| faster |" not in e2e4_md and "no compatible verify session" in e2e4_md,
+            "e2e report: failed 8192 blocks all counts": e2e5_died and "NOT QUALIFIED" in e2e5_md and "| faster |" not in e2e5_md,
+            "e2e report: full pass + short fail blocks": e2e6_died and "NOT QUALIFIED" in e2e6_md and "| faster |" not in e2e6_md,
+            "e2e report: interrupted retry blocks pass": e2e7_died and "NOT QUALIFIED" in e2e7_md and "| faster |" not in e2e7_md,
+            "early-stop saves scope and retry qualifies": verify_scope(early_saved) == "full" and not early_saved["finished"] and not e2e8_died and "QUALIFIED (`verify_20261224_020000`)" in e2e8_md and "| faster |" in e2e8_md,
+            "verify --chunk 8192 uses scoped label": "chunk=8192 only" in status_label(v_8192_ok, "v") and "not default-chunk qualification" in status_label(v_8192_ok, "v").lower(),
+            "e2e report: prefill meta + 4k vs 32k gate": not e2e9_died and "| 24000 | 100.0% | 0.0 | 18000 | chained 96 | 0.4 to 0.4 |" in e2e9_md and bool(pf4_row) and "| faster |" in pf4_row[0] and bool(pf32_row) and "workload not verified" in pf32_row[0] and "| faster |" not in pf32_row[0],
+            "malformed verify lacking tag fails closed": bool(problems(v_missing_tag)) and correctness(v_missing_tag) == {},
+            "malformed bench lacking tag not counted": not e2e10_died and "| faster |" not in e2e10_md and "incomplete: not counted" in e2e10_md,
+            "short refuses unverified custom --work": short_refused,
+            "short refuses unverified custom --arms": short_arms_refused,
+            "default prefill suite is 100% verified": all((w, a) in {(x[1], x[2]) for x in full_req} for w in SUITES["prefill"][1] for a in SUITES["prefill"][0] if a != "release"),
+            "default decode suite is 100% verified": all((w, a) in {(x[1], x[2]) for x in full_req} for w in SUITES["decode"][1] for a in SUITES["decode"][0] if a != "release"),
         }
     for k, v in tests.items():
         print("%-42s %s" % (k, "ok" if v else "FAILED"))
@@ -761,21 +1003,15 @@ def selftest(_=None):
 # ---------------------------------------------------------------- correctness
 def verify(args):
     selftest()
-    decode, prefill, evals = ["code_edit", "echo", "c11"], {"prefill4k": ["trim39"], "prefill16k": ["trim39", "all"]}, ["prefill4k", "prefill16k"]
-    if args.short:
-        decode, prefill, evals = ["code_edit"], {"prefill16k": ["trim39", "all"]}, ["prefill4k"]
-    decode_arms = ["copy", "wide_spread", "decode_opt"]
-    works = {**{w: decode_arms for w in decode}, **prefill}
-    required = [(c, w, "off") for w in works for c in ("rows", "tokens")] + [("tokens", w, a) for w in works for a in works[w]]
-    required += [("scores", w, a) for w in decode for a in decode_arms] + [("rows", w, a) for w in decode for a in decode_arms]
-    required += [("rows", w, a) for w in prefill for a in prefill[w]] + [("logits", w, a) for w in evals for a in ("off", "kernels", "exact4")] + [("tool", w, "off") for w in evals]
-    s, results = Session(args, "verify"), []
+    decode, prefill, evals, decode_arms, works, required = verify_plan(args.short)
+    scope = "short" if args.short else "full"
+    s, results = Session(args, "verify", extra=dict(scope=scope, short=bool(args.short), required=required, results=[])), []
     model, tool = s.weights / "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", s.out / "row_scores"
     first = lambda r: r["runs"].get("RUN1_COLD", {})
 
     def record(check, work, arm, verdict, **more):
         results.append(dict(check=check, work=work, arm=arm, verdict=verdict, **more))
-        s.save(required=required, results=results)
+        s.save(scope=scope, short=bool(args.short), required=required, results=results)
         print("   %-7s %-10s %-9s %-10s %s" % (check, work, arm, verdict, more.get("note") or more.get("why") or
               ("%s of %s identical" % (more["identical"], more.get("rows", more.get("positions"))) if "identical" in more else "")), flush=True)
 
@@ -893,10 +1129,14 @@ def verify(args):
             c = capture(arm, work, "used", CYC)
             tokens(work, arm, plain, c)
             if work in decode:
-                if paths == "DIFFERENT" and not c["bad"] and not off["bad"] and c["cycles"] == off["cycles"]:   # same drafts/widths
+                if paths == "DIFFERENT" and (c["bad"] or off["bad"]):
+                    record("rows", work, arm, "FAIL", why=c["bad"] + off["bad"])
+                elif paths == "DIFFERENT" and c["cycles"] == off["cycles"]:   # same drafts/widths
                     rows(work, arm, off, c, "every switch off, same drafts")
+                elif paths == "DIFFERENT" and arm == "copy":
+                    record("rows", work, arm, "UNSUPPORTED", paths_differ=True, why="no reference: v0.2.5's own two verify paths differ on this prompt and copy altered draft cycles, so same-width verification is skipped")
                 elif paths == "DIFFERENT":
-                    record("rows", work, arm, "UNSUPPORTED", paths_differ=True, why="no reference: v0.2.5's own two verify paths differ on this prompt")
+                    record("rows", work, arm, "FAIL", why=["draft cycles differ from off on a split-path prompt"])
                 elif arm in ("wide_spread", "decode_opt"):
                     rows(work, arm, ref, c, "release")
                 else:   # the same copied drafts and widths, sent through v0.2.5's separate verify step instead of the new chained one
@@ -909,12 +1149,13 @@ def verify(args):
             one = capture("release", work, "one", {}, ("-mtp", "0"))
             for arm in works[work]:
                 rows(work, arm, one, capture(arm, work, "one", {}, ("-mtp", "0")), "release, one token at a time")
-    s.finish(required=required, results=results)
-    wrong = problems(json.loads((s.dir / "session.json").read_text()))
+    s.finish(scope=scope, required=required, results=results, short=bool(args.short))
+    ses_data = json.loads((s.dir / "session.json").read_text())
+    wrong = problems(ses_data)
     if wrong:
         die("NOT QUALIFIED. Do not report timings from these builds.\n  " + "\n  ".join(wrong))
-    left = sorted(gaps(dict(results=results)))
-    print("QUALIFIED: %d of %d planned comparisons ran and passed.%s" % (len(required) - len(left), len(required), gap_note(left)))
+    left = sorted(gaps(ses_data))
+    print("%s [%d of %d planned comparisons ran and passed]" % (status_label(ses_data, s.dir.name), len(required) - len(left), len(required)))
 
 
 # ---------------------------------------------------------------- timing
@@ -927,6 +1168,10 @@ def bench(args):
     rounds = args.rounds or 6
     if rounds % 2:
         die("use an even number of rounds, so every order also runs in reverse")
+    verified_pairs = {(w, a) for _, w, a in verify_plan(False)[5]}
+    unver = [(w, a) for w in works for a in arms if a != "release" and (w, a) not in verified_pairs]
+    if unver:
+        print("WARNING: these workload/arm pairs are outside `verify` and will be marked unverified/uncounted in report.md: %s" % unver, flush=True)
     s.save(plan=[(w, a, i) for w in works for a in arms for i in range(rounds)])
     for work in works:
         for i in range(rounds):
@@ -974,21 +1219,34 @@ def fmt(ch):
 
 
 def correctness(session):
-    """PASS or FAIL per arm. A planned comparison that is missing, repeated or not passing makes its arm FAIL."""
-    if not session or not session.get("finished") or session.get("protected_changes") != [] or settings_differ(session):
+    """PASS, FAIL, or GAP per arm and per (workload, arm). Fails closed on legacy/incomplete sessions and preserves FAIL over GAP."""
+    sc = verify_scope(session)
+    if sc == "unknown" or not session.get("finished") or session.get("protected_changes") != [] or settings_differ(session):
+        return {}
+    if any(l.get("bad") for l in session.get("launches", [])):
+        return {}
+    need = [tuple(x) for x in session.get("required", [])]
+    if set(verify_plan(sc == "short")[5]) - set(need):
         return {}
     out = {}
-    for check, work, arm in map(tuple, session.get("required", [])):
+    split_gaps = gaps(session)
+    for check, work, arm in need:
         got = [r["verdict"] for r in session.get("results", []) if (r["check"], r["work"], r["arm"]) == (check, work, arm)]
-        if check == "rows" and (work, arm) in gaps(session) and got == ["UNSUPPORTED"]:
-            out[(work, arm)] = "GAP"   # this workload is not counted for this arm; the others still are
+        if check == "rows" and (work, arm) in split_gaps and got == ["UNSUPPORTED"]:
+            if out.get((work, arm)) != "FAIL":
+                out[(work, arm)] = "GAP"   # this workload is not counted for this arm; FAIL always takes precedence
             continue
-        out[arm] = "PASS" if got == [PASSING.get(check)] and out.get(arm, "PASS") == "PASS" else "FAIL"
+        ok = (got == [PASSING.get(check)])
+        out[arm] = "PASS" if ok and out.get(arm, "PASS") == "PASS" else "FAIL"
+        if not ok:
+            out[(work, arm)] = "FAIL"
+        elif out.get((work, arm)) != "GAP":
+            out[(work, arm)] = "PASS" if out.get((work, arm), "PASS") == "PASS" else "FAIL"
     return out
 
 
 def timing_table(sess, baseline, metric, unit, checked=None):
-    """`checked` holds the correctness verdict per arm, or None for the released app alone (margins)."""
+    """`checked` holds the correctness verdict per arm and (work, arm), or None for the released app alone (margins)."""
     data, failed, holes = {}, [], incomplete(sess)
     usable = sess.get("finished") and sess.get("protected_changes") == [] and not settings_differ(sess)
     for l in sess["launches"]:
@@ -1011,14 +1269,20 @@ def timing_table(sess, baseline, metric, unit, checked=None):
                 say = "noise check" if (work, name) not in holes and same else "noise check FAILED"
             elif not usable or {(work, name), (work, baseline)} & holes or (checked is not None and (work, "off") in holes):
                 say = "incomplete: not counted"
+            elif checked is not None and not checked:
+                say = "not counted: no compatible verify session"
             elif checked is not None and checked.get("off") != "PASS":
                 say = "not counted: `off` is not proven equal to the release"
             elif not same:
                 say = "tokens differ: not counted"
+            elif checked is not None and (checked.get((work, name)) == "FAIL" or checked.get(name) == "FAIL"):
+                say = "not counted: correctness FAIL"
             elif checked is not None and checked.get((work, name)) == "GAP":
                 say = "same tokens, but rows could not be checked: not counted"
-            elif checked is not None and checked.get(name) != "PASS":
-                say = "not counted: correctness %s" % checked.get(name, "not checked")
+            elif checked is not None and checked.get((work, name)) is None:
+                say = "not counted: workload not verified"
+            elif checked is not None and (checked.get((work, name)) != "PASS" or checked.get(name) != "PASS"):
+                say = "not counted: correctness %s" % (checked.get((work, name)) if checked.get((work, name)) != "PASS" else checked.get(name, "not checked"))
             elif len(ch) < 4:
                 say = "too few rounds"
             elif noise is not None and abs(statistics.median(ch)) > noise and (min(ch) > 0 or max(ch) < 0):
@@ -1034,6 +1298,88 @@ def timing_table(sess, baseline, metric, unit, checked=None):
     return lines + [""] + (["Failed launches:"] + ["- " + f for f in failed] + [""] if failed else [])
 
 
+def _norm_key(d):
+    return json.dumps(d, sort_keys=True) if isinstance(d, dict) else None
+
+
+def select_verifies(sessions, prov):
+    """Latest verify session per (scope, chunk, app_hashes, arms_env) matching current build provenance.
+    Preserves valid matching retries without letting a narrower scope or different chunk override another group."""
+    cur_hashes = {a: prov[a]["app_sha256"] for a in ("release", "candidate")} if prov else None
+    latest = {}
+    for name, s in sessions:
+        if s.get("phase") != "verify":
+            continue
+        sc = verify_scope(s)
+        if cur_hashes and s.get("app_hashes") != cur_hashes:
+            continue
+        key = (sc, s.get("chunk"), _norm_key(s.get("app_hashes")), _norm_key(s.get("arms_env")))
+        latest[key] = (name, s)
+    return latest
+
+
+def verify_for_bench(bench_s, latest_verifies):
+    """Find the compatible verify session for a timing session (exact chunk, build hashes, and arm switches).
+    If a matching full verify exists (even if FAILED), a narrower short verify can never override it."""
+    ah, ae = _norm_key(bench_s.get("app_hashes")), _norm_key(bench_s.get("arms_env"))
+    if not ah or not ae:
+        return (None, None)
+    ch = bench_s.get("chunk")
+    full_key = ("full", ch, ah, ae)
+    if full_key in latest_verifies:
+        return latest_verifies[full_key]
+    short_key = ("short", ch, ah, ae)
+    if short_key in latest_verifies:
+        return latest_verifies[short_key]
+    return (None, None)
+
+
+def status_label(sess, name):
+    """Human-readable qualification status for a single verify session."""
+    wrong = problems(sess or {})
+    if wrong:
+        return "NOT QUALIFIED. " + "; ".join(wrong)
+    left = sorted(gaps(sess))
+    sc = verify_scope(sess)
+    ch = (sess or {}).get("chunk")
+    prefix = "SHORT QUALIFIED" if sc == "short" else "QUALIFIED"
+    ch_note = (" (chunk=%s only — not default-chunk qualification)" % ch) if ch else ""
+    if left:
+        tail = (" (narrowed short subset — not full pack qualification)." if sc == "short" else ".") + gap_note(left)
+        return "%s WITH GAPS (`%s`)%s%s" % (prefix, name, ch_note, tail)
+    if sc == "short":
+        return "SHORT QUALIFIED (`%s`)%s. Narrowed short subset passed — not full pack qualification." % (name, ch_note)
+    return "QUALIFIED (`%s`)%s. Every planned comparison ran and passed." % (name, ch_note)
+
+
+def overall_status(sessions, prov):
+    """Aggregate qualification status across all current-build verify groups in OUT.
+    Every present (scope, chunk) group must pass; a narrower short or alternate-chunk pass never masks a failed full run."""
+    all_v = [(n, s) for n, s in sessions if s.get("phase") == "verify"]
+    if not all_v:
+        return "NOT QUALIFIED. no verify session in output folder", ["no verify session"]
+    latest = select_verifies(sessions, prov)
+    if not latest:
+        return "NOT QUALIFIED. no verify session matches current build hashes/provenance", ["no compatible verify session"]
+    bad_msgs = []
+    for (_, _, _, _), (n, s) in latest.items():
+        w = problems(s)
+        if w:
+            bad_msgs.append("`%s` (%s, chunk=%s): %s" % (n, verify_scope(s), s.get("chunk"), "; ".join(w)))
+    if bad_msgs:
+        return "NOT QUALIFIED. " + " | ".join(bad_msgs), bad_msgs
+    # All present current-build verify groups passed; prefer full default-chunk as headline if present
+    cur_keys = list(latest.items())
+    full_def = [(n, s) for (sc, ch, _, _), (n, s) in cur_keys if sc == "full" and ch is None]
+    if full_def:
+        n, s = full_def[-1]
+        extra = [("%s (chunk=%s)" % (vn, vs.get("chunk"))) for (sc, ch, _, _), (vn, vs) in cur_keys if vn != n]
+        base = status_label(s, n)
+        return (base + (" Additional verified sessions: %s." % ", ".join(extra) if extra else "")), []
+    n, s = cur_keys[-1][1]
+    return status_label(s, n), []
+
+
 def report(args):
     out, sessions = args.out, []
     for f in sorted(out.glob("*/session.json")):
@@ -1043,12 +1389,13 @@ def report(args):
     if not sessions:
         die("no sessions in %s" % out)
     prov, info = json.loads((out / "provenance.json").read_text()), sessions[0][1]["info"]
-    h, last = info["host"], ([(n, s) for n, s in sessions if s["phase"] == "verify"] or [("", None)])[-1]   # the newest correctness session decides
-    checked, wrong = correctness(last[1]), problems(last[1] or {})
+    h = info["host"]
+    latest_v = select_verifies(sessions, prov)
+    headline, wrong = overall_status(sessions, prov)
     L = ["# v0.2.6 candidates vs released v0.2.5: %s" % h["chip"], "",
          "Results are for this machine only: %s, %s GPU cores, %s GiB, macOS %s (%s), %s." % (h["model"], h["gpu_cores"], h["memory_gib"], h["macos"], h["build"], h["xcode"]), "",
          "| Build | Commit | App SHA-256 | Shader text matches header |", "|---|---|---|---|"]
-    L[2:2] = ["**Correctness: %s**" % ("QUALIFIED (`%s`).%s" % (last[0], gap_note(sorted(gaps(last[1]))) or " Every planned comparison ran and passed.") if not wrong else "NOT QUALIFIED. " + "; ".join(wrong)), ""]
+    L[2:2] = ["**Correctness: %s**" % headline, ""]
     if discarded:
         L[4:4] = ["Discarded sessions, kept but not counted: %s." % ", ".join(discarded), ""]
     L += ["| %s | `%s` | `%s` | %s |" % (k, v["commit"], v["app_sha256"], all(x["identical_text"] for x in v["shaders"].values())) for k, v in prov.items() if "commit" in v] + [""]
@@ -1058,14 +1405,15 @@ def report(args):
             "not rechecked" if s["protected_changes"] is None else len(s["protected_changes"]), s["info"]["allowed_pids"] or "none"), ""]
         paths = {}
         for l in s["launches"]:
-            c, w = l.get("config"), paths.setdefault(l["arm"], {"cache": set(), "mem": set(), "ssd": set(), "free": [], "path": {}, "wait": []})
-            if c:
-                w["cache"].add(str(c["expert_cache_mib"]))
-                w["mem"].update(c["experts_in_memory"])
-                w["ssd"].update(c["ssd_mb_per_cycle"])
-                w["free"] += map(float, c["free_memory_mb"])
-                w["wait"] += map(float, c["draft_wait_ms_per_cycle"])
-                for k, n in c["cycles_by_path"].items():
+            c, w = l.get("config"), paths.setdefault(l.get("arm", "unknown"), {"cache": set(), "mem": set(), "ssd": set(), "free": [], "path": {}, "wait": []})
+            if isinstance(c, dict):
+                if "expert_cache_mib" in c:
+                    w["cache"].add(str(c["expert_cache_mib"]))
+                w["mem"].update(c.get("experts_in_memory", ()))
+                w["ssd"].update(c.get("ssd_mb_per_cycle", ()))
+                w["free"] += map(float, c.get("free_memory_mb", ()))
+                w["wait"] += map(float, c.get("draft_wait_ms_per_cycle", ()))
+                for k, n in c.get("cycles_by_path", {}).items():
                     w["path"][k] = w["path"].get(k, 0) + n
         L += ["| Arm | Expert cache, MiB | Experts in memory | SSD reads per cycle, MB | Least free memory, MB | Cycles by drafting path | Wait for drafts, ms per cycle |", "|---|---|---|---|---|---|---|"]
         for arm, w in paths.items():
@@ -1083,8 +1431,14 @@ def report(args):
         elif s["phase"] == "margins":
             L += timing_table(s, "default", "decode_tps", "tok/s")
         elif s["phase"] == "bench_prefill":
+            vn, vs = verify_for_bench(s, latest_v)
+            checked = {} if not vs else ({k: ("NOT QUALIFIED" if (wrong and v == "PASS") else v) for k, v in correctness(vs).items()} or ({"off": "NOT QUALIFIED"} if wrong else {}))
+            L += (["Verified against: `%s` (%s, chunk=%s)." % (vn, verify_scope(vs), vs.get("chunk")), ""] if vn else ["Verified against: none (no compatible verify session).", ""])
             L += timing_table(s, "release", "prefill_tps", "prefill t/s", checked)
         else:
+            vn, vs = verify_for_bench(s, latest_v)
+            checked = {} if not vs else ({k: ("NOT QUALIFIED" if (wrong and v == "PASS") else v) for k, v in correctness(vs).items()} or ({"off": "NOT QUALIFIED"} if wrong else {}))
+            L += (["Verified against: `%s` (%s, chunk=%s)." % (vn, verify_scope(vs), vs.get("chunk")), ""] if vn else ["Verified against: none (no compatible verify session).", ""])
             L += timing_table(s, "release", "decode_tps", "tok/s", checked)
     text = "\n".join(L)
     for _, s in sessions:   # names of a contributor's other apps are nobody's business
@@ -1103,8 +1457,12 @@ def report(args):
 
 def short(args):
     """One bounded command for a shared machine."""
+    if args.work and any(w != "code_edit" for w in args.work):
+        die("`short` verifies decode only on `code_edit`; omit `--work` or run full `verify` + `bench` for %s" % [w for w in args.work if w != "code_edit"])
+    if args.arms and any(a not in SUITES["decode"][0] for a in args.arms):
+        die("`short` verifies decode only on %s; omit `--arms` or run full `verify` + `bench` for %s" % (SUITES["decode"][0], [a for a in args.arms if a not in SUITES["decode"][0]]))
     build(args)
-    args.short, args.suite, args.rounds, args.work = True, "decode", args.rounds or 4, args.work or ["c11", "code_edit", "echo"]
+    args.short, args.suite, args.rounds, args.work = True, "decode", args.rounds or 4, ["code_edit"]
     try:
         verify(args)
         bench(args)
