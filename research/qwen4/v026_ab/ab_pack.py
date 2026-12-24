@@ -36,14 +36,14 @@ OFF_ENV = {
     "Q4H_DEC_SHEXP_FOLD": "0", "Q4H_DEC_MTP_MOE_FAST": "0", "Q4H_DEC_MOE_REG": "0",
     "Q4H_WIDE_SPREAD": "0", "Q4H_QSA_QK_LANES": "0",
 }
-COPY = {"Q4H_CONTEXT_COPY": "1", "Q4H_CONTEXT_COPY_SHORT_MATCH": "8", "Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD": "1"}
+COPY = {"Q4H_CONTEXT_COPY": "1", "Q4H_CONTEXT_COPY_SHORT_MATCH": "0"}
 TRIM = {"Q4H_PF_LAST_TRIM": "3"}
 KERNELS = {"Q4H_PF_ROUTER_FAST": "2", "Q4H_PF_GDN_FAST": "1"}
 EXACT4 = {**KERNELS, "Q4H_PF_SHEXP_GATE_FAST": "2", "Q4H_PF_MHC_FAST": "1"}
 DECODE_OPT = {
     "Q4H_DEC_H1_FAST": "1", "Q4H_DEC_H1_SCAN256": "1", "Q4H_DEC_RTG_FAST": "1",
     "Q4H_DEC_SCHED_FAST": "1", "Q4H_DEC_EH_FAST": "1", "Q4H_DEC_HC_HEAD_FAST": "0",
-    "Q4H_DEC_SHEXP_FOLD": "1", "Q4H_DEC_MTP_MOE_FAST": "1", "Q4H_DEC_MOE_REG": "1",
+    "Q4H_DEC_SHEXP_FOLD": "2", "Q4H_DEC_MTP_MOE_FAST": "1", "Q4H_DEC_MOE_REG": "1",
 }
 WIDE_SPREAD = {"Q4H_WIDE_SPREAD": "1"}
 ACTIVE = {
@@ -51,7 +51,7 @@ ACTIVE = {
     "trim39": r"\[q4h_m4\] layer-39 trim: full layer on \d+ of \d+",
     "kernels": r"\[q4h_m4\] v026 prefill kernels: router=2 norm_gate=1",
     "exact4": r"\[q4h_m4\] v026 exact4 prefill: shexp=2 .*mhc=1",
-    "decode_opt": r"\[q4h_m4\] v026 decode_opt .*: h1=1 scan256=1 rtg=1 sched=1 eh=1 hc_head=0 shexp=1 mtpmoe=1 moereg=1",
+    "decode_opt": r"\[q4h_m4\] v026 decode_opt .*: h1=1 scan256=1 rtg=1 sched=1 eh=1 hc_head=0 shexp=2 mtpmoe=1 moereg=1",
     "wide_spread": r"\[q4h_m4\] v026 decode_opt .* ws=1 ",
 }
 ARMS = {

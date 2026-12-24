@@ -1,6 +1,6 @@
 # v0.2.6 candidates against released v0.2.5: M5 Ultra A/B pack
 
-> **Status: not ready for testers.** Prior pack commit `76ac395` passed 31/31 checks on an M6 (33 launches, no timed runs). Commit `543897b` failed strict `verify` (then 46 launches covering 3 decode prompts) on M6 (`50/51` required checks passed; `rows, code_edit, copy: FAIL`) and on M5 Max (`48/51` required checks passed; `rows, code_edit, copy: FAIL`, `rows, code_edit, decode_opt: DIFFERENT` `511/512`, `rows, c11, decode_opt: FAIL`). A separate standalone M6 correctness check on `543897b` (context copy OFF) also found `decode_opt` failing `tetris` (`255/256` head-input rows, same hash) and `prose` (`91` vs `92` cycles, same hash); single-launch M6 isolation reproduced both differences with `Q4H_DEC_SHEXP_FOLD=1` alone on those two prompts. `ab_pack.py` has now been updated to verify all 5 decode prompts plus `all` at `prefill4k` (`64` to `66` launches, source-derived), fail closed on legacy/unverified/mismatched-chunk sessions, restrict split-path gaps to `copy` only, and exclude unverified `prefill32k` from the default prefill bench. Neither chip is qualified; the updated script, split-path handling, `--chunk 8192`, and timed `bench` have not run on hardware. The pack has never run on an M5 Ultra.
+> **Status: not ready for testers.** Prior pack commit `76ac395` passed 31/31 checks on an M6 (33 launches, no timed runs). Commit `543897b` (using `Q4H_DEC_SHEXP_FOLD=1` and `Q4H_CONTEXT_COPY_SHORT_MATCH=8 Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD=1`) failed strict `verify` (then 46 launches covering 3 decode prompts) on M6 (`50/51` required checks passed; `rows, code_edit, copy: FAIL`) and on M5 Max (`48/51` required checks passed; `rows, code_edit, copy: FAIL`, `rows, code_edit, decode_opt: DIFFERENT` `511/512`, `rows, c11, decode_opt: FAIL`). Standalone M6 checks on `543897b` also found `decode_opt` (`SHEXP_FOLD=1`) failing `tetris` (`255/256` head-input rows, same hash) and `prose` (`91` vs `92` cycles, same hash). Isolated untimed head-row/hash/cycle checks on M6 and M5 Max subsequently matched on all 5 decode prompts with opt-in `Q4H_DEC_SHEXP_FOLD=2` and on `code_edit`/`echo` with opt-in `Q4H_CONTEXT_COPY_SHORT_MATCH=0` (untimed head-row evidence only; not full-vocabulary logits, performance proof, or qualification of the prior `fold1`/`short8` arms). This pack stages `Q4H_DEC_SHEXP_FOLD=2` and `Q4H_CONTEXT_COPY_SHORT_MATCH=0` as explicit opt-in pack arms while leaving engine defaults unchanged; full `64`–`66`-launch `verify`, `--chunk 8192`, and timed `bench` have not yet qualified either chip. The pack has never run on an M5 Ultra.
 
 This pack answers one question first: **does M5 Ultra decode faster with these changes, with the same output?**
 Prefill comes second. No Ultra result exists yet. The candidates were chosen from M5 Max runs, which prove nothing about Ultra.
@@ -11,8 +11,8 @@ Prefill comes second. No Ultra result exists yet. The candidates were chosen fro
 |---|---|---|---|
 | `release` | v0.2.5, unmodified | none | the baseline |
 | `off` | candidate | all v0.2.6 switches explicitly `0` | noise check: must equal `release` exactly |
-| `copy` (decode) | candidate | `Q4H_CONTEXT_COPY=1 Q4H_CONTEXT_COPY_SHORT_MATCH=8 Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD=1` | drafts repeated text from the prompt or reply instead of running the drafter |
-| `decode_opt` (decode) | candidate | `Q4H_DEC_{H1,H1_SCAN256,RTG,SCHED,EH,SHEXP_FOLD,MTP_MOE,MOE_REG}=1` | 8 GPU decode kernel and scheduling changes (`Q4H_DEC_SHEXP_FOLD=1`; `HC_HEAD_FAST` kept opt-in/off) |
+| `copy` (decode) | candidate | `Q4H_CONTEXT_COPY=1 Q4H_CONTEXT_COPY_SHORT_MATCH=0` | experimental opt-in arm: drafts repeated text (`>=12`-token matches only) from the prompt or reply instead of running the drafter |
+| `decode_opt` (decode) | candidate | `Q4H_DEC_{H1,H1_SCAN256,RTG,SCHED,EH,MTP_MOE,MOE_REG}=1 Q4H_DEC_SHEXP_FOLD=2` | experimental opt-in arm: 8 GPU decode kernel and scheduling changes (`Q4H_DEC_SHEXP_FOLD=2`, `T=5..8` MMA only; `HC_HEAD_FAST=0`) |
 | `wide_spread` (decode) | candidate | `Q4H_WIDE_SPREAD=1` | 6 wide-spread GPU decode kernels (fixed `S=8`, 32-thr `moe_reduce8`) |
 | `decode_all` (decode) | candidate | `decode_opt` + `wide_spread` + `copy` | combined decode stack |
 | `trim39` (prefill) | candidate | `Q4H_PF_LAST_TRIM=3` | runs the last layer only for the final ~256 prompt rows (OFF by default) |
@@ -218,7 +218,7 @@ One launch by hand, as the script does it on an M5 Ultra (`>= 48 GiB` memory use
 
 ```sh
 env Q4H_NO_CACHE_MUTATIONS=1 Q4H_SKIP_BOOT_CACHE_VERIFY=1 MPSGRAPH_ANE_BONDED_COMPILE_MODE=1 \
-    ANEMLL_FORGE_DATA_DIR="${ANEMLL_FORGE_DATA_DIR:-$HOME/Library/Application Support/AnemllForge}" Q4H_CONTEXT_COPY=1 Q4H_CONTEXT_COPY_SHORT_MATCH=8 Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD=1 \
+    ANEMLL_FORGE_DATA_DIR="${ANEMLL_FORGE_DATA_DIR:-$HOME/Library/Application Support/AnemllForge}" Q4H_CONTEXT_COPY=1 Q4H_CONTEXT_COPY_SHORT_MATCH=0 \
   "$OUT/candidate/dd/Build/Products/Release/AnemllForgeMac.app/Contents/MacOS/AnemllForgeMac" \
     -hybrid_full -autoexit -no_cache_mutations -NSAppSleepDisabled YES -ane_layers 0 -moe_cache_mib 24000 \
     -kv_fmt fp16 -max_ctx 16384 -n_gen 512 -runs 2 -prompt "file:$PWD/prompts/code_edit.txt" -prompt_tokens 15808 -mtp 7
