@@ -300,115 +300,7 @@ enum OpenAIServerHelpers {
         return String(text.prefix(headChars)) + marker + String(text.suffix(tailChars))
     }
 
-    /// Formats OpenAI `/v1/chat/completions` messages + optional `tools` into exact Qwen4 ChatML.
-    static func formatQwen4Prompt(
-        messages: [[String: Any]],
-        tools: [[String: Any]]?,
-        enableThinking: Bool,
-        preserveThinking: Bool = true,
-        toolLoopDetected: Bool = false
-    ) -> String {
-        var out: [String] = []
-        var sysParts: [String] = []
-        var rest: [[String: Any]] = []
-
-        for m in messages {
-            let role = (m["role"] as? String) ?? "user"
-            if (role == "system" || role == "developer") && rest.isEmpty {
-                let txt = extractTextContent(m["content"])
-                if !txt.isEmpty { sysParts.append(txt) }
-            } else {
-                rest.append(m)
-            }
-        }
-
-        if !enableThinking {
-            sysParts.append("Reasoning effort is set to off.")
-        }
-
-        if let tools, !tools.isEmpty {
-            let toolLines = tools.map { compactJSON($0) }.joined(separator: "\n")
-            sysParts.append(
-                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-                + "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
-                + toolLines
-                + "\n</tools>\n\n"
-                + "For each function call, return a json object with function name and arguments within "
-                + "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>"
-            )
-        }
-
-        if !sysParts.isEmpty {
-            out.append("<|im_start|>system\n" + sysParts.joined(separator: "\n\n") + "<|im_end|>\n")
-        }
-
-        let lastToolIdx: Int? = toolLoopDetected ? rest.lastIndex(where: { (($0["role"] as? String) ?? "") == "tool" }) : nil
-
-        for (idx, m) in rest.enumerated() {
-            let role = (m["role"] as? String) ?? "user"
-            var content = extractTextContent(m["content"])
-            if role == "tool" {
-                if let lti = lastToolIdx, idx == lti {
-                    content += "\n\n[SYSTEM NOTICE: Loop detected — you have already repeated the exact same tool call(s) multiple times with unchanged results. Do NOT repeat those commands again. Use a different approach or proceed directly to completing the user's request now.]"
-                }
-                out.append("<|im_start|>user\n<tool_response>\n\(content)\n</tool_response><|im_end|>\n")
-            } else if role == "assistant" {
-                var tcStr = ""
-                if let toolCalls = m["tool_calls"] as? [[String: Any]] {
-                    for tc in toolCalls {
-                        let fn = (tc["function"] as? [String: Any]) ?? [:]
-                        let fnName = (fn["name"] as? String) ?? ""
-                        let rawArgs = fn["arguments"]
-                        let fnNameJSON: String = {
-                            if let d = try? JSONSerialization.data(withJSONObject: [fnName], options: []),
-                               let arr = String(data: d, encoding: .utf8), arr.count >= 2 {
-                                return String(arr.dropFirst().dropLast())
-                            }
-                            return "\"\(fnName.replacingOccurrences(of: "\"", with: "\\\""))\""
-                        }()
-                        // Preserve `"name"` FIRST (never `.sortedKeys` which puts `"arguments"` before `"name"`
-                        // and causes Qwen4 to emit 4K tokens of `"arguments"` before `"name"`, blocking SSE streaming!).
-                        // Also preserve raw JSON string order for arguments (e.g. `"path"` before `"content"`).
-                        let argsJSONStr: String
-                        if let argStr = rawArgs as? String,
-                           let argData = argStr.data(using: .utf8),
-                           (try? JSONSerialization.jsonObject(with: argData)) != nil {
-                            argsJSONStr = argStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        } else if let rawArgs, JSONSerialization.isValidJSONObject(rawArgs),
-                                  let ad = try? JSONSerialization.data(withJSONObject: rawArgs, options: []),
-                                  let s = String(data: ad, encoding: .utf8) {
-                            argsJSONStr = s
-                        } else {
-                            argsJSONStr = "{}"
-                        }
-                        let sep = (content.isEmpty && tcStr.isEmpty) ? "" : "\n"
-                        tcStr += "\(sep)<tool_call>\n{\"name\": \(fnNameJSON), \"arguments\": \(argsJSONStr)}\n</tool_call>"
-                    }
-                }
-                var body = content + tcStr
-                let rawReasoning = (m["reasoning_content"] as? String) ?? (m["reasoning"] as? String) ?? ""
-                if !body.hasPrefix("<think>") {
-                    if preserveThinking && enableThinking && !rawReasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let preClose = rawReasoning.hasSuffix("\n") ? "" : "\n"
-                        let postClose = (body.isEmpty || body.hasPrefix("\n")) ? "" : "\n"
-                        body = "<think>\n\(rawReasoning)\(preClose)</think>\(postClose)" + body
-                    } else if !enableThinking {
-                        body = "<think></think>" + body
-                    }
-                }
-                out.append("<|im_start|>assistant\n\(body)<|im_end|>\n")
-            } else {
-                out.append("<|im_start|>\(role)\n\(content)<|im_end|>\n")
-            }
-        }
-
-        if enableThinking {
-            out.append("<|im_start|>assistant\n<think>\n")
-        } else {
-            out.append("<|im_start|>assistant\n<think></think>")
-        }
-        return out.joined()
-    }
+    static let toolLoopNotice = "\n\n[SYSTEM NOTICE: Loop detected — you have already repeated the exact same tool call(s) multiple times with unchanged results. Do NOT repeat those commands again. Use a different approach or proceed directly to completing the user's request now.]"
 
     struct ParsedToolCall: Sendable {
         let id: String
@@ -456,215 +348,12 @@ enum OpenAIServerHelpers {
         return min(raw, cap)
     }
 
-    /// Extracts `<tool_call>...</tool_call>` (or `<tool_call>...` terminated at EOG) blocks into OpenAI `tool_calls`.
-    /// Supports BOTH JSON `{"name": ..., "arguments": ...}` AND Qwen4 native XML `<function=NAME><parameter=KEY>VAL</parameter></function>`,
-    /// with schema-aware parameter typing from `tools` (matches main branch `typed_args`).
-    static func parseToolCalls(from text: String, tools: [[String: Any]]? = nil) -> (cleanedText: String, calls: [ParsedToolCall]) {
-        guard let regex = try? NSRegularExpression(
-            pattern: "<tool_call>\\s*(.*?)\\s*(?:</tool_call>|$)",
-            options: [.dotMatchesLineSeparators]
-        ) else {
-            return (text.trimmingCharacters(in: .whitespacesAndNewlines), [])
-        }
-        let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else {
-            return (text.trimmingCharacters(in: .whitespacesAndNewlines), [])
-        }
-        var calls: [ParsedToolCall] = []
-        var kept = ""
-        var cursor = 0
-        for m in matches {
-            if m.range.location > cursor {
-                kept += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
-            }
-            let inner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let parsed = parseSingleToolCallBody(inner, tools: tools) {
-                calls.append(parsed)
-            } else {
-                kept += ns.substring(with: m.range)
-            }
-            cursor = m.range.location + m.range.length
-        }
-        if cursor < ns.length {
-            kept += ns.substring(from: cursor)
-        }
-        return (kept.trimmingCharacters(in: .whitespacesAndNewlines), calls)
-    }
-
-    /// Extracts the first balanced top-level `{ ... }` JSON object from `text`,
-    /// ignoring any trailing garbage like Qwen4's mixed `</parameter></function>` tags or markdown fences.
-    private static func extractFirstJSONObject(from text: String) -> String? {
-        guard let start = text.firstIndex(of: "{") else { return nil }
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var idx = start
-        while idx < text.endIndex {
-            let ch = text[idx]
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if ch == "\\" {
-                    escaped = true
-                } else if ch == "\"" {
-                    inString = false
-                }
-            } else {
-                if ch == "\"" {
-                    inString = true
-                } else if ch == "{" {
-                    depth += 1
-                } else if ch == "}" {
-                    depth -= 1
-                    if depth == 0 {
-                        return String(text[start...idx])
-                    }
-                }
-            }
-            idx = text.index(after: idx)
-        }
-        return nil
-    }
-
-    /// Escapes raw unescaped control characters (`\n`, `\r`, `\t`) inside JSON string literals.
-    private static func sanitizeJSONControlChars(_ json: String) -> String {
-        var out = ""
-        out.reserveCapacity(json.count + 16)
-        var inString = false
-        var escaped = false
-        for ch in json {
-            if inString {
-                if escaped {
-                    out.append(ch)
-                    escaped = false
-                } else if ch == "\\" {
-                    out.append(ch)
-                    escaped = true
-                } else if ch == "\"" {
-                    out.append(ch)
-                    inString = false
-                } else if ch == "\n" {
-                    out.append("\\n")
-                } else if ch == "\r" {
-                    out.append("\\r")
-                } else if ch == "\t" {
-                    out.append("\\t")
-                } else {
-                    out.append(ch)
-                }
-            } else {
-                if ch == "\"" { inString = true }
-                out.append(ch)
-            }
-        }
-        return out
-    }
-
-    private static func schemaProperties(for fnName: String, tools: [[String: Any]]?) -> [String: String] {
-        guard let tools else { return [:] }
-        for t in tools {
-            let f = (t["function"] as? [String: Any]) ?? t
-            guard (f["name"] as? String) == fnName,
-                  let params = f["parameters"] as? [String: Any],
-                  let props = params["properties"] as? [String: [String: Any]] else { continue }
-            var out: [String: String] = [:]
-            for (k, v) in props {
-                if let typ = v["type"] as? String { out[k] = typ }
-            }
-            return out
-        }
-        return [:]
-    }
-
-    private static func parseSingleToolCallBody(_ body: String, tools: [[String: Any]]? = nil) -> ParsedToolCall? {
-        let makeId: () -> String = {
-            "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-        }
-        // 1. JSON format: {"name": "...", "arguments": {...}}
-        //    Tolerates trailing mixed Qwen4 XML tags (e.g. `</parameter>\n</function>`) and raw newlines in strings.
-        let jsonCandidates: [String] = {
-            var list: [String] = []
-            if let extracted = extractFirstJSONObject(from: body) {
-                list.append(extracted)
-                let sanitized = sanitizeJSONControlChars(extracted)
-                if sanitized != extracted { list.append(sanitized) }
-            }
-            if list.first != body { list.append(body) }
-            return list
-        }()
-        for candidate in jsonCandidates {
-            if let data = candidate.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let name = obj["name"] as? String, !name.isEmpty {
-                let rawArgs = obj["arguments"]
-                let argsJSON: String
-                if let s = rawArgs as? String {
-                    argsJSON = s
-                } else if let rawArgs, JSONSerialization.isValidJSONObject(rawArgs),
-                          let ad = try? JSONSerialization.data(withJSONObject: rawArgs),
-                          let s = String(data: ad, encoding: .utf8) {
-                    argsJSON = s
-                } else {
-                    argsJSON = "{}"
-                }
-                return ParsedToolCall(id: makeId(), name: name, argumentsJSON: argsJSON)
-            }
-        }
-
-        // 2. Native Qwen4 XML format: <function=NAME><parameter=KEY>VAL</parameter></function>
-        if let fnStart = body.range(of: "<function="),
-           let fnEnd = body.range(of: ">", range: fnStart.upperBound..<body.endIndex) {
-            var fnName = String(body[fnStart.upperBound..<fnEnd.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if fnName.hasSuffix("/") { fnName.removeLast() }
-            guard !fnName.isEmpty else { return nil }
-            let fnBodyEnd = body.range(of: "</function>", range: fnEnd.upperBound..<body.endIndex)?.lowerBound ?? body.endIndex
-            let paramsRegion = String(body[fnEnd.upperBound..<fnBodyEnd])
-
-            let propTypes = schemaProperties(for: fnName, tools: tools)
-            var argsObj: [String: Any] = [:]
-            var cur = paramsRegion.startIndex
-            while let pStart = paramsRegion.range(of: "<parameter=", range: cur..<paramsRegion.endIndex),
-                  let pNameEnd = paramsRegion.range(of: ">", range: pStart.upperBound..<paramsRegion.endIndex) {
-                let pName = String(paramsRegion[pStart.upperBound..<pNameEnd.lowerBound])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let pClose = paramsRegion.range(of: "</parameter>", range: pNameEnd.upperBound..<paramsRegion.endIndex)
-                let valEnd = pClose?.lowerBound ?? paramsRegion.endIndex
-                let rawVal = String(paramsRegion[pNameEnd.upperBound..<valEnd])
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !pName.isEmpty {
-                    let schemaType = propTypes[pName]
-                    let wantJSON = schemaType == "integer" || schemaType == "number"
-                        || schemaType == "boolean" || schemaType == "array"
-                        || schemaType == "object" || schemaType == "null"
-                    if wantJSON,
-                       let vd = rawVal.data(using: .utf8),
-                       let parsedVal = try? JSONSerialization.jsonObject(with: vd, options: [.fragmentsAllowed]) {
-                        argsObj[pName] = parsedVal
-                    } else if schemaType == nil && (rawVal.hasPrefix("[") || rawVal.hasPrefix("{") || rawVal == "true" || rawVal == "false"),
-                              let vd = rawVal.data(using: .utf8),
-                              let parsedVal = try? JSONSerialization.jsonObject(with: vd, options: [.fragmentsAllowed]) {
-                        argsObj[pName] = parsedVal
-                    } else if schemaType == nil, let intVal = Int(rawVal), String(intVal) == rawVal {
-                        argsObj[pName] = intVal
-                    } else {
-                        argsObj[pName] = rawVal
-                    }
-                }
-                guard let pClose else { break }
-                cur = pClose.upperBound
-            }
-            let argsJSON: String
-            if let ad = try? JSONSerialization.data(withJSONObject: argsObj, options: []),
-               let s = String(data: ad, encoding: .utf8) {
-                argsJSON = s
-            } else {
-                argsJSON = "{}"
-            }
-            return ParsedToolCall(id: makeId(), name: fnName, argumentsJSON: argsJSON)
-        }
-        return nil
+    /// Extracts the template's XML tool calls into OpenAI `tool_calls` (same parser as the streamed path).
+    static func parseToolCalls(from text: String, tools: [OrderedJSON]? = nil) -> (cleanedText: String, calls: [ParsedToolCall]) {
+        var stream = Qwen4ToolCallStream(tools: tools)
+        _ = stream.push(text)
+        _ = stream.finish()
+        return (stream.content, stream.calls.map { ParsedToolCall(id: $0.id, name: $0.name, argumentsJSON: $0.arguments) })
     }
 
     static func piProviderJSON(baseURL: String, maxCtx: Int, maxOut: Int) -> String {
@@ -845,42 +534,21 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
     private let lock = NSLock()
     private var inThink: Bool
     private let bufferToolCalls: Bool
-    private let tools: [[String: Any]]?
-    private var inToolCall = false
+    private var toolStream: Qwen4ToolCallStream
     private var pending = ""
-    private var rawContentAccum = ""
+    private var plainContent = ""
     private var reasoningAccum = ""
-    private var toolCallStartIdx: String.Index? = nil
-    private var streamedCalls: [(id: String, name: String, sentArgsUtf8: Int)] = []
 
-    // O(1) incremental JSON tool-call streaming state (avoids O(N^2) rescans on multi-KB `write` tool calls!)
-    private enum JsonTcPhase {
-        case scanningHeader
-        case streamingArgs
-        case waitingNextCall
-    }
-    private var jsonPhase: JsonTcPhase = .scanningHeader
-    private var jsonHeaderBuf = ""
-    private var jsonDepth = 0
-    private var jsonInStr = false
-    private var jsonEsc = false
-    private var jsonActiveIndex = -1
-    private var isXmlToolMode = false
-    private var lastXmlScanAt: CFAbsoluteTime = 0
-
-    private static let nameRegex = try? NSRegularExpression(pattern: "\"name\"\\s*:\\s*\"([^\"]+)\"")
-    private static let argsRegex = try? NSRegularExpression(pattern: "\"arguments\"\\s*:\\s*\\{")
-
-    init(startsInThink: Bool, bufferToolCalls: Bool, tools: [[String: Any]]? = nil) {
+    init(startsInThink: Bool, bufferToolCalls: Bool, tools: [OrderedJSON]? = nil) {
         self.inThink = startsInThink
         self.bufferToolCalls = bufferToolCalls
-        self.tools = tools
+        self.toolStream = Qwen4ToolCallStream(tools: tools)
     }
 
     var accumulatedContent: String {
         lock.lock()
         defer { lock.unlock() }
-        return rawContentAccum
+        return bufferToolCalls ? toolStream.content : plainContent
     }
 
     var accumulatedReasoning: String {
@@ -889,16 +557,16 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
         return reasoningAccum
     }
 
-    var detectedToolCall: Bool {
+    var parsedToolCalls: [OpenAIServerHelpers.ParsedToolCall] {
         lock.lock()
         defer { lock.unlock() }
-        return inToolCall
+        return toolStream.calls.map { .init(id: $0.id, name: $0.name, argumentsJSON: $0.arguments) }
     }
 
     var streamedToolCallCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return streamedCalls.count
+        return toolStream.calls.count
     }
 
     func push(_ text: String) -> (reasoning: String, content: String, toolDeltas: [StreamedToolCallDelta]) {
@@ -906,365 +574,50 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
         defer { lock.unlock() }
         pending += text
         var outReasoning = ""
-        var outContent = ""
-        var newToolText = ""
-
-        while !pending.isEmpty {
-            if inThink {
-                if let closeRange = pending.range(of: "</think>") {
-                    let r = String(pending[..<closeRange.lowerBound])
-                    outReasoning += r
-                    reasoningAccum += r
-                    pending = String(pending[closeRange.upperBound...])
-                    inThink = false
-                    continue
-                }
-                let hold = Self.partialSuffixMatch(pending, tag: "</think>")
-                if hold < pending.count {
-                    let cut = pending.index(pending.endIndex, offsetBy: -hold)
-                    let r = String(pending[..<cut])
-                    outReasoning += r
-                    reasoningAccum += r
-                    pending = String(pending[cut...])
-                }
-                break
-            } else if inToolCall {
-                rawContentAccum += pending
-                newToolText += pending
-                pending = ""
-                break
-            } else if bufferToolCalls {
-                if let tcRange = pending.range(of: "<tool_call") {
-                    let before = String(pending[..<tcRange.lowerBound])
-                    if !before.isEmpty {
-                        outContent += before
-                        rawContentAccum += before
-                    }
-                    toolCallStartIdx = rawContentAccum.endIndex
-                    let tcSlice = String(pending[tcRange.lowerBound...])
-                    rawContentAccum += tcSlice
-                    newToolText += tcSlice
-                    pending = ""
-                    inToolCall = true
-                    break
-                }
-                let hold = Self.partialSuffixMatch(pending, tag: "<tool_call")
-                if hold < pending.count {
-                    let cut = pending.index(pending.endIndex, offsetBy: -hold)
-                    let safe = String(pending[..<cut])
-                    outContent += safe
-                    rawContentAccum += safe
-                    pending = String(pending[cut...])
-                }
-                break
+        if inThink {
+            if let closeRange = pending.range(of: "</think>") {
+                outReasoning = String(pending[..<closeRange.lowerBound])
+                pending = String(pending[closeRange.upperBound...])
+                inThink = false
             } else {
-                outContent += pending
-                rawContentAccum += pending
-                pending = ""
-                break
+                let hold = Self.partialSuffixMatch(pending, tag: "</think>")
+                let cut = pending.index(pending.endIndex, offsetBy: -hold)
+                outReasoning = String(pending[..<cut])
+                pending = String(pending[cut...])
             }
         }
-        let tcDeltas = inToolCall ? collectToolCallDeltasLocked(newChunk: newToolText, final: false) : []
-        return (outReasoning, outContent, tcDeltas)
+        reasoningAccum += outReasoning
+        guard !inThink else { return (outReasoning, "", []) }
+        let chunk = pending
+        pending = ""
+        guard bufferToolCalls else {
+            plainContent += chunk
+            return (outReasoning, chunk, [])
+        }
+        let out = toolStream.push(chunk)
+        return (outReasoning, out.content, out.deltas.map(Self.delta))
     }
 
     func finish() -> (reasoning: String, content: String, toolDeltas: [StreamedToolCallDelta]) {
         lock.lock()
-        defer {
-            pending = ""
-            lock.unlock()
+        defer { lock.unlock() }
+        let tail = pending
+        pending = ""
+        if inThink {
+            reasoningAccum += tail
+            return (tail, "", [])
         }
-        var outR = ""
-        var outC = ""
-        var newToolText = ""
-        if !pending.isEmpty {
-            if inThink {
-                reasoningAccum += pending
-                outR = pending
-            } else if inToolCall {
-                rawContentAccum += pending
-                newToolText = pending
-            } else {
-                rawContentAccum += pending
-                outC = pending
-            }
+        guard bufferToolCalls else {
+            plainContent += tail
+            return ("", tail, [])
         }
-        let tcDeltas = inToolCall ? collectToolCallDeltasLocked(newChunk: newToolText, final: true) : []
-        return (outR, outC, tcDeltas)
+        let first = toolStream.push(tail)
+        let last = toolStream.finish()
+        return ("", first.content + last.content, (first.deltas + last.deltas).map(Self.delta))
     }
 
-    private func collectToolCallDeltasLocked(newChunk: String, final: Bool) -> [StreamedToolCallDelta] {
-        // Fast O(1) streaming path for JSON tool calls (the default format in Qwen4 Server Mode).
-        if !isXmlToolMode {
-            var deltas: [StreamedToolCallDelta] = []
-            var incoming = newChunk
-            while !incoming.isEmpty {
-                switch jsonPhase {
-                case .scanningHeader:
-                    jsonHeaderBuf += incoming
-                    incoming = ""
-                    // Detect native Qwen4 XML `<function=...>` and hand off to XML extractor once.
-                    if let fnR = jsonHeaderBuf.range(of: "<function="),
-                       (jsonHeaderBuf.range(of: "{") == nil || fnR.lowerBound < jsonHeaderBuf.range(of: "{")!.lowerBound) {
-                        isXmlToolMode = true
-                        return collectXmlToolCallDeltasLocked(final: final)
-                    }
-                    let ns = jsonHeaderBuf as NSString
-                    let fullRange = NSRange(location: 0, length: ns.length)
-                    guard let nameM = Self.nameRegex?.firstMatch(in: jsonHeaderBuf, range: fullRange),
-                          let argsM = Self.argsRegex?.firstMatch(in: jsonHeaderBuf, range: fullRange) else {
-                        break
-                    }
-                    let fnName = ns.substring(with: nameM.range(at: 1))
-                    guard !fnName.isEmpty else { break }
-                    let openBraceLoc = argsM.range.location + argsM.range.length - 1
-                    guard let openIdx = Range(NSRange(location: openBraceLoc, length: 1), in: jsonHeaderBuf)?.lowerBound else { break }
-                    let rem = String(jsonHeaderBuf[openIdx...])
-                    jsonHeaderBuf = ""
-                    jsonDepth = 0
-                    jsonInStr = false
-                    jsonEsc = false
-                    let newIdx = streamedCalls.count
-                    let newId = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-                    streamedCalls.append((id: newId, name: fnName, sentArgsUtf8: 0))
-                    jsonActiveIndex = newIdx
-                    jsonPhase = .streamingArgs
-                    // Emit header + any initial args slice right away
-                    let (argSlice, done) = advanceJsonArgsLocked(rem)
-                    streamedCalls[newIdx].sentArgsUtf8 += argSlice.utf8.count
-                    deltas.append(StreamedToolCallDelta(index: newIdx, id: newId, name: fnName, argumentsDelta: argSlice))
-                    if let doneRest = done {
-                        jsonPhase = .waitingNextCall
-                        incoming = doneRest
-                    }
-                case .streamingArgs:
-                    let chunk = incoming
-                    incoming = ""
-                    let (argSlice, done) = advanceJsonArgsLocked(chunk)
-                    if !argSlice.isEmpty && jsonActiveIndex >= 0 {
-                        streamedCalls[jsonActiveIndex].sentArgsUtf8 += argSlice.utf8.count
-                        deltas.append(StreamedToolCallDelta(index: jsonActiveIndex, id: nil, name: nil, argumentsDelta: argSlice))
-                    }
-                    if let doneRest = done {
-                        jsonPhase = .waitingNextCall
-                        incoming = doneRest
-                    }
-                case .waitingNextCall:
-                    jsonHeaderBuf += incoming
-                    incoming = ""
-                    if let nextTC = jsonHeaderBuf.range(of: "<tool_call") {
-                        jsonHeaderBuf = String(jsonHeaderBuf[nextTC.lowerBound...])
-                        jsonPhase = .scanningHeader
-                        incoming = ""
-                        // Re-check immediately in case header already arrived in same chunk
-                        if jsonHeaderBuf.contains("\"arguments\"") {
-                            let again = jsonHeaderBuf
-                            jsonHeaderBuf = ""
-                            incoming = again
-                        }
-                    } else if jsonHeaderBuf.count > 64 {
-                        // Keep only a small suffix for `<tool_call` boundary matching
-                        jsonHeaderBuf = String(jsonHeaderBuf.suffix(16))
-                    }
-                }
-            }
-            return deltas
-        }
-        return collectXmlToolCallDeltasLocked(final: final)
-    }
-
-    /// O(chunk.count) cursor advance through JSON `arguments` `{ ... }`, returning `(emittedSlice, remainderAfterClosingBrace)`.
-    private func advanceJsonArgsLocked(_ text: String) -> (String, String?) {
-        var out = ""
-        out.reserveCapacity(text.count + 4)
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            let ch = text[idx]
-            if jsonInStr {
-                if jsonEsc {
-                    out.append(ch)
-                    jsonEsc = false
-                } else if ch == "\\" {
-                    out.append(ch)
-                    jsonEsc = true
-                } else if ch == "\"" {
-                    out.append(ch)
-                    jsonInStr = false
-                } else if ch == "\n" {
-                    out.append("\\n")
-                } else if ch == "\r" {
-                    out.append("\\r")
-                } else if ch == "\t" {
-                    out.append("\\t")
-                } else {
-                    out.append(ch)
-                }
-            } else {
-                out.append(ch)
-                if ch == "\"" {
-                    jsonInStr = true
-                } else if ch == "{" {
-                    jsonDepth += 1
-                } else if ch == "}" {
-                    jsonDepth -= 1
-                    if jsonDepth == 0 {
-                        let nextIdx = text.index(after: idx)
-                        return (out, String(text[nextIdx...]))
-                    }
-                }
-            }
-            idx = text.index(after: idx)
-        }
-        return (out, nil)
-    }
-
-    private func collectXmlToolCallDeltasLocked(final: Bool) -> [StreamedToolCallDelta] {
-        guard let start = toolCallStartIdx, start < rawContentAccum.endIndex else { return [] }
-        if !final {
-            let now = CFAbsoluteTimeGetCurrent()
-            if (now - lastXmlScanAt) < 0.10 { return [] }
-            lastXmlScanAt = now
-        }
-        let region = String(rawContentAccum[start...])
-        let parsed = Self.extractIncrementalXmlToolCalls(region: region, tools: tools, final: final)
-        var deltas: [StreamedToolCallDelta] = []
-        for (idx, item) in parsed.enumerated() {
-            let totalUtf8 = item.argsSoFar.utf8.count
-            if idx >= streamedCalls.count {
-                let newId = "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
-                streamedCalls.append((id: newId, name: item.name, sentArgsUtf8: totalUtf8))
-                deltas.append(StreamedToolCallDelta(index: idx, id: newId, name: item.name, argumentsDelta: item.argsSoFar))
-            } else {
-                let sent = streamedCalls[idx].sentArgsUtf8
-                if totalUtf8 > sent,
-                   let cutIdx = item.argsSoFar.utf8.index(item.argsSoFar.utf8.startIndex, offsetBy: sent, limitedBy: item.argsSoFar.utf8.endIndex) {
-                    let deltaStr = String(item.argsSoFar[cutIdx...])
-                    streamedCalls[idx].sentArgsUtf8 = totalUtf8
-                    deltas.append(StreamedToolCallDelta(index: idx, id: nil, name: nil, argumentsDelta: deltaStr))
-                }
-            }
-        }
-        return deltas
-    }
-
-    /// Incrementally extracts `(name, argumentsJSONPrefix, complete)` from native Qwen4 XML `<tool_call><function=NAME>...` blocks.
-    private static func extractIncrementalXmlToolCalls(
-        region: String,
-        tools: [[String: Any]]?,
-        final: Bool
-    ) -> [(name: String, argsSoFar: String, complete: Bool)] {
-        var schemaMap: [String: [String: String]] = [:]
-        for t in tools ?? [] {
-            let f = (t["function"] as? [String: Any]) ?? t
-            if let fnName = f["name"] as? String,
-               let params = f["parameters"] as? [String: Any],
-               let props = params["properties"] as? [String: [String: Any]] {
-                var propTypes: [String: String] = [:]
-                for (k, v) in props {
-                    if let typ = v["type"] as? String { propTypes[k] = typ }
-                }
-                schemaMap[fnName] = propTypes
-            }
-        }
-
-        let parts = region.components(separatedBy: "<tool_call>").dropFirst()
-        var results: [(name: String, argsSoFar: String, complete: Bool)] = []
-
-        for part in parts {
-            guard let fnStart = part.range(of: "<function="),
-                  let fnEnd = part.range(of: ">", range: fnStart.upperBound..<part.endIndex) else { break }
-            var fnName = String(part[fnStart.upperBound..<fnEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if fnName.hasSuffix("/") { fnName.removeLast() }
-            guard !fnName.isEmpty else { break }
-            let body = String(part[fnEnd.upperBound...])
-            let props = schemaMap[fnName] ?? [:]
-
-            var args = ""
-            var paramCount = 0
-            var complete = false
-            var unfinished = false
-            var cur = body.startIndex
-            let paramCloseHold = "\n</parameter>".count
-
-            while let pStart = body.range(of: "<parameter=", range: cur..<body.endIndex) {
-                guard let pNameEnd = body.range(of: ">", range: pStart.upperBound..<body.endIndex) else {
-                    unfinished = true
-                    break
-                }
-                let key = String(body[pStart.upperBound..<pNameEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty else {
-                    unfinished = true
-                    break
-                }
-                var rest = String(body[pNameEnd.upperBound...])
-                if rest.hasPrefix("\n") { rest.removeFirst() }
-                args += (paramCount == 0 ? "{" : ", ") + jsonEncodedString(key) + ": "
-                paramCount += 1
-
-                let typ = props[key]
-                let isTyped = typ == "integer" || typ == "number" || typ == "boolean" || typ == "array" || typ == "object" || typ == "null"
-                if let closeR = rest.range(of: "</parameter>") {
-                    var val = String(rest[..<closeR.lowerBound])
-                    if val.hasSuffix("\n") { val.removeLast() }
-                    if isTyped, let vd = val.data(using: .utf8),
-                       (try? JSONSerialization.jsonObject(with: vd, options: [.fragmentsAllowed])) != nil {
-                        args += val.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else {
-                        args += jsonEncodedString(val)
-                    }
-                    if let absClose = body.range(of: "</parameter>", range: pNameEnd.upperBound..<body.endIndex) {
-                        cur = absClose.upperBound
-                    } else {
-                        unfinished = true
-                        break
-                    }
-                } else {
-                    if !isTyped {
-                        let safeVal: String
-                        if final {
-                            safeVal = rest.hasSuffix("\n") ? String(rest.dropLast()) : rest
-                        } else if rest.count > paramCloseHold {
-                            safeVal = String(rest.dropLast(paramCloseHold))
-                        } else {
-                            safeVal = ""
-                        }
-                        let enc = jsonEncodedString(safeVal)
-                        args += final ? enc : String(enc.dropLast())
-                    }
-                    unfinished = true
-                    break
-                }
-            }
-            if !unfinished && (body.contains("</function>") || final) {
-                args += paramCount > 0 ? "}" : "{}"
-                complete = true
-            }
-            results.append((name: fnName, argsSoFar: args, complete: complete))
-            if !complete { break }
-        }
-        return results
-    }
-
-    private static func jsonEncodedString(_ s: String) -> String {
-        var out = "\""
-        out.reserveCapacity(s.utf8.count + 16)
-        for scalar in s.unicodeScalars {
-            switch scalar.value {
-            case 0x22: out += "\\\""
-            case 0x5C: out += "\\\\"
-            case 0x08: out += "\\b"
-            case 0x0C: out += "\\f"
-            case 0x0A: out += "\\n"
-            case 0x0D: out += "\\r"
-            case 0x09: out += "\\t"
-            case 0x00..<0x20:
-                out += String(format: "\\u%04x", scalar.value)
-            default:
-                out.unicodeScalars.append(scalar)
-            }
-        }
-        out += "\""
-        return out
+    private static func delta(_ d: Qwen4ToolDelta) -> StreamedToolCallDelta {
+        StreamedToolCallDelta(index: d.index, id: d.id, name: d.name, argumentsDelta: d.argumentsDelta)
     }
 
     private static func partialSuffixMatch(_ text: String, tag: String) -> Int {
@@ -2075,6 +1428,16 @@ final class AnemllServerController: ObservableObject {
                                    summary: "Client sent corrupted enable_thinking dict ({\"\":\"thinking.enabled\"}) — re-run Pi Copy Setup + Launch to fix $var")
                 }
             }
+            // The template renders tools and arguments in the client's key order, which JSONSerialization loses.
+            let ordered = OrderedJSON.parse(bytes: [UInt8](req.body))
+            let orderedMessages = ordered?["messages"]?.arrayValue ?? []
+            let orderedTools = ordered?["tools"]?.arrayValue
+            guard orderedMessages.count == messages.count else {
+                sendJSON(conn: conn, status: 400, statusText: "Bad Request", obj: [
+                    "error": ["message": "request body must be plain UTF-8 JSON", "type": "invalid_request_error"],
+                ])
+                return
+            }
             // Pi compaction / summary request auto-disables thinking (matches main branch `is_summary_request`).
             let isSummary = OpenAIServerHelpers.isSummaryRequest(messages)
             let toolLoop = OpenAIServerHelpers.detectRepeatedToolCallLoop(in: messages)
@@ -2135,13 +1498,24 @@ final class AnemllServerController: ObservableObject {
             }
 
             let reqImages = OpenAIServerHelpers.extractImages(from: workMessages)
-            var prompt = OpenAIServerHelpers.formatQwen4Prompt(
-                messages: workMessages,
-                tools: tools,
-                enableThinking: enableThinking,
-                preserveThinking: preserveThinking,
-                toolLoopDetected: toolLoop.detected
-            )
+            let templateEffort = Qwen4Template.effort(enabled: enableThinking, requested: effortStr)
+            var contentOverrides: [Int: String] = [:]
+            for i in workMessages.indices where (workMessages[i]["role"] as? String) == "tool" {
+                if let t = workMessages[i]["content"] as? String, t != (messages[i]["content"] as? String) {
+                    contentOverrides[i] = t
+                }
+            }
+            func renderPrompt() -> String {
+                Qwen4Template.render(
+                    messages: orderedMessages,
+                    tools: orderedTools,
+                    effort: templateEffort,
+                    preserveThinking: preserveThinking,
+                    contentOverrides: contentOverrides,
+                    toolNotice: toolLoop.detected ? OpenAIServerHelpers.toolLoopNotice : nil
+                )
+            }
+            var prompt = renderPrompt()
 
             // Pre-check context overflow before sending HTTP 200 / SSE headers so `pi` can auto-compact cleanly!
             var promptTokCount = await sess.countTokens(prompt) + reqImages.count * 256
@@ -2175,17 +1549,12 @@ final class AnemllServerController: ObservableObject {
                         workMessages[cand.idx]["content"] = OpenAIServerHelpers.middleTruncateToolText(
                             cand.text, maxTokens: newLimit, actualTokens: cand.toks, maxCtx: snapshot.maxCtx
                         )
+                        contentOverrides[cand.idx] = workMessages[cand.idx]["content"] as? String
                         excess -= (cand.toks - newLimit)
                         didTrim = true
                     }
                     if didTrim {
-                        prompt = OpenAIServerHelpers.formatQwen4Prompt(
-                            messages: workMessages,
-                            tools: tools,
-                            enableThinking: enableThinking,
-                            preserveThinking: preserveThinking,
-                            toolLoopDetected: toolLoop.detected
-                        )
+                        prompt = renderPrompt()
                         promptTokCount = await sess.countTokens(prompt)
                         let trimmedToks = promptTokCount
                         await MainActor.run {
@@ -2226,7 +1595,7 @@ final class AnemllServerController: ObservableObject {
 
             if !stream {
                 do {
-                    let splitter = StreamingOutputSplitter(startsInThink: enableThinking, bufferToolCalls: hasTools)
+                    let splitter = StreamingOutputSplitter(startsInThink: enableThinking, bufferToolCalls: hasTools, tools: orderedTools)
                     let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                     let res = try await sess.generateServerTurn(
                         promptText: prompt,
@@ -2235,7 +1604,7 @@ final class AnemllServerController: ObservableObject {
                         stopSequences: stopSeqs,
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
-                        snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                        snapshotTrimSuffix: Qwen4Template.generationPrompt(effort: templateEffort),
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
                             Task { @MainActor in
@@ -2267,9 +1636,8 @@ final class AnemllServerController: ObservableObject {
                     _ = splitter.finish()
                     let reasoningAcc = splitter.accumulatedReasoning.trimmingCharacters(in: .whitespacesAndNewlines)
                     let rawContent = splitter.accumulatedContent
-                    let (cleaned, toolCalls) = hasTools
-                        ? OpenAIServerHelpers.parseToolCalls(from: rawContent, tools: tools)
-                        : (rawContent, [])
+                    let cleaned = rawContent
+                    let toolCalls = splitter.parsedToolCalls
 
                     var msgDict: [String: Any] = ["role": "assistant"]
                     if !cleaned.isEmpty || toolCalls.isEmpty {
@@ -2371,7 +1739,7 @@ final class AnemllServerController: ObservableObject {
             ])
 
             do {
-                let splitter = StreamingOutputSplitter(startsInThink: enableThinking, bufferToolCalls: hasTools, tools: tools)
+                let splitter = StreamingOutputSplitter(startsInThink: enableThinking, bufferToolCalls: hasTools, tools: orderedTools)
                 let lastDecUi = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
                 let res = try await sess.generateServerTurn(
                     promptText: prompt,
@@ -2380,7 +1748,7 @@ final class AnemllServerController: ObservableObject {
                     stopSequences: stopSeqs,
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
-                    snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                    snapshotTrimSuffix: Qwen4Template.generationPrompt(effort: templateEffort),
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
                         Task { @MainActor in
@@ -2447,25 +1815,7 @@ final class AnemllServerController: ObservableObject {
                     ])
                 }
 
-                var toolCallCount = splitter.streamedToolCallCount
-                if hasTools && splitter.detectedToolCall && toolCallCount == 0 {
-                    let (cleanedFallback, parsed) = OpenAIServerHelpers.parseToolCalls(from: splitter.accumulatedContent, tools: tools)
-                    toolCallCount = parsed.count
-                    if parsed.isEmpty && !cleanedFallback.isEmpty {
-                        fireSSE([
-                            "id": reqId, "object": "chat.completion.chunk", "created": created, "model": OpenAIServerHelpers.modelId,
-                            "choices": [["index": 0, "delta": ["content": cleanedFallback], "finish_reason": NSNull()]],
-                        ])
-                    } else {
-                        for (idx, tc) in parsed.enumerated() {
-                            fireSSE([
-                                "id": reqId, "object": "chat.completion.chunk", "created": created, "model": OpenAIServerHelpers.modelId,
-                                "choices": [["index": 0, "delta": ["tool_calls": [tc.openAIDict(index: idx)]], "finish_reason": NSNull()]],
-                            ])
-                        }
-                    }
-                }
-
+                let toolCallCount = splitter.streamedToolCallCount
                 let finishReason = toolCallCount > 0 ? "tool_calls" : (res.hitEog || res.stoppedBySeq ? "stop" : "length")
                 let usageDict: [String: Any] = [
                     "prompt_tokens": res.promptTokens,

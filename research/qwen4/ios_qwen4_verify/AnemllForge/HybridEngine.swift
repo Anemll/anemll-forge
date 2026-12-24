@@ -4872,7 +4872,7 @@ actor Qwen4HybridSession {
 
             // Thinking budget closure (matches main branch THINK_STOP): cleanly close thinking so the answer still runs.
             if !thinkClosed && thinkingBudget > 0 && genCount >= thinkingBudget && !fullText.contains("</think>") {
-                let thinkStopStr = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n\n"
+                let thinkStopStr = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.</think>"
                 let stopToks = tokenize(thinkStopStr)
                 let seq = [nextTok] + stopToks
                 if pos + seq.count < ctxLimit - 4 {
