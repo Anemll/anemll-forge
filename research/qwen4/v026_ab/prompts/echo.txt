@@ -1,0 +1,157 @@
+<|im_start|>system
+Reasoning effort is set to none.<|im_end|>
+<|im_start|>user
+Reproduce the following C header file verbatim without changing a single character. Output ONLY the complete C header code with no extra commentary:
+
+```c
+/*
+ * kv_slab_alloc.h - Fixed-block slab allocator for deterministic inference buffers
+ * Synthetic benchmark fixture for Anemll Forge verbatim-echo testing.
+ */
+#ifndef KV_SLAB_ALLOC_H
+#define KV_SLAB_ALLOC_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#define KVS_ALIGN_BYTES    64u
+#define KVS_MAX_SLABS      2048u
+#define KVS_INVALID_SLOT   0xFFFFFFFFu
+
+typedef enum {
+    KVS_OK               = 0,
+    KVS_ERR_NULL         = -1,
+    KVS_ERR_RANGE        = -2,
+    KVS_ERR_EXHAUSTED    = -3,
+    KVS_ERR_DOUBLE_FREE  = -4,
+    KVS_ERR_ALIGNMENT    = -5,
+    KVS_ERR_CORRUPT_TAG  = -6
+} kvs_status_t;
+
+typedef struct {
+    uint32_t slot_index;
+    uint32_t generation;
+    uint32_t byte_offset;
+    uint32_t byte_length;
+    uint32_t layer_id;
+    uint32_t flags;
+    uint64_t last_access_seq;
+} kvs_handle_t;
+
+typedef struct {
+    uint8_t  *arena_base;
+    uint32_t  block_bytes;
+    uint32_t  slot_count;
+    uint32_t  free_head;
+    uint32_t  in_use_count;
+    uint64_t  alloc_total;
+    uint64_t  free_total;
+    uint32_t *next_free;
+    uint32_t *slot_gen;
+    uint8_t  *slot_live;
+} kvs_pool_t;
+
+static inline bool kvs_is_aligned(uintptr_t addr, uint32_t align) {
+    return (align != 0u) && ((align & (align - 1u)) == 0u) && ((addr & (uintptr_t)(align - 1u)) == 0u);
+}
+
+static inline kvs_status_t kvs_pool_init(
+        kvs_pool_t *pool,
+        uint8_t    *arena,
+        uint32_t    block_bytes,
+        uint32_t    slot_count,
+        uint32_t   *next_free_buf,
+        uint32_t   *slot_gen_buf,
+        uint8_t    *slot_live_buf) {
+    if (!pool || !arena || !next_free_buf || !slot_gen_buf || !slot_live_buf) {
+        return KVS_ERR_NULL;
+    }
+    if (block_bytes == 0u || (block_bytes % KVS_ALIGN_BYTES) != 0u) {
+        return KVS_ERR_ALIGNMENT;
+    }
+    if (slot_count == 0u || slot_count > KVS_MAX_SLABS) {
+        return KVS_ERR_RANGE;
+    }
+    if (!kvs_is_aligned((uintptr_t)arena, KVS_ALIGN_BYTES)) {
+        return KVS_ERR_ALIGNMENT;
+    }
+    pool->arena_base   = arena;
+    pool->block_bytes  = block_bytes;
+    pool->slot_count   = slot_count;
+    pool->free_head    = 0u;
+    pool->in_use_count = 0u;
+    pool->alloc_total  = 0u;
+    pool->free_total   = 0u;
+    pool->next_free    = next_free_buf;
+    pool->slot_gen     = slot_gen_buf;
+    pool->slot_live    = slot_live_buf;
+    for (uint32_t i = 0u; i < slot_count; ++i) {
+        pool->next_free[i] = (i + 1u < slot_count) ? (i + 1u) : KVS_INVALID_SLOT;
+        pool->slot_gen[i]  = 1u;
+        pool->slot_live[i] = 0u;
+    }
+    return KVS_OK;
+}
+
+static inline kvs_status_t kvs_pool_acquire(
+        kvs_pool_t   *pool,
+        uint32_t      layer_id,
+        uint64_t      seq_num,
+        kvs_handle_t *out_handle) {
+    if (!pool || !out_handle) {
+        return KVS_ERR_NULL;
+    }
+    if (pool->free_head == KVS_INVALID_SLOT) {
+        return KVS_ERR_EXHAUSTED;
+    }
+    const uint32_t idx = pool->free_head;
+    pool->free_head      = pool->next_free[idx];
+    pool->next_free[idx] = KVS_INVALID_SLOT;
+    pool->slot_live[idx] = 1u;
+    pool->in_use_count  += 1u;
+    pool->alloc_total   += 1u;
+
+    out_handle->slot_index      = idx;
+    out_handle->generation      = pool->slot_gen[idx];
+    out_handle->byte_offset     = idx * pool->block_bytes;
+    out_handle->byte_length     = pool->block_bytes;
+    out_handle->layer_id        = layer_id;
+    out_handle->flags           = 0u;
+    out_handle->last_access_seq = seq_num;
+    return KVS_OK;
+}
+
+static inline kvs_status_t kvs_pool_release(kvs_pool_t *pool, const kvs_handle_t *handle) {
+    if (!pool || !handle) {
+        return KVS_ERR_NULL;
+    }
+    const uint32_t idx = handle->slot_index;
+    if (idx >= pool->slot_count) {
+        return KVS_ERR_RANGE;
+    }
+    if (!pool->slot_live[idx]) {
+        return KVS_ERR_DOUBLE_FREE;
+    }
+    if (pool->slot_gen[idx] != handle->generation) {
+        return KVS_ERR_CORRUPT_TAG;
+    }
+    pool->slot_live[idx] = 0u;
+    pool->slot_gen[idx] += 1u;
+    pool->next_free[idx] = pool->free_head;
+    pool->free_head      = idx;
+    pool->in_use_count  -= 1u;
+    pool->free_total    += 1u;
+    return KVS_OK;
+}
+
+static inline uint32_t kvs_pool_available(const kvs_pool_t *pool) {
+    return pool ? (pool->slot_count - pool->in_use_count) : 0u;
+}
+
+#endif /* KV_SLAB_ALLOC_H */
+```<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>

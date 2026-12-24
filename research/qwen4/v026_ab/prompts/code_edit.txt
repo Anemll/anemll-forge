@@ -1,0 +1,89 @@
+Reproduce the following C++ ring buffer implementation verbatim, changing ONLY the class name `RingQueue` to `BoundedRing` and adding a `capacity()` method right after `size()`. Output ONLY the complete updated C++ code with no extra commentary:
+
+```cpp
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+#include <stdexcept>
+#include <algorithm>
+
+template <typename T>
+class RingQueue {
+public:
+    explicit RingQueue(size_t max_items)
+        : storage_(max_items), head_(0), tail_(0), count_(0) {
+        if (max_items == 0) {
+            throw std::invalid_argument("RingQueue capacity must be positive");
+        }
+    }
+
+    bool empty() const noexcept { return count_ == 0; }
+    bool full() const noexcept { return count_ == storage_.size(); }
+    size_t size() const noexcept { return count_; }
+
+    bool try_push(const T &value) {
+        if (full()) return false;
+        storage_[tail_] = value;
+        tail_ = (tail_ + 1) % storage_.size();
+        ++count_;
+        return true;
+    }
+
+    bool try_push(T &&value) {
+        if (full()) return false;
+        storage_[tail_] = std::move(value);
+        tail_ = (tail_ + 1) % storage_.size();
+        ++count_;
+        return true;
+    }
+
+    bool try_pop(T &out) {
+        if (empty()) return false;
+        out = std::move(storage_[head_]);
+        head_ = (head_ + 1) % storage_.size();
+        --count_;
+        return true;
+    }
+
+    const T &front() const {
+        if (empty()) throw std::out_of_range("RingQueue is empty");
+        return storage_[head_];
+    }
+
+    const T &back() const {
+        if (empty()) throw std::out_of_range("RingQueue is empty");
+        size_t idx = (tail_ == 0) ? (storage_.size() - 1) : (tail_ - 1);
+        return storage_[idx];
+    }
+
+    void clear() noexcept {
+        head_ = 0;
+        tail_ = 0;
+        count_ = 0;
+    }
+
+    template <typename Fn>
+    void for_each(Fn &&fn) const {
+        for (size_t i = 0; i < count_; ++i) {
+            fn(storage_[(head_ + i) % storage_.size()]);
+        }
+    }
+
+    size_t drain_into(std::vector<T> &dest, size_t limit) {
+        size_t n = std::min(limit, count_);
+        dest.reserve(dest.size() + n);
+        for (size_t i = 0; i < n; ++i) {
+            dest.push_back(std::move(storage_[head_]));
+            head_ = (head_ + 1) % storage_.size();
+            --count_;
+        }
+        return n;
+    }
+
+private:
+    std::vector<T> storage_;
+    size_t head_;
+    size_t tail_;
+    size_t count_;
+};
+```
