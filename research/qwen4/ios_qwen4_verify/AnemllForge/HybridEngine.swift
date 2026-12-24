@@ -4640,11 +4640,16 @@ actor Qwen4HybridSession {
         thinkingBudget: Int = 0,
         loopGuardReps: Int = 6,
         snapshotTrimSuffix: String? = nil,
+        sampling: SamplingParams = SamplingParams(),
         shouldStop: @escaping @Sendable () async -> Bool,
         onPrefillProgress: (@Sendable (PrefillProgress, Int) -> Void)? = nil,
         onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
         onChunk: @escaping @Sendable (String, Double, Int, Double, Double, Int) -> Void
     ) async throws -> ServerTurnResult {
+        if !q4h_m4_set_sampling(eng, sampling.temperature, sampling.topP, sampling.topK, sampling.seed) {
+            print("[sampling] unavailable on this engine path: greedy")
+        }
+        defer { _ = q4h_m4_set_sampling(eng, 0, 1, 0, 0) }
         let maxPrompt = max(1, ctxLimit - 32)
         let rawToks: [Int32]
         if images.isEmpty {

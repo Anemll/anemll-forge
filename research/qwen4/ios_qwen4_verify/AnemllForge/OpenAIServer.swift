@@ -2036,6 +2036,7 @@ final class AnemllServerController: ObservableObject {
             let maxTokens = (json["max_completion_tokens"] as? Int)
                 ?? (json["max_tokens"] as? Int)
                 ?? 4096
+            let sampling = SamplingParams.from(request: json)
             let stream = (json["stream"] as? Bool) ?? false
             let includeUsage = ((json["stream_options"] as? [String: Any])?["include_usage"] as? Bool) ?? false
             let stopSeqs: [String] = {
@@ -2236,6 +2237,7 @@ final class AnemllServerController: ObservableObject {
                         enableMtp: true,
                         thinkingBudget: thinkBudget,
                         snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                        sampling: sampling,
                         shouldStop: { cancelToken.isCancelled },
                         onPrefillProgress: { progress, liveCtx in
                             Task { @MainActor in
@@ -2381,6 +2383,7 @@ final class AnemllServerController: ObservableObject {
                     enableMtp: true,
                     thinkingBudget: thinkBudget,
                     snapshotTrimSuffix: enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think></think>",
+                    sampling: sampling,
                     shouldStop: { cancelToken.isCancelled },
                     onPrefillProgress: { progress, liveCtx in
                         Task { @MainActor in
@@ -2518,5 +2521,33 @@ final class AnemllServerController: ObservableObject {
         sendJSON(conn: conn, status: 404, statusText: "Not Found", obj: [
             "error": ["message": "Endpoint \(req.method) \(req.path) not found", "type": "invalid_request_error"],
         ])
+    }
+}
+
+/// Per-request sampling. temperature 0 = greedy (the default path).
+/// Server defaults: -srv_temperature / -srv_top_p / -srv_top_k (or Q4H_SRV_TEMPERATURE / _TOP_P / _TOP_K); request values win.
+struct SamplingParams: Sendable {
+    var temperature: Float = 0
+    var topP: Float = 1
+    var topK: Int32 = 0
+    var seed: UInt64 = 0
+
+    static func serverDefault(_ name: String) -> Double? {
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-srv_" + name), i + 1 < args.count, let v = Double(args[i + 1]) { return v }
+        return ProcessInfo.processInfo.environment["Q4H_SRV_" + name.uppercased()].flatMap(Double.init)
+    }
+
+    static func from(request json: [String: Any]) -> SamplingParams {
+        func value(_ name: String) -> Double? { (json[name] as? NSNumber)?.doubleValue ?? serverDefault(name) }
+        var p = SamplingParams()
+        p.temperature = Float(max(0, value("temperature") ?? 0))
+        guard p.temperature > 0 else { return p }
+        // Fallbacks are the model's generation_config.
+        p.topP = Float(value("top_p") ?? 0.95)
+        p.topK = Int32(max(0, min(value("top_k") ?? 20, 256)))
+        p.seed = (json["seed"] as? NSNumber).map { UInt64(bitPattern: $0.int64Value) } ?? UInt64.random(in: .min ... .max)
+        print("[sampling] temperature=\(p.temperature) top_p=\(p.topP) top_k=\(p.topK) seed=\(p.seed)")
+        return p
     }
 }
