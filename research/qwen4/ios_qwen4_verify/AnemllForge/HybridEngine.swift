@@ -948,6 +948,29 @@ actor Qwen4HybridSession {
     private let eng: OpaquePointer
     private let mtlDev: MTLDevice
     private let mtlQueue: MTLCommandQueue
+    // Non-reentrant FIFO gate so concurrent server/UI turns never interleave across `await` points
+    // and mutate shared engine scratch/route buffers (`eng->buf_r_ids`, `eng->buf_moe_grp_tk`).
+    private var turnBusy = false
+    private var turnWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquireTurnGate() async {
+        if !turnBusy {
+            turnBusy = true
+            return
+        }
+        await withCheckedContinuation { cont in
+            turnWaiters.append(cont)
+        }
+    }
+
+    private func releaseTurnGate() {
+        if !turnWaiters.isEmpty {
+            let next = turnWaiters.removeFirst()
+            next.resume()
+        } else {
+            turnBusy = false
+        }
+    }
     private let stream: ComputeStream
     private let gpuPostQueue = DispatchQueue(label: "anemll.q4.gpuPost", qos: .userInteractive)
     private let gpuPostGroup = DispatchGroup()
@@ -4354,6 +4377,8 @@ actor Qwen4HybridSession {
         onPrefillDone: @escaping @Sendable (Double, Double, Int, UInt64) -> Void,
         onToken: @escaping @Sendable (String, Double, Double, Double, UInt64, Double) -> Void
     ) async throws -> (text: String, summary: String, hitEog: Bool, stoppedByTag: Bool, loopStoppedPeriod: Int) {
+        await acquireTurnGate()
+        defer { releaseTurnGate() }
         let maxAvail = max(0, ctxLimit - pos - 32)
         if maxAvail <= 0 {
             return ("", String(format: "Context limit (%d tok) reached — tap Reset to start a new turn.", ctxLimit), false, false, 0)
@@ -4692,6 +4717,8 @@ actor Qwen4HybridSession {
         onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
         onChunk: @escaping @Sendable (String, Double, Int, Double, Double, Int) -> Void
     ) async throws -> ServerTurnResult {
+        await acquireTurnGate()
+        defer { releaseTurnGate() }
         let maxPrompt = max(1, ctxLimit - 32)
         let rawToks: [Int32]
         if images.isEmpty {

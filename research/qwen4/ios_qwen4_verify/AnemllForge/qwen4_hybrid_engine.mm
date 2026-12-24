@@ -679,7 +679,8 @@ struct extra_psos {
     id<MTLComputePipelineState> pso_up_f16 = nil;
     id<MTLComputePipelineState> pso_mtp_eh = nil;
 };
-static std::unordered_map<const q4h_engine *, extra_psos> g_extra_psos;
+// Immortal heap map so __cxa_finalize_ranges during exit() never destroys Metal PSOs while a worker thread is mid-layer.
+static auto &g_extra_psos = *new std::unordered_map<const q4h_engine *, extra_psos>();
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 f;

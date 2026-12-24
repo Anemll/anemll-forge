@@ -1721,6 +1721,9 @@ enum Qwen4AgentToolExecutor {
             let lines = text.components(separatedBy: "\n")
             let total = lines.count
             let lo = max(1, startLine ?? 1)
+            if lo > total {
+                return ("File \(rel) has only \(total) line(s); requested start_line \(lo) is past EOF.", true)
+            }
             let defaultEnd = min(total, lo + 239)
             let hi = min(total, max(lo, endLine ?? defaultEnd))
             var numbered: [String] = []

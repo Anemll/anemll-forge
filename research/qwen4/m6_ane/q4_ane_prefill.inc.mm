@@ -74,7 +74,8 @@ struct q4_ane_pf_state {
     std::atomic<uint64_t> us_moe_gpu{0};
 };
 
-static std::unordered_map<const q4h_engine *, q4_ane_pf_state> g_ane_pf;
+// Immortal heap map so __cxa_finalize_ranges during exit() never destroys ANE prefill state mid-inference.
+static auto &g_ane_pf = *new std::unordered_map<const q4h_engine *, q4_ane_pf_state>();
 
 static void ane_pf_start_layer_io(q4h_engine_t *eng, q4_ane_pf_state &pf, int il, int slot_idx) {
     if (slot_idx < 0 || slot_idx >= pf.pf_n_bufs || il < 0 || il >= 40) return;

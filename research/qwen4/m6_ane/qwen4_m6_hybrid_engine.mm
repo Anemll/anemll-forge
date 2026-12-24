@@ -33,8 +33,8 @@
 // Q4H_PROFILE_SITES=1 records the GPU interval of every command buffer so
 // prefill can report how long the GPU was actually busy (the union), not
 // just the per-stage sums.
-static std::mutex g_q4h_cb_mu;
-static std::vector<std::pair<double, double>> g_q4h_cb_iv;
+static std::mutex &g_q4h_cb_mu = *new std::mutex();
+static std::vector<std::pair<double, double>> &g_q4h_cb_iv = *new std::vector<std::pair<double, double>>();
 static const bool g_q4h_cb_prof = getenv("Q4H_PROFILE_SITES") != nullptr;
 static inline id<MTLCommandBuffer> q4h_new_cb(id<MTLCommandQueue> queue) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -2417,7 +2417,8 @@ struct extra_psos {
     id<MTLComputePipelineState> pso_router_nax = nil;
     id<MTLComputePipelineState> pso_router_topk = nil;
 };
-static std::unordered_map<const q4h_engine *, extra_psos> g_extra_psos;
+// Immortal heap map so __cxa_finalize_ranges during exit() never destroys Metal PSOs while a worker thread is mid-layer.
+static auto &g_extra_psos = *new std::unordered_map<const q4h_engine *, extra_psos>();
 
 static inline float fp16_to_f32(uint16_t h) {
     __fp16 f;
@@ -7636,7 +7637,8 @@ struct q4h_gpu_head_state {
     id<MTLComputePipelineState> pso_combine_f32  = nil;
     id<MTLComputePipelineState> pso_gdn_commit   = nil;
 };
-static std::unordered_map<q4h_engine_t *, q4h_gpu_head_state> g_gpu_head;
+// Immortal heap map so __cxa_finalize_ranges during exit() never tears down GPU head Metal objects mid-inference.
+static auto &g_gpu_head = *new std::unordered_map<q4h_engine_t *, q4h_gpu_head_state>();
 } // namespace
 
 static void gpu_head_free_for(q4h_engine_t *eng) {

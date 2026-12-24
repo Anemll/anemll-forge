@@ -4378,11 +4378,38 @@ static M4PrefillRoutes m4_group_prefill_routes(q4h_engine_t *eng, q4_m4_state *s
     const size_t i8_need = i8_x + i8_x / 32 + i8_a + i8_a / 32;
     const bool use_i8_moe = packed && m4_i8_moe(s, eng, il) && m4_i8_reserve(eng->dev, s->buf_i8_moe, i8_need);
     const uint32_t group_size = packed ? (use_i8_moe ? 128 : 64) : 32;
+    const size_t total_pairs = (T > 0) ? (size_t)T * Q4_TOP_K : 0;
+    const size_t need_slots = (Q4_N_EXP + total_pairs) * sizeof(int32_t);
+    const size_t need_offs  = (Q4_N_EXP + total_pairs + 1) * sizeof(uint32_t);
+    const size_t need_tk    = total_pairs * sizeof(uint32_t);
+    if (!eng->buf_moe_grp_slots || eng->buf_moe_grp_slots.length < need_slots)
+        eng->buf_moe_grp_slots = [eng->dev newBufferWithLength:std::max<size_t>(need_slots, 4096) options:MTLResourceStorageModeShared];
+    if (!eng->buf_moe_grp_offs || eng->buf_moe_grp_offs.length < need_offs)
+        eng->buf_moe_grp_offs = [eng->dev newBufferWithLength:std::max<size_t>(need_offs, 4096) options:MTLResourceStorageModeShared];
+    if (!eng->buf_moe_grp_tk || eng->buf_moe_grp_tk.length < need_tk)
+        eng->buf_moe_grp_tk = [eng->dev newBufferWithLength:std::max<size_t>(need_tk, 4096) options:MTLResourceStorageModeShared];
     auto slots = static_cast<int32_t *>(eng->buf_moe_grp_slots.contents);
     auto offsets = static_cast<uint32_t *>(eng->buf_moe_grp_offs.contents);
     auto pairs = static_cast<uint32_t *>(eng->buf_moe_grp_tk.contents);
+    // Snapshot and validate route IDs so both passes see identical [0, Q4_N_EXP) values (no TOCTOU / OOB write).
+    std::vector<uint8_t> exp_ids(total_pairs);
     uint32_t counts[Q4_N_EXP] = {}, cursor[Q4_N_EXP];
-    for (int i = 0; i < T * Q4_TOP_K; ++i) ++counts[routes[i]];
+    bool had_oob_route = false;
+    for (size_t i = 0; i < total_pairs; ++i) {
+        uint32_t e = (uint32_t)routes[i];
+        if (e >= Q4_N_EXP) {
+            e = 0;
+            had_oob_route = true;
+        }
+        exp_ids[i] = (uint8_t)e;
+        ++counts[e];
+    }
+    if (had_oob_route) {
+        static std::atomic<bool> logged_oob{false};
+        if (!logged_oob.exchange(true)) {
+            printf("[q4h_m4] WARNING: clamped out-of-range router expert ID in m4_group_prefill_routes (il=%d T=%d)\n", il, T);
+        }
+    }
     uint32_t groups = 0, start = 0;
     for (int e = 0; e < Q4_N_EXP; ++e) {
         cursor[e] = start;
@@ -4394,7 +4421,7 @@ static M4PrefillRoutes m4_group_prefill_routes(q4h_engine_t *eng, q4_m4_state *s
     }
     offsets[groups] = start;
     // Top-8 is stored token-major, so the flat index is (token << 3) | rank.
-    for (int i = 0; i < T * Q4_TOP_K; ++i) pairs[cursor[routes[i]]++] = i;
+    for (size_t i = 0; i < total_pairs; ++i) pairs[cursor[exp_ids[i]]++] = (uint32_t)i;
     return { groups, packed };
 }
 
