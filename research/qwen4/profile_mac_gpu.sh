@@ -533,6 +533,10 @@ if (( QUICK == 0 )); then
         if (( RELEASE_MODE == 1 )); then
             run_case "p1_decode_math_${kv}_mtp${MTP_DEPTH}" "" \
                 -prompt math -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 2
+            if [[ -f "$SCRIPT_DIR/v026_ab/prompts/code_edit.txt" ]]; then
+                run_case "p1_decode_code_edit_${kv}_mtp${MTP_DEPTH}" "" \
+                    -prompt "file:$SCRIPT_DIR/v026_ab/prompts/code_edit.txt" -kv_fmt "$kv" -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 512 -runs 2
+            fi
         fi
     done
     # MTP depth comparison on c11 (checks if serial T=1 drafter favors shallower MTP on Ultra; skipped in --release)
@@ -611,8 +615,13 @@ run_case "p3_prof_decode_sites_fp16" "Q4H_PROFILE_SITES=1 Q4H_PROFILE_CYCLES=1" 
     -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
 
 # 3b. Exact 40-layer verify (every live batch T on cycles 10..19) + 1-step blk.40 MTP drafter stages
-run_case "p3_prof_decode_40l_mtp_fp16" "Q4H_PROFILE_40L=1 Q4H_PROFILE_MTP=1" \
-    -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+#     These instrumentation hooks run inside the resident-graph path (all_experts_resident, >=10240 MiB cache).
+if (( MOE_CACHE_MIB >= 10240 )); then
+    run_case "p3_prof_decode_40l_mtp_fp16" "Q4H_PROFILE_40L=1 Q4H_PROFILE_MTP=1" \
+        -prompt c11 -kv_fmt fp16 -mtp "$MTP_DEPTH" -max_ctx 16384 -n_gen 256 -runs 1
+else
+    echo "  [skip] p3_prof_decode_40l_mtp_fp16 (40L/MTP stage profiler requires resident expert cache >= 10240 MiB; current moe_cache=${MOE_CACHE_MIB} MiB)"
+fi
 
 # 3c. Prefill per-stage GPU timings at 4K (default I8=3 and full I8=15)
 #     Use -n_gen 1 since Q4H_PROFILE_PF repeats layer 0/2 stages in-place to time them.
@@ -959,14 +968,14 @@ if first_logs:
     for ln in t0.splitlines():
         if any(k in ln for k in [
             "Metal4 NAX=", "INT8 prefill:", "two-stage", "exact-row", "draft loop",
-            "Ultra ", "wide resident prefill", "fused GDN",
+            "Ultra ", "wide resident prefill", "fused GDN", "v026 ", "context copy:", "layer-39 trim:",
             "WARN", "GPU:", "resident", "HEAD1B", "OS:", "M3 Ultra", "sparse"
         ]):
             banner.append(sanitize(ln))
             m_nax = re.search(r"Metal4 NAX=(\d+)", ln)
             if m_nax:
                 nax_enabled = (m_nax.group(1) == "1")
-    banner = banner[:30]
+    banner = banner[:40]
 
 # Validate EVERY required launch for exit code, guard marker, fatal errors, and expected positive metrics
 metric_failures = []
@@ -1083,9 +1092,13 @@ if p1_logs:
     for p in p1_logs:
         name = os.path.basename(p)[:-4].replace("p1_decode_", "")
         r = parse_run(open(p, errors="replace").read())
-        parts = name.split("_")
-        prompt_k = parts[0] if len(parts) > 0 else name
-        kv_k = parts[1] if len(parts) > 1 else ""
+        m_p1 = re.match(r"^(.+)_(fp16|kv8)_mtp\d+$", name)
+        if m_p1:
+            prompt_k, kv_k = m_p1.group(1), m_p1.group(2)
+        else:
+            parts = name.split("_")
+            prompt_k = parts[0] if len(parts) > 0 else name
+            kv_k = parts[1] if len(parts) > 1 else ""
         payload["decode"].append({
             "case": name,
             "prompt": prompt_k,
@@ -1155,11 +1168,14 @@ if release_mode:
         m_ctx = re.search(r"prefill(\d+k)", p["case"])
         if m_ctx:
             pf_map[(m_ctx.group(1), p["kv_fmt"])] = p
+    has_code_edit = any(k[0] == "code_edit" for k in dec_map)
+    ce_hdr = " code_edit (tok/s) |" if has_code_edit else ""
+    ce_sep = "---:|" if has_code_edit else ""
     card = [
         f"## Release Speed Card — {chip} ({gpu_cores or '?'}c, {ram_gb} GB) @ `{git_sha}`",
         "",
-        "| KV | c11 (tok/s) | tetris (tok/s) | prose (tok/s) | math (tok/s) | 4K PF / Dec | 16K PF / Dec | 32K PF / Dec | 64K PF / Dec | PASSKEY |",
-        "|---|---:|---:|---:|---:|---|---|---|---|---|",
+        f"| KV | c11 (tok/s) | tetris (tok/s) | prose (tok/s) | math (tok/s) |{ce_hdr} 4K PF / Dec | 16K PF / Dec | 32K PF / Dec | 64K PF / Dec | PASSKEY |",
+        f"|---|---:|---:|---:|---:|{ce_sep}---|---|---|---|---|",
     ]
     for kv in ("fp16", "kv8"):
         if not any(k[1] == kv for k in dec_map) and not any(k[1] == kv for k in pf_map):
@@ -1175,8 +1191,9 @@ if release_mode:
             return f"{p['prefill_tok_s']:.1f} / {dec_s}"
         pks = [pf_map[(c, kv)].get("passkey") for c in ("4k", "16k", "32k", "64k") if (c, kv) in pf_map]
         pk_str = f"{sum(1 for x in pks if x == 'PASS')}/{len(pks)} PASS" if pks else "-"
+        ce_val = f" {fd('code_edit')} |" if has_code_edit else ""
         card.append(
-            f"| `{kv.upper()}` | {fd('c11')} | {fd('tetris')} | {fd('prose')} | {fd('math')} | "
+            f"| `{kv.upper()}` | {fd('c11')} | {fd('tetris')} | {fd('prose')} | {fd('math')} |{ce_val} "
             f"{fp('4k')} | {fp('16k')} | {fp('32k')} | {fp('64k')} | {pk_str} |"
         )
     card.append("")
@@ -1352,6 +1369,13 @@ add_extract(
     "p3_prof_decode_40l_mtp_fp16",
     ["[PROFILE_40L", "[PROFILE_MTP", "[MTP_STAGE]"],
 )
+if not release_mode and not payload["gpu_profiles"].get("decode_40l_ms", {}).get("samples") and not payload["gpu_profiles"].get("mtp_1step_us", {}).get("stages"):
+    if moe_cache_mib < 10240:
+        lines.append(f"- *40-Layer Verify & 1-Step MTP Drafter Stages:* N/A on non-resident SSD-streaming cache (`moe_cache={moe_cache_mib} MiB < 10240 MiB`).")
+        lines.append("")
+    elif txt_40l:
+        lines.append("- *40-Layer Verify & 1-Step MTP Drafter Stages:* no `[PROFILE_40L]`/`[PROFILE_MTP]` lines emitted (non-resident expert path).")
+        lines.append("")
 add_extract(
     "4K Prefill GPU Stages — Default I8 (Q4H_PROFILE_PF=1)",
     "p3_prof_pf4k_i8def",
