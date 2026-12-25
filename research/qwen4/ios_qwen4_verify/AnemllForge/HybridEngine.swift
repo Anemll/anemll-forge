@@ -1,4 +1,5 @@
 import CoreAI
+import CryptoKit
 import Darwin
 import Foundation
 import IOSurface
@@ -1044,9 +1045,20 @@ actor Qwen4HybridSession {
             liveCtxPosLock.withLock { $0 = curPos }
         }
     }
+    private struct CachedServerImageSpan: Equatable {
+        let sha256: String
+        let tokenStart: Int
+        let tokenCount: Int
+        let gridH: Int
+        let gridW: Int
+    }
     private var cachedServerTokens: [Int32] = []
     private var cachedServerPromptTokens: [Int32] = []
     private var cachedServerPromptAneBlob: Data = Data()
+    private var cachedServerImageSpans: [CachedServerImageSpan] = []
+    private var cachedServerPromptImageSpans: [CachedServerImageSpan] = []
+    private var encodedImageCache: [String: Qwen4EncodedImage] = [:]
+    private var encodedImageCacheOrder: [String] = []
     var contextTokens: Int { pos }
     var msAneGdn: Double = 0
     var msAneQsa: Double = 0
@@ -2198,6 +2210,8 @@ actor Qwen4HybridSession {
         cachedServerTokens.removeAll(keepingCapacity: true)
         cachedServerPromptTokens.removeAll(keepingCapacity: true)
         cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+        cachedServerImageSpans.removeAll(keepingCapacity: true)
+        cachedServerPromptImageSpans.removeAll(keepingCapacity: true)
         useRetrievalDrafts = false
         q4h_m4_reset(eng)
         q4h_qsa_reset(eng)
@@ -4741,7 +4755,166 @@ actor Qwen4HybridSession {
         return 0
     }
 
-    /// OpenAI Server Mode turn with exact KV/GDN prefix-continuation reuse across multi-turn `pi` tool loops.
+    private static func imageSha256(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func getOrEncodeVisionImage(
+        _ data: Data,
+        sha256: String,
+        index: Int,
+        total: Int,
+        maxTokensPerImage: Int = 256
+    ) async throws -> Qwen4EncodedImage {
+        if let cached = encodedImageCache[sha256] {
+            return cached
+        }
+        let encoder = try getOrLoadVisionEncoder()
+        let res = try await encoder.encodeImageData(data, maxTokens: maxTokensPerImage) { _ in }
+        let visChunks = UInt64(Qwen4VisionEncoder.chunkFileNames.count)
+        aneCallsTotal += visChunks
+        aneCallsSession += visChunks
+        aneActiveMsTotal += res.encodeMs
+        _ = totalSessionAneCalls
+        print(String(format: "[vision] image %d/%d: %dx%d -> grid %dx%d (%d tok, bucket n%d) in %.1f ms",
+                     index + 1, total, res.resizedWidth, res.resizedHeight,
+                     res.gridH, res.gridW, res.tokenCount, res.bucketPatches, res.encodeMs))
+        encodedImageCache[sha256] = res
+        encodedImageCacheOrder.removeAll(where: { $0 == sha256 })
+        encodedImageCacheOrder.append(sha256)
+        while encodedImageCacheOrder.count > 8 {
+            let oldest = encodedImageCacheOrder.removeFirst()
+            encodedImageCache.removeValue(forKey: oldest)
+        }
+        return res
+    }
+
+    private struct IncomingServerImageSpan {
+        let dataIndex: Int
+        let meta: CachedServerImageSpan
+        let encoded: Qwen4EncodedImage?
+    }
+
+    private static func imagesMatchPrefix(
+        _ cachedSpans: [CachedServerImageSpan],
+        incoming: [IncomingServerImageSpan],
+        prefixLen: Int
+    ) -> Bool {
+        var prefixIncoming: [CachedServerImageSpan] = []
+        for inc in incoming {
+            if inc.meta.tokenStart < prefixLen {
+                guard inc.meta.tokenStart + inc.meta.tokenCount <= prefixLen else { return false }
+                prefixIncoming.append(inc.meta)
+            }
+        }
+        return prefixIncoming == cachedSpans
+    }
+
+    /// Tokenizes a server prompt with optional images WITHOUT resetting the conversation or mutating C++
+    /// vision spans yet, reusing cached image dimensions/embeddings so unchanged history images keep 100% KV reuse.
+    private func buildServerMultimodalTokens(
+        promptText: String,
+        images: [Data],
+        maxTokensPerImage: Int = 256
+    ) async throws -> (tokens: [Int32], spans: [IncomingServerImageSpan]) {
+        guard !images.isEmpty else {
+            return (tokenize(promptText), [])
+        }
+
+        var segments: [String] = []
+        let placeholder = Self.imagePlaceholder
+        if promptText.contains(placeholder) {
+            var remaining = promptText[...]
+            for _ in 0..<images.count {
+                if let range = remaining.range(of: placeholder) {
+                    segments.append(String(remaining[..<range.lowerBound]))
+                    remaining = remaining[range.upperBound...]
+                } else {
+                    break
+                }
+            }
+            segments.append(String(remaining))
+        } else if let userRange = promptText.range(of: "<|im_start|>user\n", options: .backwards) {
+            segments.append(String(promptText[..<userRange.upperBound]))
+            for _ in 1..<images.count { segments.append("") }
+            segments.append(String(promptText[userRange.upperBound...]))
+        } else {
+            segments.append("")
+            for _ in 1..<images.count { segments.append("") }
+            segments.append(promptText)
+        }
+
+        var tokens: [Int32] = []
+        tokens.reserveCapacity(promptText.utf8.count / 3 + images.count * 260 + 16)
+        var spans: [IncomingServerImageSpan] = []
+        spans.reserveCapacity(images.count)
+
+        for i in 0..<segments.count {
+            if !segments[i].isEmpty {
+                tokens.append(contentsOf: tokenize(segments[i]))
+            }
+            if i < images.count {
+                let sha = Self.imageSha256(images[i])
+                tokens.append(Qwen4VisionEncoder.visionStartTokenId)
+                let spanStart = tokens.count
+                let meta: CachedServerImageSpan
+                let enc: Qwen4EncodedImage?
+                if i < cachedServerImageSpans.count,
+                   cachedServerImageSpans[i].sha256 == sha,
+                   cachedServerImageSpans[i].tokenStart == spanStart {
+                    meta = cachedServerImageSpans[i]
+                    enc = encodedImageCache[sha]
+                } else if i < cachedServerPromptImageSpans.count,
+                          cachedServerPromptImageSpans[i].sha256 == sha,
+                          cachedServerPromptImageSpans[i].tokenStart == spanStart {
+                    meta = cachedServerPromptImageSpans[i]
+                    enc = encodedImageCache[sha]
+                } else {
+                    let e = try await getOrEncodeVisionImage(images[i], sha256: sha, index: i, total: images.count, maxTokensPerImage: maxTokensPerImage)
+                    meta = CachedServerImageSpan(sha256: sha, tokenStart: spanStart, tokenCount: e.tokenCount, gridH: e.gridH, gridW: e.gridW)
+                    enc = e
+                }
+                tokens.append(contentsOf: repeatElement(Qwen4VisionEncoder.imagePadTokenId, count: meta.tokenCount))
+                tokens.append(Qwen4VisionEncoder.visionEndTokenId)
+                spans.append(IncomingServerImageSpan(dataIndex: i, meta: meta, encoded: enc))
+            }
+        }
+        return (tokens, spans)
+    }
+
+    private func registerServerVisionSpans(
+        _ spans: [IncomingServerImageSpan],
+        fromTokenStart minStart: Int,
+        images: [Data]
+    ) async throws {
+        for sp in spans where sp.meta.tokenStart >= minStart {
+            let img: Qwen4EncodedImage
+            if let existing = sp.encoded {
+                img = existing
+            } else {
+                img = try await getOrEncodeVisionImage(
+                    images[sp.dataIndex],
+                    sha256: sp.meta.sha256,
+                    index: sp.dataIndex,
+                    total: images.count
+                )
+            }
+            img.embeddings.withUnsafeBufferPointer { ptr in
+                q4h_m4_add_vision_span(
+                    eng,
+                    Int32(sp.meta.tokenStart),
+                    Int32(sp.meta.tokenCount),
+                    Int32(sp.meta.gridH),
+                    Int32(sp.meta.gridW),
+                    ptr.baseAddress
+                )
+            }
+        }
+    }
+
+    /// OpenAI Server Mode turn with exact KV/GDN prefix-continuation reuse across multi-turn `pi` tool loops
+    /// (including conversations with earlier vision images via SHA-256 span matching).
     func generateServerTurn(
         promptText: String,
         images: [Data] = [],
@@ -4760,14 +4933,9 @@ actor Qwen4HybridSession {
         await acquireTurnGate()
         defer { releaseTurnGate() }
         let maxPrompt = max(1, ctxLimit - 32)
-        let rawToks: [Int32]
-        if images.isEmpty {
-            rawToks = tokenize(promptText)
-        } else {
-            resetConversation()
-            let mm = try await encodeAndTokenizeMultimodal(promptText: promptText, images: images)
-            rawToks = mm.tokens
-        }
+        let built = try await buildServerMultimodalTokens(promptText: promptText, images: images)
+        let rawToks = built.tokens
+        let incomingImageSpans = built.spans
         if rawToks.count > maxPrompt {
             throw ServerContextLengthExceededError(promptTokens: rawToks.count, contextLimit: ctxLimit)
         }
@@ -4782,17 +4950,17 @@ actor Qwen4HybridSession {
         }
         defer { endDecode() }
 
-        let canContinueExact = images.isEmpty
-            && !cachedServerTokens.isEmpty
+        let canContinueExact = !cachedServerTokens.isEmpty
             && pos == cachedServerTokens.count
             && rawToks.count > cachedServerTokens.count
             && rawToks.prefix(cachedServerTokens.count).elementsEqual(cachedServerTokens)
+            && Self.imagesMatchPrefix(cachedServerImageSpans, incoming: incomingImageSpans, prefixLen: cachedServerTokens.count)
 
-        let canRewindPromptSnap = images.isEmpty
-            && !canContinueExact
+        let canRewindPromptSnap = !canContinueExact
             && !cachedServerPromptTokens.isEmpty
             && rawToks.count > cachedServerPromptTokens.count
             && rawToks.prefix(cachedServerPromptTokens.count).elementsEqual(cachedServerPromptTokens)
+            && Self.imagesMatchPrefix(cachedServerPromptImageSpans, incoming: incomingImageSpans, prefixLen: cachedServerPromptTokens.count)
             && q4h_m4_restore_prompt_state(eng, Int32(cachedServerPromptTokens.count))
 
         let deltaToks: [Int32]
@@ -4800,6 +4968,8 @@ actor Qwen4HybridSession {
         if canContinueExact {
             reusedToks = cachedServerTokens.count
             deltaToks = Array(rawToks.dropFirst(cachedServerTokens.count))
+            try await registerServerVisionSpans(incomingImageSpans, fromTokenStart: reusedToks, images: images)
+            cachedServerImageSpans = incomingImageSpans.map(\.meta)
         } else if canRewindPromptSnap {
             if !cachedServerPromptAneBlob.isEmpty {
                 unpackAneGdnStateBlob(cachedServerPromptAneBlob)
@@ -4807,10 +4977,14 @@ actor Qwen4HybridSession {
             pos = cachedServerPromptTokens.count
             reusedToks = cachedServerPromptTokens.count
             deltaToks = Array(rawToks.dropFirst(cachedServerPromptTokens.count))
+            try await registerServerVisionSpans(incomingImageSpans, fromTokenStart: reusedToks, images: images)
+            cachedServerImageSpans = incomingImageSpans.map(\.meta)
         } else {
-            if images.isEmpty { resetConversation() }
+            resetConversation()
             reusedToks = 0
             deltaToks = rawToks
+            try await registerServerVisionSpans(incomingImageSpans, fromTokenStart: 0, images: images)
+            cachedServerImageSpans = incomingImageSpans.map(\.meta)
         }
 
         // If the prompt ends with a transient suffix (e.g. `<|im_start|>assistant\n<think>\n` that `pi` omits
@@ -4848,9 +5022,11 @@ actor Qwen4HybridSession {
             )
             if midTok < 0 {
                 cachedServerTokens.removeAll(keepingCapacity: true)
+                cachedServerImageSpans.removeAll(keepingCapacity: true)
                 if !canRewindPromptSnap {
                     cachedServerPromptTokens.removeAll(keepingCapacity: true)
                     cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+                    cachedServerPromptImageSpans.removeAll(keepingCapacity: true)
                     q4h_m4_clear_prompt_snapshot(eng)
                 }
                 return ServerTurnResult(
@@ -4864,6 +5040,7 @@ actor Qwen4HybridSession {
             if q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
                 cachedServerPromptTokens = Array(rawToks.dropLast(trimSuffixToks.count))
                 cachedServerPromptAneBlob = packAneGdnStateBlob()
+                cachedServerPromptImageSpans = cachedServerImageSpans.filter { $0.tokenStart + $0.tokenCount <= pos }
             }
             nextTok = try await prefillTokens(
                 trimSuffixToks,
@@ -4885,14 +5062,17 @@ actor Qwen4HybridSession {
             if nextTok >= 0 && !keepExistingPreSuffixSnap && q4h_m4_snapshot_prompt_state(eng, Int32(pos)) {
                 cachedServerPromptTokens = rawToks
                 cachedServerPromptAneBlob = packAneGdnStateBlob()
+                cachedServerPromptImageSpans = cachedServerImageSpans.filter { $0.tokenStart + $0.tokenCount <= pos }
             }
         }
         if nextTok < 0 {
             // Cancelled or truncated during prefill — keep any valid pre-suffix snapshot intact!
             cachedServerTokens.removeAll(keepingCapacity: true)
+            cachedServerImageSpans.removeAll(keepingCapacity: true)
             if !canRewindPromptSnap && trimSuffixToks.isEmpty {
                 cachedServerPromptTokens.removeAll(keepingCapacity: true)
                 cachedServerPromptAneBlob.removeAll(keepingCapacity: false)
+                cachedServerPromptImageSpans.removeAll(keepingCapacity: true)
                 q4h_m4_clear_prompt_snapshot(eng)
             }
             return ServerTurnResult(
@@ -4929,6 +5109,9 @@ actor Qwen4HybridSession {
         var loopStoppedPeriod = 0
         var thinkForcedAt = 0
         var thinkClosed = (thinkingBudget <= 0)
+        let promptStartsInThink = promptText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("<think>")
+        var inOpenThink = promptStartsInThink
+        var loopRecoveredThink = false
         var generatedIds: [Int32] = []
         generatedIds.reserveCapacity(min(maxNewTokens, 4096))
         var nextLoopCheck = 32
@@ -4973,7 +5156,12 @@ actor Qwen4HybridSession {
             let p0 = decodeUtf8Chunk(detokenizeBytes(nextTok))
             if !p0.isEmpty {
                 fullText += p0
-                if !thinkClosed && fullText.contains("</think>") { thinkClosed = true }
+                if fullText.contains("</think>") {
+                    thinkClosed = true
+                    inOpenThink = false
+                } else if !inOpenThink && !loopRecoveredThink && fullText.contains("<think>") {
+                    inOpenThink = true
+                }
                 onChunk(p0, 0.0, pos, 0.0, 1.0, genCount)
             }
             if !stopSequences.isEmpty && stopSequences.contains(where: { !$0.isEmpty && fullText.contains($0) }) {
@@ -4997,6 +5185,7 @@ actor Qwen4HybridSession {
                 let seq = [nextTok] + stopToks
                 if pos + seq.count < ctxLimit - 4 {
                     thinkClosed = true
+                    inOpenThink = false
                     thinkForcedAt = genCount
                     let fedNext = try await prefillTokens(seq, enableMtp: enableMtp, shouldStop: shouldStop, onProgress: nil)
                     if fedNext < 0 { break }
@@ -5060,8 +5249,11 @@ actor Qwen4HybridSession {
                 generatedIds.append(tok)
                 genCount += 1
                 nextTok = tok
-                if !thinkClosed && fullText.suffix(64).contains("</think>") {
+                if fullText.suffix(64).contains("</think>") {
                     thinkClosed = true
+                    inOpenThink = false
+                } else if !inOpenThink && !loopRecoveredThink && fullText.suffix(64).contains("<think>") {
+                    inOpenThink = true
                 }
                 if !stopSequences.isEmpty {
                     let tail = fullText.suffix(64)
@@ -5125,6 +5317,45 @@ actor Qwen4HybridSession {
                 nextLoopCheck = generatedIds.count + 32
                 let per = Self.detectLoopPeriod(generatedIds, reps: loopGuardReps)
                 if per > 0 {
+                    if inOpenThink && !loopRecoveredThink && !fullText.contains("</think>") && pos + 32 < ctxLimit {
+                        let thinkCloseStr = "\n</think>\n"
+                        let closeToks = tokenize(thinkCloseStr)
+                        let seq = [nextTok] + closeToks
+                        if pos + seq.count < ctxLimit - 4 {
+                            loopRecoveredThink = true
+                            inOpenThink = false
+                            thinkClosed = true
+                            thinkForcedAt = genCount
+                            print("[ServerLoopGuard] broke <think> loop (period=\(per), gen=\(genCount)) — forcing </think> to continue answer")
+                            fflush(stdout)
+                            let fedNext = try await prefillTokens(seq, enableMtp: enableMtp, shouldStop: shouldStop, onProgress: nil)
+                            if fedNext < 0 {
+                                loopStoppedPeriod = per
+                                stoppedBySeq = true
+                                break
+                            }
+                            cachedServerTokens.append(contentsOf: seq)
+                            generatedIds.append(contentsOf: closeToks)
+                            genCount += closeToks.count
+                            fullText += thinkCloseStr
+                            let elSec = max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6)
+                            onChunk(thinkCloseStr, Double(max(0, genCount - 1)) / elSec, pos, 0.0, 1.0, genCount)
+                            nextLoopCheck = generatedIds.count + 64
+                            if q4h_is_eog(eng, fedNext) {
+                                hitEog = true
+                                break
+                            }
+                            nextTok = fedNext
+                            let sNext = decodeUtf8Chunk(detokenizeBytes(fedNext))
+                            generatedIds.append(fedNext)
+                            genCount += 1
+                            if !sNext.isEmpty {
+                                fullText += sNext
+                                onChunk(sNext, Double(max(0, genCount - 1)) / max(CFAbsoluteTimeGetCurrent() - tDec0, 1e-6), pos, 0.0, 1.0, genCount)
+                            }
+                            continue
+                        }
+                    }
                     loopStoppedPeriod = per
                     stoppedBySeq = true
                     break

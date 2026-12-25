@@ -10795,6 +10795,12 @@ bool q4h_m4_restore_prompt_state(q4h_engine_t *eng, int expected_pos) {
 
     eng->token_history = sn.token_history;
     eng->mrope_delta   = sn.mrope_delta;
+    // Drop any vision spans added at or after the restored prompt boundary so rewinding past
+    // an aborted multimodal turn does not leave stale future spans behind.
+    eng->vision_spans.erase(
+        std::remove_if(eng->vision_spans.begin(), eng->vision_spans.end(),
+                       [expected_pos](const q4h_engine::VisionSpan &sp) { return sp.token_start >= expected_pos; }),
+        eng->vision_spans.end());
     eng->ple_conv_hist = sn.ple_conv_hist;
     eng->saved_trunk_h = sn.saved_trunk_h;
     eng->saved_mtp_h   = sn.saved_mtp_h;
