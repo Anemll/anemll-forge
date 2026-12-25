@@ -1,6 +1,18 @@
 # ANEMLL Forge
 
-**A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
+**[Explore ANEMLL Forge research →](https://www.anemll.com/forge/research/)**
+
+ANEMLL Forge brings together research on running language models locally with the Apple Neural Engine. Several projects have dedicated Git branches. The illustrated guide explains what each project does and links to its code, models, videos and papers.
+
+- **Try the app** · [Forge for iPhone, iPad and Mac, plus the local API server](https://www.anemll.com/forge/research/#app)
+- **Run on one Mac** · [Neural Engine only](https://www.anemll.com/forge/research/#ane) · [Hybrid ANE + GPU](https://www.anemll.com/forge/research/#hybrid)
+- **Connect two Macs** · [Split one model over Thunderbolt](https://www.anemll.com/forge/research/#tp2) · [Serve four coding agents with continuous batching](https://www.anemll.com/forge/research/#batching)
+- **Explore model variants** · [Bonsai 2.5](https://www.anemll.com/forge/research/#bonsai) · [Super Adapter for coding agents](https://www.anemll.com/forge/research/#super-adapter)
+- **Related projects** · [Jeff and System 1 ANE](https://www.anemll.com/forge/research/#jeff) · [ANEMLL Embeddings](https://github.com/Anemll/anemll-embeddings)
+
+## Qwen3.8-27B on the M6 Neural Engine
+
+The `main` branch focuses on inference for large dense language models on the M6 Apple Neural Engine. It includes inference code, quantization and conversion workflows, experiments, and findings about Core AI, Core ML, compiler behavior and ANE architecture.
 
 The first model is an independent ANEMLL adaptation of **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)**, developed by the **Qwen Team / Alibaba Cloud**. The release runs a **Core AI target with a Swift bridge and the matching Core AI DFlash2 speculative drafter**. Both target and drafter are included in the model bundle. Core ML conversion code and research findings remain available for reproduction and learning.
 
