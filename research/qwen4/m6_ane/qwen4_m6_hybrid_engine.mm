@@ -26,6 +26,7 @@
 #include <list>
 #include <string>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <mutex>
 #include <vector>
 #import <Metal/Metal.h>
@@ -590,6 +591,8 @@ struct q4h_engine {
     id<MTLCommandBuffer>  pending_moe_cb    = nil;
     bool                  all_experts_resident = false;
     bool                  mmap_direct_experts  = false;
+    double                experts_total_mib    = 0.0;
+    double                dense_total_mib      = 0.0;
     int                   kv_fmt               = Q4H_KV_FP16;
 
     // 96K Metal QSA Sparse Block-4 Attention state (10 trunk QSA + 1 MTP blk.40)
@@ -2618,6 +2621,7 @@ static std::atomic<int>      g_q4h_preload_total_layers{0};
 static std::atomic<uint64_t> g_q4h_preload_bytes_loaded{0};
 static std::atomic<uint64_t> g_q4h_preload_bytes_total{0};
 static std::atomic<bool>     g_q4h_init_cancel{false};
+static std::atomic<int>      g_q4h_init_kv_hint_mib{0};
 
 extern "C" void q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, double *out_bytes_loaded, double *out_bytes_total) {
     if (out_done_layers)  *out_done_layers  = g_q4h_preload_done_layers.load(std::memory_order_relaxed);
@@ -2628,6 +2632,20 @@ extern "C" void q4h_get_preload_progress(int *out_done_layers, int *out_total_la
 
 extern "C" void q4h_set_init_cancel(bool cancel) {
     g_q4h_init_cancel.store(cancel, std::memory_order_release);
+}
+
+extern "C" void q4h_set_init_kv_hint_mib(int kv_mib) {
+    g_q4h_init_kv_hint_mib.store(kv_mib > 0 ? kv_mib : 0, std::memory_order_release);
+}
+
+extern "C" bool q4h_get_model_mem_info(const q4h_engine_t *eng, double *out_experts_mib, double *out_dense_mib,
+                                       bool *out_all_resident, bool *out_mmap_direct) {
+    if (!eng) return false;
+    if (out_experts_mib)  *out_experts_mib  = eng->experts_total_mib;
+    if (out_dense_mib)    *out_dense_mib    = eng->dense_total_mib;
+    if (out_all_resident) *out_all_resident = eng->all_experts_resident;
+    if (out_mmap_direct)  *out_mmap_direct  = eng->mmap_direct_experts;
+    return true;
 }
 
 q4h_engine_t *q4h_init(
@@ -3318,17 +3336,119 @@ q4h_engine_t *q4h_init(
         L.slot_bytes    = (L.slot_bytes + 255ULL) & ~255ULL;
         sum_1slot_all40 += L.slot_bytes;
     }
-    int slots_per_layer = (moe_cache_mib <= 0)
+    const size_t experts_bytes = (size_t)Q4_N_EXP * sum_1slot_all40;
+    size_t dense_bytes = 0;
+    for (const auto &kv : eng->gguf_tensors) {
+        const std::string &name = kv.first;
+        const auto &ti = kv.second;
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
+        if (name.rfind("blk.40.", 0) == 0) continue;
+        if (name.size() > 12 && name.compare(name.size() - 12, 12, "_exps.weight") == 0) continue;
+        if (name != "output.weight" && name.rfind("blk.", 0) != 0) continue;
+        if (ti.dims.empty()) continue;
+        uint32_t K = (uint32_t)ti.dims[0];
+        size_t N = 1;
+        for (size_t d = 1; d < ti.dims.size(); d++) N *= (size_t)ti.dims[d];
+        dense_bytes += q4_row_size(ti.type, K) * N;
+    }
+    eng->experts_total_mib = (double)experts_bytes / (1024.0 * 1024.0);
+    eng->dense_total_mib   = (double)dense_bytes   / (1024.0 * 1024.0);
+
+    int effective_cache_mib = moe_cache_mib;
+    int slots_per_layer = (effective_cache_mib <= 0)
         ? Q4_N_EXP
-        : std::max(32, std::min(Q4_N_EXP, (int)((size_t)moe_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+        : std::max(32, std::min(Q4_N_EXP, (int)((size_t)effective_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
 #if !TARGET_OS_IPHONE
-    // 10240 MiB is the app's "all experts resident" request on macOS. It covers the 2.75 bpw
-    // experts but not larger ones (all-Q4_K: ~17.3 GiB), which must still be mapped in full.
+    bool can_mmap_direct = (getenv("Q4H_MAC_PRELOAD_COPY") == nullptr);
+    int spread_layer = -1;
+    if (can_mmap_direct) {
+        for (int il = 0; il < Q4_N_LAYER; il++) {
+            const auto &L = eng->layers[il];
+            if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
+                L.gate_type != L.up_type || !L.down_exp_bytes) {
+                can_mmap_direct = false;
+                break;
+            }
+            // One Metal view spans the three arrays of a layer. If the file stores them far apart, the views
+            // overlap and add up to many times the file, which the GPU cannot hold: copy the experts instead.
+            const uint64_t first = std::min({L.gate_off, L.up_off, L.down_off});
+            const uint64_t last  = std::max({L.gate_off + (uint64_t)Q4_N_EXP * L.gate_exp_bytes,
+                                             L.up_off   + (uint64_t)Q4_N_EXP * L.up_exp_bytes,
+                                             L.down_off + (uint64_t)Q4_N_EXP * L.down_exp_bytes});
+            if (last - first > 2ULL * Q4_N_EXP * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes)) {
+                spread_layer = il;
+                can_mmap_direct = false;
+                break;
+            }
+        }
+    }
+    // Dynamic macOS resident / streaming budget calculation (handles larger custom GGUFs such as Q4_K-Routed-BF16
+    // alongside IQ2_S without hardcoding 10240 MiB or a 4x RAM floor):
+    //   - Contiguous zero-copy (can_mmap_direct): weights live in OS UBC with 0 MB duplicate copy, so promote to
+    //     all-256 resident whenever experts + dense + base (~1 GiB) + KV fits inside Metal recommendedMaxWorkingSetSize
+    //     (leaving >=1.25 GiB scratch headroom) and physical RAM (leaving >=6 GiB for macOS/apps).
+    //   - Scattered layout (!can_mmap_direct): copying experts to anonymous RAM doubles peak memory, so require
+    //     2*experts + dense + base + KV + 8 GiB <= physical RAM.
+    //   - Streaming fallback: clamp anonymous SLRU budget if dense + KV would otherwise push over safe working set.
     {
         uint64_t memsize = 0; size_t msz = sizeof(memsize);
-        if (moe_cache_mib >= 10240 && sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 &&
-            memsize >= 4ULL * Q4_N_EXP * sum_1slot_all40)
-            slots_per_layer = Q4_N_EXP;
+        const bool have_mem = (sysctlbyname("hw.memsize", &memsize, &msz, nullptr, 0) == 0 && memsize > 0);
+        const uint64_t rec_ws = eng->dev ? (uint64_t)eng->dev.recommendedMaxWorkingSetSize : 0ULL;
+        const int kv_hint_mib = g_q4h_init_kv_hint_mib.load(std::memory_order_acquire);
+        const size_t kv_bytes = (size_t)(kv_hint_mib > 0 ? kv_hint_mib : 1073) * 1024ULL * 1024ULL;
+        const size_t fixed_base_bytes = 1024ULL * 1024ULL * 1024ULL; // MTP (432 MiB) + small_weights (490 MiB) + GDN (88 MiB)
+        const size_t metal_headroom   = 1280ULL * 1024ULL * 1024ULL; // 1.25 GiB Metal scratch/activation headroom
+        // Measured on 32 GiB desktop macOS: kernel wired (~2.8 GiB) + compressed/active apps (~8.6 GiB) ~= 11.4 GiB.
+        // Simultaneously wiring > (memsize - 12 GiB) of 41-layer mmap views in IOGPUCommandQueueSubmitCommandBuffers
+        // evicts UBC pages mid-submit and thrashes synchronous disk faults. Keeps 32 GiB Macs safely <= 20 GiB
+        // (IQ2_S / IQ3_S resident) while unlocking 48/64/128/256 GiB Macs for 100% resident Q4_K.
+        const size_t os_headroom      = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        const size_t total_ws         = experts_bytes + dense_bytes + fixed_base_bytes + kv_bytes;
+
+        if (effective_cache_mib >= 10240 && slots_per_layer < Q4_N_EXP && have_mem) {
+            const bool fits_ws = (rec_ws == 0) || (total_ws + metal_headroom <= rec_ws);
+            bool promote = false;
+            if (can_mmap_direct) {
+                const bool fits_ram = (total_ws + os_headroom <= memsize);
+                promote = fits_ws && fits_ram;
+            } else {
+                const size_t copy_need = 2ULL * experts_bytes + dense_bytes + fixed_base_bytes + kv_bytes +
+                                         (8ULL * 1024ULL * 1024ULL * 1024ULL);
+                promote = fits_ws && (copy_need <= memsize);
+            }
+            const double gi = 1024.0 * 1024.0 * 1024.0;
+            if (promote) {
+                slots_per_layer = Q4_N_EXP;
+                printf("[ANEMLL-FORGE Qwen4 M6] Resident budget: experts=%.2f + dense=%.2f + base=%.2f + kv=%.2f = %.2f GiB "
+                       "(recWS=%.2f, phys=%.1f, contig=%d) -> RESIDENT %s\n",
+                       experts_bytes / gi, dense_bytes / gi, fixed_base_bytes / gi, kv_bytes / gi, total_ws / gi,
+                       rec_ws / gi, memsize / gi, (int)can_mmap_direct,
+                       can_mmap_direct ? "mmap_direct" : "ram_copy");
+            } else {
+                printf("[ANEMLL-FORGE Qwen4 M6] Resident budget: experts=%.2f + dense=%.2f + base=%.2f + kv=%.2f = %.2f GiB "
+                       "(recWS=%.2f, phys=%.1f, contig=%d) -> ClassLRU streaming%s\n",
+                       experts_bytes / gi, dense_bytes / gi, fixed_base_bytes / gi, kv_bytes / gi, total_ws / gi,
+                       rec_ws / gi, memsize / gi, (int)can_mmap_direct,
+                       (can_mmap_direct && kv_hint_mib > 1100) ? " (switch to KV8 or shorter ctx for resident)" : "");
+            }
+            fflush(stdout);
+        }
+
+        if (effective_cache_mib > 0 && slots_per_layer < Q4_N_EXP && have_mem) {
+            size_t safe_total = (memsize > os_headroom) ? (size_t)(memsize - os_headroom) : 0;
+            if (rec_ws > metal_headroom) safe_total = std::min(safe_total, (size_t)(rec_ws - metal_headroom));
+            const size_t non_slru = dense_bytes + fixed_base_bytes + kv_bytes;
+            if (safe_total > non_slru) {
+                const int max_slru_mib = std::max(1280, (int)((safe_total - non_slru) / (1024ULL * 1024ULL)));
+                if (effective_cache_mib > max_slru_mib) {
+                    printf("[ANEMLL-FORGE Qwen4 M6] Clamping streaming SLRU %d -> %d MiB (dense=%.1f MiB + kv=%zu MiB)\n",
+                           effective_cache_mib, max_slru_mib, eng->dense_total_mib, kv_bytes / (1024ULL * 1024ULL));
+                    fflush(stdout);
+                    effective_cache_mib = max_slru_mib;
+                    slots_per_layer = std::max(32, std::min(Q4_N_EXP, (int)((size_t)effective_cache_mib * 1024ULL * 1024ULL / sum_1slot_all40)));
+                }
+            }
+        }
     }
 #endif
     eng->slru_slots_per_layer = slots_per_layer;
@@ -3345,7 +3465,7 @@ q4h_engine_t *q4h_init(
     if (slots_per_layer == Q4_N_EXP) {
         for (int il = 0; il < 40; il++) layer_slots[il] = Q4_N_EXP;
     } else {
-        const size_t budget_bytes = (size_t)moe_cache_mib * 1024ULL * 1024ULL;
+        const size_t budget_bytes = (size_t)effective_cache_mib * 1024ULL * 1024ULL;
         const char *verify = getenv("Q4H_VERIFY_ROWS");
         const int floor_slots = q4h_slot_floor(verify ? atoi(verify) : 0, budget_bytes, sum_1slot_all40);
         if (floor_slots > 32)
@@ -3403,26 +3523,10 @@ q4h_engine_t *q4h_init(
     // (~26% wired), causing 8.5 s/cyc GPU page-fault stalls (0.62 t/s vs 68 t/s with ClassLRU).
     bool use_mmap_direct = false;
 #if !TARGET_OS_IPHONE
-    if (slots_per_layer == Q4_N_EXP && getenv("Q4H_MAC_PRELOAD_COPY") == nullptr) {
-        use_mmap_direct = true;
-        for (int il = 0; il < Q4_N_LAYER; il++) {
-            const auto &L = eng->layers[il];
-            if (!L.gate_exp_bytes || L.gate_exp_bytes != L.up_exp_bytes ||
-                L.gate_type != L.up_type || !L.down_exp_bytes) {
-                use_mmap_direct = false;
-                break;
-            }
-            // One Metal view spans the three arrays of a layer. If the file stores them far apart, the views
-            // overlap and add up to many times the file, which the GPU cannot hold: copy the experts instead.
-            const uint64_t first = std::min({L.gate_off, L.up_off, L.down_off});
-            const uint64_t last  = std::max({L.gate_off + (uint64_t)Q4_N_EXP * L.gate_exp_bytes,
-                                             L.up_off   + (uint64_t)Q4_N_EXP * L.up_exp_bytes,
-                                             L.down_off + (uint64_t)Q4_N_EXP * L.down_exp_bytes});
-            if (last - first > 2ULL * Q4_N_EXP * (L.gate_exp_bytes + L.up_exp_bytes + L.down_exp_bytes)) {
-                printf("[ANEMLL-FORGE Qwen4 M6] experts of layer %d are spread over the file: copying all experts to RAM\n", il);
-                use_mmap_direct = false;
-                break;
-            }
+    if (slots_per_layer == Q4_N_EXP) {
+        use_mmap_direct = can_mmap_direct;
+        if (!use_mmap_direct && spread_layer >= 0) {
+            printf("[ANEMLL-FORGE Qwen4 M6] experts of layer %d are spread over the file: copying all experts to RAM\n", spread_layer);
         }
     }
 #endif

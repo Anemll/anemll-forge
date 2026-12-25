@@ -1895,6 +1895,8 @@ actor Qwen4HybridSession {
         }
 
         let t0 = CFAbsoluteTimeGetCurrent()
+        let kvHintMiB = Int((Double(maxCtx) / 1024.0 * kvCacheFormat.mibPer1K).rounded())
+        q4h_set_init_kv_hint_mib(Int32(kvHintMiB))
         onProgress("Initializing Hybrid Engine (\(maskLayerCnt)L ANE INT8 + \(40 - maskLayerCnt)L Metal 4 NAX, SLRU \(moeCacheMiB) MiB)...")
         guard let e = q4h_init(ggufPath, plePath, smallBin, smallMan, Int32(moeCacheMiB)) else {
             if Task.isCancelled { throw CancellationError() }
@@ -2408,6 +2410,13 @@ actor Qwen4HybridSession {
         var f: Int32 = 0, a: Int32 = 0, t: Int32 = 0
         q4h_m4_slru_fill_info(eng, &f, &a, &t)
         return (Int(f), Int(a), Int(t))
+    }
+
+    func getModelMemInfo() -> (expertsMiB: Double, denseMiB: Double, allResident: Bool, mmapDirect: Bool) {
+        var expMiB: Double = 0, denMiB: Double = 0
+        var allRes = false, mmapDir = false
+        _ = q4h_get_model_mem_info(eng, &expMiB, &denMiB, &allRes, &mmapDir)
+        return (expMiB, denMiB, allRes, mmapDir)
     }
 
     func getStats() -> q4h_stats_t {

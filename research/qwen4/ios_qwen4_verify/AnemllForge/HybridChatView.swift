@@ -234,6 +234,11 @@ final class HybridChatViewModel: ObservableObject {
     @Published var aneArch: String = ""
     @Published var aneCalls: UInt64 = 0
     @Published var aneMsPerCyc: Double = 0.0
+    @Published var loadedExpertsMiB: Double = 0.0
+    @Published var loadedDenseMiB: Double = 0.0
+    @Published var loadedAllResident: Bool = false
+    @Published var loadedMmapDirect: Bool = false
+    @Published var loadedSlruTotalSlots: Int = 0
     @Published var coreAiCacheError: String? = nil
     @Published var folderAccessError: String? = nil
     @Published var coreAiRecompileNotice: String? = nil
@@ -1043,6 +1048,8 @@ final class HybridChatViewModel: ObservableObject {
                 )
                 if Task.isCancelled { return }
                 let tel = await sess.getAneTelemetry()
+                let memInfo = await sess.getModelMemInfo()
+                let slruInfo = await sess.getSlruFillInfo()
                 let cacheInfo = await CoreAICacheLedger.shared.currentStatus()
                 await MainActor.run {
                     guard let vm = box.vm, vm.isLoading, vm.bootGeneration == myGen else { return }
@@ -1062,6 +1069,11 @@ final class HybridChatViewModel: ObservableObject {
                     vm.aneShExpAdaptive = tel.shExpAdaptive
                     vm.aneArch = tel.arch
                     vm.aneCalls = tel.sessionCalls
+                    vm.loadedExpertsMiB = memInfo.expertsMiB
+                    vm.loadedDenseMiB = memInfo.denseMiB
+                    vm.loadedAllResident = memInfo.allResident
+                    vm.loadedMmapDirect = memInfo.mmapDirect
+                    vm.loadedSlruTotalSlots = slruInfo.total
                     vm.cacheSchemaVersion = cacheInfo.schema
                     vm.cacheOsVersion = cacheInfo.osVersion
                     vm.cacheEntryCount = cacheInfo.entryCount
@@ -6103,20 +6115,41 @@ private struct RamBudgetSheet: View {
                         Divider()
 
                         HStack {
-                            Text("MoE SLRU Cache")
+                            Text("MoE Experts")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
-                            Text(String(format: "%.2f GB (%d MiB · ~%d/256 exp/L)", Double(previewCacheMiB) / 1024.0, previewCacheMiB, previewSlots))
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.cyan)
+                            if vm.isLoaded && vm.loadedExpertsMiB > 0 {
+                                if vm.loadedAllResident {
+                                    let modeTag = vm.loadedMmapDirect ? "Resident mmap" : "Resident RAM"
+                                    Text(String(format: "%.2f GiB · %@ (256/256 exp/L)", vm.loadedExpertsMiB / 1024.0, modeTag))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.green)
+                                } else {
+                                    let avgExp = max(1, vm.loadedSlruTotalSlots / 40)
+                                    Text(String(format: "%.2f GiB SLRU · ~%d/256 exp/L (%.2f GiB model)", Double(previewCacheMiB) / 1024.0, avgExp, vm.loadedExpertsMiB / 1024.0))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(.orange)
+                                }
+                            } else {
+                                Text(String(format: "%.2f GB (%d MiB · ~%d/256 exp/L)", Double(previewCacheMiB) / 1024.0, previewCacheMiB, previewSlots))
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                            }
                         }
                         HStack {
-                            Text("CoreAI ANE + MTP + Lazy KV Base")
+                            Text(vm.isLoaded && vm.loadedDenseMiB > 0 ? "Dense + Base + KV (\(draftKvFormat.label))" : "CoreAI ANE + MTP + Lazy KV Base")
                                 .font(.subheadline).foregroundColor(.secondary)
                             Spacer()
-                            Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundColor(.gray)
+                            if vm.isLoaded && vm.loadedDenseMiB > 0 {
+                                let estBaseGiB = (vm.loadedDenseMiB + 1024.0 + Double(previewKvMiB)) / 1024.0
+                                Text(String(format: "~%.2f GiB (%.2f dense + %.2f KV)", estBaseGiB, vm.loadedDenseMiB / 1024.0, Double(previewKvMiB) / 1024.0))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            } else {
+                                Text(String(format: "~%.2f GB", HybridChatViewModel.baseEngineRamGB))
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(.gray)
+                            }
                         }
                     }
                     .padding(.vertical, 2)

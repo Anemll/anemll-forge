@@ -510,6 +510,14 @@ void    q4h_get_preload_progress(int *out_done_layers, int *out_total_layers, do
 // Requests cooperative cancellation of an in-progress q4h_init / q4h_m4_init_hybrid_configured call.
 void    q4h_set_init_cancel(bool cancel);
 
+// Optional KV cache budget hint (MiB) set immediately before q4h_init so macOS resident/streaming
+// auto-sizing accounts for the selected context window and KV format (FP16 / K8 / KV8).
+void    q4h_set_init_kv_hint_mib(int kv_mib);
+
+// Query actual loaded model memory metrics (returns false if eng == NULL).
+bool    q4h_get_model_mem_info(const q4h_engine_t *eng, double *out_experts_mib, double *out_dense_mib,
+                               bool *out_all_resident, bool *out_mmap_direct);
+
 // Native Multimodal Vision Adapter support (Qwen4-35B-A3B ViT-27L + interleaved MRoPE [11, 11, 10]):
 // Register encoded visual token spans [token_start, token_start + token_count) before prefill so
 // embedding gather injects the CoreAI Vision embeddings directly into res_hc + MTP40 tok_emb_bf16

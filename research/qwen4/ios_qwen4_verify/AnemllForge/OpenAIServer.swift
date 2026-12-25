@@ -1291,12 +1291,15 @@ final class AnemllServerController: ObservableObject {
             let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.5"
             let kvFmtStr: String
             let slruInfo: (filled: Int, active: Int, total: Int)
+            let memInfo: (expertsMiB: Double, denseMiB: Double, allResident: Bool, mmapDirect: Bool)
             if let sess = snapshot.session {
                 kvFmtStr = sess.kvCacheFormat.rawValue
                 slruInfo = await sess.getSlruFillInfo()
+                memInfo = await sess.getModelMemInfo()
             } else {
                 kvFmtStr = "fp16"
                 slruInfo = (0, 0, 0)
+                memInfo = (0, 0, false, false)
             }
             let compMem = hybridCompressedMemMBPublic()
             let ramGB = (hybridPhysFootprintMBPublic() / 1000.0 * 100.0).rounded() / 100.0
@@ -1356,6 +1359,10 @@ final class AnemllServerController: ObservableObject {
                     "active": slruInfo.active,
                     "total": slruInfo.total,
                 ],
+                "all_experts_resident": memInfo.allResident,
+                "mmap_direct_experts": memInfo.mmapDirect,
+                "experts_mib": (memInfo.expertsMiB * 10.0).rounded() / 10.0,
+                "dense_mib": (memInfo.denseMiB * 10.0).rounded() / 10.0,
                 "prefill": prefillObj,
                 "prefill_live": prefillLiveObj,
                 "decode": decodeObj,

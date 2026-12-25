@@ -5168,18 +5168,82 @@ static void m4_warm_dense_mmap(const q4h_engine_t *eng, const q4_m4_state *s) {
     }
     const size_t n_db = spans.size();
     if (n_db == 0) return;
-    const BufSpan *sp = spans.data();
-    std::atomic<uint64_t> sink{0};
-    std::atomic<uint64_t> *sink_p = &sink;
-    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
-        uint64_t acc = 0;
-        for (size_t b = w; b < n_db; b += 8) {
-            const uint8_t *p = sp[b].p;
-            size_t len = sp[b].len;
-            for (size_t off = 0; off < len; off += 16384) acc += p[off];
+    bool seq_single = false;
+#if !TARGET_OS_IPHONE
+    if (s->gguf_mmap_fd >= 0) {
+        struct statfs sfs{};
+        if (::fstatfs(s->gguf_mmap_fd, &sfs) == 0 && strcmp(sfs.f_fstypename, "apfs") != 0) {
+            seq_single = true;
         }
-        sink_p->fetch_add(acc, std::memory_order_relaxed);
-    });
+    }
+#endif
+    const BufSpan *sp = spans.data();
+    if (seq_single) {
+        // macOS exFAT issues single 16 KiB USB reads per mmap page fault (~7 MB/s), whereas 4 MiB pread()
+        // streams at 125-276 MB/s and populates the exact same OS Unified Buffer Cache pages.
+        const uint8_t *gbase = (const uint8_t *)s->gguf_mmap_ptr;
+        const uint8_t *gend  = gbase ? (gbase + s->gguf_mmap_size) : nullptr;
+        struct FileSpan { size_t off; size_t len; const uint8_t *ptr; };
+        std::vector<FileSpan> gguf_spans;
+        std::vector<BufSpan> other_spans;
+        for (const auto &sp_i : spans) {
+            if (gbase && sp_i.p >= gbase && sp_i.p + sp_i.len <= gend) {
+                gguf_spans.push_back({ (size_t)(sp_i.p - gbase), sp_i.len, sp_i.p });
+            } else {
+                other_spans.push_back(sp_i);
+            }
+        }
+        std::sort(gguf_spans.begin(), gguf_spans.end(), [](const FileSpan &a, const FileSpan &b) { return a.off < b.off; });
+        std::vector<FileSpan> merged;
+        for (const auto &fs : gguf_spans) {
+            if (!merged.empty() && fs.off <= merged.back().off + merged.back().len) {
+                size_t new_end = std::max(merged.back().off + merged.back().len, fs.off + fs.len);
+                merged.back().len = new_end - merged.back().off;
+            } else {
+                merged.push_back(fs);
+            }
+        }
+        constexpr size_t kChunk = 4ULL << 20;
+        std::vector<uint8_t> scratch(kChunk);
+        const size_t pg = (size_t)vm_kernel_page_size;
+        std::vector<char> mc_vec;
+        for (const auto &ms : merged) {
+            if (g_q4h_init_cancel.load(std::memory_order_relaxed)) break;
+            const size_t npg = (ms.len + pg - 1) / pg;
+            if (mc_vec.size() < npg) mc_vec.resize(npg);
+            size_t res_pg = 0;
+            if (::mincore((void *)ms.ptr, ms.len, mc_vec.data()) == 0) {
+                for (size_t p = 0; p < npg; p++) if (mc_vec[p] & 1) res_pg++;
+            }
+            if (npg > 0 && (double)res_pg / (double)npg >= 0.95) continue;
+            size_t pos = 0;
+            while (pos < ms.len && !g_q4h_init_cancel.load(std::memory_order_relaxed)) {
+                const size_t n = std::min(kChunk, ms.len - pos);
+                ssize_t r = ::pread(s->gguf_mmap_fd, scratch.data(), n, (off_t)(ms.off + pos));
+                if (r <= 0) break;
+                pos += (size_t)r;
+            }
+        }
+        uint64_t acc = 0;
+        for (const auto &os : other_spans) {
+            if (g_q4h_init_cancel.load(std::memory_order_relaxed)) break;
+            for (size_t off = 0; off < os.len; off += 16384) acc += os.p[off];
+        }
+        static volatile uint64_t s_seq_sink = 0;
+        s_seq_sink ^= acc;
+    } else {
+        std::atomic<uint64_t> sink{0};
+        std::atomic<uint64_t> *sink_p = &sink;
+        dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            uint64_t acc = 0;
+            for (size_t b = w; b < n_db; b += 8) {
+                const uint8_t *p = sp[b].p;
+                size_t len = sp[b].len;
+                for (size_t off = 0; off < len; off += 16384) acc += p[off];
+            }
+            sink_p->fetch_add(acc, std::memory_order_relaxed);
+        });
+    }
     if (s->lock_slab & 4) {
         const double t0 = CFAbsoluteTimeGetCurrent();
         size_t bytes = 0, failures = 0;
