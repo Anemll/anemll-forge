@@ -2203,7 +2203,7 @@ struct q4_m4_state {
     bool                         is_resident_mac     = false;
     bool                         is_wide_gpu         = false;
     bool                         is_ultra            = false; // M1/M2/M3/M5 Ultra (60-80 core dual-die GPU)
-    bool                         is_nax_max          = false; // Resident NAX Max only (e.g. M5 Max 40c; excludes non-NAX and untested Ultra)
+    bool                         is_nax_max          = false; // Resident NAX Max & Ultra (M5 Max 40c / M5 Ultra 64c/80c; excludes non-NAX & iOS)
     bool                         is_nax_m6           = false; // Resident narrow NAX M6 (12c) only
     // Resident NAX Macs that run the M5 Max prefill paths: Max / Ultra, and the M6 (12 cores, measured 21 Dec 2026:
     // 4K prefill 1,228 -> 1,505 tok/s). The FP16 weight cache stays off on the M6: no gain there, 2.8 GB more footprint.
@@ -2224,7 +2224,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_i8_dense_db_rowscale = nil;
     id<MTLComputePipelineState>  pso_i8_hc_down_fused     = nil;
     id<MTLComputePipelineState>  pso_i8_hc_up_fast        = nil;
-    // v0.2.6 decode optimizations (default ON on s->is_nax_max only; NEVER is_wide_gpu or Ultra)
+    // v0.2.6 decode optimizations (default ON on resident NAX Max & Ultra: M5 Max 40c / M5 Ultra 64c/80c)
     int                          dec_h1_fast              = 0; // Q4H_DEC_H1_FAST
     int                          dec_h1_scan256           = 0; // Q4H_DEC_H1_SCAN256
     int                          dec_rtg_fast             = 0; // Q4H_DEC_RTG_FAST
@@ -8994,7 +8994,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->nax_resident_opt = eng->has_nax && eng->all_experts_resident &&
                               (s->is_wide_gpu || [gname containsString:@"M6"] || [gname containsString:@"M5"]);
         s->is_nax_max = eng->has_nax && eng->all_experts_resident &&
-                        [gname containsString:@"Max"] && !s->is_ultra;
+                        ([gname containsString:@"Max"] || s->is_ultra);
         s->is_nax_m6  = eng->has_nax && eng->all_experts_resident &&
                         [gname containsString:@"M6"] && !s->is_wide_gpu;
         s->is_a18_mac  = !eng->has_nax && ([gname containsString:@"A18"] || [gname containsString:@"A17"]);
@@ -9403,11 +9403,12 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->dec_eh_fast      = opt_nax_max("Q4H_DEC_EH_FAST");
         const char *ehc     = getenv("Q4H_DEC_HC_HEAD_FAST");
         s->dec_hc_head_fast = ehc ? atoi(ehc) : 0; // Opt-in only (1-ULP FP16 head rounding diff)
-        s->dec_shexp_fold   = opt_nax_max("Q4H_DEC_SHEXP_FOLD");
+        const char *esf     = getenv("Q4H_DEC_SHEXP_FOLD");
+        s->dec_shexp_fold   = esf ? atoi(esf) : (s->is_nax_max ? 2 : 0); // 2 = MMA T=5..8 only (byte-exact on Max & Ultra)
         s->dec_mtp_moe_fast = opt_nax_max("Q4H_DEC_MTP_MOE_FAST");
         s->dec_moe_reg      = opt_nax_max("Q4H_DEC_MOE_REG");
         const char *ews     = getenv("Q4H_WIDE_SPREAD");
-        s->dec_wide_spread  = ews ? (atoi(ews) != 0 ? 1 : 0) : (s->is_nax_max ? 1 : 0);
+        s->dec_wide_spread  = ews ? (atoi(ews) != 0 ? 1 : 0) : 0; // Opt-in only (+0.1-0.2% flat on Max & Ultra)
         const char *eql     = getenv("Q4H_QSA_QK_LANES");
         s->exp_qsa_qk_lanes = eql ? atoi(eql) : 0; // Strictly opt-in (default 0 on ALL chips)
 
@@ -9523,7 +9524,7 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     s->pso_gdn_chunk16        = mk("gdn_recur_chunk16_kernel");
     s->pso_gdn_norm_gate      = mk("gdn_norm_gate_inplace_kernel");
     {
-        const bool pf_default_nax = s->nax_resident_opt && !s->is_ultra; // Tested M5/M5 Max/M6; OFF by default on untested Ultra
+        const bool pf_default_nax = s->nax_resident_opt; // Verified byte-exact on M5/M5 Max/M5 Ultra/M6
         const char *eg = getenv("Q4H_PF_GDN_FAST");
         const int gdn_v = eg ? atoi(eg) : (pf_default_nax ? 1 : 0);
         if (gdn_v == 1) s->pso_gdn_norm_gate_fast = mk("gdn_norm_gate_fast_kernel");

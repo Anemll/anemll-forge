@@ -4,7 +4,7 @@
 // followed them there and skip the drafter for that cycle. The verifier checks every proposed
 // token as usual, so this changes speed and verify width, not which tokens may be accepted.
 //
-//   Q4H_CONTEXT_COPY_SHORT_MATCH=0|3..11 shortest match that may propose (default 8; 0 disables <12-token matches, restricting copy to >=12-token matches only).
+//   Q4H_CONTEXT_COPY_SHORT_MATCH=0|3..11 shortest match that may propose (default 0: >=12-token matches only; 3..11 enables shorter matches).
 //   Q4H_CONTEXT_COPY_SHORT_REQUIRE_HEAD  1 (default): require known MTP head_tok agreement for short (<12) matches,
 //                                        preventing unvetted short matches on unchained pos>=6144 contexts.
 //   Q4H_CONTEXT_COPY_MAX_POS             optional position cap (0 = unlimited; e.g. 6144 restricts copy to chained fast path).
@@ -28,7 +28,7 @@ public:
     static constexpr int      kMaxCandidates          = 32;
     static constexpr int      kMissesBeforeQuiet      = 4;
     static constexpr int      kQuietProposals         = 8;
-    static constexpr int      kDefaultShortEnterMatch = 8;
+    static constexpr int      kDefaultShortEnterMatch = 0;
     static constexpr int      kShortMissesBeforeQuiet = 2;
     static constexpr int      kShortQuietRounds       = 16;
     static constexpr uint32_t kTokenMask21            = 0x1FFFFFu; // Qwen4 vocab = 248,320 < 2^21
