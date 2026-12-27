@@ -1288,7 +1288,7 @@ final class AnemllServerController: ObservableObject {
                 decodeLiveDict["recent_ms_per_cycle"] = liveProf.jsonDict()
             }
             let decodeLiveObj: Any = hs.decodeLiveActive ? decodeLiveDict : NSNull()
-            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.5"
+            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.6"
             let kvFmtStr: String
             let slruInfo: (filled: Int, active: Int, total: Int)
             let memInfo: (expertsMiB: Double, denseMiB: Double, allResident: Bool, mmapDirect: Bool)
