@@ -1747,7 +1747,8 @@ actor Qwen4HybridSession {
             }
             return docs
         }()
-        var ggufPath = docs.appendingPathComponent("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf").path
+        let resolvedTier = ModelWeightsManager.resolvedInstalledTier ?? .iq2_s
+        var ggufPath = docs.appendingPathComponent(resolvedTier.fileName).path
         modelKey = ""
         if let other = Self.modelOverride(ProcessInfo.processInfo.environment["Q4H_MODEL_GGUF"]) {
             guard let key = Self.modelFileKey(other) else {
@@ -1758,6 +1759,9 @@ actor Qwen4HybridSession {
             ggufPath = other
             modelKey = key
             print("[q4h] target GGUF from Q4H_MODEL_GGUF: \(other)")
+        } else if resolvedTier != .iq2_s {
+            modelKey = Self.modelFileKey(ggufPath) ?? "|tier=\(resolvedTier.rawValue)"
+            print("[q4h] target GGUF from Model Precision tier \(resolvedTier.rawValue): \(ggufPath)")
         }
         let plePath  = docs.appendingPathComponent("Qwen4-35B-A3B-engram-IQ4_NL.gguf_file").path
         let mtpPath  = docs.appendingPathComponent("mtp-Qwen4-35B-A3B-Q4_K.gguf").path

@@ -10,6 +10,8 @@ enum q4_quant_type : uint32_t {
     Q4_TYPE_F16     = 1,
     Q4_TYPE_Q4_0    = 2,
     Q4_TYPE_Q8_0    = 8,
+    Q4_TYPE_Q2_K    = 10,
+    Q4_TYPE_Q3_K    = 11,
     Q4_TYPE_Q4_K    = 12,
     Q4_TYPE_Q5_K    = 13,
     Q4_TYPE_Q6_K    = 14,
@@ -33,6 +35,8 @@ static inline size_t q4_blck_size(uint32_t t) {
         case Q4_TYPE_Q4_0:
         case Q4_TYPE_Q8_0:
         case Q4_TYPE_IQ4_NL:  return 32;
+        case Q4_TYPE_Q2_K:
+        case Q4_TYPE_Q3_K:
         case Q4_TYPE_Q4_K:
         case Q4_TYPE_Q5_K:
         case Q4_TYPE_Q6_K:
@@ -55,6 +59,8 @@ static inline size_t q4_type_size(uint32_t t) {
         case Q4_TYPE_BF16:    return 2;
         case Q4_TYPE_Q4_0:    return 18;
         case Q4_TYPE_Q8_0:    return 34;
+        case Q4_TYPE_Q2_K:    return 84;
+        case Q4_TYPE_Q3_K:    return 110;
         case Q4_TYPE_Q4_K:    return 144;
         case Q4_TYPE_Q5_K:    return 176;
         case Q4_TYPE_Q6_K:    return 210;

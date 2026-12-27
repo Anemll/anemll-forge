@@ -1344,6 +1344,101 @@ private final class ParallelRangeFileDownloader: @unchecked Sendable {
     }
 }
 
+// MARK: - Curated GSQ-RCO Model Precision Tiers (macOS hot-swap, shared PLE/MTP/ANE)
+
+enum ModelPrecisionTier: String, CaseIterable, Identifiable, Sendable {
+    case iq2_s   = "iq2_s"
+    case iq3_xxs = "iq3_xxs"
+    case q4_k_s  = "q4_k_s"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .iq2_s:   return "Compact (IQ2_S)"
+        case .iq3_xxs: return "Balanced (IQ3_XXS)"
+        case .q4_k_s:  return "4-bit (Q4_K_S)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .iq2_s:   return "2.75 bpw"
+        case .iq3_xxs: return "3.25 bpw"
+        case .q4_k_s:  return "4.50 bpw"
+        }
+    }
+
+    var qualitySummary: String {
+        switch self {
+        case .iq2_s:   return "95.3% BF16 · Default · 16–32 GB Macs & iOS"
+        case .iq3_xxs: return "100.2% BF16 · Best 32 GB+ Mac upgrade"
+        case .q4_k_s:  return "100.6% BF16 · Q8_0 dense · 48 GB+ Macs"
+        }
+    }
+
+    var fileName: String {
+        switch self {
+        case .iq2_s:   return "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+        case .iq3_xxs: return "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+        case .q4_k_s:  return "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf"
+        }
+    }
+
+    var expectedBytes: Int64 {
+        switch self {
+        case .iq2_s:   return 13_386_391_840
+        case .iq3_xxs: return 15_537_914_144
+        case .q4_k_s:  return 20_924_383_520
+        }
+    }
+
+    var approxGB: Double {
+        Double(expectedBytes) / 1e9
+    }
+
+    /// Direct Hugging Face URL for higher-precision GSQ-RCO tiers hosted in ISTA-DASLab's repo.
+    /// `nil` for `.iq2_s`, which resolves through the app's configured `coreAIRepo` / `ggufURLString`.
+    var externalHFURLString: String? {
+        switch self {
+        case .iq2_s:
+            return nil
+        case .iq3_xxs, .q4_k_s:
+            return "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/\(fileName)"
+        }
+    }
+
+    /// Approximate resident UMA footprint (GiB) with 96K KV8 cache.
+    var approxResidentGiB: Double {
+        switch self {
+        case .iq2_s:   return 12.6
+        case .iq3_xxs: return 14.6
+        case .q4_k_s:  return 19.6
+        }
+    }
+
+    enum ResidencyKind {
+        case resident
+        case tight
+        case streaming
+    }
+
+    func residencyBadge(physicalMemoryGiB: Double) -> (label: String, kind: ResidencyKind) {
+        switch self {
+        case .iq2_s:
+            if physicalMemoryGiB >= 28.0 { return ("Resident ~13 GB", .resident) }
+            return ("Streaming", .streaming)
+        case .iq3_xxs:
+            if physicalMemoryGiB >= 28.0 { return ("Resident ~15 GB", .resident) }
+            return ("Streaming", .streaming)
+        case .q4_k_s:
+            if physicalMemoryGiB >= 36.0 { return ("Resident ~20 GB", .resident) }
+            if physicalMemoryGiB >= 30.0 { return ("Tight (KV8) · 48 GB+ Rec.", .tight) }
+            return ("Streaming", .streaming)
+        }
+    }
+}
+
 // MARK: - Model Weights Manager & HF Downloader ViewModel
 
 @MainActor
@@ -1380,9 +1475,43 @@ final class ModelWeightsManager: ObservableObject {
     nonisolated static var aneSubdirP128: String { "ane_\(aneArchTag)_m\(aneBondedMode)_p128_int8" }
     nonisolated static var aneSubdirT6: String { "ane_\(aneArchTag)_m\(aneBondedMode)_t6_int8" }
     nonisolated static var aneSubdirShExp40: String { "ane_\(aneArchTag)_m\(aneBondedMode)_shexp40_int8" }
-    nonisolated static let ggufFileName = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
+    nonisolated static let ggufFileName = ModelPrecisionTier.iq2_s.fileName
     nonisolated static let pleFileName  = "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
     nonisolated static let mtpFileName  = "mtp-Qwen4-35B-A3B-Q4_K.gguf"
+    nonisolated static let precisionTierKey = "q4_model_precision_tier_v1"
+
+    nonisolated static var selectedPrecisionTierStored: ModelPrecisionTier {
+        #if os(macOS)
+        if let raw = UserDefaults.standard.string(forKey: precisionTierKey),
+           let tier = ModelPrecisionTier(rawValue: raw) {
+            return tier
+        }
+        return .iq2_s
+        #else
+        return .iq2_s
+        #endif
+    }
+
+    nonisolated static func isTierInstalled(_ tier: ModelPrecisionTier) -> Bool {
+        fileSize(documentsDir.appendingPathComponent(tier.fileName)) > 10_000_000_000
+    }
+
+    /// Returns the selected precision tier if installed on disk, else the first installed tier, else nil.
+    nonisolated static var resolvedInstalledTier: ModelPrecisionTier? {
+        let sel = selectedPrecisionTierStored
+        if isTierInstalled(sel) { return sel }
+        for t in ModelPrecisionTier.allCases where isTierInstalled(t) {
+            return t
+        }
+        return nil
+    }
+
+    nonisolated static var envModelOverridePath: String? {
+        guard let raw = ProcessInfo.processInfo.environment["Q4H_MODEL_GGUF"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).path
+    }
     nonisolated static let aneBundleStems = [
         "chunk_00_03",
         "chunk_04_07",
@@ -1648,9 +1777,20 @@ final class ModelWeightsManager: ObservableObject {
     @Published var hfToken: String {
         didSet { if !CoreAICacheGuard.noCacheMutations { UserDefaults.standard.set(hfToken, forKey: "q4_hf_token") } }
     }
+    @Published var selectedPrecisionTier: ModelPrecisionTier {
+        didSet {
+            #if os(macOS)
+            if !CoreAICacheGuard.noCacheMutations {
+                UserDefaults.standard.set(selectedPrecisionTier.rawValue, forKey: Self.precisionTierKey)
+            }
+            #endif
+        }
+    }
 
     // Live download state
     @Published var components: [WeightComponentStatus] = []
+    @Published var installedPrecisionTiers: Set<ModelPrecisionTier> = []
+    @Published var downloadingPrecisionTier: ModelPrecisionTier? = nil
     @Published var cachedCoreAIEntries: [CoreAICacheEntryRecord] = []
     @Published var cacheStatusNote: String = ""
     @Published var isDownloading: Bool = false
@@ -1862,11 +2002,12 @@ final class ModelWeightsManager: ObservableObject {
             ?? "https://huggingface.co/anemll/Qwen4-35B-A3B-CoreAI-ANE/resolve/main/\(Self.mtpFileName)"
         self.includeMtpWeights = (ud.object(forKey: "q4_hf_include_mtp") as? Bool) ?? true
         self.hfToken = ud.string(forKey: "q4_hf_token") ?? ""
+        self.selectedPrecisionTier = Self.selectedPrecisionTierStored
         self.customWeightsDirPath = ud.string(forKey: Self.customMacWeightsDirKey) ?? ""
         refreshLocalStatus()
     }
 
-    static func hasAllRequiredWeights() -> Bool {
+    static func hasBaseNonGgufWeights() -> Bool {
         if !isIOS27_2OrLater && !findIncompatible27_2Bundles().isEmpty {
             return false
         }
@@ -1893,11 +2034,15 @@ final class ModelWeightsManager: ObservableObject {
         let smallMan = smallDir.appendingPathComponent("small_weights_manifest.json")
         guard fileSize(smallBin) > 400_000_000, fm.fileExists(atPath: smallMan.path) else { return false }
 
-        let gguf = docs.appendingPathComponent(ggufFileName)
         let ple  = docs.appendingPathComponent(pleFileName)
         let mtp  = docs.appendingPathComponent(mtpFileName)
-        guard fileSize(gguf) > 10_000_000_000, fileSize(ple) > 10_000_000_000, fileSize(mtp) > 1_000_000_000 else { return false }
+        guard fileSize(ple) > 10_000_000_000, fileSize(mtp) > 1_000_000_000 else { return false }
         return true
+    }
+
+    static func hasAllRequiredWeights() -> Bool {
+        guard hasBaseNonGgufWeights() else { return false }
+        return resolvedInstalledTier != nil
     }
 
     var allRequiredReady: Bool {
@@ -1954,7 +2099,7 @@ final class ModelWeightsManager: ObservableObject {
         return !hasUniversal
     }
 
-    private static func fileSize(_ url: URL) -> Int64 {
+    nonisolated private static func fileSize(_ url: URL) -> Int64 {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
     }
 
@@ -2016,8 +2161,14 @@ final class ModelWeightsManager: ObservableObject {
         let smallManOK = fm.fileExists(atPath: smallDir.appendingPathComponent("small_weights_manifest.json").path)
         let smallOK = smallBinBytes > 400_000_000 && smallManOK
 
-        // 3. Routed MoE + Embeddings GGUF
-        let ggufBytes = Self.fileSize(docs.appendingPathComponent(Self.ggufFileName))
+        // 3. Routed MoE + Embeddings GGUF (active GSQ-RCO precision tier)
+        var installedSet = Set<ModelPrecisionTier>()
+        for tier in ModelPrecisionTier.allCases where Self.isTierInstalled(tier) {
+            installedSet.insert(tier)
+        }
+        installedPrecisionTiers = installedSet
+        let displayTier = Self.resolvedInstalledTier ?? selectedPrecisionTier
+        let ggufBytes = Self.fileSize(docs.appendingPathComponent(displayTier.fileName))
         let ggufOK = ggufBytes > 10_000_000_000
 
         // 4. Engram PLE IQ4_NL table
@@ -2084,9 +2235,9 @@ final class ModelWeightsManager: ObservableObject {
             ),
             WeightComponentStatus(
                 id: "gguf",
-                title: "Routed MoE + Token Emb (IQ2_S)",
-                subtitle: Self.ggufFileName,
-                approxGB: 13.39,
+                title: "Routed MoE + Token Emb (\(displayTier.displayName))",
+                subtitle: displayTier.fileName,
+                approxGB: displayTier.approxGB,
                 isOptional: false,
                 isInstalled: ggufOK,
                 localBytes: ggufBytes
@@ -2367,6 +2518,133 @@ final class ModelWeightsManager: ObservableObject {
         }
     }
 
+    /// Switches immediately to an already-installed GSQ-RCO precision tier (zero ANE recompilation).
+    func selectPrecisionTier(_ tier: ModelPrecisionTier, onReloadNeeded: @escaping () -> Void) {
+        guard !isDownloading else { return }
+        guard Self.isTierInstalled(tier) else { return }
+        selectedPrecisionTier = tier
+        refreshLocalStatus()
+        statusLine = "Switched to \(tier.displayName) — reloading engine..."
+        onReloadNeeded()
+    }
+
+    /// Downloads ONLY the single GGUF file for `tier` (reusing existing PLE, MTP5, small_weights, and CoreAI ANE bundles),
+    /// then switches `selectedPrecisionTier` to `tier` and triggers an engine reload.
+    func downloadPrecisionTier(_ tier: ModelPrecisionTier, onComplete: @escaping () -> Void) {
+        guard !isDownloading else { return }
+        errorMessage = nil
+        incompatibleBundleNotice = nil
+        isDownloading = true
+        downloadingPrecisionTier = tier
+        PlatformApp.setIdleTimerDisabled(true)
+
+        let repo = coreAIRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let singleRepo = useSingleRepo
+        let token = hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customGgufURL = ggufURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        downloadTask = Task {
+            let parallelDl = ParallelRangeFileDownloader()
+            self.activeParallelDownloader = parallelDl
+            defer {
+                parallelDl.cancel()
+                self.activeParallelDownloader = nil
+                self.isDownloading = false
+                self.downloadingPrecisionTier = nil
+                self.speedMBps = 0
+                self.refreshLocalStatus()
+            }
+
+            do {
+                let urlStr: String
+                if let ext = tier.externalHFURLString {
+                    urlStr = ext
+                } else if singleRepo {
+                    urlStr = "https://huggingface.co/\(repo)/resolve/main/\(tier.fileName)"
+                } else {
+                    urlStr = customGgufURL
+                }
+                guard let url = URL(string: urlStr) else {
+                    throw NSError(domain: "HFDownloader", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid URL for \(tier.fileName)"])
+                }
+
+                self.statusLine = "Checking \(tier.displayName) size on Hugging Face..."
+                let headSize = (try? await self.headContentLength(url: url, token: token)) ?? tier.expectedBytes
+                let expectedBytes = headSize > 0 ? headSize : tier.expectedBytes
+                let dest = Self.documentsDir.appendingPathComponent(tier.fileName)
+
+                let alreadyDone: Int64
+                let existing = Self.fileSize(dest)
+                if existing > 0 && existing == expectedBytes {
+                    alreadyDone = existing
+                } else {
+                    alreadyDone = ParallelRangeFileDownloader.resumedBytes(for: dest, expectedBytes: expectedBytes)
+                }
+
+                self.totalExpectedBytes = expectedBytes
+                self.totalCompletedBytes = alreadyDone
+                self.fileTotalBytes = expectedBytes
+                self.fileCompletedBytes = alreadyDone
+
+                if alreadyDone < expectedBytes {
+                    let tracker = ParallelByteTracker(initialBytes: alreadyDone)
+                    self.currentFileName = "\(tier.fileName) (6× parallel)"
+                    self.statusLine = "Downloading \(tier.displayName) (6× parallel streams)..."
+                    try await parallelDl.download(
+                        from: url,
+                        to: dest,
+                        expectedBytes: expectedBytes,
+                        streams: 6,
+                        hfToken: token
+                    ) { delta in
+                        if let upd = tracker.add(delta) {
+                            Task { @MainActor in
+                                self.totalCompletedBytes = upd.completed
+                                self.speedMBps = upd.mbps
+                            }
+                        }
+                    }
+                    if let upd = tracker.add(0, forceEmit: true) {
+                        self.totalCompletedBytes = upd.completed
+                        self.speedMBps = upd.mbps
+                    }
+                }
+
+                self.currentFileName = ""
+                if Self.isTierInstalled(tier) {
+                    self.selectedPrecisionTier = tier
+                    self.refreshLocalStatus()
+                    self.statusLine = "\(tier.displayName) ready! Reloading Hybrid Engine..."
+                    onComplete()
+                } else {
+                    self.refreshLocalStatus()
+                    self.statusLine = "Download finished, but \(tier.fileName) could not be verified."
+                }
+            } catch is CancellationError {
+                self.statusLine = "\(tier.displayName) download paused (partial file kept for resume)."
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                self.statusLine = "\(tier.displayName) download paused (partial file kept for resume)."
+            } catch {
+                self.errorMessage = error.localizedDescription
+                self.statusLine = "\(tier.displayName) download failed — click Download to resume."
+            }
+        }
+    }
+
+    /// Removes an inactive precision tier's GGUF file (and any partial files) to reclaim disk space.
+    func removePrecisionTier(_ tier: ModelPrecisionTier) {
+        guard !isDownloading else { return }
+        let activeTier = Self.resolvedInstalledTier ?? selectedPrecisionTier
+        guard tier != activeTier else { return }
+        let fm = FileManager.default
+        let docs = Self.documentsDir
+        for suffix in ["", ".part", ".part.chunks.json"] {
+            try? fm.removeItem(at: docs.appendingPathComponent(tier.fileName + suffix))
+        }
+        refreshLocalStatus()
+        statusLine = String(format: "Removed %@ (~%.2f GB freed).", tier.displayName, tier.approxGB)
+    }
+
     func startDownload(onComplete: @escaping () -> Void) {
         guard !isDownloading else { return }
         guard Self.isSupportedIphoneChip else {
@@ -2394,6 +2672,7 @@ final class ModelWeightsManager: ObservableObject {
         let ggufURL = ggufURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let pleURL  = pleURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         let mtpURL  = mtpURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetTier = selectedPrecisionTier
         let wantMtp = true
 
         downloadTask = Task {
@@ -2507,23 +2786,26 @@ final class ModelWeightsManager: ObservableObject {
                 }
 
                 // 2. Add large GGUF / PLE / MTP files
-                func resolveFileURL(fileName: String, customURL: String) -> URL? {
+                func resolveFileURL(fileName: String, customURL: String, directOverrideURL: String? = nil) -> URL? {
+                    if let ext = directOverrideURL {
+                        return URL(string: ext)
+                    }
                     if singleRepo {
                         return URL(string: "https://huggingface.co/\(repo)/resolve/main/\(fileName)")
                     }
                     return URL(string: customURL)
                 }
 
-                var largeTargets: [(String, String, Int64)] = [
-                    (Self.ggufFileName, ggufURL, Int64(13_386_391_840)),
-                    (Self.pleFileName,  pleURL,  Int64(11_520_258_240)),
+                var largeTargets: [(String, String, String?, Int64)] = [
+                    (targetTier.fileName, ggufURL, targetTier.externalHFURLString, targetTier.expectedBytes),
+                    (Self.pleFileName,    pleURL,  nil, Int64(11_520_258_240)),
                 ]
                 if wantMtp {
-                    largeTargets.append((Self.mtpFileName, mtpURL, Int64(1_578_429_920)))
+                    largeTargets.append((Self.mtpFileName, mtpURL, nil, Int64(1_578_429_920)))
                 }
 
-                for (fname, custom, approxSize) in largeTargets {
-                    guard let url = resolveFileURL(fileName: fname, customURL: custom) else {
+                for (fname, custom, directOverride, approxSize) in largeTargets {
+                    guard let url = resolveFileURL(fileName: fname, customURL: custom, directOverrideURL: directOverride) else {
                         throw NSError(domain: "HFDownloader", code: -3, userInfo: [NSLocalizedDescriptionKey: "Invalid URL for \(fname)"])
                     }
                     let exactSize = (try? await self.headContentLength(url: url, token: token)) ?? approxSize
@@ -2687,7 +2969,7 @@ final class ModelWeightsManager: ObservableObject {
             // 2. Delete all local weight files & partial downloads from Documents/
             let fm = FileManager.default
             let docs = Self.documentsDir
-            let targets = [
+            var targets = [
                 docs.appendingPathComponent(Self.universalAneSubdirP128),
                 docs.appendingPathComponent(Self.universalAneSubdirT6),
                 docs.appendingPathComponent(Self.universalAneSubdirShExp40),
@@ -2697,9 +2979,6 @@ final class ModelWeightsManager: ObservableObject {
                 docs.appendingPathComponent(Self.aneSubdirShExp40),
                 docs.appendingPathComponent("ane_h19p_chunks4"),
                 docs.appendingPathComponent("draft_head_q4_0_73k.bin"),
-                docs.appendingPathComponent(Self.ggufFileName),
-                docs.appendingPathComponent(Self.ggufFileName + ".part"),
-                docs.appendingPathComponent(Self.ggufFileName + ".part.chunks.json"),
                 docs.appendingPathComponent(Self.pleFileName),
                 docs.appendingPathComponent(Self.pleFileName + ".part"),
                 docs.appendingPathComponent(Self.pleFileName + ".part.chunks.json"),
@@ -2708,6 +2987,11 @@ final class ModelWeightsManager: ObservableObject {
                 docs.appendingPathComponent(Self.mtpFileName + ".part.chunks.json"),
                 docs.appendingPathComponent("coreai_cache_log.json"),
             ]
+            for tier in ModelPrecisionTier.allCases {
+                targets.append(docs.appendingPathComponent(tier.fileName))
+                targets.append(docs.appendingPathComponent(tier.fileName + ".part"))
+                targets.append(docs.appendingPathComponent(tier.fileName + ".part.chunks.json"))
+            }
             for u in targets { try? fm.removeItem(at: u) }
 
             await MainActor.run {
@@ -2764,6 +3048,7 @@ struct ModelDownloaderSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
     @State private var confirmPurgeCache = false
+    @State private var tierPendingDelete: ModelPrecisionTier? = nil
 
     private func fmtBytes(_ b: Int64) -> String {
         if b <= 0 { return "0 MB" }
@@ -3040,6 +3325,155 @@ struct ModelDownloaderSheet: View {
                     Text("Anemll Forge · Qwen4-35B-A3B (\(ModelWeightsManager.detectedChipDisplayName) \(ModelWeightsManager.detectedDeviceArch))")
                 }
 
+                #if os(macOS)
+                Section {
+                    if let envPath = ModelWeightsManager.envModelOverridePath {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "terminal.fill")
+                                .foregroundColor(.orange)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Q4H_MODEL_GGUF Environment Override Active")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.orange)
+                                Text(envPath)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.85))
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.12))
+                        .cornerRadius(8)
+                    }
+
+                    let physGiB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+                    let activeTier = ModelWeightsManager.resolvedInstalledTier ?? mgr.selectedPrecisionTier
+                    let hasBase = ModelWeightsManager.hasBaseNonGgufWeights()
+
+                    ForEach(ModelPrecisionTier.allCases) { tier in
+                        let isInstalled = mgr.installedPrecisionTiers.contains(tier)
+                        let isActive = isInstalled && tier == activeTier && ModelWeightsManager.envModelOverridePath == nil
+                        let isThisDownloading = mgr.downloadingPrecisionTier == tier
+                        let badge = tier.residencyBadge(physicalMemoryGiB: physGiB)
+                        let badgeColor: Color = {
+                            switch badge.kind {
+                            case .resident:  return .mint
+                            case .tight:     return .orange
+                            case .streaming: return .gray
+                            }
+                        }()
+
+                        HStack(spacing: 10) {
+                            Image(systemName: isActive ? "checkmark.circle.fill" : (isInstalled ? "checkmark.circle" : "arrow.down.circle"))
+                                .foregroundColor(isActive ? .green : (isInstalled ? .cyan : .secondary))
+                                .font(.system(size: 18))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(tier.displayName)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                    Text(tier.shortBadge)
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.cyan.opacity(0.18))
+                                        .foregroundColor(.cyan)
+                                        .cornerRadius(4)
+                                    Text(badge.label)
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(badgeColor.opacity(0.18))
+                                        .foregroundColor(badgeColor)
+                                        .cornerRadius(4)
+                                }
+                                Text(tier.qualitySummary)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if isActive {
+                                Text("Active")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.green)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.green.opacity(0.16))
+                                    .cornerRadius(6)
+                            } else if isInstalled {
+                                HStack(spacing: 6) {
+                                    Button("Use") {
+                                        mgr.selectPrecisionTier(tier) {
+                                            onUnloadEngine()
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.cyan)
+                                    .controlSize(.small)
+                                    .disabled(mgr.isDownloading)
+
+                                    Button(role: .destructive) {
+                                        tierPendingDelete = tier
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(mgr.isDownloading)
+                                    .help("Remove \(tier.fileName) to free \(String(format: "%.2f", tier.approxGB)) GB")
+                                }
+                            } else if isThisDownloading {
+                                HStack(spacing: 5) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Downloading")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.cyan)
+                                }
+                            } else {
+                                Button {
+                                    if hasBase {
+                                        mgr.downloadPrecisionTier(tier) {
+                                            onUnloadEngine()
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    } else {
+                                        mgr.selectedPrecisionTier = tier
+                                        mgr.refreshLocalStatus()
+                                        mgr.startDownload {
+                                            onUnloadEngine()
+                                            onReadyToBoot()
+                                            dismiss()
+                                        }
+                                    }
+                                } label: {
+                                    Text(String(format: "Download (%.1f GB)", tier.approxGB))
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.blue)
+                                .controlSize(.small)
+                                .disabled(mgr.isDownloading)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                } header: {
+                    Text("Model Precision (GSQ-RCO)")
+                } footer: {
+                    Text("All tiers share your existing Engram PLE, MTP5, and CoreAI ANE bundles — switching downloads only the single GGUF file with zero ANE recompilation. Powered by ISTA-DASLab GSQ-RCO.")
+                        .font(.caption2)
+                }
+                #endif
+
                 Section("On-Device Components") {
                     ForEach(mgr.components) { item in
                         HStack(spacing: 10) {
@@ -3255,6 +3689,27 @@ struct ModelDownloaderSheet: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("Purges all logged CoreAI ANE cache entries first, then deletes ANE bundles, small_weights.bin, GGUF, PLE, and MTP files so the iPhone is 100% clean before uninstalling.")
+            }
+            .alert(
+                "Remove \(tierPendingDelete?.displayName ?? "model tier")?",
+                isPresented: Binding(
+                    get: { tierPendingDelete != nil },
+                    set: { if !$0 { tierPendingDelete = nil } }
+                )
+            ) {
+                Button("Remove File", role: .destructive) {
+                    if let tier = tierPendingDelete {
+                        mgr.removePrecisionTier(tier)
+                    }
+                    tierPendingDelete = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    tierPendingDelete = nil
+                }
+            } message: {
+                if let tier = tierPendingDelete {
+                    Text("Deletes \(tier.fileName) (~\(String(format: "%.2f", tier.approxGB)) GB) while keeping your active model, Engram PLE, MTP5, and CoreAI ANE cache intact.")
+                }
             }
             .onAppear {
                 Task { @MainActor in

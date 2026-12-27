@@ -10886,6 +10886,75 @@ kernel void h1_exact(device const uchar *w0 [[buffer(0)]], device const uint *id
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!sg && !lane) { float2 b = sv[0]; uint i = si[0]; for (int k = 1; k < 4; ++k) { if (sv[k].x > b.x) { b.y = max(b.x, sv[k].y); b.x = sv[k].x; i = si[k]; } else b.y = max(b.y, sv[k].x); } pv[tg.y * 64 + tg.x] = b; pi[tg.y * 64 + tg.x] = i; }
 }
+
+static inline float h1_dot_q6k_lane(
+        device const uchar *w, uint id, uint blk, uint j,
+        thread const half4 xl[8], thread const half4 xh[8]) {
+    device const uchar *p = w + (size_t)id * 1680u + blk * 210u;
+    const uint half_idx = j >> 1;
+    const uint qhalf = j & 1u;
+    device const uchar *ql0 = p + half_idx * 64u;
+    device const uchar *ql1 = ql0 + 32u;
+    device const uchar *qh  = p + 128u + half_idx * 32u;
+    device const char  *sc  = (device const char *)(p + 192u + j * 4u);
+    const float d = float(*(device const half *)(p + 208u));
+    const uchar ql_sh  = qhalf ? 4u : 0u;
+    const uchar qh_sh0 = qhalf ? 4u : 0u;
+    const uchar qh_sh1 = qhalf ? 6u : 2u;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int o = k * 4;
+        const uchar4 l0 = (uchar4(ql0[o], ql0[o+1], ql0[o+2], ql0[o+3]) >> ql_sh) & uchar4(0x0Fu);
+        const uchar4 l1 = (uchar4(ql1[o], ql1[o+1], ql1[o+2], ql1[o+3]) >> ql_sh) & uchar4(0x0Fu);
+        const uchar4 h  = uchar4(qh[o], qh[o+1], qh[o+2], qh[o+3]);
+        const half4 q0 = half4(short4(l0 | (((h >> qh_sh0) & uchar4(3u)) << 4)) - short4(32));
+        const half4 q1 = half4(short4(l1 | (((h >> qh_sh1) & uchar4(3u)) << 4)) - short4(32));
+        s0 += float(dot(q0, xl[k]));
+        s2 += float(dot(q1, xh[k]));
+    }
+    #pragma unroll
+    for (int k = 4; k < 8; ++k) {
+        const int o = k * 4;
+        const uchar4 l0 = (uchar4(ql0[o], ql0[o+1], ql0[o+2], ql0[o+3]) >> ql_sh) & uchar4(0x0Fu);
+        const uchar4 l1 = (uchar4(ql1[o], ql1[o+1], ql1[o+2], ql1[o+3]) >> ql_sh) & uchar4(0x0Fu);
+        const uchar4 h  = uchar4(qh[o], qh[o+1], qh[o+2], qh[o+3]);
+        const half4 q0 = half4(short4(l0 | (((h >> qh_sh0) & uchar4(3u)) << 4)) - short4(32));
+        const half4 q1 = half4(short4(l1 | (((h >> qh_sh1) & uchar4(3u)) << 4)) - short4(32));
+        s1 += float(dot(q0, xl[k]));
+        s3 += float(dot(q1, xh[k]));
+    }
+    return simd_sum(d * (float(sc[0]) * s0 + float(sc[1]) * s1 + float(sc[2]) * s2 + float(sc[3]) * s3));
+}
+
+kernel void h1_exact_all_q6k(device const uchar *w0 [[buffer(0)]], device const uint *ids [[buffer(1)]], device const uint *cand [[buffer(2)]], device const float *x [[buffer(3)]],
+                     device Q4Cand *all [[buffer(4)]], constant H1Args &a [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *w = w0 + (((size_t)a.w_off_hi << 32) | a.w_off_lo); device const float4 *x4 = (device const float4 *)(x + tg.y * 2048 + lane * 64);
+    half4 xl[8], xh[8]; for (int k = 0; k < 8; ++k) { xl[k] = half4(x4[k]); xh[k] = half4(x4[8 + k]); }
+    const uint blk = lane >> 2, j = lane & 3;
+    for (uint c = 0; c < 4; ++c) {
+        const uint id = ids[cand[tg.y * 1024 + tg.x * 16 + sg * 4 + c]];
+        const float v = h1_dot_q6k_lane(w, id, blk, j, xl, xh);
+        if (!lane) all[tg.y * 1024 + tg.x * 16 + sg * 4 + c] = Q4Cand{v, id};
+    }
+}
+
+kernel void h1_exact_q6k(device const uchar *w0 [[buffer(0)]], device const uint *ids [[buffer(1)]], device const uint *cand [[buffer(2)]], device const float *x [[buffer(3)]],
+                     device float2 *pv [[buffer(4)]], device uint *pi [[buffer(5)]], constant H1Args &a [[buffer(6)]],
+                     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const uchar *w = w0 + (((size_t)a.w_off_hi << 32) | a.w_off_lo); device const float4 *x4 = (device const float4 *)(x + tg.y * 2048 + lane * 64);
+    half4 xl[8], xh[8]; for (int k = 0; k < 8; ++k) { xl[k] = half4(x4[k]); xh[k] = half4(x4[8 + k]); }
+    const uint blk = lane >> 2, j = lane & 3; float b1 = -1e30f, b2 = -1e30f; uint bi = 0; threadgroup float2 sv[4]; threadgroup uint si[4];
+    for (uint c = 0; c < 4; ++c) {
+        const uint id = ids[cand[tg.y * 1024 + tg.x * 16 + sg * 4 + c]];
+        const float v = h1_dot_q6k_lane(w, id, blk, j, xl, xh);
+        if (v > b1) { b2 = b1; b1 = v; bi = id; } else if (v > b2 && id != bi) b2 = v;
+    }
+    if (!lane) { sv[sg] = float2(b1, b2); si[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) { float2 b = sv[0]; uint i = si[0]; for (int k = 1; k < 4; ++k) { if (sv[k].x > b.x) { b.y = max(b.x, sv[k].y); b.x = sv[k].x; i = si[k]; } else b.y = max(b.y, sv[k].x); } pv[tg.y * 64 + tg.x] = b; pi[tg.y * 64 + tg.x] = i; }
+}
 kernel void h1_best(device const float2 *pv [[buffer(0)]], device const uint *pi [[buffer(1)]], device int *out [[buffer(2)]], device float2 *val [[buffer(3)]], uint t [[thread_position_in_grid]]) {
     float2 b = pv[t * 64]; uint i = pi[t * 64]; for (uint k = 1; k < 64; ++k) { float2 v = pv[t * 64 + k]; if (v.x > b.x) { b.y = max(b.x, v.y); b.x = v.x; i = pi[t * 64 + k]; } else b.y = max(b.y, v.x); }
     out[t] = int(i); val[t] = b; }
@@ -11870,6 +11939,41 @@ kernel void h1_exact_t1_256(
         t1 += dot(xh[k], half4(1));
     }
     const float v = simd_sum(float(d.x) * (float(s0) * d0 + float(s1) * d1) - float(d.y) * (float(m0) * float(t0) + float(m1) * float(t1)));
+    threadgroup float sv[4];
+    threadgroup uint  si[4];
+    if (!lane) { sv[sg] = v; si[sg] = id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) {
+        float b1 = sv[0], b2 = -1e30f;
+        uint  bi = si[0];
+        for (int k = 1; k < 4; ++k) {
+            if (sv[k] > b1) { b2 = b1; b1 = sv[k]; bi = si[k]; }
+            else if (sv[k] > b2 && si[k] != bi) b2 = sv[k];
+        }
+        pv[tg] = float2(b1, b2);
+        pi[tg] = bi;
+    }
+}
+
+kernel void h1_exact_t1_256_q6k(
+        device const uchar  *w0   [[buffer(0)]],
+        device const uint   *ids  [[buffer(1)]],
+        device const uint   *cand [[buffer(2)]],
+        device const float  *x    [[buffer(3)]],
+        device       float2 *pv   [[buffer(4)]],
+        device       uint   *pi   [[buffer(5)]],
+        constant     H1Args &a    [[buffer(6)]],
+        uint tg                   [[threadgroup_position_in_grid]],
+        uint sg                   [[simdgroup_index_in_threadgroup]],
+        uint lane                 [[thread_index_in_simdgroup]]) {
+    device const uchar *w = w0 + (((size_t)a.w_off_hi << 32) | a.w_off_lo);
+    device const float4 *x4 = (device const float4 *)(x + lane * 64u);
+    half4 xl[8], xh[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) { xl[k] = half4(x4[k]); xh[k] = half4(x4[8 + k]); }
+    const uint blk = lane >> 2, j = lane & 3u;
+    const uint id = ids[cand[tg * 4u + sg]];
+    const float v = h1_dot_q6k_lane(w, id, blk, j, xl, xh);
     threadgroup float sv[4];
     threadgroup uint  si[4];
     if (!lane) { sv[sg] = v; si[sg] = id; }

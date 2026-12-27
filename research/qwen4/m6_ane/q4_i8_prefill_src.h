@@ -58,6 +58,43 @@ inline float moe_peak(device const block_iq1_s *b) { uint m = 0; for (int i = 0;
 inline float moe_peak(device const block_iq1_m *b) {
     device const uint16_t *sc = (device const uint16_t *)b->scales; iq1m_scale_t s; s.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
     uint m = 0; for (int i = 0; i < 4; ++i) for (int j = 0; j < 12; j += 3) m = max(m, (uint(sc[i]) >> j) & 7u); return float(s.f16) * float(2 * m + 1) * 1.125f; }
+inline float moe_peak(device const block_q4_K *b) {
+    const float d = float(b->d), dm = float(b->dmin); float pk = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const uchar2 sc = get_scale_min_k4_just2((j >> 1) * 2, j & 1, b->scales);
+        const float hi = d * float(sc[0]) * 15.0f - dm * float(sc[1]);
+        const float lo = -dm * float(sc[1]);
+        pk = max(pk, max(fabs(hi), fabs(lo)));
+    }
+    return pk;
+}
+inline float moe_peak(device const block_iq4_xs *b) {
+    int m = 0;
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((b->scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((b->scales_h >> (2 * ib)) & 3) << 4);
+        m = max(m, abs(ls - 32));
+    }
+    return fabs(float(b->d)) * float(m) * 127.0f;
+}
+inline float moe_peak(device const block_q3_K *b) {
+    int m = 0;
+    for (int is = 0; is < 16; ++is) {
+        const uchar lo4 = (is < 8) ? (b->scales[is] & 0x0Fu) : (b->scales[is - 8] >> 4);
+        const uchar hi2 = (b->scales[8 + (is & 3)] >> (2 * (is >> 2))) & 0x03u;
+        m = max(m, abs(int(lo4 | (hi2 << 4)) - 32));
+    }
+    return fabs(float(b->d)) * float(m) * 4.0f;
+}
+inline float moe_peak(device const block_q2_K *b) {
+    const float d = float(b->d), dm = float(b->dmin); float pk = 0.0f;
+    for (int is = 0; is < 16; ++is) {
+        const uchar sc = b->scales[is];
+        const float hi = d * float(sc & 0x0Fu) * 3.0f - dm * float(sc >> 4);
+        const float lo = -dm * float(sc >> 4);
+        pk = max(pk, max(fabs(hi), fabs(lo)));
+    }
+    return pk;
+}
 
 kernel void moe_i8_pack(device const char4 *x [[buffer(0)]], device const uint *pairs [[buffer(1)]], device char4 *out [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
     out[gid.y * 512 + gid.x] = x[(pairs[gid.y] >> 3) * 512 + gid.x]; }
@@ -125,7 +162,8 @@ kernel void moe_down_i8_t(device const uint8_t *slab [[buffer(0)]], device int8_
 #define INST_MOE_I8(TAG, B, F, NK) template [[host_name("moe_gu_i8_" #NK "_" #TAG)]] kernel void moe_gu_i8_t<B, F, NK>(device const uint8_t *, device int8_t *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, device const float *, threadgroup char *, uint2, ushort); \
   template [[host_name("moe_down_i8_" #NK "_" #TAG)]] kernel void moe_down_i8_t<B, F, NK>(device const uint8_t *, device int8_t *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, device const float *, threadgroup char *, uint2, ushort);
 #define INST_MOE_I8S(NK) INST_MOE_I8(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs, NK) INST_MOE_I8(iq2_xs, block_iq2_xs, dequantize_iq2_xs, NK) INST_MOE_I8(iq2_s, block_iq2_s, dequantize_iq2_s, NK) INST_MOE_I8(iq3_xxs, block_iq3_xxs, dequantize_iq3_xxs, NK) \
-  INST_MOE_I8(iq3_s, block_iq3_s, dequantize_iq3_s, NK) INST_MOE_I8(iq1_s, block_iq1_s, dequantize_iq1_s, NK) INST_MOE_I8(iq1_m, block_iq1_m, dequantize_iq1_m, NK)
+  INST_MOE_I8(iq3_s, block_iq3_s, dequantize_iq3_s, NK) INST_MOE_I8(iq1_s, block_iq1_s, dequantize_iq1_s, NK) INST_MOE_I8(iq1_m, block_iq1_m, dequantize_iq1_m, NK) \
+  INST_MOE_I8(q4_K, block_q4_K, dequantize_q4_K, NK) INST_MOE_I8(iq4_xs, block_iq4_xs, dequantize_iq4_xs, NK) INST_MOE_I8(q3_K, block_q3_K, dequantize_q3_K, NK) INST_MOE_I8(q2_K, block_q2_K, dequantize_q2_K, NK)
 INST_MOE_I8S(128)
 
 #endif

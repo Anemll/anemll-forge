@@ -27,6 +27,34 @@ typedef struct {
 
 typedef struct {
     half     d;
+    uint16_t scales_h;
+    uint8_t  scales_l[QK_K / 64];
+    uint8_t  qs[QK_K / 2];
+} block_iq4_xs;
+
+typedef struct {
+    uint8_t hmask[QK_K / 8];
+    uint8_t qs[QK_K / 4];
+    uint8_t scales[K_SCALE_SIZE];
+    half    d;
+} block_q3_K;
+
+typedef struct {
+    uint8_t scales[QK_K / 16];
+    uint8_t qs[QK_K / 4];
+    half    d;
+    half    dmin;
+} block_q2_K;
+
+constant half kvalues_iq4nl_h[16] = {
+    -127.h, -104.h, -83.h, -65.h,
+     -49.h,  -35.h, -22.h, -10.h,
+       1.h,   13.h,  25.h,  38.h,
+      53.h,   69.h,  89.h, 113.h
+};
+
+typedef struct {
+    half     d;
     uint16_t qs[QK_K / 8];
 } block_iq2_xxs;
 
@@ -962,6 +990,64 @@ inline float dequantize_q4_K(device const block_q4_K * xb, short il, thread half
     reg[1] = fma(dl, half4((q4[1] >> shift) & uchar4(0x0Fu)), nml);
     reg[2] = fma(dl, half4((q4[2] >> shift) & uchar4(0x0Fu)), nml);
     reg[3] = fma(dl, half4((q4[3] >> shift) & uchar4(0x0Fu)), nml);
+    return 1.0f;
+}
+
+inline float dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il >> 1;
+    const short sub = il & 1;
+    const int ls = ((xb->scales_l[ib32 >> 1] >> (4 * (ib32 & 1))) & 0xf)
+                 | (((xb->scales_h >> (2 * ib32)) & 3) << 4);
+    const float dl = float(xb->d) * float(ls - 32);
+    device const uchar * q = xb->qs + 16 * ib32;
+    const uchar shift = sub ? 4u : 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int o = i * 4;
+        const uchar4 v = (uchar4(q[o], q[o + 1], q[o + 2], q[o + 3]) >> shift) & uchar4(0x0Fu);
+        reg[i] = half4(kvalues_iq4nl_h[v.x], kvalues_iq4nl_h[v.y], kvalues_iq4nl_h[v.z], kvalues_iq4nl_h[v.w]);
+    }
+    return dl;
+}
+
+inline float dequantize_q3_K(device const block_q3_K * xb, short il, thread half4x4 & reg) {
+    // block_q3_K is 110 bytes (2-byte aligned, NOT 4-byte aligned): use byte loads only.
+    const short n128 = il >> 3;
+    const short qsub = (il >> 1) & 3;
+    const short sub16 = il & 1;
+    const uchar lo4 = (il < 8) ? (xb->scales[il] & 0x0Fu) : (xb->scales[il - 8] >> 4);
+    const uchar hi2 = (xb->scales[8 + (il & 3)] >> (2 * (il >> 2))) & 0x03u;
+    const float dl = float(xb->d) * float(int(lo4 | (hi2 << 4)) - 32);
+    device const uchar * q = xb->qs + 32 * n128 + 16 * sub16;
+    device const uchar * hm = xb->hmask + 16 * sub16;
+    const uchar shift = uchar(2 * qsub);
+    const uchar hbit = uchar(1u << (il >> 1));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int o = i * 4;
+        const uchar4 q2 = (uchar4(q[o], q[o + 1], q[o + 2], q[o + 3]) >> shift) & uchar4(0x03u);
+        const uchar4 h4 = uchar4(hm[o], hm[o + 1], hm[o + 2], hm[o + 3]);
+        const short4 sub_hm = select(short4(4), short4(0), (h4 & hbit) != 0);
+        reg[i] = half4(short4(q2) - sub_hm);
+    }
+    return dl;
+}
+
+inline float dequantize_q2_K(device const block_q2_K * xb, short il, thread half4x4 & reg) {
+    const short n128 = il >> 3;
+    const short qsub = (il >> 1) & 3;
+    const short sub16 = il & 1;
+    const uchar sc = xb->scales[il];
+    const half dl = half(float(xb->d) * float(sc & 0x0Fu));
+    const half nml = half(-float(xb->dmin) * float(sc >> 4));
+    device const uchar * q = xb->qs + 32 * n128 + 16 * sub16;
+    const uchar shift = uchar(2 * qsub);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int o = i * 4;
+        const uchar4 q2 = (uchar4(q[o], q[o + 1], q[o + 2], q[o + 3]) >> shift) & uchar4(0x03u);
+        reg[i] = fma(dl, half4(q2), nml);
+    }
     return 1.0f;
 }
 
@@ -3587,6 +3673,9 @@ kernel void moe_down_grouped_w64_t<BLOCK_T, DEQ_DN_FP>( \
     device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2);
 
 INSTANTIATE_MOE(q4_K,    block_q4_K,    dequantize_q4_K)
+INSTANTIATE_MOE(iq4_xs,  block_iq4_xs,  dequantize_iq4_xs)
+INSTANTIATE_MOE(q3_K,    block_q3_K,    dequantize_q3_K)
+INSTANTIATE_MOE(q2_K,    block_q2_K,    dequantize_q2_K)
 INSTANTIATE_MOE(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs)
 INSTANTIATE_MOE(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs)
 INSTANTIATE_MOE(iq2_s,   block_iq2_s,   dequantize_iq2_s)
@@ -3622,6 +3711,9 @@ template [[host_name("moe_gu_fused_f16_str40_m3u_" #TAG)]] \
 kernel void moe_gu_fused_f16_str40_m3u_t<BLOCK_T, DEQ_FN>( \
     device const uint8_t *, device const half *, device const int32_t *, device const uint32_t *, device const uint32_t *, device half *, constant MoeMmArgs &, threadgroup char *, uint2, ushort, ushort);
 INSTANTIATE_MOE_M3U(q4_K,    block_q4_K,    dequantize_q4_K)
+INSTANTIATE_MOE_M3U(iq4_xs,  block_iq4_xs,  dequantize_iq4_xs)
+INSTANTIATE_MOE_M3U(q3_K,    block_q3_K,    dequantize_q3_K)
+INSTANTIATE_MOE_M3U(q2_K,    block_q2_K,    dequantize_q2_K)
 INSTANTIATE_MOE_M3U(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs_fp)
 INSTANTIATE_MOE_M3U(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs_fp)
 INSTANTIATE_MOE_M3U(iq2_s,   block_iq2_s,   dequantize_iq2_s_fp)
@@ -4159,6 +4251,9 @@ kernel void moe_down_grp2_w64_t<BLOCK_T, DEQ_DN>( \
     device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2);
 
 INST_MOE_M1_GRP2(q4_K,    block_q4_K,    dequantize_q4_K,       dequantize_q4_K)
+INST_MOE_M1_GRP2(iq4_xs,  block_iq4_xs,  dequantize_iq4_xs,     dequantize_iq4_xs)
+INST_MOE_M1_GRP2(q3_K,    block_q3_K,    dequantize_q3_K,       dequantize_q3_K)
+INST_MOE_M1_GRP2(q2_K,    block_q2_K,    dequantize_q2_K,       dequantize_q2_K)
 INST_MOE_M1_GRP2(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs_fp, dequantize_iq2_xxs_fp)
 INST_MOE_M1_GRP2(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs,     dequantize_iq2_xs_fp)
 INST_MOE_M1_GRP2(iq2_s,   block_iq2_s,   dequantize_iq2_s,      dequantize_iq2_s)
@@ -4783,6 +4878,9 @@ kernel void moe_down_grouped_w64_opt_t<BLOCK_T, DEQ_DN_FP, true>( \
     device const uint8_t *, device const half *, device const float *, device const int32_t *, device const uint32_t *, device const uint32_t *, device float *, constant MoeArgs &, uint2, uint2);
 
 INSTANTIATE_MOE_DEC_OPT(q4_K,    block_q4_K,    dequantize_q4_K)
+INSTANTIATE_MOE_DEC_OPT(iq4_xs,  block_iq4_xs,  dequantize_iq4_xs)
+INSTANTIATE_MOE_DEC_OPT(q3_K,    block_q3_K,    dequantize_q3_K)
+INSTANTIATE_MOE_DEC_OPT(q2_K,    block_q2_K,    dequantize_q2_K)
 INSTANTIATE_MOE_DEC_OPT(iq2_xxs, block_iq2_xxs, dequantize_iq2_xxs)
 INSTANTIATE_MOE_DEC_OPT(iq2_xs,  block_iq2_xs,  dequantize_iq2_xs)
 INSTANTIATE_MOE_DEC_OPT(iq2_s,   block_iq2_s,   dequantize_iq2_s)

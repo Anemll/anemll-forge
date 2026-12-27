@@ -1888,12 +1888,12 @@ struct q4_m4_state {
     bool smp_on = false;
     Q4SampleHost smp = {};
     uint32_t smp_end = 0;   // position after the pass's last input row; every pass sets it, whichever unit runs layer 0
-    id<MTLComputePipelineState> pso_smp = nil, pso_smp_cands = nil, pso_h1_exact_all = nil;
+    id<MTLComputePipelineState> pso_smp = nil, pso_smp_cands = nil, pso_h1_exact_all = nil, pso_h1_exact_all_q6k = nil;
     id<MTLBuffer> buf_smp = nil;
     int  head1b_T = 0;
     id<MTLBuffer> h1_bits = nil, h1_rs = nil, h1_ids = nil, h1_sgn = nil, h1_planes = nil, h1_meta = nil, h1_cand = nil,
                   h1_pv = nil, h1_pi = nil, h1_dval = nil, h1_didx = nil;
-    id<MTLComputePipelineState> pso_h1_rotate = nil, pso_h1_exact = nil, pso_h1_best = nil, pso_h1_best_draft = nil, pso_h1_scan[9] = {};
+    id<MTLComputePipelineState> pso_h1_rotate = nil, pso_h1_exact = nil, pso_h1_exact_q6k = nil, pso_h1_best = nil, pso_h1_best_draft = nil, pso_h1_scan[9] = {};
     id<MTLComputePipelineState> pso_argmax_s1       = nil;
     id<MTLComputePipelineState> pso_argmax_s2       = nil;
     id<MTLComputePipelineState> pso_mv_tN_q5k       = nil;
@@ -2244,6 +2244,7 @@ struct q4_m4_state {
     id<MTLComputePipelineState>  pso_h1_rotate_fast             = nil;
     id<MTLComputePipelineState>  pso_h1_scan_1_tg256            = nil;
     id<MTLComputePipelineState>  pso_h1_exact_t1_256            = nil;
+    id<MTLComputePipelineState>  pso_h1_exact_t1_256_q6k        = nil;
     id<MTLComputePipelineState>  pso_h1_best_fast               = nil;
     id<MTLComputePipelineState>  pso_mtp_step_prep_h1_256       = nil;
     id<MTLComputePipelineState>  pso_qsa_prep_qkv_lanes         = nil;
@@ -2809,7 +2810,7 @@ static void m4_build_i8_prefill(q4h_engine_t *eng, q4_m4_state *s) {
         auto f = l ? [l newFunctionWithName:n] : nil; id<MTLComputePipelineState> p = f ? [eng->dev newComputePipelineStateWithFunction:f error:nil] : nil;
         return p && p.maxTotalThreadsPerThreadgroup >= 128 && p.threadExecutionWidth == 32 ? p : nil; };
     static const struct { int tp; NSString *tag; } dense[] = {{Q4_TYPE_Q5_K, @"q5_K"}, {Q4_TYPE_Q4_K, @"q4_K"}, {Q4_TYPE_IQ4_XS, @"iq4_xs"}, {Q4_TYPE_Q8_0, @"q8_0"}},
-        moe[] = {{Q4_TYPE_IQ2_XXS, @"iq2_xxs"}, {Q4_TYPE_IQ2_XS, @"iq2_xs"}, {Q4_TYPE_IQ2_S, @"iq2_s"}, {Q4_TYPE_IQ3_XXS, @"iq3_xxs"}, {Q4_TYPE_IQ3_S, @"iq3_s"}, {Q4_TYPE_IQ1_S, @"iq1_s"}, {Q4_TYPE_IQ1_M, @"iq1_m"}};
+        moe[] = {{Q4_TYPE_IQ2_XXS, @"iq2_xxs"}, {Q4_TYPE_IQ2_XS, @"iq2_xs"}, {Q4_TYPE_IQ2_S, @"iq2_s"}, {Q4_TYPE_IQ3_XXS, @"iq3_xxs"}, {Q4_TYPE_IQ3_S, @"iq3_s"}, {Q4_TYPE_IQ1_S, @"iq1_s"}, {Q4_TYPE_IQ1_M, @"iq1_m"}, {Q4_TYPE_Q4_K, @"q4_K"}, {Q4_TYPE_IQ4_XS, @"iq4_xs"}, {Q4_TYPE_Q3_K, @"q3_K"}, {Q4_TYPE_Q2_K, @"q2_K"}};
     if (s->i8_prefill & 14) {
         auto l = lib(kQ4DenseMetalSource, @"Q4_I8_DENSE"); s->pso_i8_quant = mk(l, @"i8_quant_f32"); s->pso_i8_dense = (s->i8_prefill & 2) ? mk(l, @"i8_dense_128_0") : nil;
         for (auto &t : dense) s->pso_i8_deq[t.tp] = mk(l, [@"i8_deq_w_" stringByAppendingString:t.tag]);
@@ -6828,10 +6829,41 @@ static void m4_q5k_row_f32(const uint8_t *p, float *y) {   // one 2,048-weight r
     }
 }
 
+static void m4_q6k_row_f32(const uint8_t *p, float *y) {   // one 2,048-weight Q6_K row (8 x 210 = 1,680 B)
+    for (int b = 0; b < Q4_D / 256; ++b, p += 210, y += 256) {
+        const uint8_t *ql = p;
+        const uint8_t *qh = p + 128;
+        const int8_t  *sc = (const int8_t *)(p + 192);
+        __fp16 dh;
+        memcpy(&dh, p + 208, 2);
+        const float d = (float)dh;
+        for (int n = 0; n < 2; ++n) {
+            const uint8_t *qlh = ql + n * 64;
+            const uint8_t *qhh = qh + n * 32;
+            const int8_t  *sch = sc + n * 8;
+            float *yh = y + n * 128;
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = (int)((qlh[l]      & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = (int)((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = (int)((qlh[l]      >> 4)  | (((qhh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = (int)((qlh[l + 32] >> 4)  | (((qhh[l] >> 6) & 3) << 4)) - 32;
+                yh[l +  0] = d * sch[is + 0] * q1;
+                yh[l + 32] = d * sch[is + 2] * q2;
+                yh[l + 64] = d * sch[is + 4] * q3;
+                yh[l + 96] = d * sch[is + 6] * q4;
+            }
+        }
+    }
+}
+
 static void m4_build_head1b(q4h_engine_t *eng, q4_m4_state *s, bool want) {
     const auto &h = s->lm_head;
-    if (!want || !h.valid || h.type != Q4_TYPE_Q5_K || h.K != Q4_D || h.N < M4_FULL_VOCAB || h.buf_idx >= s->dense_bufs.size() ||
-        !s->dense_bufs[h.buf_idx].contents || !s->pso_h1_rotate || !s->pso_h1_exact || !s->pso_h1_best || !s->pso_h1_best_draft) return;
+    const bool is_q5k = (h.type == Q4_TYPE_Q5_K);
+    const bool is_q6k = (h.type == Q4_TYPE_Q6_K);
+    id<MTLComputePipelineState> exact_pso = is_q6k ? s->pso_h1_exact_q6k : s->pso_h1_exact;
+    if (!want || !h.valid || (!is_q5k && !is_q6k) || h.K != Q4_D || h.N < M4_FULL_VOCAB || h.buf_idx >= s->dense_bufs.size() ||
+        !s->dense_bufs[h.buf_idx].contents || !s->pso_h1_rotate || !exact_pso || !s->pso_h1_best || !s->pso_h1_best_draft) return;
     for (int t = 1; t <= 8; ++t) if (!s->pso_h1_scan[t]) return;
     const double t0 = CFAbsoluteTimeGetCurrent();
     const uint32_t V = M4_FULL_VOCAB, Vd = M4_DRAFT_VOCAB;
@@ -6856,7 +6888,11 @@ static void m4_build_head1b(q4h_engine_t *eng, q4_m4_state *s, bool want) {
     dispatch_apply((V + 511) / 512, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
         float v[Q4_D];
         for (size_t r = b * 512; r < std::min<size_t>((b + 1) * 512, V); ++r) {
-            m4_q5k_row_f32(w + (size_t)ids[r] * 1408, v);
+            if (is_q6k) {
+                m4_q6k_row_f32(w + (size_t)ids[r] * 1680, v);
+            } else {
+                m4_q5k_row_f32(w + (size_t)ids[r] * 1408, v);
+            }
             for (int k = 0; k < Q4_D; ++k) if ((sg[k >> 3] >> (k & 7)) & 1) v[k] = -v[k];
             for (int n = 1; n < Q4_D; n <<= 1)
                 for (int i = 0; i < Q4_D; i += 2 * n)
@@ -6867,8 +6903,8 @@ static void m4_build_head1b(q4h_engine_t *eng, q4_m4_state *s, bool want) {
         }
     });
     s->head1b = true;
-    printf("[q4h_m4] two-stage output head on (1-bit shortlist %.1f MB, built in %.0f ms)\n", V * 264 / 1e6,
-           (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
+    printf("[q4h_m4] two-stage output head on (%s, 1-bit shortlist %.1f MB, built in %.0f ms)\n",
+           is_q6k ? "Q6_K" : "Q5_K", V * 264 / 1e6, (CFAbsoluteTimeGetCurrent() - t0) * 1e3);
 }
 
 // Pick each trunk row's token from the candidates in buf_smp into buf_am_out (where argmax would put it).
@@ -6907,8 +6943,12 @@ static void m4_encode_head1b(q4_m4_state *s, id<MTLComputeCommandEncoder> enc, i
         [enc dispatchThreadgroups:MTLSizeMake(128, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     m4_conc_barrier(enc);
-    if (draft && T == 1 && s->dec_h1_fast > 0 && s->pso_h1_exact_t1_256 != nil && s->pso_mtp_step_prep_h1_256 != nil) {
-        [enc setComputePipelineState:s->pso_h1_exact_t1_256];
+    const bool head_is_q6k = (s->lm_head.type == Q4_TYPE_Q6_K);
+    id<MTLComputePipelineState> exact_t1_pso  = head_is_q6k ? s->pso_h1_exact_t1_256_q6k : s->pso_h1_exact_t1_256;
+    id<MTLComputePipelineState> exact_all_pso = head_is_q6k ? s->pso_h1_exact_all_q6k    : s->pso_h1_exact_all;
+    id<MTLComputePipelineState> exact_pso     = head_is_q6k ? s->pso_h1_exact_q6k        : s->pso_h1_exact;
+    if (draft && T == 1 && s->dec_h1_fast > 0 && exact_t1_pso != nil && s->pso_mtp_step_prep_h1_256 != nil) {
+        [enc setComputePipelineState:exact_t1_pso];
         [enc setBuffer:s->dense_bufs[s->lm_head.buf_idx] offset:0 atIndex:0];
         [enc setBuffer:s->h1_ids offset:0 atIndex:1];       [enc setBuffer:s->h1_cand offset:0 atIndex:2];
         [enc setBuffer:s->buf_head_f32 offset:0 atIndex:3]; [enc setBuffer:s->h1_pv offset:0 atIndex:4];
@@ -6916,7 +6956,7 @@ static void m4_encode_head1b(q4_m4_state *s, id<MTLComputeCommandEncoder> enc, i
         [enc dispatchThreadgroups:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
-    [enc setComputePipelineState:sample ? s->pso_h1_exact_all : s->pso_h1_exact];
+    [enc setComputePipelineState:sample ? exact_all_pso : exact_pso];
     [enc setBuffer:s->dense_bufs[s->lm_head.buf_idx] offset:0 atIndex:0];
     [enc setBuffer:s->h1_ids offset:0 atIndex:1];       [enc setBuffer:s->h1_cand offset:0 atIndex:2];
     [enc setBuffer:s->buf_head_f32 offset:0 atIndex:3]; [enc setBuffer:sample ? s->buf_smp : s->h1_pv offset:0 atIndex:4];
@@ -9267,7 +9307,8 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
         s->pso_m3u_grp_pf     = mk_moe(@"moe_group_prefill_m3u");
         s->pso_m3u_grp4_f16   = mk_moe(@"moe_group_chunk4_f16_m3u");
         static const struct { int tp; const char *tag; } m3u_types[] = {
-            {Q4_TYPE_Q4_K, "q4_K"}, {Q4_TYPE_IQ2_XXS, "iq2_xxs"}, {Q4_TYPE_IQ2_XS, "iq2_xs"},
+            {Q4_TYPE_Q4_K, "q4_K"}, {Q4_TYPE_IQ4_XS, "iq4_xs"}, {Q4_TYPE_Q3_K, "q3_K"}, {Q4_TYPE_Q2_K, "q2_K"},
+            {Q4_TYPE_IQ2_XXS, "iq2_xxs"}, {Q4_TYPE_IQ2_XS, "iq2_xs"},
             {Q4_TYPE_IQ2_S, "iq2_s"}, {Q4_TYPE_IQ3_XXS, "iq3_xxs"}, {Q4_TYPE_IQ3_S, "iq3_s"},
             {Q4_TYPE_IQ1_S, "iq1_s"}, {Q4_TYPE_IQ1_M, "iq1_m"}};
         const char *m3u_s40_env = getenv("Q4H_M3U_MOE_STR40");
@@ -9667,18 +9708,20 @@ bool q4h_m4_init_hybrid_configured(q4h_engine_t *eng, int max_ctx, uint64_t ane_
     }
     s->pso_argmax_s1          = mk("argmax_f32_s1");
     s->pso_argmax_s2          = mk("argmax_f32_s2");
-    s->pso_smp = mk("q4_sample_kernel"); s->pso_smp_cands = mk("q4_sample_cands"); s->pso_h1_exact_all = mk("h1_exact_all");
+    s->pso_smp = mk("q4_sample_kernel"); s->pso_smp_cands = mk("q4_sample_cands");
+    s->pso_h1_exact_all = mk("h1_exact_all"); s->pso_h1_exact_all_q6k = mk("h1_exact_all_q6k");
     {
         const char *h1 = getenv("Q4H_HEAD1B");
         // Enabled on resident Macs, 12 GB+ iOS NAX (A19/A20 Duo @ 4,416 MiB SLRU), and 8 GB iOS A17/A18 (@ 1,920 MiB SLRU):
         // cuts HeadWall 4-5x (30 -> 6.4 ms on A17 Pro) when paired with -128 MiB compensated SLRU.
         s->head1b_want = h1 ? atoi(h1) != 0 : (s->resident_decode_opt || s->ios_decode_opt);
         if (s->head1b_want) {
-            s->pso_h1_rotate = mk("h1_rotate"); s->pso_h1_exact = mk("h1_exact");
+            s->pso_h1_rotate = mk("h1_rotate"); s->pso_h1_exact = mk("h1_exact"); s->pso_h1_exact_q6k = mk("h1_exact_q6k");
             s->pso_h1_best = mk("h1_best"); s->pso_h1_best_draft = mk("h1_best_draft");
             if (s->dec_h1_fast > 0) {
                 s->pso_h1_rotate_fast       = mk("h1_rotate_fast");
                 s->pso_h1_exact_t1_256      = mk("h1_exact_t1_256");
+                s->pso_h1_exact_t1_256_q6k  = mk("h1_exact_t1_256_q6k");
                 s->pso_h1_best_fast         = mk("h1_best_fast");
                 s->pso_mtp_step_prep_h1_256 = mk("mtp_step_prep_gpu_h1_256_kernel");
             }

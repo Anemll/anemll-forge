@@ -3202,6 +3202,9 @@ q4h_engine_t *q4h_init(
         struct moe_type_entry { uint32_t tp; const char *tag; };
         const moe_type_entry entries[] = {
             { Q4_TYPE_Q4_K,    "q4_K"    },
+            { Q4_TYPE_IQ4_XS,  "iq4_xs"  },
+            { Q4_TYPE_Q3_K,    "q3_K"    },
+            { Q4_TYPE_Q2_K,    "q2_K"    },
             { Q4_TYPE_IQ2_XXS, "iq2_xxs" },
             { Q4_TYPE_IQ2_XS,  "iq2_xs"  },
             { Q4_TYPE_IQ2_S,   "iq2_s"   },
