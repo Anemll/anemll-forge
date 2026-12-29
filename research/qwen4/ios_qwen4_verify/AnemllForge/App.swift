@@ -15,6 +15,28 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
     nonisolated(unsafe) static var cliBenchStarted = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let env = ProcessInfo.processInfo.environment
+        let headlessServer = env["ANEMLL_SERVER_MODE"] == "1" && env["ANEMLL_GUI"] != "1"
+        if headlessServer {
+            // Headless Server Mode (launcher script): LSUIElement keeps the app an agent from
+            // launch (which is also what lets a direct-exec launch create the SwiftUI scene);
+            // hide the window once the HTTP server reports that it is listening.
+            NSApp.setActivationPolicy(.accessory)
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(serverDidStartListening),
+                name: .anemllServerListening,
+                object: nil
+            )
+        } else {
+            // Normal GUI launch and ANEMLL_GUI=1: promote the LSUIElement agent to a regular
+            // Dock/menu-bar app and bring it to the front once the run loop is up.
+            NSApp.setActivationPolicy(.regular)
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.isVisible })?.makeKeyAndOrderFront(nil)
+            }
+        }
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-hybrid_full") && args.contains("-autoexit") && !Self.cliBenchStarted {
             Self.cliBenchStarted = true
@@ -30,8 +52,18 @@ final class AnemllForgeMacAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func serverDidStartListening() {
+        NSApp.setActivationPolicy(.accessory)
+        for window in NSApp.windows {
+            window.setFrame(NSRect(x: 32000, y: 32000, width: 1, height: 1), display: false)
+            window.orderOut(nil)
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
+        let env = ProcessInfo.processInfo.environment
+        if env["ANEMLL_SERVER_MODE"] == "1" && env["ANEMLL_GUI"] != "1" { return false }
+        return !ProcessInfo.processInfo.arguments.contains("-hybrid_full")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
