@@ -151,11 +151,27 @@ final class HybridChatViewModel: ObservableObject {
         HardwareProfile.current().selectableContextOptions
     }
 
+    /// Context options valid for a KV cache format: below 30 GB, 128K (131072) requires KV8 —
+    /// FP16 KV at 128K would leave no SLRU headroom on 16 GB Macs.
+    nonisolated static func selectableContextOptions(for kv: HybridKVCacheFormat) -> [Int] {
+        let hw = HardwareProfile.current()
+        let options = hw.selectableContextOptions
+        if hw.physicalRamGB < 30.0 && kv != .kv8 {
+            return options.filter { $0 < 131072 }
+        }
+        return options
+    }
+
     @Published var maxContextTokens: Int = {
         let saved = UserDefaults.standard.integer(forKey: "q4_ane_max_ctx")
-        var allowed = HybridChatViewModel.selectableContextOptions
+        let hw = HardwareProfile.current()
+        let savedKv = UserDefaults.standard.string(forKey: "q4_kv_cache_format")
+            .flatMap(HybridKVCacheFormat.init(rawValue:))
+            ?? ((hw.physicalRamGB < 10.0) ? .kv8 : .fp16)
+        var allowed = HybridChatViewModel.selectableContextOptions(for: savedKv)
         allowed.append(5120)
         if allowed.contains(saved) { return saved }
+        if let maxAllowed = allowed.max(), saved > maxAllowed { return maxAllowed }
         return 16384 // Lazy mmap QSA KV (22 MiB/1K only when filled; 0 MB extra on short chats!)
     }()
     @Published var kvCacheFormat: HybridKVCacheFormat = {
@@ -810,12 +826,19 @@ final class HybridChatViewModel: ObservableObject {
         reloadIfNeeded: Bool
     ) {
         let clampedRam = max(minSelectableTotalRamGB, min(maxSelectableTotalRamGB, (newTargetGB * 4.0).rounded() / 4.0))
-        var allowedCtx = Self.selectableContextOptions
+        let effKvFmt = newKvFormat ?? kvCacheFormat
+        var allowedCtx = Self.selectableContextOptions(for: effKvFmt)
         allowedCtx.append(5120)
-        let validCtx = allowedCtx.contains(newMaxCtx) ? newMaxCtx : 16384
+        let validCtx: Int
+        if allowedCtx.contains(newMaxCtx) {
+            validCtx = newMaxCtx
+        } else if let maxAllowed = allowedCtx.max(), newMaxCtx > maxAllowed {
+            validCtx = maxAllowed
+        } else {
+            validCtx = 16384
+        }
         let clampedOut = (newMaxOut == 0) ? 0 : max(128, min(validCtx, newMaxOut))
         let clampedPrefetch = max(0, min(3, newPreemptPrefetchMode ?? preemptPrefetchMode))
-        let effKvFmt = newKvFormat ?? kvCacheFormat
         let effInt8Prefill = newNaxInt8Prefill ?? naxInt8Prefill
 
         let needsEngineReload = (abs(clampedRam - targetTotalRamGB) > 0.01) || (validCtx != maxContextTokens)
@@ -5930,7 +5953,7 @@ private struct RamBudgetSheet: View {
                 }
 
                 Section {
-                    let ctxOpts = HybridChatViewModel.selectableContextOptions
+                    let ctxOpts = HybridChatViewModel.selectableContextOptions(for: draftKvFormat)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: min(ctxOpts.count, 5)), spacing: 6) {
                         ForEach(ctxOpts, id: \.self) { ctx in
                             Button("\(ctx / 1024)K") {
@@ -5948,6 +5971,13 @@ private struct RamBudgetSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .onChange(of: draftKvFormat) { _, newKv in
+                        let opts = HybridChatViewModel.selectableContextOptions(for: newKv)
+                        if !opts.contains(draftMaxCtx), let maxCtx = opts.max() {
+                            draftMaxCtx = maxCtx
+                            if draftMaxOut > maxCtx { draftMaxOut = maxCtx }
+                        }
+                    }
                     HStack {
                         Text("Max QSA KV Cache (Lazy mmap · \(draftKvFormat.label))")
                             .font(.subheadline).foregroundColor(.secondary)
@@ -5960,7 +5990,7 @@ private struct RamBudgetSheet: View {
                     Text("Context Window (No ANE Recompile Needed)")
                 } footer: {
                     #if os(macOS)
-                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). 96K unlocks on 24 GB+ Macs and 128K unlocks on 32 GB+ Macs.")
+                    Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). 96K unlocks on 22 GB+ Macs and 128K unlocks on 15 GB+ Macs with KV8.")
                     #else
                     Text("QSA KV uses lazy demand-paged mmap (0 MB wired for unused positions; 22 MiB per 1K filled tokens). Above 16K, KV cache and MoE SLRU dynamically share RAM as context actually grows — keeping full SLRU speed in the first 16K–32K and reclaiming 100% on Reset.")
                     #endif

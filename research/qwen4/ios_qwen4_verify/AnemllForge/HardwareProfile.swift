@@ -355,7 +355,9 @@ struct HardwareProfile: Sendable {
         #if os(macOS)
         var opts = [8192, 16384, 32768, 49152, 65536]
         if physGB >= 22.0 { opts.append(98304) }
-        if physGB >= 30.0 { opts.append(131072) }
+        // 128K: KV8 footprint is lazy mmap (11.17 KiB/tok) and shares RAM with SLRU above 16K,
+        // so a 16 GB Mac can select 131072 as long as KV8 is used (FP16 would floor the SLRU keep ratio).
+        if physGB >= 15.0 { opts.append(131072) }
         contexts = opts
         #else
         if hasExpandedIpadMem {
