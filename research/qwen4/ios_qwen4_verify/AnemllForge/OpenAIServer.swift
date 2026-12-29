@@ -115,7 +115,10 @@ enum OpenAIServerHelpers {
         return collapsed.isEmpty ? "forge" : collapsed
     }
 
-    static var modelId: String { "qwen4-35b-a3b-\(deviceSlug)" }
+    static var modelId: String {
+        if let custom = ProcessInfo.processInfo.environment["ANEMLL_MODEL_ID"], !custom.isEmpty { return custom }
+        return "qwen4-35b-a3b-\(deviceSlug)"
+    }
     static var providerId: String { "anemll-\(deviceSlug)" }
 
     static func primaryLanIPv4() -> String? {
