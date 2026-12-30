@@ -642,6 +642,11 @@ private final class StreamingOutputSplitter: @unchecked Sendable {
     }
 }
 
+extension Notification.Name {
+    /// Posted once the local OpenAI HTTP server is listening (used by headless Server Mode).
+    static let anemllServerListening = Notification.Name("anemll.serverListening")
+}
+
 // MARK: - Anemll Local OpenAI Server Controller
 
 @MainActor
@@ -872,6 +877,7 @@ final class AnemllServerController: ObservableObject {
                     switch state {
                     case .ready:
                         self.isListening = true
+                        NotificationCenter.default.post(name: .anemllServerListening, object: nil)
                         self.lastError = nil
                         self.refreshNetworkInfo()
                         let bindDesc = self.allowLanAccess ? "0.0.0.0:\(self.port) (LAN)" : "127.0.0.1:\(self.port) (Localhost)"
