@@ -2359,6 +2359,9 @@ actor Qwen4HybridSession {
         return (true, pos, ms)
     }
 
+    /// Upper bound for the on-disk `q4_prefix_cache` directory (oldest entries evicted first).
+    private static let prefixCacheMaxTotalBytes: Int64 = 8 * 1024 * 1024 * 1024
+
     /// Ensures an invariant prefix string (e.g. Qwen4 Agent system prompt + 4 core tools + skill index)
     /// is loaded into live GDN+QSA+PLE state — restoring from NVMe `.q4state` in ~15 ms on cache hit,
     /// or prefilling once and atomically saving `.q4state` on cache miss.
@@ -2392,15 +2395,25 @@ actor Qwen4HybridSession {
         let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3
         print(String(format: "[Q4PrefixCache] MISS %@ (prefilled %d tok in %.1f ms, saved=%d)", fileURL.lastPathComponent, pos, ms, saved ? 1 : 0))
 
-        if !noCacheMut, let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+        if !noCacheMut, let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles]) {
             let states = files.filter { $0.pathExtension == "q4state" }
-            if states.count > 4 {
-                let sorted = states.sorted {
-                    let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    return d0 > d1
+            let sorted = states.sorted {
+                let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d0 > d1
+            }
+            // Greedy newest-first packing: keep the newest entry plus up to 3 older entries that still
+            // fit under the total size cap (entries are distinct prefix hashes, not versions of one file).
+            // A newer entry that does not fit is removed while smaller older entries may still be kept;
+            // entries beyond the 4-entry cap are always removed.
+            var totalBytes: Int64 = 0
+            for (idx, stale) in sorted.enumerated() {
+                let bytes = Int64((try? stale.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                if idx >= 4 || (idx > 0 && totalBytes + bytes > Self.prefixCacheMaxTotalBytes) {
+                    try? fm.removeItem(at: stale)
+                } else {
+                    totalBytes += bytes
                 }
-                for stale in sorted.dropFirst(4) { try? fm.removeItem(at: stale) }
             }
         }
         return (false, pos, ms)
