@@ -40,6 +40,183 @@ func hybridAvailMemMBPublic() -> Double {
     PlatformMemory.availableMemoryMB()
 }
 
+// MARK: - Experiment B: pressure-aware auto RAM ceiling at boot (opt-in: Q4H_AUTO_RAM_CEIL=1)
+
+struct AutoRamCeilInfo: Sendable {
+    let configuredMiB: Int
+    let appliedMiB: Int
+    let availableMB: Double          // legacy free+inactive+purgeable figure (decimal MB), kept for compatibility
+    let availablePressureMiB: Double // pressure-aware engine-available figure (MiB)
+    let headroomMB: Double
+    let targetTotalRamGB: Double
+    let clamped: Bool
+    let floorHit: Bool
+    let physicalMiB: Double
+    let freeMiB: Double
+    let speculativeMiB: Double
+    let activeMiB: Double
+    let inactiveMiB: Double
+    let wiredMiB: Double
+    let purgeableMiB: Double
+    let compressorMiB: Double
+    let internalMiB: Double
+    let swapUsedMiB: Double
+    let pressureLevel: Int32
+}
+
+private let autoRamCeilLock = NSLock()
+nonisolated(unsafe) private var g_autoRamCeilInfo: AutoRamCeilInfo?
+
+/// Snapshot of the last boot-time auto RAM ceiling decision (nil when the env gate is off).
+func hybridAutoRamCeilInfo() -> AutoRamCeilInfo? {
+    autoRamCeilLock.withLock { g_autoRamCeilInfo }
+}
+
+/// Pressure-aware system memory snapshot in MiB (page counts from host_statistics64 HOST_VM_INFO64,
+/// physical RAM from hw.memsize, swap from vm.swapusage, pressure level from kern.memorystatus_vm_pressure_level).
+/// Why not free+inactive+purgeable ("avail_mb")? Anonymous hogs land in inactive/active pages and stay
+/// "reclaimable" under that formula unless the OS swaps/compresses them, so a 10 GiB hog still reported
+/// ~6.3 GB avail. Anonymous resident pages are tracked by internal_page_count; physical memory actually
+/// consumed by anonymous memory = internal_page_count + compressor_page_count (compressed anon) + wire_count.
+/// Pressure-aware engine-available therefore = physical - wired - compressor - internal (file-backed cache
+/// pages in active/inactive are reclaimable and deliberately treated as available). Swap used and the kernel
+/// pressure level are recorded; sustained swapping cannot be mistaken for free RAM because the hog's resident
+/// or compressed footprint is subtracted directly.
+struct AutoRamPressureSnapshot: Sendable {
+    let physicalMiB: Double
+    let freeMiB: Double
+    let speculativeMiB: Double
+    let activeMiB: Double
+    let inactiveMiB: Double
+    let wiredMiB: Double
+    let purgeableMiB: Double
+    let compressorMiB: Double
+    let internalMiB: Double
+    let swapTotalMiB: Double
+    let swapUsedMiB: Double
+    let pressureLevel: Int32
+    var availablePressureMiB: Double {
+        max(0.0, physicalMiB - wiredMiB - compressorMiB - internalMiB)
+    }
+}
+
+func hybridPressureSnapshot() -> AutoRamPressureSnapshot {
+    let physicalMiB: Double = {
+        var bytes: UInt64 = 0
+        var sz = MemoryLayout<UInt64>.size
+        if sysctlbyname("hw.memsize", &bytes, &sz, nil, 0) == 0, bytes > 0 {
+            return Double(bytes) / 1_048_576.0
+        }
+        return Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576.0
+    }()
+    var vm = vm_statistics64_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &vm) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    let pageMiB = kr == KERN_SUCCESS ? Double(vm_kernel_page_size) / 1_048_576.0 : 0.0
+    func p(_ v: UInt32) -> Double { Double(v) * pageMiB }
+    var swapTotalMiB = 0.0
+    var swapUsedMiB = 0.0
+    var xsu = xsw_usage()
+    var xsz = MemoryLayout<xsw_usage>.size
+    if sysctlbyname("vm.swapusage", &xsu, &xsz, nil, 0) == 0 {
+        swapTotalMiB = Double(xsu.xsu_total) / 1_048_576.0
+        swapUsedMiB = Double(xsu.xsu_used) / 1_048_576.0
+    }
+    var level: Int32 = 0
+    var lsz = MemoryLayout<Int32>.size
+    if sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &lsz, nil, 0) != 0 { level = 0 }
+    return AutoRamPressureSnapshot(
+        physicalMiB: physicalMiB,
+        freeMiB: p(vm.free_count),
+        speculativeMiB: p(vm.speculative_count),
+        activeMiB: p(vm.active_count),
+        inactiveMiB: p(vm.inactive_count),
+        wiredMiB: p(vm.wire_count),
+        purgeableMiB: p(vm.purgeable_count),
+        compressorMiB: p(vm.compressor_page_count),
+        internalMiB: p(vm.internal_page_count),
+        swapTotalMiB: swapTotalMiB,
+        swapUsedMiB: swapUsedMiB,
+        pressureLevel: level
+    )
+}
+
+/// Clamps the boot SLRU/cache budget to what fits in pressure-aware available RAM after headroom.
+/// Env gates: opt-in — enabled only when Q4H_AUTO_RAM_CEIL=1 (or on/true). When unset, 0, off or
+/// false the gate is off (returns configuredMiB untouched, no log, no /health field).
+/// Q4H_AUTO_RAM_HEADROOM_MB overrides the headroom (default 2560 MiB = 1280 MiB Metal scratch/activation headroom
+/// required by the engine + 1024 MiB fixed engine base (MTP 432 + small_weights 490 + GDN 88, engine.mm:3402)
+/// + 256 MiB boot margin); Q4H_AUTO_RAM_CEIL_MIN_MIB overrides the 1280 MiB engine floor.
+/// Clamp is downward-only: it compares configured SLRU MiB against pressureAvailable - headroom and never raises it.
+/// The formula is deliberately conservative: it treats compressible anonymous memory as unavailable (it is not
+/// "free RAM"), so it can clamp earlier than the OS would; that is the intended direction.
+/// When the computed safe value falls below the floor, the floor is still applied and a separate WARNING line is
+/// logged plus `floor_hit=true` in /health, because the boot can still swap under that pressure.
+/// Measured on this branch (M4 16 GB, ctx 131072, KV8, configured SLRU 4032 MiB):
+/// idle -> pressure_avail 11,107 MiB, safe 8,547 -> no clamp; 5.5 GiB anonymous hog ->
+/// pressure_avail 5,863 MiB, safe 3,303 -> clamped to 3,264 MiB (floor_hit=false);
+/// 7 GiB hog -> pressure_avail 3,835 MiB, safe 1,275 -> floor 1,280 MiB with a separate WARN
+/// and floor_hit=true. Legacy free+inactive+purgeable stayed ~6.8-9.5 GB in those states
+/// (still reported as avail_mb).
+func hybridApplyAutoRamCeil(configuredMiB: Int, targetTotalRamGB: Double) -> Int {
+    let gate = getenv("Q4H_AUTO_RAM_CEIL").map { String(cString: $0).lowercased() }
+    if !(gate == "1" || gate == "on" || gate == "true") {
+        autoRamCeilLock.withLock { g_autoRamCeilInfo = nil }
+        return configuredMiB
+    }
+    let headroomMB: Double = {
+        if let h = getenv("Q4H_AUTO_RAM_HEADROOM_MB"), let v = Double(String(cString: h)), v >= 0 { return v }
+        return 2560.0
+    }()
+    let floorMiB: Int = {
+        if let m = getenv("Q4H_AUTO_RAM_CEIL_MIN_MIB"), let v = Int(String(cString: m)), v > 0 { return v }
+        return 1280
+    }()
+    let legacyAvailMB = hybridAvailMemMBPublic()
+    let snap = hybridPressureSnapshot()
+    let availMB = snap.availablePressureMiB
+    let safeRaw = availMB - headroomMB
+    var applied = configuredMiB
+    var clamped = false
+    var floorHit = false
+    if availMB > 0 && safeRaw < Double(configuredMiB) {
+        let rounded = Int((safeRaw / 64.0).rounded(.down)) * 64
+        let effectiveFloor = min(floorMiB, configuredMiB)
+        floorHit = rounded < effectiveFloor
+        let clampedMiB = max(effectiveFloor, min(configuredMiB, rounded))
+        if clampedMiB < configuredMiB {
+            applied = clampedMiB
+            clamped = true
+            print(String(format: "[AUTO-RAM-CEIL] WARNING: configured RAM target %.2f GB (SLRU %d MiB) exceeds safe boot ceiling: pressure_avail=%.0f MiB - headroom=%.0f MiB -> applied SLRU %d MiB (clamped -%d MiB)", targetTotalRamGB, configuredMiB, availMB, headroomMB, applied, configuredMiB - applied))
+        }
+        if floorHit {
+            print(String(format: "[AUTO-RAM-CEIL] WARNING: floor hit: safe %.0f MiB is below the floor %d MiB -> applied SLRU %d MiB; boot may still swap under this pressure", safeRaw, effectiveFloor, applied))
+        }
+    }
+    let prefix = clamped ? "WARN" : "OK"
+    print(String(format: "[AUTO-RAM-CEIL] %@ pressure_avail=%.0f MiB (phys=%.0f wired=%.0f comp=%.0f internal=%.0f free=%.0f spec=%.0f active=%.0f inactive=%.0f purge=%.0f swap_used=%.0f level=%d) - headroom=%.0f = safe %.0f MiB; legacy_avail=%.0f MiB; configured SLRU %d MiB -> applied %d MiB clamped=%@",
+                 prefix, availMB, snap.physicalMiB, snap.wiredMiB, snap.compressorMiB, snap.internalMiB,
+                 snap.freeMiB, snap.speculativeMiB, snap.activeMiB, snap.inactiveMiB, snap.purgeableMiB,
+                 snap.swapUsedMiB, snap.pressureLevel, headroomMB, safeRaw, legacyAvailMB, configuredMiB, applied, clamped ? "true" : "false"))
+    fflush(stdout)
+    autoRamCeilLock.withLock {
+        g_autoRamCeilInfo = AutoRamCeilInfo(configuredMiB: configuredMiB, appliedMiB: applied,
+                                            availableMB: legacyAvailMB, availablePressureMiB: availMB,
+                                            headroomMB: headroomMB, targetTotalRamGB: targetTotalRamGB, clamped: clamped, floorHit: floorHit,
+                                            physicalMiB: snap.physicalMiB, freeMiB: snap.freeMiB,
+                                            speculativeMiB: snap.speculativeMiB, activeMiB: snap.activeMiB,
+                                            inactiveMiB: snap.inactiveMiB, wiredMiB: snap.wiredMiB,
+                                            purgeableMiB: snap.purgeableMiB, compressorMiB: snap.compressorMiB,
+                                            internalMiB: snap.internalMiB, swapUsedMiB: snap.swapUsedMiB,
+                                            pressureLevel: snap.pressureLevel)
+    }
+    return applied
+}
+
 struct PrefillProgress: Sendable {
     let doneTokens: Int
     let totalTokens: Int

@@ -1328,7 +1328,7 @@ final class AnemllServerController: ObservableObject {
                     .replacingOccurrences(of: "40L ANE ShExp", with: targetSh)
                     .replacingOccurrences(of: "GPU ShExp", with: targetSh)
             }()
-            sendJSON(conn: conn, status: 200, statusText: "OK", obj: [
+            var healthObj: [String: Any] = [
                 "status": statusStr,
                 "model": OpenAIServerHelpers.modelId,
                 "model_release": "qwen4-35b-a3b-v\(appVersion)",
@@ -1370,7 +1370,26 @@ final class AnemllServerController: ObservableObject {
                 "prefill_live": prefillLiveObj,
                 "decode": decodeObj,
                 "decode_live": decodeLiveObj,
-            ])
+            ]
+            if let ceil = hybridAutoRamCeilInfo() {
+                healthObj["auto_ram_ceil"] = [
+                    "enabled": true,
+                    "configured_mib": ceil.configuredMiB,
+                    "applied_mib": ceil.appliedMiB,
+                    "available_mb": ceil.availableMB.rounded(),
+                    "available_pressure_mb": ceil.availablePressureMiB.rounded(),
+                    "headroom_mb": ceil.headroomMB,
+                    "target_total_ram_gb": ceil.targetTotalRamGB,
+                    "clamped": ceil.clamped,
+                    "floor_hit": ceil.floorHit,
+                    "wired_mb": ceil.wiredMiB.rounded(),
+                    "compressor_mb": ceil.compressorMiB.rounded(),
+                    "internal_mb": ceil.internalMiB.rounded(),
+                    "swap_used_mb": ceil.swapUsedMiB.rounded(),
+                    "pressure_level": Int(ceil.pressureLevel),
+                ] as [String: Any]
+            }
+            sendJSON(conn: conn, status: 200, statusText: "OK", obj: healthObj)
             await MainActor.run {
                 self.appendLog(method: "GET", path: normPath, status: 200, summary: "status=\(statusStr) pos=\(livePos)/\(snapshot.maxCtx)")
             }
