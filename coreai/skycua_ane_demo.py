@@ -895,7 +895,7 @@ function pgRender() {
   pgCanvas.height = pgImg.naturalHeight;
   pgCtx.drawImage(pgImg, 0, 0);
   if (pgLastRes) {
-    if (document.getElementById("pgHeat").checked && pgLastRes.heatmap) {
+    if (document.getElementById("pgHeat").checked && pgLastRes.heatmap && pgLastRes.point) {
       drawHeatmap(pgCtx, pgLastRes.heatmap, pgCanvas.width, pgCanvas.height, 0.5);
     }
     if (pgLastRes.point) {
@@ -904,19 +904,24 @@ function pgRender() {
       drawCursorAndRipple(pgCtx, px, py, "#38bdf8", 0.55);
     }
     if (pgLastRes.typed_text) {
-      const txt = `type("${pgLastRes.typed_text}")`;
+      const txt = `⌨  ${pgLastRes.kind}("${pgLastRes.typed_text}")`;
       pgCtx.save();
-      pgCtx.font = "700 22px -apple-system, sans-serif";
-      const tw = pgCtx.measureText(txt).width + 32;
-      pgCtx.fillStyle = "rgba(8, 15, 29, 0.92)";
+      pgCtx.font = "800 28px -apple-system, sans-serif";
+      const tw = pgCtx.measureText(txt).width + 48;
+      const bx = pgCanvas.width / 2 - tw / 2;
+      const by = Math.min(92, pgCanvas.height * 0.16);
+      pgCtx.shadowColor = "rgba(52, 211, 153, 0.55)";
+      pgCtx.shadowBlur = 20;
+      pgCtx.fillStyle = "rgba(7, 14, 28, 0.94)";
       pgCtx.beginPath();
-      pgCtx.roundRect(pgCanvas.width / 2 - tw / 2, pgCanvas.height - 76, tw, 48, 12);
+      pgCtx.roundRect(bx, by, tw, 60, 14);
       pgCtx.fill();
+      pgCtx.shadowBlur = 0;
       pgCtx.strokeStyle = "#34d399";
-      pgCtx.lineWidth = 2;
+      pgCtx.lineWidth = 3;
       pgCtx.stroke();
       pgCtx.fillStyle = "#34d399";
-      pgCtx.fillText(txt, pgCanvas.width / 2 - tw / 2 + 16, pgCanvas.height - 44);
+      pgCtx.fillText(txt, bx + 24, by + 40);
       pgCtx.restore();
     }
   }
