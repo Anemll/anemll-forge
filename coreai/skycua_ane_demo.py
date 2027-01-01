@@ -76,7 +76,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SkyCUA-27B · Apple M6 ANE (3-bit VQ + ANE Vision)</title>
+<title>SkyCUA-27B · __MODE_TAG__ (3-bit VQ + ANE Vision)</title>
 <style>
   :root {
     --bg: #070b14;
@@ -348,15 +348,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <header>
   <div class="brand">
     <h1>SkyCUA-27B</h1>
-    <span class="pill">Apple M6 ANE · 3-bit VQ</span>
+    <span class="pill">__MODE_TAG__ · 3-bit VQ</span>
     <span class="pill green">INT8 ANE Vision · Mode 2</span>
+    <span id="pfxPill" class="pill">Prefix Cache · Ready</span>
   </div>
   <nav>
     <button class="tab-btn active" data-tab="clickgrid">Click Grid (16×16)</button>
     <button class="tab-btn" data-tab="whac">Whac-A-Mole</button>
     <button class="tab-btn" data-tab="playground">Desktop / Web / Mobile</button>
   </nav>
-  <div class="badge-status"><span id="statusDot" class="dot"></span><span id="statusText">ANE Ready</span></div>
+  <div class="badge-status"><span id="statusDot" class="dot"></span><span id="statusText">__MODE_SHORT__ Ready</span></div>
 </header>
 
 <main>
@@ -415,7 +416,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="stat"><div class="label">Score</div><div id="wmScore" class="value green">0</div></div>
           <div class="stat"><div class="label">Hits</div><div id="wmHits" class="value sky">0 / 0</div></div>
           <div class="stat"><div class="label">Combo</div><div id="wmCombo" class="value amber">0×</div></div>
-          <div class="stat"><div class="label">Avg ANE Step</div><div id="wmReact" class="value">—</div></div>
+          <div class="stat"><div class="label">Avg Step</div><div id="wmReact" class="value">—</div></div>
+          <div class="stat"><div class="label">Last Split</div><div id="wmSplit" class="value" style="font-size:15px;padding-top:6px;">—</div></div>
         </div>
       </div>
     </div>
@@ -480,9 +482,18 @@ document.querySelectorAll(".tab-btn").forEach(btn => {
   });
 });
 
-// Shared ANE API call
+// Shared inference API call
+function canvasToInferUrl(srcCanvas, targetW, targetH) {
+  const off = document.createElement("canvas");
+  off.width = targetW;
+  off.height = targetH;
+  const octx = off.getContext("2d");
+  octx.drawImage(srcCanvas, 0, 0, targetW, targetH);
+  return off.toDataURL("image/png");
+}
+
 async function inferANE(dataUrl, goal, domain) {
-  setBusy(true, "ANE Vision + 27B VQ3...");
+  setBusy(true, "__MODE_SHORT__ + ANE Vision...");
   try {
     const r = await fetch("/api/act", {
       method: "POST",
@@ -491,6 +502,11 @@ async function inferANE(dataUrl, goal, domain) {
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || "Inference failed");
+    const pfxPill = document.getElementById("pfxPill");
+    if (pfxPill && j.prefix_len) {
+      pfxPill.textContent = j.prefix_hit ? `Prefix HIT (${j.prefix_len}t)` : `Prefix COLD (${j.prefix_len}t)`;
+      pfxPill.className = j.prefix_hit ? "pill green" : "pill";
+    }
     setBusy(false, `Done in ${(j.total_ms / 1000).toFixed(2)}s`);
     return j;
   } catch (e) {
@@ -614,9 +630,9 @@ function cgUpdateHud(lastRes = null) {
 }
 
 async function cgDoStep() {
-  // Capture clean board WITHOUT previous cursor/heatmap
+  // Capture clean board WITHOUT previous cursor/heatmap (448x448 fits n1024 ViT + 2 Hybrid 128-tok pairs!)
   cgRender(false);
-  const dataUrl = cgCanvas.toDataURL("image/png");
+  const dataUrl = canvasToInferUrl(cgCanvas, 448, 448);
   const res = await inferANE(dataUrl, "Click the blue highlighted square on the grid", "grounding");
   cgState.tries++;
   cgState.totalMs += res.total_ms;
@@ -636,7 +652,7 @@ async function cgDoStep() {
   }
   cgRender(true);
   cgUpdateHud(res);
-  await new Promise(r => setTimeout(r, 420));
+  await new Promise(r => setTimeout(r, 150));
   cgSpawn();
   cgRender(true);
 }
@@ -724,7 +740,7 @@ function wmRender(showOverlays = true) {
   wmCtx.fill();
   wmCtx.fillStyle = "#38bdf8";
   wmCtx.font = "700 15px -apple-system, sans-serif";
-  wmCtx.fillText("WHAC-A-MOLE · M6 ANE", 34, 42);
+  wmCtx.fillText("WHAC-A-MOLE · __MODE_SHORT__", 34, 42);
   wmCtx.fillStyle = "#fbbf24";
   wmCtx.fillText(`SCORE ${wmState.score}`, 350, 42);
   wmCtx.fillStyle = "#34d399";
@@ -789,17 +805,21 @@ function wmRender(showOverlays = true) {
   }
 }
 
-function wmUpdateHud() {
+function wmUpdateHud(lastRes = null) {
   document.getElementById("wmScore").textContent = String(wmState.score);
   document.getElementById("wmHits").textContent = `${wmState.hits} / ${wmState.tries}`;
   document.getElementById("wmCombo").textContent = `${wmState.combo}×`;
   const avg = wmState.tries ? wmState.totalMs / wmState.tries : 0;
   document.getElementById("wmReact").textContent = avg ? `${(avg / 1000).toFixed(2)}s` : "—";
+  if (lastRes) {
+    document.getElementById("wmSplit").textContent = `ViT ${Math.round(lastRes.vis_ms)}ms · LLM ${(lastRes.prefill_ms / 1000).toFixed(2)}s`;
+  }
 }
 
 async function wmDoStep() {
   wmRender(false);
-  const dataUrl = wmCanvas.toDataURL("image/png");
+  // 480x300 fits n1024 ViT (~115ms) + 2 Hybrid 128-tok pairs (~500ms) while keeping display crisp at 768x480
+  const dataUrl = canvasToInferUrl(wmCanvas, 480, 300);
   const res = await inferANE(dataUrl, "Click the mole popping out of the hole", "grounding");
   wmState.tries++;
   wmState.totalMs += res.total_ms;
@@ -824,8 +844,8 @@ async function wmDoStep() {
     wmState.combo = 0;
   }
   wmRender(true);
-  wmUpdateHud();
-  await new Promise(r => setTimeout(r, 450));
+  wmUpdateHud(res);
+  await new Promise(r => setTimeout(r, 150));
   wmSpawn();
   wmRender(true);
 }
@@ -992,8 +1012,13 @@ initPresets();
 """
 
 
-def make_handler(engine: SkyCUAANEEngine, lock: threading.Lock):
+def make_handler(engine, lock: threading.Lock, mode_tag: str = "Apple M6 ANE", is_hybrid: bool = False):
     preset_map = {p["id"]: p for p in PRESETS if Path(p["file"]).exists()}
+    mode_short = "M6 ANE+GPU" if is_hybrid else "M6 ANE"
+    log_tag = "HYB Demo" if is_hybrid else "ANE Demo"
+    rendered_html = (
+        HTML_PAGE.replace("__MODE_TAG__", mode_tag).replace("__MODE_SHORT__", mode_short)
+    ).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1009,7 +1034,7 @@ def make_handler(engine: SkyCUAANEEngine, lock: threading.Lock):
 
         def do_GET(self):
             if self.path == "/" or self.path.startswith("/?"):
-                body = HTML_PAGE.encode("utf-8")
+                body = rendered_html
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -1080,8 +1105,9 @@ def make_handler(engine: SkyCUAANEEngine, lock: threading.Lock):
                 act = res["action"]
                 pt = list(act.points[0]) if act.points else None
                 px = [round(pt[0] * im.width), round(pt[1] * im.height)] if pt else None
+                pfx_tag = f"HIT({res.get('prefix_len', 0)})" if res.get("prefix_hit") else f"COLD({res.get('prefix_len', 0)})"
                 print(
-                    f"[ANE Demo] {domain:9s} | {act.kind:6s} px={px} text={res['typed_text']!r} | "
+                    f"[{log_tag}] {domain:9s} | {act.kind:6s} px={px} pfx={pfx_tag:10s} text={res['typed_text']!r} | "
                     f"vis={res['vis_ms']:.0f}ms pf={res['prefill_ms']:.0f}ms wr={res['writer_ms']:.0f}ms tot={res['total_ms']:.0f}ms",
                     flush=True,
                 )
@@ -1094,6 +1120,8 @@ def make_handler(engine: SkyCUAANEEngine, lock: threading.Lock):
                     "uncertainty": res["uncertainty"],
                     "grid_hw": res["grid_hw"],
                     "heatmap": res["heatmap"],
+                    "prefix_hit": bool(res.get("prefix_hit", False)),
+                    "prefix_len": int(res.get("prefix_len", 0)),
                     "vis_ms": res["vis_ms"],
                     "prefill_ms": res["prefill_ms"],
                     "writer_ms": res["writer_ms"],
@@ -1132,7 +1160,7 @@ def main():
         engine = SkyCUAANEEngine(args.coreai_dir, args.vision_dir, args.export_dir, args.backbone, args.policy)
         mode_tag = "ANE-Only"
     lock = threading.Lock()
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(engine, lock))
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(engine, lock, mode_tag=mode_tag, is_hybrid=args.hybrid))
     url = f"http://{args.host}:{args.port}/"
     print(f"\n>>> SkyCUA-27B M6 {mode_tag} Visual Demo live at {url} (Ctrl+C to stop) <<<\n", flush=True)
     if args.open:
