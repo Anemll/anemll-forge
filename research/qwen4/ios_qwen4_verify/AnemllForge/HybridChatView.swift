@@ -961,7 +961,8 @@ final class HybridChatViewModel: ObservableObject {
         coreAiRecompileNotice = nil
         PlatformApp.setIdleTimerDisabled(true)
         aneBundlesLoaded = 0
-        let cacheMiB = computedMoeCacheMiB
+        let configuredCacheMiB = computedMoeCacheMiB
+        let cacheMiB = hybridApplyAutoRamCeil(configuredMiB: configuredCacheMiB, targetTotalRamGB: targetTotalRamGB)
         let ctxToks = maxContextTokens
         let prefill = longPrefill
         let kvFmt = kvCacheFormat
