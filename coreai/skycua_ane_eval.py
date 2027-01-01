@@ -345,6 +345,10 @@ class SkyCUAANEEngine:
         action = decode_unified(self.holder.heads, out, cpu.grid_hw, req.domain)
         spatial_logits = [] if action.kind in NON_PRECISION else [out[k] for k in ("coordinate", "drag_end")[: len(action.points)]]
         ent, unc = gate_scores(out["op_logits"], spatial_logits)
+        # Normalized spatial probability heatmap [grid_h, grid_w] in [0, 1] for visual demos
+        coord_probs = torch.softmax(out["coordinate"].float(), dim=0)
+        pmax = float(coord_probs.max().item()) or 1.0
+        heatmap = (coord_probs / pmax).reshape(cpu.grid_hw[0], cpu.grid_hw[1]).numpy().round(3).tolist()
         heads_ms = (time.perf_counter() - t_hd) * 1000.0
 
         # 6. Optional ANE causal text writer
@@ -364,6 +368,7 @@ class SkyCUAANEEngine:
             "entropy": float(ent),
             "uncertainty": float(unc),
             "grid_hw": list(cpu.grid_hw),
+            "heatmap": heatmap,
             "seq_len": int(cpu.input_ids.shape[1]),
             "vis_ms": vis_ms,
             "prefill_ms": prefill_ms,
