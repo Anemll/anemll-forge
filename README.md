@@ -1,3 +1,60 @@
+# ANEMLL Forge (`skycua-vq3` branch — SkyCUA-27B on Apple M6 ANE + GPU)
+
+> **Prebuilt CoreAI weights are coming soon** — we will publish the CoreAI packages (INT8 ANE Vision, 3-bit VQ ANE / Shared-Weights ANE+GPU Hybrid, and Two-Mac TP2) on Hugging Face after confirming and uploading the **Two-Mac TP2** conversion. In the meantime, this branch contains the complete export, CoreAI build, zero-copy HWX GPU table mapper, evaluator, and interactive browser demo.
+
+## SkyCUA-27B on Apple M6 (3-bit VQ + INT8 ANE Vision + Shared-Weights ANE+GPU Hybrid)
+
+This branch adapts **[SkyCUA-27B](https://huggingface.co/Accio-Lab/SkyCUA-27B)** ([Accio-org/SkyCUA](https://github.com/Accio-org/SkyCUA) · [Project Page](https://accio-org.github.io/SkyCUA) · [arXiv:2612.48821](https://arxiv.org/pdf/2612.48821) · [HF Collection](https://huggingface.co/collections/Accio-Lab/skycua)) onto ANEMLL Forge's 3-bit Vector-Quantized **[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** backbone for real-time computer-use (GUI grounding, reflex games, and causal text typing) on a single **32 GB Apple M6** Mac.
+
+### Architecture Highlights
+- **3-bit VQ Backbone + SkyCUA Adapter (`+0.62 GiB` FP16):** Fuses all 298 SkyCUA `r=64` (`alpha=128`) LoRA matrices into Release 0.2's 3-bit VQ low-rank correction factors (rank 64 MLP, rank 128 mixers) and extracts SkyCUA's 63 `UnifiedHeads` / learned slot tensors (`scripts/skycua_adapter_export.py`).
+- **100% CoreAI ANE Vision Encoder (`464 MB` INT8):** 3-chunk CoreAI ANE export of Qwen3.8-27B's 27-block ViT + DeepStack merger (`coreai/export_qwen38_vision_coreai.py`), returning both merged visual embeddings (`0.99935` cos sim vs BF16) and pre-merger visual features (`0.99993` cos sim vs BF16) in **`112–459 ms`** (`9/9` functions `fullyPlacedOnANE`, `noGPUActivity`, bonded compile **Mode 2**).
+- **Zero-Copy Shared-Weights ANE + Metal GPU Hybrid (`0 MB` duplicated LUT weights):** One weight copy in unified memory (`coreai/v8_hybrid/`). ANE executes all 64 FFN layers (`ffn2_L*`, 128-row paired, `144/144` functions `fullyPlacedOnANE`, bonded Mode 2) while Metal GPU simultaneously pipelines all 64 mixers (48 Gated DeltaNet + 16 Full-Attention with 3D M-RoPE and post-RoPE query taps for SkyCUA's 384-head `ActionAttention`) by `mmap`ping the palettized LUT weights directly from the compiled ANE `model.hwx` `__KERN_*` segments.
+- **512-Token Static Prefix Caching & Causal Text Writer:** Snapshots GPU KV cache + all 48 DeltaNet recurrent states once per system prompt, and hands GPU KV/state directly to the shared-weight ANE `v8_8k` + `head_T8` decoder for `type(...)` / `open_app(...)` actions.
+- **Mode 2 ANE Bonded Compile Compliance:** Enforces `MPSGRAPH_ANE_BONDED_COMPILE_MODE=2` on M6 (H18) across every build and runtime entry point, verified with `coreai/verify_ane_manifest.py`.
+
+### Measured Performance on Apple M6 (32 GB, macOS 27.3 `26C5047e`)
+
+| Benchmark | ANE-Only Cold | ANE-Only Warm (prefix cache) | Hybrid ANE+GPU Cold | Hybrid ANE+GPU Warm (512-tok prefix cache) | Accuracy |
+|---|---:|---:|---:|---:|---|
+| **Click Grid `16×16`** (`448×448` infer) | `3320 ms` (`18 CPM`) | `1270 ms` (`47 CPM`) | `1928 ms` (`31 CPM`) | **`533 ms` (`112 CPM`, ViT `111 ms` + LLM `407 ms`)** | **100% HIT** |
+| **Whac-A-Mole `3×3`** (`480×300` infer) | — | — | `1346 ms` (`45 CPM`) | **`546 ms` (`110 CPM`, ViT `112 ms` + LLM `421 ms`)** | **100% HIT (`1–6 px`)** |
+| **Desktop · LibreOffice Format** (`1106 tok`) | `4820 ms` (`pf 4052 ms`) | `2640 ms` (`pf 2150 ms`) | `3380 ms` (`pf 2054 ms`) | **`1644 ms` (`pf 1157 ms`, `vis 453 ms`)** | `(118, 38)` **`0.0 px`** |
+| **Web · Gmail Search Click** | `4560 ms` | — | `2495 ms` (`pf 2000 ms`) | **`1648 ms` (`pf 1162 ms`, `vis 453 ms`)** | `(348, 33)` exact |
+| **Web · Gmail Causal Text Writer** | `5190 ms` (`wr 615 ms`) | — | `3367 ms` (`pf 1934 ms`, `wr 673 ms`) | **`2385 ms` (`pf 1243 ms`, `wr 649 ms`)** | **`type("invoice")`** |
+| **Mobile · Wikipedia Random Article** | `3720 ms` | — | `1985 ms` (`pf 1652 ms`) | **`1134 ms` (`pf 812 ms`, `vis 295 ms`)** | `(268, 163)` exact |
+
+- **Warm startup:** **`1.0 s`** (`16/16` chunks + zero-copy Metal HWX `mmap` + ANE Vision).
+- **Prefill throughput:** `~284 tok/s` (ANE-only) → **`~560 tok/s`** (Shared-Weights ANE+GPU Hybrid).
+- **Quality:** Pixel-identical to ANE-only and GGUF `UD-Q5_K_XL` (`4/4` desktop/web/mobile pass).
+
+### SkyCUA Workflow & Interactive Visual Demo
+
+> **Note on Hybrid mode:** Shared-Weights ANE+GPU Hybrid reads compiled weights directly from `/Library/Caches/com.apple.aned`, requiring the same one-time SIP filesystem exemption (`csrutil enable --without fs` + `chmod +a` read ACL) described under [Hybrid ANE + GPU](#release-03-three-ways-to-run-it) below. ANE-only mode (`skycua_ane_demo.py` without `--hybrid`) runs under stock macOS security.
+
+```sh
+# 1. Fuse SkyCUA-27B LoRA onto 3-bit VQ release export + extract UnifiedHeads
+python scripts/skycua_adapter_export.py
+
+# 2. Export & audit INT8 CoreAI ANE Vision Encoder (Mode 2)
+MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 python coreai/export_qwen38_vision_coreai.py
+
+# 3. Build Shared-Weights V8 ANE chunks (16 chunks x 9 entries) & map zero-copy HWX GPU tables
+MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 python coreai/v8_hybrid/build_skycua_v8_shared.py
+python coreai/v8_hybrid/prep_skycua_gpu.py --workers 4
+
+# 4. Run accuracy & latency benchmark (Cold + Warm 512-tok prefix cache)
+MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 python coreai/v8_hybrid/skycua_hybrid_eval.py
+
+# 5. Launch the interactive browser demo (Click Grid 16x16, Whac-A-Mole 3x3, Desktop/Web/Mobile + Live Mac Capture)
+MPSGRAPH_ANE_BONDED_COMPILE_MODE=2 python coreai/skycua_ane_demo.py --hybrid --open
+```
+
+### Roadmap (Next)
+- **Two-Mac TP2 (`model64_skycua`, `tp0` + `tp1`):** Tensor-parallel SkyCUA-27B across two M6 Macs over Thunderbolt RDMA, followed by uploading the verified CoreAI weight bundles (Vision + Single-Mac Hybrid/ANE + Two-Mac TP2) to Hugging Face.
+
+---
+
 # ANEMLL Forge
 
 **A research project for inference of large dense language models on the M6 Apple Neural Engine.** ANEMLL Forge shares inference code, quantization and conversion workflows, experiments, and lessons about Core AI, Core ML, compiler behavior, and ANE architecture.
