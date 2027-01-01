@@ -28,6 +28,8 @@ import time
 import types
 from pathlib import Path
 
+os.environ.setdefault("MPSGRAPH_ANE_BONDED_COMPILE_MODE", "2")
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -379,6 +381,7 @@ QCONV_INT8 = os.environ.get("QCONV_INT8", "1") == "1"
 MLP_DS_TABLE = json.loads(Path(os.path.expanduser(os.environ["MLP_DS_TABLE"])).read_text())["ds"] \
     if os.environ.get("MLP_DS_TABLE") else None
 DBG_O = os.environ.get("DBG_O") == "1"   # debug: every layer also outputs the tensor entering out_proj / o_proj (o<j>_dbg)
+SKYCUA_QTAP = os.environ.get("SKYCUA_QTAP", "0") == "1"  # SkyCUA: also return post-RoPE q<j>_new (nh, T, hd) for ActionAttention
 _DBG: list = []
 
 
@@ -873,7 +876,10 @@ class AttnW(nn.Module):
         if DBG_O:
             _DBG.append(o)
         rout = getattr(self, "rout", None)
-        return self.o(rout(o) if rout is not None else o), kt, vt
+        out = self.o(rout(o) if rout is not None else o)
+        if SKYCUA_QTAP:
+            return out, kt, vt, qh.permute(1, 0, 2)
+        return out, kt, vt
 
 
 class LayerW(nn.Module):
@@ -956,9 +962,10 @@ class Entry(nn.Module):
         return [f"{s}{j}_{i}" for i in range(self.nseg)] if self.nseg else [f"{s}{j}"]
 
     def output_names(self):
+        att_tags = ("k", "v", "q") if SKYCUA_QTAP else ("k", "v")
         return (["y"] + [f"tap{l}" for l in self.taps]
                 + [f"{s}{j}_out" for j in self.gdn_j for s in ("conv", "rec", "pend")]
-                + [f"{s}{j}_new" for j in self.att_j for s in ("k", "v")]
+                + [f"{s}{j}_new" for j in self.att_j for s in att_tags]
                 + ([f"o{j}_dbg" for j in range(len(self.layers))] if DBG_O else []))
 
     def forward(self, x, cos, sin, mask, conv_sel, commit, commit_last, *rest):
@@ -993,9 +1000,14 @@ class Entry(nn.Module):
                 gdn_out += [rows, s1, pend_out]
             else:
                 c = att_in[j]
-                y, kt, vt = layer.mix(h, cos, sin, mask, c["k"], c["v"], self.ctx, self.T, c.get("vs"), self.cache_v8,
-                                      c.get("ks"), self.cache_k8)
-                att_out += [kt, vt]
+                res = layer.mix(h, cos, sin, mask, c["k"], c["v"], self.ctx, self.T, c.get("vs"), self.cache_v8,
+                                c.get("ks"), self.cache_k8)
+                if SKYCUA_QTAP:
+                    y, kt, vt, qt = res
+                    att_out += [kt, vt, qt]
+                else:
+                    y, kt, vt = res
+                    att_out += [kt, vt]
             x = layer.mlp(x + y)
             if layer.i in self.taps:
                 taps.append(x)
@@ -1132,25 +1144,40 @@ def save_program(entries: list[tuple[str, nn.Module, list, list]], out: Path, lu
 _ARCH = None
 
 
-def precompile(src: Path, drop_src: bool) -> Path:
+def precompile(src: Path, drop_src: bool, expected_fns: int | None = None) -> Path:
     """xcrun coreai-build compile -> <stem>.aimodelc next to src (neural-engine preferred, this Mac's architecture);
-    optionally delete the source .aimodel. The runtime loads the .aimodelc directly (no compile cache entry)."""
+    enforces MPSGRAPH_ANE_BONDED_COMPILE_MODE (2 on H18+/H19+, 1 on H17/H18p) and audits manifest.plist."""
     import subprocess
     global _ARCH
     if _ARCH is None:  # the M6 is h18g (deviceDescriptor of its Core AI / AFM packages); COREAI_ARCH overrides
         _ARCH = os.environ.get("COREAI_ARCH", "h18g")
+    bonded_mode = "1" if (_ARCH.startswith("h17") or _ARCH == "h18p") else "2"
+    env = {**os.environ, "MPSGRAPH_ANE_BONDED_COMPILE_MODE": bonded_mode}
     dst = src.with_suffix(".aimodelc")
     shutil.rmtree(dst, ignore_errors=True)
     t0 = time.time()
     cmd = ["xcrun", "coreai-build", "compile", str(src), "--output", str(dst), "--platform", "macOS",
            "--preferred-compute", "neural-engine", "--architecture", _ARCH]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0 or not dst.exists():
         noise = "\n".join(l for l in (proc.stdout + proc.stderr).splitlines() if not l.startswith("objc["))
         raise RuntimeError(f"coreai-build compile failed rc={proc.returncode}: {noise[-2000:]}")
+    # Mandatory Mode-2 / ANE placement audit (delete immediately on any violation!)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from verify_ane_manifest import verify_manifest
+    manifests = list(dst.glob("main-*-delegates/MPSGraph/mpsExecutable.mpsgraphpackage/manifest.plist"))
+    if not manifests:
+        shutil.rmtree(dst, ignore_errors=True)
+        raise RuntimeError(f"{dst.name}: missing manifest.plist after compile")
+    for mf in manifests:
+        try:
+            n_fns = expected_fns if expected_fns is not None else 1
+            verify_manifest(mf, _ARCH, n_fns)
+        except Exception:
+            shutil.rmtree(dst, ignore_errors=True)
+            raise
     mb = sum(f.stat().st_size for f in dst.rglob("*") if f.is_file()) / 1e6
-    # the ANE programs are built / cached at first load (placement shows in call time, not in the package)
-    print(f"   compiled {dst.name}: {mb:.0f} MB in {time.time() - t0:.0f}s ({_ARCH})", flush=True)
+    print(f"   compiled+audited {dst.name}: {mb:.0f} MB in {time.time() - t0:.0f}s ({_ARCH}, mode={bonded_mode})", flush=True)
     if drop_src:
         shutil.rmtree(src, ignore_errors=True)
     return dst
@@ -1253,6 +1280,7 @@ def main():
     ap.add_argument("--stable-attention", action="store_true", default=STABLE_ATTN,
                     help="global exp/sum at every context (always used with V8); matched FP16 research control")
     ap.add_argument("--compile", action="store_true", help="precompile each package to .aimodelc")
+    ap.add_argument("--audit", action="store_true", help="offline Mode-2 compile + ANE placement audit, then delete temp .aimodelc (keeps .aimodel)")
     ap.add_argument("--drop-src", action="store_true", help="with --compile: delete the source .aimodel")
     a = ap.parse_args()
     if a.kv_cache_dtype not in ("fp16", "v8", "kv8", "both"):
@@ -1285,7 +1313,8 @@ def main():
         tp = max(ptp.values(), default=0)
         man.update({"version": "coreai1", "T": 8, "TP": tp, "ptp": ptp, "pend": P, "taps": TAPS, "ctxs": ctxs,
                     "pctxs": pctxs, "kv_len": {str(c): kv_len(c, 8) for c in ctxs},
-                    "pkv_len": {str(c): kv_len(c, ptp[str(c)]) for c in pctxs}, "export": str(M.EXPORT_DIR)})
+                    "pkv_len": {str(c): kv_len(c, ptp[str(c)]) for c in pctxs}, "export": str(M.EXPORT_DIR),
+                    **({"skycua_qtap": True} if SKYCUA_QTAP else {})})
         if KV_SEG:
             man["kv_seg"] = KV_SEG if KV_SEG_UNIFORM else KV_SEG_SIZES  # history inputs k<j>_<i> ... of KV_SEG rows (runtime: segment buffers, no resize copy)
         if basis is not None:  # rot1: the build carries its basis (the runtime checks the embedding table and
@@ -1313,18 +1342,27 @@ def main():
             info = build_chunk(ck, layers, ctxs, pctxs)
             info["entries_ctx"] = [ctxs, pctxs]
             if a.compile:
-                info["compiled"] = precompile(OUT / f, a.drop_src).name
+                info["compiled"] = precompile(OUT / f, a.drop_src, expected_fns=len(info["entries"])).name
+            elif a.audit:
+                tmp_c = precompile(OUT / f, False, expected_fns=len(info["entries"]))
+                shutil.rmtree(tmp_c, ignore_errors=True)
+                info["audited_mode2"] = True
             chunks[f] = info
             man["chunks"] = sorted(chunks.values(), key=lambda c: c["layers"][0])
             man_path.write_text(json.dumps(man, indent=1))
             free = shutil.disk_usage(OUT).free / 2**30
             print(f"   disk free {free:.1f} GiB", flush=True)
-            if free < 15:
-                raise SystemExit(f"stopping: disk free {free:.1f} GiB < 15")
+            min_free = float(os.environ.get("MIN_FREE_GB", "15"))
+            if free < min_free:
+                raise SystemExit(f"stopping: disk free {free:.1f} GiB < {min_free}")
         if not ((OUT / "head_T8.aimodel").exists() or (OUT / "head_T8.aimodelc").exists()):
             man["head"] = build_head(ck)
             if a.compile:
-                man["head"]["compiled"] = precompile(OUT / "head_T8.aimodel", a.drop_src).name
+                man["head"]["compiled"] = precompile(OUT / "head_T8.aimodel", a.drop_src, expected_fns=1).name
+            elif a.audit:
+                tmp_c = precompile(OUT / "head_T8.aimodel", False, expected_fns=1)
+                shutil.rmtree(tmp_c, ignore_errors=True)
+                man["head"]["audited_mode2"] = True
         else:
             man.setdefault("head", {"file": "head_T8.aimodel"})
         man_path.write_text(json.dumps(man, indent=1))
