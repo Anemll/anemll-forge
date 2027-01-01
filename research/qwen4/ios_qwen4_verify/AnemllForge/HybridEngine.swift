@@ -4025,7 +4025,7 @@ actor Qwen4HybridSession {
         return max(lo, 1.4) // Escalated confidence gate for d3/d4: keeps 5.06 t/c on Tetris while boosting C11 (54.1 t/s) & Prose (42.6 t/s)!
     }()
     func printCopyStats() { q4h_m4_copy_print_stats(eng) }
-    func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5) async throws -> [Int32] {
+    func decodeCycleMtp5(lastTok: Int32, remaining: Int, maxDrafts: Int = 5, predictedDrafts: [Int32] = []) async throws -> [Int32] {
         guard pos < ctxLimit, remaining > 0 else { return [] }
         // Verification always contributes one target token. Keep both the
         // draft work and the committed prefix within the remaining budget.
@@ -4054,8 +4054,21 @@ actor Qwen4HybridSession {
         var logMargins: [Float] = []   // Q4H_DRAFT_LOG: margins of every draft and the accepted count, for tuning the stop rule
         // Q4H_CONTEXT_COPY: take the drafts from an earlier occurrence of the same text, if there is one.
         let copyOn = Self.copyDrafts && aneLayerMask == 0 && lookupMin == 0
+        // Burst speculative edit: client-supplied predicted output tokens go into the same exact verify batch
+        // (verified against the target; only tokens matching the target's own prediction are accepted).
+        let useBurst = !predictedDrafts.isEmpty && !allowFinish && !Self.draftLog
         var usedCopy = false, copyWasShort = false, kvHasPos0 = false
-        if copyOn && capDrafts >= 2 {
+        if useBurst {
+            let got = min(capDrafts, predictedDrafts.count)
+            batchedDone = true
+            kvHasPos0 = false   // drafter did not run on lastTok; catchup must include it
+            chainedPendingPos = -1
+            chainedPendingForTok = -1
+            chainedPendingDrafts.removeAll(keepingCapacity: true)
+            chainedPendingMargins.removeAll(keepingCapacity: true)
+            verifyBatch += predictedDrafts[0..<got]
+        }
+        if !useBurst && copyOn && capDrafts >= 2 {
             let haveChained = chainedPendingPos == pos0 && chainedPendingForTok == lastTok
             var copied = [Int32](repeating: 0, count: 7)
             let cap = min(copied.count, remaining - 1, ctxLimit - pos - 1)
@@ -4072,7 +4085,7 @@ actor Qwen4HybridSession {
                 verifyBatch += copied[0..<got]
             }
         }
-        if !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
+        if !useBurst && !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 &&
            chainedPendingPos == pos0 && chainedPendingForTok == lastTok {
             // Consume drafts already computed on GPU at the end of the previous cycle's chained step!
             let got = min(chainedPendingDrafts.count, capDrafts)
@@ -4095,7 +4108,7 @@ actor Qwen4HybridSession {
             chainedPendingForTok = -1
             chainedPendingDrafts.removeAll(keepingCapacity: true)
             chainedPendingMargins.removeAll(keepingCapacity: true)
-        } else if !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
+        } else if !useBurst && !usedCopy && aneLayerMask == 0 && lookupMin == 0 && capDrafts >= 2 {
             chainedPendingPos = -1
             var bDrafts = [Int32](repeating: 0, count: capDrafts)
             var bMargins = [Float](repeating: 0, count: capDrafts)
@@ -4120,7 +4133,7 @@ actor Qwen4HybridSession {
                 }
             }
         }
-        if !batchedDone {
+        if !useBurst && !batchedDone {
         for k in 0..<capDrafts {
             // For repeated text, complete the proposal from an earlier
             // matching span. Every token still goes through the verifier.
@@ -4161,7 +4174,7 @@ actor Qwen4HybridSession {
         let nDrafts = verifyBatch.count - 1
         if !usedCopy { kvHasPos0 = ranDraft }
 
-        if usedCopy && !allowFinish && !Self.draftLog {
+        if (usedCopy || useBurst) && !allowFinish && !Self.draftLog {
             var nAccOut: Int32 = 0
             var tgtOut = [Int32](repeating: 0, count: verifyBatch.count)
             let tc0 = CFAbsoluteTimeGetCurrent()
@@ -4174,8 +4187,8 @@ actor Qwen4HybridSession {
                 mtpAcceptedTotal += nAcc
                 pos = pos0 + nAcc + 1
                 msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
-                q4h_m4_copy_outcome(eng, true, copyWasShort, Int32(nDrafts), nAccOut)
-                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) copied") }
+                if usedCopy { q4h_m4_copy_outcome(eng, true, copyWasShort, Int32(nDrafts), nAccOut) }
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(useBurst ? "burst" : "copied")"); fflush(stdout) }
                 return Array(verifyBatch[1..<(nAcc + 1)]) + [tgtOut[nAcc]]
             }
         }
@@ -4206,7 +4219,7 @@ actor Qwen4HybridSession {
                 pos = pos0 + nKeep
                 msGpuLayersWall += (CFAbsoluteTimeGetCurrent() - tc0) * 1e3
                 if copyOn { q4h_m4_copy_outcome(eng, false, false, 0, 0) }
-                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) chained") }
+                if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) chained"); fflush(stdout) }
 
                 let bonusTok = tgtOut[nAcc]
                 if gotNext > 0 {
@@ -4239,7 +4252,7 @@ actor Qwen4HybridSession {
             nAcc += 1
         }
         if Self.draftLog { print("DLOG \(nAcc) " + logMargins.map { String(format: "%.3f", $0) }.joined(separator: " ")) }
-        if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(usedCopy ? "copied-unchained" : "unchained")") }
+        if Self.cycleLog { print("CYCLE \(pos0) \(verifyBatch.count) \(nAcc) \(usedCopy ? "copied-unchained" : "unchained")"); fflush(stdout) }
         if copyOn { q4h_m4_copy_outcome(eng, usedCopy, copyWasShort, usedCopy ? Int32(nDrafts) : 0, usedCopy ? Int32(nAcc) : 0) }
         mtpCycles += 1
         mtpDraftedTotal += nDrafts
@@ -4942,6 +4955,7 @@ actor Qwen4HybridSession {
         loopGuardReps: Int = 6,
         snapshotTrimSuffix: String? = nil,
         sampling: SamplingParams = SamplingParams(),
+        predictionTokens: [Int32] = [],
         shouldStop: @escaping @Sendable () async -> Bool,
         onPrefillProgress: (@Sendable (PrefillProgress, Int) -> Void)? = nil,
         onPrefillDone: (@Sendable (Int, Int, Int, Double, Double, Int) -> Void)? = nil,
@@ -5192,6 +5206,29 @@ actor Qwen4HybridSession {
         }()
         var decodeLoopIdx = 0
         let effMaxNew = max(1, min(maxNewTokens, max(1, ctxLimit - pos)))
+        // Burst speculative edit: verify client-supplied predicted output tokens (greedy only,
+        // opt-in Q4H_BURST_EDIT=1). Prediction must align with the model's first generated token; any mismatch falls back to
+        // normal decoding. Emission always uses the target's own argmax rows; note the batched verify argmax is not
+        // bit-invariant to batch row count T (see burstCapture gate below), which can flip near-ties vs normal MTP.
+        let burstGateOn: Bool = {
+            guard let e = getenv("Q4H_BURST_EDIT").map({ String(cString: $0).lowercased() }) else { return false }
+            return e == "1" || e == "on" || e == "true"
+        }()
+        // Exactness gate: burst verify changes the verify-batch row pattern, and the target's batched
+        // verify argmax is not bit-invariant to that pattern, so it can flip near-ties versus the normal
+        // MTP decode path. Restrict burst to a fresh full prefill (no prefix-cache/snapshot continuation),
+        // where it can be validated against a fresh no-prediction baseline; cached continuations ignore it.
+        let burstCapture = (burstGateOn && sampling.temperature <= 0 && enableMtp && !predictionTokens.isEmpty
+            && reusedToks == 0)
+        var burstOn = burstCapture && predictionTokens.first == nextTok
+        var burstCursor = burstOn ? 1 : 0
+        if burstGateOn, getenv("Q4H_BURST_LOG") != nil {
+            let pFirst = predictionTokens.first ?? -1
+            let pText = pFirst >= 0 ? String(decoding: detokenizeBytes(pFirst), as: UTF8.self) : ""
+            let nText = String(decoding: detokenizeBytes(nextTok), as: UTF8.self)
+            print("[burst] gate=on capture=\(burstCapture) temp=\(sampling.temperature) mtp=\(enableMtp) reused=\(reusedToks) predToks=\(predictionTokens.count) first=\(pFirst) \(String(reflecting: pText)) nextTok=\(nextTok) \(String(reflecting: nText)) match=\(predictionTokens.first == nextTok)")
+            fflush(stdout)
+        }
         while genCount < effMaxNew && !hitEog && !stoppedBySeq && pos < ctxLimit {
             if await shouldStop() { break }
 
@@ -5216,6 +5253,7 @@ actor Qwen4HybridSession {
                         hitEog = true
                         break
                     }
+                    burstOn = false   // thinking closure changes the stream; stop using prediction
                     nextTok = fedNext
                     let sNext = decodeUtf8Chunk(detokenizeBytes(fedNext))
                     generatedIds.append(fedNext)
@@ -5242,7 +5280,39 @@ actor Qwen4HybridSession {
             let committedIn = nextTok
             let newToks: [Int32]
             if enableMtp {
-                newToks = try await decodeCycleMtp5(lastTok: committedIn, remaining: effMaxNew - genCount, maxDrafts: HardwareProfile.current().defaultMtpDrafts)
+                var predDrafts: [Int32] = []
+                if burstOn && burstCursor >= predictionTokens.count { burstOn = false }
+                if burstOn {
+                    let take = min(HardwareProfile.current().defaultMtpDrafts, predictionTokens.count - burstCursor)
+                    var end = burstCursor
+                    while end < burstCursor + take && end < predictionTokens.count {
+                        if q4h_is_eog(eng, predictionTokens[end]) { break }
+                        end += 1
+                    }
+                    if end > burstCursor {
+                        predDrafts = Array(predictionTokens[burstCursor..<end])
+                    } else {
+                        burstOn = false
+                    }
+                }
+                newToks = try await decodeCycleMtp5(lastTok: committedIn, remaining: effMaxNew - genCount, maxDrafts: HardwareProfile.current().defaultMtpDrafts, predictedDrafts: predDrafts)
+                if burstOn && !predDrafts.isEmpty {
+                    let proposed = predDrafts.count
+                    let accepted = max(0, newToks.count - 1)
+                    if accepted < proposed {
+                        burstOn = false   // mismatch: stop speculating for the rest of the response
+                    } else {
+                        burstCursor += proposed
+                        if burstCursor < predictionTokens.count {
+                            if newToks.last == predictionTokens[burstCursor] {
+                                burstCursor += 1   // model's bonus token matched the next predicted token
+                            } else {
+                                burstOn = false
+                            }
+                        }
+                        if burstCursor >= predictionTokens.count { burstOn = false }
+                    }
+                }
             } else {
                 let t = try await forwardBatch(tokens: [committedIn], computeLogits: true)
                 newToks = [t]
@@ -5362,6 +5432,7 @@ actor Qwen4HybridSession {
                                 hitEog = true
                                 break
                             }
+                            burstOn = false   // loop-guard closure changes the stream; stop using prediction
                             nextTok = fedNext
                             let sNext = decodeUtf8Chunk(detokenizeBytes(fedNext))
                             generatedIds.append(fedNext)
