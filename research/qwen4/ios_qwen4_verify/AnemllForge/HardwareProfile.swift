@@ -358,6 +358,11 @@ struct HardwareProfile: Sendable {
         // 128K: KV8 footprint is lazy mmap (11.17 KiB/tok) and shares RAM with SLRU above 16K,
         // so a 16 GB Mac can select 131072 as long as KV8 is used (FP16 would floor the SLRU keep ratio).
         if physGB >= 15.0 { opts.append(131072) }
+        // 256K: opt-in (Q4H_ALLOW_256K=1). With the compact indexer raw prefix release
+        // (MADV_FREE_REUSABLE in the engine) the extra indexer history is not held resident.
+        if physGB >= 15.0 && ProcessInfo.processInfo.environment["Q4H_ALLOW_256K"] == "1" {
+            opts.append(262144)
+        }
         contexts = opts
         #else
         if hasExpandedIpadMem {
