@@ -436,15 +436,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="pg-top">
-        <select id="pgPreset"></select>
-        <select id="pgDomain">
-          <option value="desktop">desktop</option>
-          <option value="browser">browser</option>
-          <option value="mobile">mobile</option>
-          <option value="grounding">grounding</option>
-        </select>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">Scene
+          <select id="pgPreset"></select>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);">Action Domain
+          <select id="pgDomain" title="Controls allowed action set (click/type/tap/swipe); does not change screenshot">
+            <option value="desktop">desktop</option>
+            <option value="browser">browser</option>
+            <option value="mobile">mobile</option>
+            <option value="grounding">grounding</option>
+          </select>
+        </label>
         <input id="pgGoal" type="text" placeholder="Enter instruction, e.g. Open the Format menu" />
-        <button id="pgRun" class="primary">Run on ANE</button>
+        <button id="pgRun" class="primary">Run</button>
         <div class="controls">
           <button id="pgCapture" class="secondary" title="Capture live macOS screen">Capture Mac</button>
           <label class="secondary" style="cursor:pointer;">Upload PNG<input id="pgUpload" type="file" accept="image/*" hidden /></label>
