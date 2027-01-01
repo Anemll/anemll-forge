@@ -1110,18 +1110,31 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8787)
     ap.add_argument("--open", action="store_true", help="Open the demo in your default browser")
+    ap.add_argument("--hybrid", action="store_true", help="Use Shared-Weights ANE+GPU (V8 Hybrid) engine")
+    ap.add_argument("--streams", type=int, default=4, help="Hybrid pipeline streams (2, 4, or 8)")
     ap.add_argument("--coreai-dir", type=Path, default=Path("/Volumes/SSD4TB/skycua-forge/coreai/release_vq3pA_skycua_kvv8"))
+    ap.add_argument("--v8-dir", type=Path, default=Path("/Volumes/SSD4TB/skycua-forge/coreai/release_vq3pA_skycua_v8"))
+    ap.add_argument("--gpu-dir", type=Path, default=Path("/Volumes/SSD4TB/skycua-forge/coreai/release_vq3pA_skycua_v8_gpu"))
     ap.add_argument("--vision-dir", type=Path, default=Path("/Volumes/SSD4TB/skycua-forge/vision/qwen38_vision_int8"))
     ap.add_argument("--export-dir", type=Path, default=Path("/Volumes/SSD4TB/skycua-forge/export/release_vq3pA_skycua"))
     ap.add_argument("--backbone", type=Path, default=Path("/Volumes/SSD4TB/SkyCUA-27B/backbone"))
     ap.add_argument("--policy", type=Path, default=Path("/Volumes/SSD4TB/SkyCUA-27B/policy"))
     args = ap.parse_args()
 
-    engine = SkyCUAANEEngine(args.coreai_dir, args.vision_dir, args.export_dir, args.backbone, args.policy)
+    if args.hybrid:
+        sys.path.insert(0, str(COREAI_DIR / "v8_hybrid"))
+        from skycua_hybrid_eval import SkyCUAHybridEngine
+        engine = SkyCUAHybridEngine(
+            args.v8_dir, args.gpu_dir, args.vision_dir, args.export_dir, args.backbone, args.policy, streams=args.streams
+        )
+        mode_tag = "Shared-Weights ANE+GPU Hybrid"
+    else:
+        engine = SkyCUAANEEngine(args.coreai_dir, args.vision_dir, args.export_dir, args.backbone, args.policy)
+        mode_tag = "ANE-Only"
     lock = threading.Lock()
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(engine, lock))
     url = f"http://{args.host}:{args.port}/"
-    print(f"\n>>> SkyCUA-27B M6 ANE Visual Demo live at {url} (Ctrl+C to stop) <<<\n", flush=True)
+    print(f"\n>>> SkyCUA-27B M6 {mode_tag} Visual Demo live at {url} (Ctrl+C to stop) <<<\n", flush=True)
     if args.open:
         webbrowser.open(url)
     try:

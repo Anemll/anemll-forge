@@ -132,6 +132,7 @@ class SkyCUAANEEngine:
         self.slots_np = torch.cat(
             (self.holder.latent_slots.weight[: self.cfg.num_latent_slots], self.holder.action_slots.weight), dim=0
         ).detach().numpy().astype(np.float16)
+        self._prefix_cache: dict[bytes, dict] = {}
 
         print(f"Loaded SkyCUAANEEngine in {time.perf_counter() - t0:.1f}s", flush=True)
 
@@ -157,24 +158,38 @@ class SkyCUAANEEngine:
         m[:] = -1e4
         m[0, :p0] = 0
 
-    def _prefill_embeds(
-        self,
-        embeds_f16: np.ndarray,  # [seq_len, 5120]
-        cos_f16: np.ndarray,     # [seq_len, 64]
-        sin_f16: np.ndarray,     # [seq_len, 64]
-        action_pos: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Run full prompt embeddings through ANE chunks; return (hidden_states [seq, 5120] f32, q_action [16, 24, 256] f32)."""
-        b = self.bridge
-        b.reset(shrink=False)
-        seq_len = embeds_f16.shape[0]
-        assert b.fit(seq_len), f"Prompt length {seq_len} exceeds ANE ctx {b.ctx}"
+    def _save_prefix_kv(self, prefix_len: int) -> list[dict]:
+        saved = []
+        for ci, aj in self.att_chunks:
+            d = {}
+            for s in ("k", "v", "vs"):
+                key = f"{s}{aj}"
+                if key in self.bridge.kv[ci]:
+                    arr = self.bridge.kv[ci][key][1]
+                    d[key] = np.array(arr[:, :prefix_len], copy=True)
+            saved.append(d)
+        return saved
 
-        states_raw = np.empty((seq_len, embeds_f16.shape[1]), dtype=np.float16)
+    def _restore_prefix_kv(self, saved: list[dict], prefix_len: int) -> None:
+        for (ci, _), d in zip(self.att_chunks, saved):
+            for key, arr in d.items():
+                self.bridge.kv[ci][key][1][:, :prefix_len] = arr
+
+    def _prefill_range(
+        self,
+        embeds_f16: np.ndarray,
+        cos_f16: np.ndarray,
+        sin_f16: np.ndarray,
+        start: int,
+        end: int,
+        action_pos: int | None,
+        states_raw: np.ndarray | None,
+    ) -> np.ndarray | None:
+        b = self.bridge
         q_action = None
-        i = 0
-        while i < seq_len:
-            rem = seq_len - i
+        i = start
+        while i < end:
+            rem = end - i
             if rem > b.T and b.has_prefill():
                 TP = b.tp()
                 n = min(rem, TP)
@@ -215,24 +230,58 @@ class SkyCUAANEEngine:
                 b._n = n
                 b.accept(n)
 
-            # Collect final-layer pre-norm hidden states y: (1, 5120, 1, rows)
-            y_last = b.chunks[-1]["ow"][entry]["y"]
-            states_raw[i : i + n] = y_last[0, :, 0, :n].T
+            if states_raw is not None:
+                y_last = b.chunks[-1]["ow"][entry]["y"]
+                states_raw[i : i + n] = y_last[0, :, 0, :n].T
 
-            # If action_pos falls inside this block, tap post-RoPE q_new (24, rows, 256) from all 16 full-attn layers
-            if i <= action_pos < i + n:
+            if action_pos is not None and i <= action_pos < i + n:
                 local_idx = action_pos - i
                 q_list = []
                 for ci, aj in self.att_chunks:
-                    q_new = b.chunks[ci]["ow"][entry][f"q{aj}_new"]  # (24, rows, 256)
+                    q_new = b.chunks[ci]["ow"][entry][f"q{aj}_new"]
                     q_list.append(np.array(q_new[:, local_idx, :], dtype=np.float32, copy=True))
-                q_action = np.stack(q_list, axis=0)  # (16, 24, 256)
-
+                q_action = np.stack(q_list, axis=0)
             i += n
+        return q_action
+
+    def _prefill_embeds(
+        self,
+        embeds_f16: np.ndarray,  # [seq_len, 5120]
+        cos_f16: np.ndarray,     # [seq_len, 64]
+        sin_f16: np.ndarray,     # [seq_len, 64]
+        action_pos: int,
+        prefix_key: bytes | None = None,
+        prefix_len: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray, bool]:
+        """Run prompt embeddings through ANE chunks with optional static system-prompt prefix caching."""
+        b = self.bridge
+        seq_len = embeds_f16.shape[0]
+        assert b.fit(seq_len), f"Prompt length {seq_len} exceeds ANE ctx {b.ctx}"
+
+        states_raw = np.zeros((seq_len, embeds_f16.shape[1]), dtype=np.float16)
+        prefix_hit = False
+        if prefix_key is not None and prefix_len > 0 and prefix_len < action_pos:
+            cached = self._prefix_cache.get(prefix_key)
+            if cached is not None:
+                b.restore(cached["snap"])
+                self._restore_prefix_kv(cached["kv"], prefix_len)
+                b.hi = max(b.hi, prefix_len)
+                prefix_hit = True
+            else:
+                b.reset(shrink=False)
+                self._prefill_range(embeds_f16, cos_f16, sin_f16, 0, prefix_len, None, None)
+                self._prefix_cache[prefix_key] = {
+                    "snap": b.snapshot(),
+                    "kv": self._save_prefix_kv(prefix_len),
+                }
+            q_action = self._prefill_range(embeds_f16, cos_f16, sin_f16, prefix_len, seq_len, action_pos, states_raw)
+        else:
+            b.reset(shrink=False)
+            q_action = self._prefill_range(embeds_f16, cos_f16, sin_f16, 0, seq_len, action_pos, states_raw)
 
         assert q_action is not None, f"action_pos={action_pos} not captured"
         states_norm = _rms_norm_f32(states_raw, self.norm_w_plus, self.eps)
-        return states_norm, q_action
+        return states_norm, q_action, prefix_hit
 
     def _decode_writer_ane(self, action, pos_max: int, max_new_tokens: int = 32) -> tuple[object, list[int], float]:
         """Causal text writer on ANE (`v8_8k` + `head_T8`) continuing right from the populated KV + GDN state."""
@@ -283,7 +332,7 @@ class SkyCUAANEEngine:
         return action, tokens, (time.perf_counter() - t0) * 1000.0
 
     @torch.inference_mode()
-    def step(self, req, image: Image.Image) -> dict:
+    def step(self, req, image: Image.Image, *, prefix_cache: bool = True) -> dict:
         t_all = time.perf_counter()
         support = action_support(req.domain, self.cfg.action_version, req.context, req.capabilities)
         allowed = torch.tensor([op in support for op in self.holder.heads.op_names], dtype=torch.bool)
@@ -315,10 +364,14 @@ class SkyCUAANEEngine:
         slot_pos = cpu.slot_positions.numpy()
         embeds[slot_pos] = self.slots_np
 
-        # 4. Run ANE 64-layer 3-bit VQ SkyCUA prefill
+        # 4. Run ANE 64-layer 3-bit VQ SkyCUA prefill (with optional static system-prompt prefix cache)
         t_pf = time.perf_counter()
         action_pos = int(slot_pos[-1])
-        states_f32, q_action = self._prefill_embeds(embeds, cos_f16, sin_f16, action_pos)
+        prefix_len = int(all_images[0]) if (prefix_cache and len(all_images) > 0) else 0
+        prefix_key = ids_np[:prefix_len].tobytes() if prefix_len > 0 else None
+        states_f32, q_action, prefix_hit = self._prefill_embeds(
+            embeds, cos_f16, sin_f16, action_pos, prefix_key=prefix_key, prefix_len=prefix_len
+        )
         prefill_ms = (time.perf_counter() - t_pf) * 1000.0
 
         # 5. Compute ActionAttention logits from q_action (16, 24, 256) and host KV cache k_img (16, 4, N_img, 256)
@@ -370,6 +423,8 @@ class SkyCUAANEEngine:
             "grid_hw": list(cpu.grid_hw),
             "heatmap": heatmap,
             "seq_len": int(cpu.input_ids.shape[1]),
+            "prefix_len": prefix_len,
+            "prefix_hit": prefix_hit,
             "vis_ms": vis_ms,
             "prefill_ms": prefill_ms,
             "heads_ms": heads_ms,
